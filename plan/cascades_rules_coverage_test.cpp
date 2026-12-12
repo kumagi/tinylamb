@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -240,17 +239,8 @@ class CascadesRulesCoverageTest : public ::testing::Test {
 };
 
 TEST_F(CascadesRulesCoverageTest, GroupedSqlSelectsHashAndStreamAlternatives) {
-  // The HashAggregate/StreamAggregate plan-shape pins assume the
-  // Cascades-first grouped route.  Since the 2026-10-07 route flip the
-  // default grouped route is the relational interpreter (same rows,
-  // different plan text), so the shapes only hold under the
-  // TINYLAMB_GROUPED_ROUTE=cascades escape hatch.
-  const char* grouped_route =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  if (grouped_route == nullptr ||
-      std::string_view(grouped_route) != "cascades") {
-    GTEST_SKIP() << "plan-shape pins require the cascades grouped route";
-  }
+  engine_->SetForceCascadesGroupedRoute(true);
+
   const std::string hash_sql =
       "SELECT d4 AS g, COUNT(*) AS n, SUM(d1) AS total FROM Sc2 GROUP BY d4";
   EXPECT_NE(Explain(hash_sql).find("HashAggregate"), std::string::npos);
@@ -260,8 +250,11 @@ TEST_F(CascadesRulesCoverageTest, GroupedSqlSelectsHashAndStreamAlternatives) {
     EXPECT_EQ(row[1], Value(50));
     EXPECT_EQ(row[2], Value(4900 + (50 * row[0].value.int_value)));
   }
+
+  // Request the index order so a streaming aggregate can also satisfy
+  // ORDER BY. Without the ordering requirement a hash plan is valid.
   const std::string stream_sql =
-      "SELECT f2 AS k, COUNT(*) AS n FROM Sc4 GROUP BY f2";
+      "SELECT f2 AS k, COUNT(*) AS n FROM Sc4 GROUP BY f2 ORDER BY f2";
   EXPECT_NE(Explain(stream_sql).find("StreamAggregate"), std::string::npos)
       << Explain(stream_sql);
   const auto unique_rows = Run(stream_sql);

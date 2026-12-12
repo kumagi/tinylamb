@@ -1,6 +1,6 @@
 # sort_merge_of_compatible_orders
 
-- 状態: draft / 執筆基準リビジョン: `3880673` (2026-09-12)
+- 状態: draft / 確認時点: `6e58f454` + 作業ツリーの変更 (2026-12-12)
 - 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"sort_merge_of_compatible_orders"`）
 
 ## 概要
@@ -41,6 +41,10 @@ graph TD
               const std::optional<bool> b_null = bi < b.sort_nulls_first.size()
                                                      ? b.sort_nulls_first[bi]
                                                      : std::nullopt;
+              if (!a.target_list[ai].expression ||
+                  !b.target_list[bi].expression) {
+                return false;
+              }
               return a.target_list[ai].expression->ToString() ==
                          b.target_list[bi].expression->ToString() &&
                      a.sort_ascending[ai] == b.sort_ascending[bi] &&
@@ -84,10 +88,10 @@ graph TD
 
 ## 関連 Rule との相互作用
 
-- `eliminate_double_sort`: キーが完全一致する場合の冗長ソート削除に特化した Rule であり、本 Rule はその接頭辞一般化に位置づけられます。
 - `eliminate_sort_under_unordered_consumer`: 親ノードがタプル順序を要求しない場合にソートを全削除します。
 - `limit_push_through_sort`: ソートノードが TopN 演算子へ融合される際、本 Rule と連携して事前のキー縮約を行います。
 
 ## 検証テスト
 
 - `plan/cascades_test_part1.cpp` の `CascadesTest.CompatibleNestedSortsCollapseToOneOrder`: 内側 `(a ASC, b ASC)`、外側 `(a ASC)` の入れ子ソートに対し、スキャンに直結したキー数 2 の単一 Sort 代替式が生成されることを検証します。
+- `plan/cascades_test_part3.cpp` の `SortMergePreservesStrongerInnerOrder` は、内側の第 2 キーの降順と NULL 配置も保持されることを確認します。`EliminateDoubleSortRequiresSameKeyExpressions` と `EliminateDoubleSortRequiresSameNullsFirst` は、キー式や NULL 配置が異なる場合に統合しないことを確認します。

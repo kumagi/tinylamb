@@ -2201,9 +2201,9 @@ inline bool HasAvx512Dq() {
 // _mm512_* use fails with "requires target feature 'avx512f'" and the library
 // does not build. clang is this project's default compiler and what CI builds
 // (see also DecodePlainAvx512 in pax_chunk_aggregate.cpp), so the pragma
-// region (kept for GCC) and the attribute (honoured by clang) are
+// region (kept for GCC) and the attribute (honored by clang) are
 // complementary: same ISA switch, same HasAvx512Dq() runtime gate, no
-// behaviour difference between the two compilers. On a `template <...>` head
+// behavior difference between the two compilers. On a `template <...>` head
 // the attribute goes AFTER the template parameter list, which is the only
 // position where it applies to the body.
 #define TINYLAMB_AVX512DQ_TARGET \
@@ -5189,15 +5189,14 @@ Status PaxChunk::ColumnStats(slot_t col_idx, const Schema& sc,
 // COUNT(col) non-null: count - null_count (requires v12 ext stats).
 Status PaxChunk::CountNonNull(slot_t col_idx, const Schema& sc,
                               uint64_t* out) const {
-  if (!footer_.col_stats_present || col_idx >= footer_.column_count ||
+  if (!footer_.col_stats_present || !footer_.ext_stats_present ||
+      col_idx >= footer_.column_count ||
       !IsSignedInt64PushdownColumn(sc, col_idx) ||
-      static_cast<size_t>(col_idx) >= footer_.col_counts.size()) {
+      col_idx >= footer_.col_counts.size() ||
+      col_idx >= footer_.col_nulls.size()) {
     return Status::kNotImplemented;
   }
-  uint64_t nulls = (footer_.ext_stats_present &&
-                    static_cast<size_t>(col_idx) < footer_.col_nulls.size())
-                       ? footer_.col_nulls[col_idx]
-                       : 0;
+  uint64_t nulls = footer_.col_nulls[col_idx];
   // A hostile ext-stats section can carry a null count above the observed
   // row total; the unsigned subtraction used to wrap to a huge count.
   nulls = std::min(nulls, footer_.col_counts[col_idx]);

@@ -294,7 +294,8 @@ class FullScanIterator : public IteratorBase {
       const std::vector<IntegerPeekCompare>* peek_compares = nullptr,
       bool lock_rows = false, bool wait_for_write_intent = true,
       const RuntimeFilterGroup* runtime_filter = nullptr,
-      ValueType runtime_filter_type = ValueType::kNull);
+      ValueType runtime_filter_type = ValueType::kNull,
+      bool typed_batches_only = false);
   FullScanIterator(
       const Table* table, Transaction* txn, std::vector<page_id_t> pages,
       std::optional<std::vector<slot_t>> projection,

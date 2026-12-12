@@ -147,7 +147,7 @@ FullScanIterator::FullScanIterator(
     std::optional<slot_t> key_column,
     const std::vector<IntegerPeekCompare>* peek_compares, bool lock_rows,
     bool wait_for_write_intent, const RuntimeFilterGroup* runtime_filter,
-    ValueType runtime_filter_type)
+    ValueType runtime_filter_type, bool typed_batches_only)
     : table_(table),
       txn_(txn),
       pos_(table_->first_pid_, 0),
@@ -187,7 +187,9 @@ FullScanIterator::FullScanIterator(
     pos_.page_id = ~0ULL;
     return;
   }
-  SeekVisibleRow();
+  if (!typed_batches_only) {
+    SeekVisibleRow();
+  }
 }
 
 FullScanIterator::FullScanIterator(

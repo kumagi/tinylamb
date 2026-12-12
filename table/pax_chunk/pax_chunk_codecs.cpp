@@ -1148,7 +1148,7 @@ int64_t D2PforValueAt(const D2PforRegion& p, uint32_t idx) {
   // Both accumulators are uint64_t on purpose: the scheme's contract is
   // UNSIGNED-WRAPPING arithmetic (the encoder subtracts through uint64_t, and
   // the tests round-trip a column that walks straight past INT64_MAX), so
-  // signed `+=` here is undefined behaviour, not merely a slow path. The
+  // signed `+=` here is undefined behavior, not merely a slow path. The
   // decoder held int64_t and a column of large-magnitude values overflowed the
   // signed add on every row -- reported by the default UBSan build, and
   // liable to be "optimized" on the strength of no-overflow. This is the same
@@ -1258,10 +1258,10 @@ uint64_t SimdForMask(uint32_t w) {
                  : ((static_cast<uint64_t>(1) << w) - 1);
 }
 
-// Every extent is checked against `end`, and the width gate is the same
-// predicate the encoder uses, so a hand-built footer can only make this fail
-// closed. The extent is DERIVED from n and w (never read from the bytes),
-// exactly like kBitWeave's, so there is no count field to under-state.
+// With a non-null end, validate the extent derived from n and w against
+// the available bytes. A null end is reserved for pre-validated regions
+// (the Int64RegionAt convention) and skips the extent check. Never pass a
+// failed RegionEndAt lookup as a null end. Both paths check the width.
 bool ParseSimdForRegion(const char* r, uint32_t n, uint32_t param,
                         const char* end, SimdForRegion* out) {
   if (param == 0 || param > 64 || !SimdForWidthOk(param)) {
@@ -2832,7 +2832,7 @@ int64_t S4ValueAt(const S4Region& p, uint32_t i) {
   // a delta stream that visits both int64 extremes overflows a signed
   // accumulator (UBSan caught exactly that on the {INT64_MIN, ..., INT64_MAX}
   // shape). Every other cumulative scheme in this file does the same: the sum
-  // is a fixed point of a mod-2^64 walk, so wrapping is the DEFINED behaviour
+  // is a fixed point of a mod-2^64 walk, so wrapping is the DEFINED behavior
   // and two's-complement round-trips bit for bit.
   auto v = static_cast<uint64_t>(S4Checkpoint(p, i));
   const auto ulo = static_cast<uint64_t>(lo);

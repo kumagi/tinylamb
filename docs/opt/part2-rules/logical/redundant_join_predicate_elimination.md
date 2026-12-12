@@ -117,7 +117,7 @@ Union-Find の構築と項の選別です。
 
 適用後のグループには、冗長項を除いた結合条件の等価式が加わります。
 結合の各行候補について評価する式の数が減るほか、`infer_join_predicates`
-や `push_selection_through_join` など「連言を項ごとに分析する」 Rule の
+や `split_selection_over_join` など「連言を項ごとに分析する」 Rule の
 入力が細り、以降の探索全体が軽くなります。等値クラスタの情報自体は
 `LogicalProperties::equivalence_classes`(第 20 章)に残るので、
 項を削っても推論能力は失われません。

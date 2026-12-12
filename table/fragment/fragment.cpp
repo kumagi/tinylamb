@@ -409,6 +409,10 @@ struct SurvivingRow {
   uint32_t value_count = 0;
 };
 
+bool HasAggregate(const Fragment& frag) {
+  return frag.aggregate && frag.aggregate->kind != AggregateKind::kNone;
+}
+
 // The columns the fragment has to read into the flat int64 decode buffer for
 // its INTEGER kernels (key dedup, int64 filter, aggregate, GROUP BY, Top-K).
 // This is only the int64 decode buffer, not the fragment's whole set of
@@ -434,7 +438,7 @@ std::vector<slot_t> NeededColumns(const Schema& sc, const Fragment& frag) {
   for (const Conjunct& c : frag.conjuncts) {
     add(c.col);
   }
-  if (frag.aggregate.has_value()) {
+  if (HasAggregate(frag)) {
     const Aggregate& agg = *frag.aggregate;
     switch (agg.kind) {
       case AggregateKind::kCountCol:
@@ -1442,7 +1446,7 @@ Status ValidateFragment(const Schema& sc, const Fragment& frag) {
       !IsInt64Column(sc, sc.KeyColumnIndex())) {
     return Status::kNotImplemented;
   }
-  if (frag.aggregate.has_value()) {
+  if (HasAggregate(frag)) {
     const Aggregate& agg = *frag.aggregate;
     // kSum reads agg.col only in its single-column form (terms empty); the
     // monomial columns of the terms form are checked below.
@@ -1500,8 +1504,7 @@ OutputKind OutputKindOf(const Fragment& frag) {
   if (!frag.group_cols.empty()) {
     return OutputKind::kGroups;
   }
-  if (frag.aggregate.has_value() &&
-      frag.aggregate->kind != AggregateKind::kNone) {
+  if (HasAggregate(frag)) {
     return OutputKind::kScalar;
   }
   if (!frag.projection.empty()) {
@@ -1814,8 +1817,8 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
     }
   }
   report.residual_conjuncts = residual;
-  const bool aggregate_pushed = !fragment.aggregate.has_value() ||
-                                AggregateSupported(caps, *fragment.aggregate);
+  const bool aggregate_pushed =
+      !HasAggregate(fragment) || AggregateSupported(caps, *fragment.aggregate);
   const bool group_pushed =
       fragment.group_cols.empty() ||
       (fragment.group_cols.size() == 1 ? caps.group_by_single_column
@@ -1823,7 +1826,7 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
   const bool order_limit_pushed =
       !fragment.top_k.has_value() || caps.order_limit_single_column;
   const bool has_terminal_op =
-      fragment.aggregate.has_value() || !fragment.group_cols.empty() ||
+      HasAggregate(fragment) || !fragment.group_cols.empty() ||
       fragment.top_k.has_value() || fragment.limit_rows.has_value();
   if (!aggregate_pushed || !group_pushed || !order_limit_pushed ||
       (!residual.empty() && has_terminal_op)) {
@@ -2075,8 +2078,8 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
 
   // The aggregate, group-by, and top-k capabilities must be pushable, and
   // terminal operators cannot execute over un-evaluated residual conjuncts.
-  const bool aggregate_pushed = !fragment.aggregate.has_value() ||
-                                AggregateSupported(caps, *fragment.aggregate);
+  const bool aggregate_pushed =
+      !HasAggregate(fragment) || AggregateSupported(caps, *fragment.aggregate);
   const bool group_pushed =
       fragment.group_cols.empty() ||
       (fragment.group_cols.size() == 1 ? caps.group_by_single_column
@@ -2084,7 +2087,7 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   const bool order_limit_pushed =
       !fragment.top_k.has_value() || caps.order_limit_single_column;
   const bool has_terminal_op =
-      fragment.aggregate.has_value() || !fragment.group_cols.empty() ||
+      HasAggregate(fragment) || !fragment.group_cols.empty() ||
       fragment.top_k.has_value() || fragment.limit_rows.has_value();
   if (!aggregate_pushed || !group_pushed || !order_limit_pushed ||
       (!residual.empty() && has_terminal_op)) {
@@ -2119,9 +2122,9 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   // The Top-K fast path: a single chunk, no filter, no aggregate and no
   // group by.
   if (fragment.top_k.has_value() && fragment.conjuncts.empty() &&
-      fragment.access == AccessMode::kFilterScan &&
-      !fragment.aggregate.has_value() && fragment.group_cols.empty() &&
-      artifacts.size() == 1 && artifacts[0].kind == ArtifactRef::Kind::kChunk &&
+      fragment.access == AccessMode::kFilterScan && !HasAggregate(fragment) &&
+      fragment.group_cols.empty() && artifacts.size() == 1 &&
+      artifacts[0].kind == ArtifactRef::Kind::kChunk &&
       artifacts[0].chunk != nullptr &&
       artifacts[0].generation <= fragment.read_version) {
     const TopKSpec& spec = *fragment.top_k;
@@ -2161,7 +2164,7 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
       artifacts[0].kind == ArtifactRef::Kind::kChunk &&
       artifacts[0].chunk != nullptr &&
       artifacts[0].generation <= fragment.read_version &&
-      fragment.aggregate.has_value() &&
+      HasAggregate(fragment) &&
       fragment.aggregate->kind == AggregateKind::kSum &&
       fragment.aggregate->coeff == 1 && fragment.aggregate->terms.empty()) {
     for (slot_t gcol : fragment.group_cols) {
@@ -2276,7 +2279,7 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   // COUNT(*) over the filter result into COUNT(first N rows) and disagree
   // with both the GROUP BY path and Estimate().
   if (fragment.limit_rows.has_value() && fragment.group_cols.empty() &&
-      !fragment.aggregate.has_value() && rows.size() > *fragment.limit_rows) {
+      !HasAggregate(fragment) && rows.size() > *fragment.limit_rows) {
     rows.resize(*fragment.limit_rows);
   }
 
@@ -2299,7 +2302,7 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
       const std::vector<int64_t> key =
           GroupKeyOf(row, fragment.group_cols, reader);
       Accumulator& acc = groups[key];
-      if (fragment.aggregate.has_value()) {
+      if (HasAggregate(fragment)) {
         RETURN_IF_FAIL(AccumulateRow(*fragment.aggregate, row, reader, &acc));
       } else {
         acc.count += 1;
@@ -2324,7 +2327,7 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   }
 
   // The scalar aggregate.
-  if (fragment.aggregate.has_value() && aggregate_pushed) {
+  if (HasAggregate(fragment) && aggregate_pushed) {
     const RowReader reader(&state.values, &state.nulls, &needed,
                            schema.ColumnCount());
     Accumulator acc;

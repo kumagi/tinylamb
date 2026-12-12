@@ -1447,8 +1447,8 @@ inline bool EvalDirectIntExpr(const TypedIntExprInput& expr,
       case TypedIntExprOp::Kind::kAdd: {
         int64_t v = 0;
         if (__builtin_add_overflow(stack[sp - 2], stack[sp - 1], &v)) {
-          *err = StatusError(StatusCode::kInvalidArgument,
-                             "integer overflow on '+'");
+          *err =
+              StatusError(StatusCode::kIsInfinity, "integer overflow on '+'");
           return false;
         }
         stack[sp - 2] = v;
@@ -1458,8 +1458,8 @@ inline bool EvalDirectIntExpr(const TypedIntExprInput& expr,
       case TypedIntExprOp::Kind::kSub: {
         int64_t v = 0;
         if (__builtin_sub_overflow(stack[sp - 2], stack[sp - 1], &v)) {
-          *err = StatusError(StatusCode::kInvalidArgument,
-                             "integer overflow on '-'");
+          *err =
+              StatusError(StatusCode::kIsInfinity, "integer overflow on '-'");
           return false;
         }
         stack[sp - 2] = v;
@@ -1469,8 +1469,8 @@ inline bool EvalDirectIntExpr(const TypedIntExprInput& expr,
       case TypedIntExprOp::Kind::kMul: {
         int64_t v = 0;
         if (__builtin_mul_overflow(stack[sp - 2], stack[sp - 1], &v)) {
-          *err = StatusError(StatusCode::kInvalidArgument,
-                             "integer overflow on '*'");
+          *err =
+              StatusError(StatusCode::kIsInfinity, "integer overflow on '*'");
           return false;
         }
         stack[sp - 2] = v;
@@ -4294,8 +4294,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     uint32_t epoch{0};
   };
   static std::mutex direct_epoch_pool_mu;
-  static std::vector<std::unique_ptr<DirectCompactEpochBuffer>>
+  static std::array<std::unique_ptr<DirectCompactEpochBuffer>, 16>
       direct_epoch_pool;
+  static size_t direct_epoch_count = 0;
 
   struct alignas(64) BoundedWorkerState {
     std::vector<uint8_t> present;
@@ -4351,8 +4352,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
       }
       std::scoped_lock lock(direct_epoch_pool_mu);
       for (auto& st : *states_ptr) {
-        if (st.epoch_buf && direct_epoch_pool.size() < 16) {
-          direct_epoch_pool.push_back(std::move(st.epoch_buf));
+        if (st.epoch_buf && direct_epoch_count < direct_epoch_pool.size()) {
+          direct_epoch_pool[direct_epoch_count++] = std::move(st.epoch_buf);
         }
       }
     }
@@ -4360,9 +4361,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
   if (use_compact_epoch) {
     std::scoped_lock lock(direct_epoch_pool_mu);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (!direct_epoch_pool.empty()) {
-        states[w].epoch_buf = std::move(direct_epoch_pool.back());
-        direct_epoch_pool.pop_back();
+      if (direct_epoch_count != 0) {
+        states[w].epoch_buf =
+            std::move(direct_epoch_pool[--direct_epoch_count]);
       } else {
         states[w].epoch_buf = std::make_unique<DirectCompactEpochBuffer>();
       }

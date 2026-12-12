@@ -840,6 +840,8 @@ TEST_F(SelectRewritesTest, FlattenDerivedSourcesInlinesSimpleSubquery) {
   ASSERT_NE(stmt->Sources()[0].query, nullptr);
 
   EXPECT_TRUE(FlattenDerivedSources(stmt.get(), *ctx_));
+
+  EXPECT_FALSE(stmt->Distinct());
   ASSERT_EQ(stmt->Sources().size(), 1U);
   EXPECT_EQ(stmt->Sources()[0].query, nullptr);
   EXPECT_EQ(stmt->Sources()[0].table, "items");

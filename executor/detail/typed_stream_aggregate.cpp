@@ -189,9 +189,16 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // zero-copy columnar kernel. If the same query re-scans the same table
   // projection (e.g. TPC-DS Q09's 10 subqueries on store_sales), populate the
   // per-column cache on the second pass so subsequent scans stay in RAM.
+  // A scalar HAVING initplan can leave just a scan marker for the same
+  // table. Stream the outer aggregate directly instead of populating the
+  // whole column cache for what may be its last use.
+  const bool folded_having = same_query_reuse && stmt.Having() &&
+                             ContainsQuery(stmt.Having()) && having_expr &&
+                             !ContainsQuery(having_expr);
   bool tried_columnar_tlcs = false;
   if (direct_lstable_store == nullptr && cached_relation == nullptr &&
-      !fill_cache && !same_query_reuse && stream_runtime_filter == nullptr &&
+      !fill_cache && (!same_query_reuse || folded_having) &&
+      stream_runtime_filter == nullptr &&
       stream_prebuilt_membership == nullptr) {
     tried_columnar_tlcs = true;
     ASSIGN_OR_RETURN(
@@ -283,11 +290,10 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
         return std::move(*unique_result);
       }
     }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, dict_disj_scalar_result,
-        TryDirectDictDisjScalarAggregate(*direct_lstable_store, plan, stmt,
-                                         projection, qualified_schema,
-                                         runtime));
+    ASSIGN_OR_RETURN(std::optional<Relation>, dict_disj_scalar_result,
+                     TryDirectDictDisjScalarAggregate(
+                         *direct_lstable_store, plan, stmt, projection,
+                         qualified_schema, runtime));
     if (dict_disj_scalar_result) {
       return std::move(*dict_disj_scalar_result);
     }
@@ -350,7 +356,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
     size_t early_workers =
         std::max<size_t>(1, ParallelWorkerCount(std::max<size_t>(
                                 1, direct_lstable_store->blocks.size())));
-    // Match the canonical single-worker guarantee (see lines 1226-1283):
+    // Match the single-worker guarantee of the general aggregation path:
     // floating-point SUM/AVG reassociation requires row-order folding on a
     // single worker. Checked SUM(INT64) is order-sensitive only if an
     // intermediate prefix can overflow int64_t; when the column's global
@@ -3626,13 +3632,14 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                          (*peek_ptr)[1].constant >= (*peek_ptr)[0].constant) {
                 const int64_t* __restrict pcells =
                     blk.columns[(*peek_ptr)[0].column].int_cells.data();
-                const int64_t plo = (*peek_ptr)[0].constant;
-                const auto pspan = static_cast<uint64_t>(
-                    (*peek_ptr)[1].constant - (*peek_ptr)[0].constant);
+                const auto plo_u =
+                    static_cast<uint64_t>((*peek_ptr)[0].constant);
+                const auto pspan =
+                    static_cast<uint64_t>((*peek_ptr)[1].constant) - plo_u;
                 for (uint32_t r = 0; r < nrows; ++r) {
                   sel[matched] = r;
                   matched += static_cast<uint32_t>(std::cmp_less(
-                      static_cast<uint64_t>(pcells[r] - plo), pspan));
+                      static_cast<uint64_t>(pcells[r]) - plo_u, pspan));
                 }
               } else if (fast_empty_filters.empty() && !dict_all_pass &&
                          lstable_agg_dict_filters.size() == 1 &&
@@ -3974,8 +3981,8 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                     blk.columns[(*peek_ptr)[0].column].int_cells.data();
                 const auto plo_u =
                     static_cast<uint64_t>((*peek_ptr)[0].constant);
-                const auto pspan = static_cast<uint64_t>(
-                    (*peek_ptr)[1].constant - (*peek_ptr)[0].constant);
+                const auto pspan =
+                    static_cast<uint64_t>((*peek_ptr)[1].constant) - plo_u;
                 const BlockTermPtrs& ptrs = term_ptrs[0];
                 if (blk_sel_rows.size() < nrows) {
                   blk_sel_rows.resize(nrows);
@@ -4966,7 +4973,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                     int64_t v = 0;
                     if (__builtin_add_overflow(stack[sp - 2], stack[sp - 1],
                                                &v)) {
-                      *error = StatusError(StatusCode::kInvalidArgument,
+                      *error = StatusError(StatusCode::kIsInfinity,
                                            "integer overflow on '+'");
                       return false;
                     }
@@ -4978,7 +4985,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                     int64_t v = 0;
                     if (__builtin_sub_overflow(stack[sp - 2], stack[sp - 1],
                                                &v)) {
-                      *error = StatusError(StatusCode::kInvalidArgument,
+                      *error = StatusError(StatusCode::kIsInfinity,
                                            "integer overflow on '-'");
                       return false;
                     }
@@ -4990,7 +4997,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                     int64_t v = 0;
                     if (__builtin_mul_overflow(stack[sp - 2], stack[sp - 1],
                                                &v)) {
-                      *error = StatusError(StatusCode::kInvalidArgument,
+                      *error = StatusError(StatusCode::kIsInfinity,
                                            "integer overflow on '*'");
                       return false;
                     }

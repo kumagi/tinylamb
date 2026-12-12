@@ -247,6 +247,47 @@ TEST(VectorColumnStatisticsTest, BuildStreamsWithBoundedSampleAndExactCounts) {
   EXPECT_EQ(total_assigned, 60U);
 }
 
+TEST(LpBoundStatisticsTest, MaximumFrequencyDoesNotRequireSortedInput) {
+  const auto stats =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1001, 0, 2, {}, {}, {},
+                                {{Value(1), 1}, {Value(2), 1000}}, 0.0);
+
+  EXPECT_DOUBLE_EQ(stats.DegreeLinfNorm(), 1000.0);
+}
+
+TEST(StreamingStatsCollectorTest, RefinesFrequentKeysBeyondReservoir) {
+  Schema schema("fact", {Column("fk", ValueType::kInt64)});
+  StreamingStatsCollector collector(schema);
+  for (int i = 0; i < 20003; ++i) {
+    collector.BeginRow();
+    collector.AddInt(0, i % 3 == 0 ? -11 : i % 67);
+  }
+
+  const auto stats = collector.FinishStats();
+
+  ASSERT_EQ(stats.size(), 1U);
+  ASSERT_FALSE(stats[0].MostCommonValues().empty());
+  EXPECT_EQ(stats[0].MostCommonValues().front().value, Value(-11));
+  EXPECT_EQ(stats[0].MostCommonValues().front().count, 6668U);
+  EXPECT_DOUBLE_EQ(stats[0].EstimateEqual(Value(-11)), 6668.0);
+  EXPECT_DOUBLE_EQ(stats[0].DegreeLinfNorm(), 6668.0);
+}
+
+TEST(StreamingStatsCollectorTest, MovedFromCollectorIsEmpty) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector source(schema);
+  source.AddRow(Row({Value(5)}));
+
+  StreamingStatsCollector target(std::move(source));
+
+  EXPECT_EQ(target.RowCount(), 1U);
+  EXPECT_EQ(source.RowCount(), 0U);
+  EXPECT_TRUE(source.FinishStats().empty());
+  source = std::move(target);
+  EXPECT_EQ(source.RowCount(), 1U);
+  EXPECT_EQ(target.RowCount(), 0U);
+}
+
 TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
   Schema fk_schema("fk", {Column("k", ValueType::kInt64)});
   StreamingStatsCollector fk_col(fk_schema);

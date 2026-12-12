@@ -45,6 +45,13 @@ class ScopedDisableFastLanes {
   std::string prev_;
 };
 
+TEST(FastLanesBitpackTest, InvalidGatherDoesNotReadTile) {
+  EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 0, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 64, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 1, fastlanes::kTileSize),
+            0U);
+}
+
 TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
   std::mt19937_64 rng(0xFA571A4E5ULL);
   std::array<uint64_t, fastlanes::kTileSize> deltas{};

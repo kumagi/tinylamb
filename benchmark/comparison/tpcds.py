@@ -7,6 +7,7 @@ ported SQL, source/binary fingerprints, individual samples and answers survive.
 """
 import argparse
 import datetime
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -21,6 +22,8 @@ import statistics
 import subprocess
 import sys
 import time
+
+import adbc_support
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -82,6 +85,8 @@ def freeze_build_inputs(binary, cache_text, output):
 
 
 def normalize(value):
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
     if isinstance(value, float) and not math.isfinite(value):
         return {'nonfinite': 'nan' if math.isnan(value) else 'inf' if value > 0 else '-inf'}
     if isinstance(value, (datetime.date, datetime.datetime)):
@@ -172,26 +177,80 @@ def prepare(directory, scale, threads):
         'manifest_sha256': sha(directory / 'manifest.tsv')})
 
 
-def duck_worker(database, queries, threads):
-    import duckdb
-    c = duckdb.connect(database, read_only=True)
-    c.execute(f'SET threads={threads}')
-    print(json.dumps({'ready': True}), flush=True)
-    for name in sys.stdin:
-        try:
-            sql = (Path(queries) / name.strip()).read_text()
-            start = time.perf_counter_ns()
-            rows = c.execute(sql).fetchall()
-            ms = (time.perf_counter_ns() - start) / 1e6
-            print(json.dumps({'ms': ms, 'rows': normalize(rows)}, allow_nan=False), flush=True)
-        except Exception as error:
-            print(json.dumps({'error': str(error)}), flush=True)
+def arrow_response(client, sql, column_type=None):
+    ms, rows, schema = client.sample(sql)
+    response = {'ms': ms, 'rows': normalize(rows)}
+    if column_type is not None:
+        response['meta'] = [{'name': field.name, 'type': column_type(field.type)}
+                            for field in schema]
+    return response
+
+
+def duckdb_column_type(kind):
+    import pyarrow.types as t
+    if t.is_string(kind) or t.is_large_string(kind) or t.is_string_view(kind):
+        return 'VARCHAR'
+    if t.is_timestamp(kind):
+        return 'TIMESTAMPTZ' if kind.tz else 'TIMESTAMP'
+    if t.is_date(kind):
+        return 'DATE'
+    if t.is_floating(kind):
+        return 'FLOAT' if kind.bit_width == 32 else 'DOUBLE'
+    return str(kind)
+
+
+def query_worker(database, query_sql, threads, *, driver=None, clickbench=False):
+    if driver is not None:
+        if not Path(str(database) + '.db').is_file() and not Path(database).is_file():
+            raise FileNotFoundError(database)
+        arrow = adbc_support.embedded(driver, database, threads)
+    else:
+        arrow = adbc_support.duckdb(database, threads=threads, read_only=True,
+                                   timezone='UTC' if clickbench else None)
+    connection = arrow
+    if connection is None:
+        import duckdb
+        connection = duckdb.connect(database, read_only=True, config={'threads': str(threads)})
+        if clickbench:
+            connection.execute("SET TimeZone='UTC'")
+    transport = arrow.transport if arrow is not None else 'native-duckdb'
+    try:
+        print(json.dumps({'ready': True, 'transport': transport}), flush=True)
+        for line in sys.stdin:
+            try:
+                sql = query_sql(line)
+                if arrow is not None:
+                    result = arrow_response(arrow, sql, duckdb_column_type if clickbench else None)
+                else:
+                    start = time.perf_counter_ns()
+                    cursor = connection.execute(sql)
+                    rows = cursor.fetchall()
+                    ms = (time.perf_counter_ns() - start) / 1e6
+                    result = {'ms': ms, 'rows': normalize(rows)}
+                    if clickbench:
+                        result['meta'] = [{'name': c[0], 'type': str(c[1])} for c in cursor.description]
+                print(json.dumps(result, allow_nan=False), flush=True)
+            except Exception as error:
+                print(json.dumps({'error': str(error)}), flush=True)
+    finally:
+        connection.close()
+
+
+def duck_worker(database, queries, threads, driver=None):
+    query_worker(database, lambda name: (Path(queries) / name.strip()).read_text(),
+                 threads, driver=driver)
+
+
+def embedded_worker(driver, database, queries, threads):
+    return [sys.executable, str(Path(__file__).resolve()), '--embedded-worker',
+            str(driver), str(database), str(queries), str(threads)]
 
 
 class Worker:
     def __init__(self, command, stderr, timeout):
         self.command, self.stderr, self.timeout = command, stderr, timeout
         self.process = None
+        self.transport = None
         self.selector = selectors.DefaultSelector()
         # Raw-byte accumulator: reading the FD directly under select() avoids
         # the text-layer buffer, which could hold a complete line while the
@@ -222,8 +281,10 @@ class Worker:
                                                 stdout=subprocess.PIPE, stderr=self.stderr,
                                                 text=True, start_new_session=True)
                 self.selector.register(self.process.stdout, selectors.EVENT_READ)
-                if self.receive() != {'ready': True}:
+                ready = self.receive()
+                if ready.get('ready') is not True:
                     raise RuntimeError('worker did not become ready')
+                self.transport = ready.get('transport', 'native-tinylamb')
             self.process.stdin.write(name + '\n')
             self.process.stdin.flush()
             return self.receive()
@@ -468,10 +529,16 @@ def main(suite="tpcds"):
     p.add_argument('--profile', action='store_true', help='native plan timing and EXPLAIN dump; diagnostic run')
     p.add_argument('--report', type=Path)
     p.add_argument('--duck-worker', nargs=3, metavar=('DB', 'QUERIES', 'THREADS'))
+    p.add_argument('--embedded-worker', nargs=4, metavar=('DRIVER', 'DB', 'QUERIES', 'THREADS'),
+                   help=argparse.SUPPRESS)
     a = p.parse_args()
     a.suite = suite
     if a.duck_worker:
         duck_worker(a.duck_worker[0], a.duck_worker[1], int(a.duck_worker[2])); return
+    if a.embedded_worker:
+        driver, database, queries, threads = a.embedded_worker
+        duck_worker(database, queries, int(threads), driver)
+        return
     if a.report:
         report(a.report); return
     if not a.output or a.scale <= 0 or a.repeats < 1 or a.warmup < 0 or a.threads < 1:
@@ -505,6 +572,7 @@ def main(suite="tpcds"):
     sources = out / 'benchmark-source'
     sources.mkdir()
     for relative in ('benchmark/tpcds_compare.cpp', 'benchmark/comparison/tpcds.py',
+                     'benchmark/comparison/adbc_support.py', 'benchmark/comparison/requirements-adbc.txt',
                      'benchmark/comparison/tpcds_test.py', 'benchmark/comparison/requirements-tpcds.txt',
                      'benchmark/comparison/README-tpcds.md'):
         shutil.copy2(ROOT / relative, sources / Path(relative).name)
@@ -529,7 +597,7 @@ def main(suite="tpcds"):
     compiler = next(line.split('=', 1)[1] for line in cache_text.splitlines()
                     if line.startswith('CMAKE_CXX_COMPILER:'))
     import duckdb
-    dump(out / 'environment.json', {'args': vars(a) | {'output': str(out), 'dataset': str(dataset), 'binary': str(a.binary),
+    environment = {'args': vars(a) | {'output': str(out), 'dataset': str(dataset), 'binary': str(a.binary),
                                                        'fixture': str(a.fixture) if a.fixture else None},
                                    'dataset': metadata, 'duckdb': duckdb.__version__, 'cpus': cpus,
                                    'build_inputs': build_inputs,
@@ -541,7 +609,8 @@ def main(suite="tpcds"):
                                    'cpu_model': cpu_model(),
                                    'git_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                                    'binary_sha256': sha(binary), 'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                                   'timing': 'embedded Execute + full result collection; serialization, transaction setup and load excluded'})
+                                   'timing': 'execute through result EOF; Arrow-to-row validation and JSON excluded for ADBC'}
+    dump(out / 'environment.json', environment)
     fixture = a.fixture.resolve() if a.fixture else out / 'tinylamb'
     fixture_metadata = Path(str(fixture) + '.dataset.json')
     data_identity = {key: metadata[key] for key in ('scale_factor', 'numeric', 'manifest_sha256', 'tables')}
@@ -554,12 +623,17 @@ def main(suite="tpcds"):
         dump(fixture_metadata, data_identity)
     if a.prepare_only:
         print('prepared', dataset, fixture); return
+    driver = None if a.profile else adbc_support.embedded_library(a.binary)
+    if driver is not None:
+        environment['tinylamb_adbc_sha256'] = sha(driver)
     workers, logs = {}, []
     try:
         for e in ('tinylamb', 'duckdb'):
             log = (out / f'{e}-worker.log').open('w'); logs.append(log)
             command = ([str(binary), str(fixture), '--serve', str(dataset / e), str(a.threads)] + (['--profile'] if a.profile else []) if e == 'tinylamb' else
                        [sys.executable, str(Path(__file__).resolve()), '--duck-worker', str(dataset / 'reference.duckdb'), str(dataset / e), str(a.threads)])
+            if e == 'tinylamb' and driver is not None:
+                command = embedded_worker(driver, fixture, dataset / e, a.threads)
             workers[e] = Worker(command, log, a.timeout)
         with (out / 'results.jsonl').open('w') as results:
             for record in query_records(workers, a.queries, a.warmup, a.repeats,
@@ -571,6 +645,8 @@ def main(suite="tpcds"):
     finally:
         for worker in workers.values(): worker.close()
         for log in logs: log.close()
+        environment['transport'] = {engine: worker.transport for engine, worker in workers.items()}
+        dump(out / 'environment.json', environment)
     report(out)
     if any(r['status'] != 'ok' or not r.get('performance_pass', True)
            for r in map(json.loads, (out / 'results.jsonl').read_text().splitlines())):

@@ -1045,7 +1045,7 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
           msg.append("': Value does not match INTERVAL ");
           msg.append(u);
           return fail(msg);
-        } else if (parts[0].find('-') != std::string::npos ||
+        } else if (parts[0].find('-', 1) != std::string::npos ||
                    parts[1].find(':') != std::string::npos) {
           iv.days = checked_add(iv.days, val);
         } else {

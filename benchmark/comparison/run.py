@@ -6,6 +6,7 @@ Run from any directory. See README.md for profiles and measurement semantics.
 
 import argparse
 import csv
+from contextlib import ExitStack
 import datetime
 import hashlib
 import importlib.metadata
@@ -24,6 +25,9 @@ import sys
 import tempfile
 import time
 import traceback
+from urllib.parse import quote, urlencode
+
+import adbc_support
 
 from workloads import (ROOT, OLTP, accounts, adapt_sql, equivalent, insert_sql,
                        olap_queries, sales, schema, tpch_queries, tpch_schema,
@@ -454,54 +458,96 @@ def initialize(stack, args, output, rows):
     stack.initialized = True
 
 
+def olap_adbc(engine, ports, timeout):
+    if engine in ("tinylamb", "postgresql"):
+        options = {"sslmode": "disable", "gssencmode": "disable", "connect_timeout": timeout}
+        if engine == "postgresql":
+            options["options"] = f"-c statement_timeout={timeout * 1000}"
+        dsn = f"postgresql://bench@127.0.0.1:{ports[engine]}/bench?{urlencode(options, quote_via=quote)}"
+        return adbc_support.postgresql(dsn, engine=engine, timeout=timeout)
+    if engine == "duckdb":
+        options = urlencode({"token": os.environ["TINYLAMB_BENCH_DUCKDB_TOKEN"], "tls": "false"})
+        return adbc_support.named("quack", f"quack://127.0.0.1:{ports[engine]}/?{options}", timeout)
+    if engine == "mysql":
+        options = urlencode({"tls": "false", "timeout": f"{timeout}s",
+                             "readTimeout": f"{timeout}s", "writeTimeout": f"{timeout}s"})
+        return adbc_support.named("mysql", f"mysql://root@127.0.0.1:{ports[engine]}/bench?{options}", timeout)
+    if engine == "oracle":
+        password = quote(os.environ["TINYLAMB_BENCH_ORACLE_PASSWORD"], safe="")
+        return adbc_support.named("oracle", f"oracle://bench:{password}@127.0.0.1:{ports[engine]}/FREEPDB1", timeout)
+    raise ValueError(f"unknown OLAP engine {engine}")
+
+
 def query_child(engine, ports, sql, timeout, repeats, output, explain_analyze=False):
-    client = None
+    transport = "native"
     try:
-        client = Client(engine, ports, timeout)
-        start = time.perf_counter()
-        first = client.execute(sql)
-        first_ms = (time.perf_counter() - start) * 1000
-        times = []
-        stable = True
-        for _ in range(repeats):
-            start = time.perf_counter()
-            result = client.execute(sql)
-            times.append((time.perf_counter() - start) * 1000)
-            stable &= equivalent(first, result)
-        plan = None
-        explain_error = None
-        try:
-            plan = client.execute("EXPLAIN " + sql)
-        except Exception as error:
-            explain_error = str(error)
-        actual_plan = None
-        actual_plan_error = None
-        if explain_analyze and engine == "tinylamb":
-            try:
-                actual_plan = client.execute("EXPLAIN ANALYZE " + sql)
-            except Exception as error:
-                actual_plan_error = str(error)
-        errors = []
-        if explain_error is not None:
-            errors.append(f"EXPLAIN failed: {explain_error}")
-        if actual_plan_error is not None:
-            errors.append(f"EXPLAIN ANALYZE failed: {actual_plan_error}")
-        payload = {"actual_plan": actual_plan, "status": "error" if errors else "ok",
-                   "first_ms": first_ms, "samples_ms": times,
-                   "median_ms": statistics.median(times), "stable": stable,
-                   "result": first, "result_sha256": fingerprint(first), "plan": plan}
-        if explain_error is not None:
-            payload["explain_error"] = explain_error
-        if actual_plan_error is not None:
-            payload["actual_plan_error"] = actual_plan_error
-        if errors:
-            payload["error"] = "; ".join(errors)
+        with ExitStack() as connections:
+            native = Client(engine, ports, timeout)
+            connections.callback(native.close)
+            arrow = olap_adbc(engine, ports, timeout) if adbc_support.mode() != "native" else None
+            if arrow is not None:
+                connections.callback(arrow.close)
+                transport = arrow.transport
+                if engine == "mysql":
+                    arrow.command(f"SET SESSION max_execution_time = {timeout * 1000}")
+
+            def sample():
+                if arrow is not None:
+                    elapsed, rows, fields = arrow.sample(sql)
+                    if engine == "oracle":
+                        from oracle_support import normalize_dates
+                        dates = {i for i, field in enumerate(fields)
+                                 if (field.metadata or {}).get(b"oracle.type-name") == b"DATE"}
+                        rows = normalize_dates(rows, dates)
+                    return elapsed, rows
+                start = time.perf_counter()
+                rows = native.execute(sql)
+                return (time.perf_counter() - start) * 1000, rows
+
+            first_ms, first = sample()
+            times = []
+            stable = True
+            for _ in range(repeats):
+                elapsed, result = sample()
+                times.append(elapsed)
+                stable &= equivalent(first, result)
+            payload = {"first_ms": first_ms, "samples_ms": times,
+                       "median_ms": statistics.median(times), "stable": stable,
+                       "result": first, "result_sha256": fingerprint(first),
+                       "transport": transport}
+            payload.update(query_plans(native, engine, sql, explain_analyze))
         output.put(payload)
     except Exception as error:
-        output.put({"status": "error", "error": str(error)})
-    finally:
-        if client:
-            client.close()
+        output.put({"status": "error", "error": str(error), "transport": transport})
+
+
+def query_plans(client, engine, sql, explain_analyze):
+    plan = None
+    explain_error = None
+    try:
+        plan = client.execute("EXPLAIN " + sql)
+    except Exception as error:
+        explain_error = str(error)
+    actual_plan = None
+    actual_plan_error = None
+    if explain_analyze and engine == "tinylamb":
+        try:
+            actual_plan = client.execute("EXPLAIN ANALYZE " + sql)
+        except Exception as error:
+            actual_plan_error = str(error)
+    errors = []
+    if explain_error is not None:
+        errors.append(f"EXPLAIN failed: {explain_error}")
+    if actual_plan_error is not None:
+        errors.append(f"EXPLAIN ANALYZE failed: {actual_plan_error}")
+    payload = {"actual_plan": actual_plan, "status": "error" if errors else "ok", "plan": plan}
+    if explain_error is not None:
+        payload["explain_error"] = explain_error
+    if actual_plan_error is not None:
+        payload["actual_plan_error"] = actual_plan_error
+    if errors:
+        payload["error"] = "; ".join(errors)
+    return payload
 
 
 def run_olap(stack, args, output, rows, queries, suite):

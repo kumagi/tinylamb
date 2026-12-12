@@ -333,6 +333,9 @@ ExchangeCounters FlockExchange::ScatterBlocksByKey(
   try {
     Row row;
     while (produce_row(row)) {
+      if (key_col >= row.Count()) {
+        throw std::invalid_argument("scatter key column out of range");
+      }
       const uint32_t dest =
           static_cast<uint32_t>(GroupOwner(row[key_col], world_size_));
       auto& b = bufs[dest];

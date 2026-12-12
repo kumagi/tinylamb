@@ -302,9 +302,11 @@ CompactOverlayDelta(std::span<const OverlayEdit> oldest_first_delta) {
       ++lost;
     }
   }
+  const std::unordered_set<uint64_t> inserted(concurrent_inserts.begin(),
+                                              concurrent_inserts.end());
   size_t gained = 0;
-  for (const uint64_t id : concurrent_inserts) {
-    if (!own.contains(id)) {
+  for (const uint64_t id : inserted) {
+    if (!own.contains(id) && (!snap.contains(id) || conc_del.contains(id))) {
       ++gained;
     }
   }

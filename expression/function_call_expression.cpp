@@ -713,7 +713,8 @@ StatusOr<Value> EvaluateTimeAddOrSub(std::string_view func_name,
     if (base.IsNull() || amount_val.IsNull()) {
       return Value();
     }
-    if (amount_val.type != ValueType::kInt64) {
+    if (amount_val.type != ValueType::kInt64 ||
+        (amount_val.IsUnsigned() && amount_val.value.int_value < 0)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "TIME_ADD/TIME_SUB interval amount must be INT64");
     }
@@ -4636,6 +4637,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           return std::string(element.value.varchar_value);
         case ValueType::kDate:
           return FormatDateDays(element.value.int_value);
+        case ValueType::kNumeric:
+          return element.AsNumeric().ToString();
         case ValueType::kArray:
           return StatusError(StatusCode::kInvalidArgument,
                              "ARRAY_TO_STRING cannot format nested arrays");

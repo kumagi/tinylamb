@@ -27,6 +27,26 @@
 
 namespace tinylamb {
 namespace {
+TEST_F(RelationalRegressionTest, LeadingParenthesizedJoinKeepsItsFirstSource) {
+  const auto rows = RelationalRun(*rs_, R"sql(
+    SELECT s.k FROM (SmallKeys s JOIN KeyTable k ON s.k=k.k)
+    JOIN SmallKeys t ON t.k=k.k ORDER BY s.k
+  )sql",
+                                  true);
+
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1)}), Row({Value(2)}),
+                                    Row({Value(3)}), Row({Value(4)})}));
+}
+
+TEST_F(RelationalRegressionTest, UnionPushdownSkipsDifferentProjectionWidths) {
+  const auto rows = RelationalRun(*rs_, R"sql(
+    SELECT d.k, d.v FROM (SELECT k,v FROM AggTable UNION ALL SELECT * FROM AggTable) d WHERE d.k=1
+  )sql",
+                                  true);
+
+  EXPECT_EQ(rows, std::vector<Row>(40, Row({Value(1), Value(1)})));
+}
+
 TEST_F(RelationalRegressionTest, EmptyJoinDoesNotBuildUnusedTableCache) {
   auto context = rs_->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
@@ -941,7 +961,8 @@ TEST_F(RelationalRegressionTest,
        Column("score", ValueType::kInt64),
        Column("payload", ValueType::kInt64)});
   TableStatistics estimated(fact_schema);
-  estimated.Assign(1'000'000, std::vector<ColumnStats>(4));
+  estimated.Assign(1'000'000,
+                   std::vector<ColumnStats>(4, ColumnStats(ValueType::kInt64)));
   {
     auto writer = rs_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, fact, rs_->CreateTable(writer, fact_schema));

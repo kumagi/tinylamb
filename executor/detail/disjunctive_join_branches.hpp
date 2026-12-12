@@ -192,26 +192,14 @@ inline bool PlainHashableVarChar(const Value& v) noexcept {
     return false;
   }
   const std::string_view s = v.value.varchar_value;
-  if (s.find(' ') != std::string_view::npos) {
+  // Timestamp equality trims whitespace and compares instants. Different
+  // spellings of the same instant must go through the scalar comparison.
+  if (s.find_first_of(" \t\r\n\v\f") != std::string_view::npos ||
+      (s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
+       (s[10] == 'T' || s[10] == 't'))) {
     return false;
   }
-  if (s.size() >= 19 && s[4] == '-' && s[7] == '-' && s[10] == 'T' &&
-      s[13] == ':' && s[16] == ':') {
-    const auto digits = [&s](size_t begin, size_t end) {
-      for (size_t i = begin; i < end; ++i) {
-        if (s[i] < '0' || s[i] > '9') {
-          return false;
-        }
-      }
-      return true;
-    };
-    if (digits(0, 4) && digits(5, 7) && digits(8, 10) && digits(11, 13) &&
-        digits(14, 16) && digits(17, 19)) {
-      return false;
-    }
-  }
-  const size_t first = s.find_first_not_of(" \t\r\n");
-  return first == std::string_view::npos || s[first] != '{';
+  return !s.starts_with('{');
 }
 
 }  // namespace disjunctive_detail

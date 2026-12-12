@@ -528,6 +528,20 @@ TEST(CascadesTest, AuditUnknownRelationConjunctRemainsResidual) {
   }
 }
 
+TEST(CascadesTest, SetOperationRuleOnlyTargetsDistinctVariants) {
+  const auto& rules = RuleSet::Default().Rules();
+
+  auto rule = std::ranges::find_if(rules, [](const Rule& r) {
+    return r.Name() == "setop_to_existence_join";
+  });
+
+  ASSERT_NE(rule, rules.end());
+  EXPECT_TRUE(rule->MayApply(LogicalOperator::kIntersect));
+  EXPECT_TRUE(rule->MayApply(LogicalOperator::kExcept));
+  EXPECT_FALSE(rule->MayApply(LogicalOperator::kIntersectAll));
+  EXPECT_FALSE(rule->MayApply(LogicalOperator::kExceptAll));
+}
+
 TEST(CascadesTest, AuditJoinInferenceDoesNotStrengthenBranchLocalScans) {
   for (bool inequality : {false, true}) {
     Memo memo;
@@ -549,8 +563,7 @@ TEST(CascadesTest, AuditJoinInferenceDoesNotStrengthenBranchLocalScans) {
                                                   ColumnValueExp("b.x"))}));
     RuleSet rules;
     for (const auto& rule : RuleSet::Default().Rules()) {
-      if (rule.Name() == (inequality ? "inferred_inequality_pushdown"
-                                     : "infer_join_predicates")) {
+      if (rule.Name() == "infer_join_predicates") {
         rules.Add(rule);
       }
     }
@@ -562,8 +575,6 @@ TEST(CascadesTest, AuditJoinInferenceDoesNotStrengthenBranchLocalScans) {
 }
 
 TEST(CascadesTest, SplitSelectionOverJoinPushesConjunctsOfBothSides) {
-  // split_selection_over_join: unlike push_selection_through_join (left side
-  // only), every single-relation conjunct may land in its own scan group.
   Memo memo;
   const GroupId root = memo.Build({"a", "b"});
   const GroupId selection = memo.EnsureDerivedGroup({"a", "b"}, "selection");
@@ -574,8 +585,10 @@ TEST(CascadesTest, SplitSelectionOverJoinPushesConjunctsOfBothSides) {
       EqExp("a.x", Value(1)), BinaryOperation::kAnd, EqExp("b.z", Value(2)));
   ASSERT_TRUE(memo.AddExpression(selection, expression));
   SearchEngine search(std::move(memo), RuleSet::Default());
+
   search.Explore(selection);
 
+  EXPECT_TRUE(search.AppliedRuleNames().contains("split_selection_over_join"));
   const Memo& explored = search.GetMemo();
   bool filter_a = false;
   bool filter_b = false;
@@ -597,6 +610,36 @@ TEST(CascadesTest, SplitSelectionOverJoinPushesConjunctsOfBothSides) {
   }
   EXPECT_TRUE(filter_a);
   EXPECT_TRUE(filter_b);
+}
+
+TEST(CascadesTest, SplitJoinSelectionResolvesOnlyUniqueUnqualifiedColumns) {
+  Memo memo;
+  const GroupId root = memo.Build({"a", "b"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64),
+                                           Column("z", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("z", ValueType::kInt64)})}});
+  const GroupId a = memo.EnsureGroup({"a"});
+  const GroupId b = memo.EnsureGroup({"b"});
+  const GroupId selection = memo.EnsureDerivedGroup({"a", "b"}, "selection");
+  ASSERT_TRUE(memo.AddExpression(
+      selection, {.operation = LogicalOperator::kSelection,
+                  .children = {root},
+                  .predicate = BinaryExpressionExp(EqExp("x", Value(1)),
+                                                   BinaryOperation::kAnd,
+                                                   EqExp("z", Value(2)))}));
+  RuleSet rules;
+  for (const auto& rule : RuleSet::Default().Rules()) {
+    if (rule.Name() == "split_selection_over_join") rules.Add(rule);
+  }
+  SearchEngine search(std::move(memo), rules);
+
+  search.Explore(selection);
+
+  const Memo& result = search.GetMemo();
+  ASSERT_TRUE(result.Get(a).filter);
+  EXPECT_EQ(result.Get(a).filter->ToString(),
+            EqExp("a.x", Value(1))->ToString());
+  EXPECT_FALSE(result.Get(b).filter);
 }
 
 TEST(CascadesTest, PushSelectionThroughProjectionRewritesPredicate) {

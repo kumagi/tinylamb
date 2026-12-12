@@ -85,13 +85,13 @@ $$(T_1.c = T_2.d) \land (T_1.c\ \theta\ k) \implies (T_2.d\ \theta\ k)$$
 
 明示的にフィルタが記述されていないテーブル側の結合キーに対しても、等値または範囲フィルタが付与されます。
 
-後続の `push_selection_through_join` および `push_selection_into_scan` と連動すると、結合相手のテーブル走査にインデックス範囲走査やゾーンマップ枝刈りを適用できます。これにより、結合前に読み出すタプル数を削減します。
+後続の `split_selection_over_join` および `push_selection_into_scan` と連動すると、結合相手のテーブル走査にインデックス範囲走査やゾーンマップ枝刈りを適用できます。これにより、結合前に読み出すタプル数を削減します。
 
 ## 関連 Rule との相互作用
 
 - `infer_join_predicates`: 結合述語とスキャンフィルタから直接 scan filter へ推論を行う Rule です。本 Rule は等価クラスから Selection 演算子へ推論する点で相補的に機能します。
 - `join_predicate_transitivity`: 結合述語間の推移関係から新たな等値結合条件を導出し、等価クラスを拡充する先行 Rule です。
-- `push_selection_through_join`: 本 Rule が生成した推論述語を結合演算子の下流へ押し下げます。
+- `split_selection_over_join`: 本 Rule が生成した推論述語を結合演算子の下流へ押し下げます。
 
 ## 検証テスト
 

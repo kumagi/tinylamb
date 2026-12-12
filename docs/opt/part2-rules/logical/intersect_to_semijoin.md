@@ -1,5 +1,8 @@
 # intersect_to_semijoin
 
+> 2026-12-12 時点では `setop_to_existence_join` に統合されています。以下のコードと登録名は執筆時点のものです。
+
+
 - 状態: draft / 執筆基準リビジョン: `3880673` (2026-09-12)
 - 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"intersect_to_semijoin"`。ヘルパー関数 `BuildEqualityOnAllColumns` / `UnionRelations` を使用）
 

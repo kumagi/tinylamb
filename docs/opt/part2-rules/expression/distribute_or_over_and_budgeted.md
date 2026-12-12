@@ -88,7 +88,7 @@ return CombineConjuncts(distributed);
 
 `(x AND y) OR z` を積和標準形から和積標準形（CNF: Conjunctive Normal Form）へと移行させます。
 
-最上位を AND ノードに変換すると、`push_selection_through_join` による結合述語のプッシュダウンや、連言項ごとのインデックス走査範囲の導出など、AND を前提とする後続 Rule が各項を個別に処理できます。
+最上位を AND ノードに変換すると、`split_selection_over_join` による結合述語のプッシュダウンや、連言項ごとのインデックス走査範囲の導出など、AND を前提とする後続 Rule が各項を個別に処理できます。
 
 ## 関連 Rule との相互作用
 

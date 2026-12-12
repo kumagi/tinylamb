@@ -1629,6 +1629,26 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
     }
     std::string lower_type = ToLower(sql_type);
     const std::string lower_actual_type = ToLower(actual.ArrayElementSqlType());
+    // ArrayElementSqlType describes positional STRUCT fields without
+    // their names. Retain the arity and types when comparing named goldens.
+    if (lower_type.starts_with("struct<") && lower_type.ends_with('>') &&
+        lower_actual_type.starts_with("struct<") &&
+        lower_type != lower_actual_type) {
+      std::string positional = "struct<";
+      for (const auto& field : SplitTopLevel(
+               std::string_view(lower_type).substr(7, lower_type.size() - 8))) {
+        if (positional.back() != '<') {
+          positional += ", ";
+        }
+        const auto space = field.find_first_of(" \t");
+        if (space < field.find('<')) {
+          positional += Trim(field.substr(space + 1));
+        } else {
+          positional += field;
+        }
+      }
+      lower_type = positional + ">";
+    }
     // ENUM<T> / PROTO<T> goldens match engines that carry the bare type path
     // (ENUM<googlesql_test.X> vs "googlesql_test.X").
     if (!lower_type.empty() && lower_type != lower_actual_type &&

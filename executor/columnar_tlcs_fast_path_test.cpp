@@ -662,6 +662,59 @@ TEST_F(SparseTlcsGroupsTest, AverageByteLengthExcludesNullsInEachGroup) {
   EXPECT_EQ(result_opt->rows, expected);
 }
 
+TEST_F(TlcsRowsTest, ByteLengthRunsStopAtFilteredRowsAndGroupChanges) {
+  const Schema schema("length_runs", {Column("k", ValueType::kInt64),
+                                      Column("s", ValueType::kVarChar),
+                                      Column("keep", ValueType::kInt64)});
+  std::vector<Row> rows;
+  int64_t bytes[2]{};
+  int64_t counts[2]{};
+  for (int i = 0; i < 8192; ++i) {
+    const int group = (i / 300) % 2;
+    const bool keep = i % 17 != 0;
+    const std::string text =
+        keep ? "url" + std::to_string(i) : "excluded long url";
+    rows.emplace_back(std::vector<Value>{
+        Value(group * 1000000), Value(std::string(text)), Value(keep ? 1 : 0)});
+    if (keep) {
+      bytes[group] += static_cast<int64_t>(text.size());
+      ++counts[group];
+    }
+  }
+  Load(schema, rows);
+  auto context = database_->BeginReadOnlyContext();
+  auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue());
+  const auto k = ColumnValueExp("k");
+  const auto avg = AggregateExpressionExp(
+      AggregationType::kAvg,
+      FunctionCallExp("byte_length", {ColumnValueExp("s")}));
+  const auto n = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto pred =
+      BinaryExpressionExp(ColumnValueExp("keep"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  SelectStatement stmt({{"k", k}, {"bytes", avg}, {"n", n}}, {"length_runs"},
+                       pred);
+  stmt.SetGroupBy({k});
+  stmt.SetOrderBy({{k, true, false}});
+
+  auto result = RunTlcsFold(
+      context, stmt, *table.Value(), schema,
+      {&avg->AsAggregateExpression(), &n->AsAggregateExpression()}, {pred});
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  ASSERT_EQ(result.Value()->rows.size(), 2U);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(result.Value()->rows[i],
+              Row({Value(i * 1000000),
+                   Value(static_cast<double>(bytes[i]) /
+                         static_cast<double>(counts[i])),
+                   Value(counts[i])}));
+  }
+}
+
 TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
   constexpr int64_t total_rows = RowPage::kMaxColumnarRows + 64;
   const Schema schema("date_keys", {Column("day", ValueType::kDate),
@@ -2205,6 +2258,27 @@ TEST(ColumnarTlcsFastPathTest, DistinctAggregateMemoryFollowsMovedState) {
     EXPECT_EQ(budget.Used(), used);
   }
   EXPECT_EQ(budget.Used(), baseline);
+}
+
+TEST(ColumnarTlcsFastPathTest, DistinctMergeOwnsStringsInDestinationArena) {
+  using namespace relational_detail;
+  const auto spec = MakeAggSpec(nullptr, ColAggKind::kCountDistinctVarChar, 0);
+  TlcsFile::DecodedColumnChunk strings;
+  strings.type = ValueType::kVarChar;
+  strings.varchar_bytes = {'a'};
+  strings.varchar_ends = {1};
+  const std::vector<const TlcsFile::DecodedColumnChunk*> columns{&strings};
+  PagedStringArena source, dest;
+  RuntimeAggState worker, merged;
+  ASSERT_EQ(FoldRowIntoAggState(spec, columns, 0, worker, source),
+            Status::kSuccess);
+  const auto* ptr = worker.distinct_strs->values.begin()->data();
+
+  ASSERT_EQ(MergeAggState(spec, merged, worker, dest), Status::kSuccess);
+
+  ASSERT_EQ(merged.distinct_strs->values.size(), 1U);
+  EXPECT_NE(merged.distinct_strs->values.begin()->data(), ptr);
+  EXPECT_EQ(*merged.distinct_strs->values.begin(), "a");
 }
 
 TEST(ColumnarTlcsFastPathTest, EmptyVarcharExtremaSurviveAWorkerMerge) {
@@ -4495,6 +4569,31 @@ TEST(ColumnarTlcsFastPathTest, ClickBenchLayoutConcatSearchDenseAndBoundary) {
   db->DeleteAll();
 }
 
+TEST(ColumnarTlcsFastPathTest, PredicateSetIncludesPrechecksAndMasks) {
+  ColumnarPredicateSet set;
+  EXPECT_TRUE(set.Empty());
+
+  set.contains_prechecks.emplace_back();
+  EXPECT_FALSE(set.Empty());
+  set.contains_prechecks.clear();
+  set.dict_masks.emplace_back();
+  EXPECT_FALSE(set.Empty());
+}
+
+TEST(ColumnarTlcsFastPathTest, SparseMarksDoNotWrapPastMaximum) {
+  constexpr auto hi = std::numeric_limits<int64_t>::max();
+  constexpr auto uhi = std::numeric_limits<uint64_t>::max();
+
+  EXPECT_FALSE(
+      engine_decisions::SparseMarkMayOverlap({hi, 10}, {hi, 20}, 0, hi, 7, 9));
+  EXPECT_TRUE(
+      engine_decisions::SparseMarkMayOverlap({hi, 9}, {hi, 20}, 0, hi, 7, 9));
+  EXPECT_FALSE(benchmark_rematch::GranuleIntersectsRect({uhi, 10}, {uhi, 20}, 0,
+                                                        uhi, 7, 9));
+  EXPECT_TRUE(benchmark_rematch::GranuleIntersectsRect({uhi, 9}, {uhi, 20}, 0,
+                                                       uhi, 7, 9));
+}
+
 TEST(ColumnarTlcsFastPathTest, EngineDecisionsAndClickBenchLayoutPrimitives) {
   using namespace engine_decisions;
   using namespace optimizer_decisions;
@@ -4545,6 +4644,8 @@ TEST(ColumnarTlcsFastPathTest, EngineDecisionsAndClickBenchLayoutPrimitives) {
   const std::array<uint32_t, 4> ends = {0, 2, 2, 3};
   const std::array<uint8_t, 4> nulls = {1, 0, 0, 0};
   LengthRollupIndex rollup;
+  EXPECT_EQ(rollup.QuerySlice(0, 0).byte_sum, 0U);
+  EXPECT_EQ(rollup.QuerySlice(0, 10).non_empty_count, 0U);
   rollup.Build(ends, nulls.data());
   const auto s0 = rollup.QuerySlice(1, 2);
   const auto s1 = rollup.QuerySlice(3, 40);

@@ -1221,7 +1221,6 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                                 std::vector<uint64_t> local_bits(
                                     values->DenseWordCount(), 0ULL);
                                 uint64_t* lbits = local_bits.data();
-                                bool overflowed = false;
                                 for (size_t r = begin; r < end; ++r) {
                                   const int64_t key = keys[r];
                                   if (have_last && key == last) {
@@ -1231,7 +1230,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                                     continue;
                                   }
                                   if (key < dmin || key > dmax) {
-                                    overflowed = true;
+                                    values->InsertDenseAtomic(key);
                                   } else {
                                     const uint64_t off =
                                         static_cast<uint64_t>(key) -
@@ -1241,9 +1240,6 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                                   }
                                   have_last = true;
                                   last = key;
-                                }
-                                if (overflowed) {
-                                  values->InsertDenseAtomic(dmin - 1);
                                 }
                                 values->MergeDenseWordsAtomic(
                                     local_bits.data(), local_bits.size());

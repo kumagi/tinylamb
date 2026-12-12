@@ -17,6 +17,8 @@
 #include "executor/full_scan.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -36,6 +38,43 @@
 #include "type/vector.hpp"
 
 namespace tinylamb {
+
+namespace {
+
+bool CanDecodeTypedScan(const Schema& schema,
+                        const std::optional<std::vector<slot_t>>& projection) {
+  const auto supported = [](const Column& column) {
+    const ValueType type = column.Type();
+    return !column.IsInterval() && !column.IsVector() &&
+           column.GetCollation() == 0 &&
+           (type == ValueType::kInt64 || type == ValueType::kDate ||
+            type == ValueType::kDouble || type == ValueType::kVarChar ||
+            type == ValueType::kBytes);
+  };
+  if (projection.has_value()) {
+    if (projection->empty()) {
+      return false;
+    }
+    std::optional<slot_t> previous;
+    for (const slot_t slot : *projection) {
+      if (slot >= schema.ColumnCount() ||
+          (previous.has_value() && *previous >= slot) ||
+          !supported(schema.GetColumn(slot))) {
+        return false;
+      }
+      previous = slot;
+    }
+    return true;
+  }
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    if (!supported(schema.GetColumn(i))) {
+      return false;
+    }
+  }
+  return schema.ColumnCount() != 0;
+}
+
+}  // namespace
 
 bool TryExtractCosineRangeFilter(const Expression& expr, const Schema& schema,
                                  CosineRangeFilter* out) {
@@ -173,6 +212,7 @@ void FullScan::SetVectorRangeFilter(slot_t table_col, std::vector<float> query,
   if (started_) {
     return;
   }
+  UseRowIterator();
   vector_range_filter_ = VectorRangeFilter{
       .table_col = table_col,
       .query = std::move(query),
@@ -187,11 +227,14 @@ FullScan::FullScan(Transaction& txn, const Table& table, size_t max_rows,
                    std::optional<std::vector<slot_t>> projection)
     : txn_(&txn),
       table_(&table),
+      typed_batch_scan_(txn.IsReadOnly() && !lock_rows &&
+                        CanDecodeTypedScan(table.GetSchema(), projection)),
       iter_([&]() {
         TableScanOptions options;
         options.lock_rows = lock_rows;
         options.wait_for_write_intent = wait_for_write_intent;
         options.projection = projection;
+        options.typed_batches_only = typed_batch_scan_;
         return table_->BeginFullScan(txn, options);
       }()),
       max_rows_(max_rows),
@@ -209,6 +252,17 @@ FullScan::FullScan(Transaction& txn, const Table& table, size_t max_rows,
       }()),
       projection_(std::move(projection)),
       clustered_order_(std::move(clustered_order)) {}
+
+void FullScan::UseRowIterator() {
+  if (typed_batch_scan_) {
+    // The typed cursor has not been consumed when a filter is attached.
+    iter_.DropPageLatch();
+    TableScanOptions options;
+    options.projection = projection_;
+    iter_ = table_->BeginFullScan(*txn_, options);
+    typed_batch_scan_ = false;
+  }
+}
 
 bool FullScan::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
@@ -249,6 +303,7 @@ bool FullScan::AttachRuntimeFilter(
     if (varchar_runtime_filters_.size() >= kMaxVarcharRuntimeFilters) {
       return false;
     }
+    UseRowIterator();
     varchar_runtime_filters_.push_back(
         VarcharRuntimeFilterEntry{.group = group, .output_col = column});
     iter_.AddVarcharRuntimeFilter(group.get(), table_column);
@@ -264,6 +319,7 @@ bool FullScan::AttachRuntimeFilter(
     return false;
   }
   if (runtime_filter_ == nullptr) {
+    UseRowIterator();
     runtime_filter_ = group;
     runtime_filter_column_ = table_column;
     iter_.SetRuntimeFilter(runtime_filter_.get(), runtime_filter_column_, type);
@@ -333,6 +389,7 @@ bool FullScan::AttachCompositeRuntimeFilter(
   for (const bool ci : case_insensitive) {
     ci_flags.push_back(ci ? 1 : 0);
   }
+  UseRowIterator();
   iter_.AddCompositeRuntimeFilter(group.get(), table_cols, std::move(ci_flags));
   composite_runtime_filters_.push_back(CompositeRuntimeFilterEntry{
       .group = group,
@@ -362,6 +419,10 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset(output_schema_, batch_limit);
   if (batch_limit == 0 || !ok()) {
     return 0;
+  }
+  if (typed_batch_scan_) {
+    return NextTypedBatch(destination,
+                          std::min(batch_limit, kDefaultVectorSize));
   }
   if (first_batch && vector_range_filter_.has_value() && !lock_rows_ &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
@@ -468,6 +529,68 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
     return 0;
   }
   return destination->Size();
+}
+
+size_t FullScan::NextTypedBatch(DataChunk* destination, size_t max_rows) {
+  TypedCellBatch batch;
+  batch.capture_positions = true;
+  const size_t count = iter_.DecodeNextTypedBatch(&batch, max_rows);
+  iter_.DropPageLatch();
+  if (const Status status = iter_.GetStatus(); !status.ok()) {
+    FailWith(status);
+    return 0;
+  }
+  if (count == 0) {
+    return 0;
+  }
+  std::array<int64_t, kDefaultVectorSize> ints;
+  std::array<double, kDefaultVectorSize> doubles;
+  std::array<uint8_t, kDefaultVectorSize> nulls;
+  std::array<std::string_view, kDefaultVectorSize> strings;
+  size_t variable_slot = 0;
+  for (size_t col = 0; col < batch.stride; ++col) {
+    const ValueType type = batch.slot_types[col];
+    ColumnVector& values = destination->ColumnAt(col);
+    ZoneMap* zone = destination->MutableZoneMapAt(col);
+    for (size_t row = 0, cell = col; row < count; ++row, cell += batch.stride) {
+      nulls[row] = batch.nulls[cell];
+    }
+    if (type == ValueType::kVarChar || type == ValueType::kBytes) {
+      for (size_t row = 0; row < count; ++row) {
+        strings[row] = batch.Varchar(row, variable_slot);
+      }
+      ++variable_slot;
+      if (type == ValueType::kVarChar) {
+        values.AppendStringViewBatch(strings.data(), nulls.data(), count, zone);
+      } else {
+        for (size_t row = 0; row < count; ++row) {
+          Value value = nulls[row] ? Value() : Value::Bytes(strings[row]);
+          zone->Add(value);
+          values.Append(std::move(value));
+        }
+      }
+    } else if (type == ValueType::kDouble) {
+      for (size_t row = 0, cell = col; row < count;
+           ++row, cell += batch.stride) {
+        doubles[row] =
+            nulls[row] ? 0.0 : std::bit_cast<double>(batch.cells[cell]);
+      }
+      values.AppendDoubleBatch(doubles.data(), nulls.data(), count, zone);
+    } else {
+      for (size_t row = 0, cell = col; row < count;
+           ++row, cell += batch.stride) {
+        ints[row] = nulls[row] ? 0 : batch.cells[cell];
+      }
+      values.AppendIntBatch(type, batch.slot_unsigned[col], ints.data(),
+                            nulls.data(), count, zone);
+    }
+  }
+  destination->CommitBatchAppend(count);
+  for (size_t row = 0; row < count; ++row) {
+    destination->SetPositionAt(row, batch.positions[row]);
+  }
+  emitted_ += count;
+  return count;
 }
 
 StatusOr<bool> FullScan::TryFoldTypedBatches(
@@ -585,6 +708,8 @@ void FullScan::Dump(std::ostream& o, int /*indent*/) const {
   o << "FullScan: " << table_->GetSchema().Name();
   if (typed_folded_) {
     o << " fused-typed-fold";
+  } else if (typed_batch_scan_) {
+    o << " typed-batch";
   }
   if (max_rows_ != std::numeric_limits<size_t>::max()) {
     o << " (max rows: " << max_rows_ << ")";

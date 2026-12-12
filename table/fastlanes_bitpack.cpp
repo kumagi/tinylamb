@@ -392,6 +392,9 @@ void UnpackTile1024ForI64(const uint8_t* src, unsigned bw, uint64_t base_u,
 
 uint64_t UnpackOneFromTile1024(const uint8_t* tile_src, unsigned bw,
                                uint32_t local_idx) noexcept {
+  if (bw == 0 || bw >= 64 || local_idx >= kTileSize) {
+    return 0;
+  }
   if (bw <= 32U) {
     const uint32_t mask = (bw == 32U) ? 0xFFFFFFFFU : ((1U << bw) - 1U);
     const uint32_t step = local_idx >> 5U;

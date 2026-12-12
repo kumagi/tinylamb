@@ -19,7 +19,7 @@ contains machine-specific rules and local workflows for this environment.
 Upper layers may include lower layers, never the reverse. Enforced by
 `scripts/check_layering.py` (include-lint). The DAG is **not strict**:
 accepted debt lives in `DEFAULT_ALLOWLIST` inside that script
-(V3'/V4 markers). shrinking that list is how layering debt gets paid
+(V3'/V4 markers). Shrinking that list is how layering debt gets paid
 off — do not add new allowlist entries without rethinking placement.
 
 ```

@@ -892,7 +892,9 @@ std::string FormatSimplifyValue(const Value& value) {
   }
   switch (value.type) {
     case ValueType::kInt64:
-      return std::to_string(value.value.int_value);
+      return value.IsUnsigned()
+                 ? std::to_string(static_cast<uint64_t>(value.value.int_value))
+                 : std::to_string(value.value.int_value);
     case ValueType::kDouble: {
       const double d = value.value.double_value;
       if (std::isnan(d)) {
@@ -1445,17 +1447,9 @@ std::string SerializeSql(const Expression& expr, GenType type) {
       }
       if (fname == "length" || fname == "char_length" ||
           fname == "character_length" || fname == "byte_length" ||
-          fname == "ascii" || fname == "unicode") {
-        return Upper(fname) + "(" +
-               SerializeSql(call.Args()[0], GenType::kString) + ")";
-      }
-      if (fname == "starts_with" || fname == "ends_with" || fname == "strpos" ||
-          fname == "instr") {
-        return Upper(fname) + "(" +
-               SerializeSql(call.Args()[0], GenType::kString) + ", " +
-               SerializeSql(call.Args()[1], GenType::kString) + ")";
-      }
-      if (fname == "upper" || fname == "lower" || fname == "trim" ||
+          fname == "ascii" || fname == "unicode" || fname == "starts_with" ||
+          fname == "ends_with" || fname == "strpos" || fname == "instr" ||
+          fname == "upper" || fname == "lower" || fname == "trim" ||
           fname == "ltrim" || fname == "rtrim" || fname == "reverse") {
         std::string out = Upper(fname) + "(";
         for (size_t i = 0; i < call.Args().size(); ++i) {

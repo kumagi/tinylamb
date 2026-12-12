@@ -169,6 +169,19 @@ TEST(IntervalTest, ToStringShapes) {
 
 // ----------------------------------------------------------------- parse ---
 
+TEST(IntervalTest, LeadingSignKeepsMonthDayFields) {
+  const auto positive = IntervalValue::TryParse("20 30");
+  const auto negative = IntervalValue::TryParse("-20 30");
+  const auto both = IntervalValue::TryParse("-20 -30");
+
+  ASSERT_TRUE(positive.HasValue());
+  ASSERT_TRUE(negative.HasValue());
+  ASSERT_TRUE(both.HasValue());
+  EXPECT_EQ(positive.Value(), Iv(20, 30, 0));
+  EXPECT_EQ(negative.Value(), Iv(-20, 30, 0));
+  EXPECT_EQ(both.Value(), Iv(-20, -30, 0));
+}
+
 TEST(IntervalTest, ParseIso8601) {
   EXPECT_EQ(IntervalValue::TryParse("P1Y2M3DT4H5M6.789S").MoveValue(),
             Iv(14, 3, 14706789000000));
@@ -292,8 +305,9 @@ TEST(IntervalTest, ParseCompositeStrings) {
   EXPECT_EQ(IntervalValue::TryParse("-1-2").MoveValue().months, -14);
   EXPECT_EQ(IntervalValue::TryParse("25:0:0").MoveValue().nanos,
             25LL * 3600LL * 1000000000LL);
-  // Both 2-part fields land in days when no unit names them.
-  EXPECT_EQ(IntervalValue::TryParse("-20 30").MoveValue().days, 10);
+  // A trailing time component makes the first field a day count.
+  EXPECT_EQ(IntervalValue::TryParse("-20 3:00:00").MoveValue(),
+            Iv(0, -20, 3LL * 3600 * 1000000000));
   EXPECT_EQ(IntervalValue::TryParse("0-0 29 24:0:0").MoveValue(),
             Iv(0, 29, kDayNanos));
   EXPECT_EQ(IntervalValue::TryParse("  1-0 0 0:0:0  ").MoveValue().months, 12);

@@ -47,19 +47,18 @@ def quote_remote_path(path: str) -> str:
 
 def run_rsync(src_root: Path, build_dir: str, remote_host: str, remote_root: str) -> None:
     """Sync query/testdata, _deps/googlesql (execute_query), CTest metadata, test/helper binaries, and fuzz-replay artifacts."""
-    # Ensure remote directories exist.
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    # Bound idle time without limiting the size of an active transfer.
+    rsync = ["rsync", "-a", "--timeout=120", "-e", shlex.join(ssh)]
     subprocess.run(
         [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
+            *ssh,
             remote_host,
             f"mkdir -p {quote_remote_path(remote_root)}/{shlex.quote(build_dir)}/_deps/googlesql "
             f"{quote_remote_path(remote_root)}/query/testdata",
         ],
         check=True,
+        timeout=120,
     )
 
     quoted_remote_root = quote_remote_path(remote_root)
@@ -71,8 +70,7 @@ def run_rsync(src_root: Path, build_dir: str, remote_host: str, remote_root: str
     if local_testdata.exists():
         subprocess.run(
             [
-                "rsync",
-                "-a",
+                *rsync,
                 f"{local_testdata}/",
                 f"{remote_host}:{quoted_remote_root}/query/testdata/",
             ],
@@ -84,8 +82,7 @@ def run_rsync(src_root: Path, build_dir: str, remote_host: str, remote_root: str
     if local_gsql.exists():
         subprocess.run(
             [
-                "rsync",
-                "-a",
+                *rsync,
                 "--delete",
                 f"{local_gsql}/",
                 f"{remote_host}:{quoted_remote_root}/{quoted_build_dir}/_deps/googlesql/",
@@ -99,8 +96,7 @@ def run_rsync(src_root: Path, build_dir: str, remote_host: str, remote_root: str
     local_build = src_root / build_dir
     subprocess.run(
         [
-            "rsync",
-            "-a",
+            *rsync,
             "--include=CTestTestfile.cmake",
             "--include=CTestCustom.cmake",
             "--include=*_tests*.cmake",

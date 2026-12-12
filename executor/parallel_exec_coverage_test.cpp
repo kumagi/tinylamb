@@ -203,7 +203,7 @@ TEST_F(ParallelTableScanTest, PushedArithmeticSkipsRejectedOverflowRows) {
   EXPECT_EQ(safe.rows,
             std::vector<Row>(
                 kRows / 8, Row({Value(std::numeric_limits<int64_t>::max())})));
-  EXPECT_EQ(overflow_error.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(overflow_error.GetCode(), StatusCode::kIsInfinity);
 }
 
 TEST_F(ParallelTableScanTest, PushedProjectionPreservesNullsAndDeferredRows) {

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +36,18 @@ void CopyCounters(const ExchangeCounters& c, proto::ExecutionStats* s) {
   s->set_received_rows(c.received_rows);
   s->set_peer_bytes_sent(c.peer_bytes_sent);
   s->set_peer_bytes_received(c.peer_bytes_received);
+}
+
+void AddCountOrSum(int64_t& sum, int64_t value) {
+  if (__builtin_add_overflow(sum, value, &sum)) {
+    throw std::overflow_error("INT64 aggregate overflow");
+  }
+}
+
+void RequireColumns(const Row& row, size_t count) {
+  if (row.Count() < count) {
+    throw std::runtime_error("Flock row has too few columns");
+  }
 }
 
 std::string ValueKeyString(const Value& v) {
@@ -232,6 +245,9 @@ void FlockNodeService::ExecuteHashShuffleTopK(uint64_t attempt,
   counters.Add(gather_c);
 
   if (rank_ == 0) {
+    for (const Row& winner : gathered) {
+      RequireColumns(winner, 2);
+    }
     std::sort(gathered.begin(), gathered.end(),
               [](const Row& a, const Row& b) {
                 return a[1].AsInt64() > b[1].AsInt64();
@@ -256,6 +272,10 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
   const auto t0 = Clock::now();
   const uint32_t limit = plan.count_threshold_limit();
 
+  if (limit == 0) {
+    throw std::invalid_argument("count_threshold_limit must be positive");
+  }
+
   // Execute local grouped count once into memory.
   auto ctx = db_->BeginReadOnlyContext();
   SqlEngine engine(*db_);
@@ -270,6 +290,7 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
   std::unordered_map<std::string, Value> key_values;
   Row row;
   while (result.Next(&row)) {
+    RequireColumns(row, 2);
     const int64_t cnt = row[1].AsInt64();
     std::string kid = ValueKeyString(row[0]);
     local_map[kid] = cnt;
@@ -292,10 +313,11 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
       attempt, "threshold_kth", {Row({Value(local_kth)})}, &counters);
   int64_t max_kth = 0;
   for (const auto& r : kth_rows) {
+    RequireColumns(r, 1);
     max_kth = std::max(max_kth, r[0].AsInt64());
   }
-  const int64_t cutoff =
-      std::max<int64_t>(1, (max_kth + world_size_ - 1) / world_size_);
+  const int64_t cutoff = std::max<int64_t>(
+      1, max_kth / world_size_ + (max_kth % world_size_ != 0));
 
   // Round 2: Broadcast candidate keys with local count >= cutoff.
   std::vector<Row> local_cands;
@@ -309,6 +331,7 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
   // Deduplicate candidate keys in identical deterministic order on all ranks.
   std::map<std::string, Value> unique_cands;
   for (const auto& r : all_cands) {
+    RequireColumns(r, 1);
     unique_cands.emplace(ValueKeyString(r[0]), r[0]);
   }
 
@@ -363,7 +386,8 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
     for (const auto& [_, val] : unique_cands) {
       int64_t sum = 0;
       for (const auto& r : gathered) {
-        sum += r[col].AsInt64();
+        RequireColumns(r, col + 1);
+        AddCountOrSum(sum, r[col].AsInt64());
       }
       totals.emplace_back(val, sum);
       ++col;
@@ -397,6 +421,7 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
   // Phase 1: Exchange build side and construct in-memory hash table on key col 0.
   std::unordered_map<std::string, std::vector<Row>> build_ht;
   auto ingest_build_row = [&](Row&& r) {
+    RequireColumns(r, 1);
     if (r[0].IsNull()) return;
     build_ht[ValueKeyString(r[0])].push_back(std::move(r));
   };
@@ -422,11 +447,12 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
   int64_t match_count = 0;
   std::vector<uint32_t> proj(jp.projection().begin(), jp.projection().end());
   auto probe_row = [&](const Row& probe) {
+    RequireColumns(probe, 1);
     if (probe[0].IsNull()) return;
     auto it = build_ht.find(ValueKeyString(probe[0]));
     if (it == build_ht.end()) return;
     if (jp.count_only()) {
-      match_count += static_cast<int64_t>(it->second.size());
+      AddCountOrSum(match_count, static_cast<int64_t>(it->second.size()));
       return;
     }
     const size_t p_cols = probe.Count();
@@ -434,6 +460,9 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
       std::vector<Value> vals;
       vals.reserve(proj.size());
       for (uint32_t slot : proj) {
+        if (slot >= p_cols && slot - p_cols >= build.Count()) {
+          throw std::invalid_argument("join projection slot out of range");
+        }
         vals.push_back(slot < p_cols ? probe[slot] : build[slot - p_cols]);
       }
       out_rows->push_back(Row(std::move(vals)));
@@ -487,9 +516,12 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       return alias == o.alias && col == o.col;
     }
   };
+  // Only a NULL join key excludes a row. Preserve NULL measures through
+  // exchange so each SUM can ignore them independently of COUNT(*).
+  using IntRow = std::vector<std::optional<int64_t>>;
   struct IntRelation {
     std::vector<ColKey> cols;
-    std::vector<std::vector<int64_t>> rows;
+    std::vector<IntRow> rows;
 
     size_t IndexOf(const std::string& alias, const std::string& col) const {
       for (size_t i = 0; i < cols.size(); ++i) {
@@ -497,6 +529,16 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       }
       throw std::runtime_error("missing transfer column: " + alias + "." + col);
     }
+  };
+
+  auto read_row = [](const Row& r, size_t width) {
+    if (r.Count() != width)
+      throw std::runtime_error("transfer row width mismatch");
+    IntRow result(width);
+    for (size_t j = 0; j < width; ++j) {
+      if (!r[j].IsNull()) result[j] = r[j].AsInt64();
+    }
+    return result;
   };
 
   // Phase 1: Scan each shard table into compact int64 arrays (in-process!).
@@ -513,19 +555,7 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       auto res = Take(engine.Execute(ctx, sql));
       Row row;
       while (res.Next(&row)) {
-        std::vector<int64_t> vals;
-        vals.reserve(row.Count());
-        bool has_null = false;
-        for (size_t i = 0; i < row.Count(); ++i) {
-          if (row[i].IsNull()) {
-            has_null = true;
-            break;
-          }
-          vals.push_back(row[i].AsInt64());
-        }
-        if (!has_null) {
-          rel.rows.push_back(std::move(vals));
-        }
+        rel.rows.push_back(read_row(row, rel.cols.size()));
       }
       Check(res.GetStatus());
       rels[alias] = std::move(rel);
@@ -547,7 +577,7 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     const size_t src_pos = src.IndexOf(src_alias, src_col);
     FlockDomainFilter local_dom;
     for (const auto& r : src.rows) {
-      local_dom.Add(r[src_pos]);
+      if (r[src_pos]) local_dom.Add(*r[src_pos]);
     }
     const std::string chan =
         "xfer/" + dir + "/" + src_alias + "." + src_col + "->" + dst_alias +
@@ -555,10 +585,10 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     FlockDomainFilter global_dom =
         exchange_->BroadcastDomainFilter(attempt, chan, local_dom, &counters);
     const size_t dst_pos = dst.IndexOf(dst_alias, dst_col);
-    std::vector<std::vector<int64_t>> kept;
+    std::vector<IntRow> kept;
     kept.reserve(dst.rows.size());
     for (auto& r : dst.rows) {
-      if (global_dom.Contains(r[dst_pos])) {
+      if (r[dst_pos] && global_dom.Contains(*r[dst_pos])) {
         kept.push_back(std::move(r));
       }
     }
@@ -580,6 +610,18 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     }
   }
 
+  auto next_keyed_row = [](const IntRelation& rel, size_t key, size_t& idx,
+                           Row& out) {
+    while (idx < rel.rows.size() && !rel.rows[idx][key]) ++idx;
+    if (idx >= rel.rows.size()) return false;
+    std::vector<Value> v;
+    v.reserve(rel.cols.size());
+    for (const auto& x : rel.rows[idx++]) {
+      v.push_back(x ? Value(*x) : Value());
+    }
+    out = Row(std::move(v));
+    return true;
+  };
   // Phase 3: Sharded hash joins along join tree edges.
   IntRelation current = std::move(rels.at(tp.root_alias()));
   for (int i = 0; i < tp.edges_size(); ++i) {
@@ -590,27 +632,18 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     const size_t c_key = child.IndexOf(e.child_alias(), e.child_col());
 
     // Scatter child (build) on c_key.
-    std::unordered_map<int64_t, std::vector<std::vector<int64_t>>> build_ht;
+    std::unordered_map<int64_t, std::vector<IntRow>> build_ht;
     {
       size_t idx = 0;
       ExchangeCounters c = exchange_->ScatterBlocksByKey(
           attempt, "xfer_join_build_" + std::to_string(i), c_key,
           [&](Row& out) -> bool {
-            if (idx >= child.rows.size()) return false;
-            std::vector<Value> v;
-            v.reserve(child.rows[idx].size());
-            for (int64_t x : child.rows[idx]) v.emplace_back(x);
-            out = Row(std::move(v));
-            ++idx;
-            return true;
+            return next_keyed_row(child, c_key, idx, out);
           },
           [&](Row&& r) {
-            std::vector<int64_t> row_v;
-            row_v.reserve(r.Count());
-            for (size_t k = 0; k < r.Count(); ++k) {
-              row_v.push_back(r[k].AsInt64());
-            }
-            int64_t k = row_v[c_key];
+            auto row_v = read_row(r, child.cols.size());
+            if (!row_v[c_key]) return;
+            const int64_t k = *row_v[c_key];
             build_ht[k].push_back(std::move(row_v));
           });
       counters.Add(c);
@@ -626,25 +659,15 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       ExchangeCounters c = exchange_->ScatterBlocksByKey(
           attempt, "xfer_join_probe_" + std::to_string(i), p_key,
           [&](Row& out) -> bool {
-            if (idx >= current.rows.size()) return false;
-            std::vector<Value> v;
-            v.reserve(current.rows[idx].size());
-            for (int64_t x : current.rows[idx]) v.emplace_back(x);
-            out = Row(std::move(v));
-            ++idx;
-            return true;
+            return next_keyed_row(current, p_key, idx, out);
           },
           [&](Row&& r) {
-            const int64_t k = r[p_key].AsInt64();
-            auto it = build_ht.find(k);
+            auto p_vals = read_row(r, current.cols.size());
+            if (!p_vals[p_key]) return;
+            auto it = build_ht.find(*p_vals[p_key]);
             if (it == build_ht.end()) return;
-            std::vector<int64_t> p_vals;
-            p_vals.reserve(r.Count());
-            for (size_t j = 0; j < r.Count(); ++j) {
-              p_vals.push_back(r[j].AsInt64());
-            }
             for (const auto& b_vals : it->second) {
-              std::vector<int64_t> combined = p_vals;
+              IntRow combined = p_vals;
               combined.insert(combined.end(), b_vals.begin(), b_vals.end());
               next_rel.rows.push_back(std::move(combined));
             }
@@ -655,43 +678,42 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
   }
 
   // Phase 4: Local partial aggregates + gather to rank 0.
-  std::vector<int64_t> partial;
-  partial.push_back(static_cast<int64_t>(current.rows.size()));
+  // Preserve the leading row count. Signal local overflow in that slot
+  // so every worker still participates in the final gather.
+  std::vector<Value> pv{Value(static_cast<int64_t>(current.rows.size()))};
   for (const auto& agg : tp.aggregates()) {
     if (agg.kind() == "count") {
-      partial.push_back(static_cast<int64_t>(current.rows.size()));
+      pv.emplace_back(static_cast<int64_t>(current.rows.size()));
     } else {
       const size_t pos = current.IndexOf(agg.alias(), agg.column());
-      int64_t s = 0;
+      int64_t sum = 0;
+      bool any = false;
       for (const auto& r : current.rows) {
-        s += r[pos];
+        if (r[pos]) {
+          if (__builtin_add_overflow(sum, *r[pos], &sum)) {
+            pv.front() = Value(int64_t{-1});
+            break;
+          }
+          any = true;
+        }
       }
-      partial.push_back(s);
+      pv.push_back(any ? Value(sum) : Value());
     }
   }
-  std::vector<Value> pv;
-  pv.reserve(partial.size());
-  for (int64_t x : partial) pv.emplace_back(x);
-
   std::vector<Row> gathered = exchange_->GatherRows(
       attempt, "xfer_final", {Row(std::move(pv))}, &counters);
   if (rank_ == 0) {
-    int64_t total_count = 0;
-    std::vector<int64_t> sums(static_cast<size_t>(tp.aggregates_size()), 0);
+    std::vector<Value> final_vals(static_cast<size_t>(tp.aggregates_size()));
     for (const auto& r : gathered) {
-      total_count += r[0].AsInt64();
-      for (size_t i = 0; i < sums.size(); ++i) {
-        sums[i] += r[i + 1].AsInt64();
+      RequireColumns(r, final_vals.size() + 1);
+      if (r[0].AsInt64() < 0) {
+        throw std::overflow_error("INT64 aggregate overflow");
       }
-    }
-    std::vector<Value> final_vals;
-    final_vals.reserve(sums.size());
-    for (size_t i = 0; i < sums.size(); ++i) {
-      if (tp.aggregates(static_cast<int>(i)).kind() == "sum" &&
-          total_count == 0) {
-        final_vals.emplace_back();  // NULL
-      } else {
-        final_vals.emplace_back(sums[i]);
+      for (size_t i = 0; i < final_vals.size(); ++i) {
+        if (r[i + 1].IsNull()) continue;
+        int64_t sum = final_vals[i].IsNull() ? 0 : final_vals[i].AsInt64();
+        AddCountOrSum(sum, r[i + 1].AsInt64());
+        final_vals[i] = Value(sum);
       }
     }
     out_rows->push_back(Row(std::move(final_vals)));

@@ -1726,7 +1726,13 @@ TEST_F(PlanTest, IndexScanPlanRejectsAffineOrderOnNonNumericColumn) {
       ColumnValueExp(ColumnName("Sc2.d3")), BinaryOperation::kMultiply,
       ConstantValueExp(Value(2)));
 
-  EXPECT_TRUE(int_scan->IsOrderedBy({int_scaled}, {true}));
+  // Multiplying by two can overflow before LIMIT. Only the identity
+  // multiplier proves an ordered INT64 expression for every input.
+  EXPECT_FALSE(int_scan->IsOrderedBy({int_scaled}, {true}));
+  const auto identity = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2.d1")), BinaryOperation::kMultiply,
+      ConstantValueExp(Value(1)));
+  EXPECT_TRUE(int_scan->IsOrderedBy({identity}, {true}));
   EXPECT_FALSE(str_scan->IsOrderedBy({str_scaled}, {true}));
 }
 

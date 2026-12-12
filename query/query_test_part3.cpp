@@ -88,7 +88,8 @@ TEST_F(QueryTest, LeftJoinKeyDomainRewriteValidatesNamesAndNullRejection) {
                                     Column("k2", ValueType::kInt64)});
   ASSERT_SUCCESS(db_->CreateTable(ctx, fact).GetStatus());
   TableStatistics stats(fact);
-  stats.Assign(100000, std::vector<ColumnStats>(fact.ColumnCount()));
+  stats.Assign(100000, std::vector<ColumnStats>(
+                           fact.ColumnCount(), ColumnStats(ValueType::kInt64)));
   ASSERT_SUCCESS(db_->UpdateStatistics(ctx, fact.Name(), stats));
 
   auto make_grouped = [](bool duplicate_output) {

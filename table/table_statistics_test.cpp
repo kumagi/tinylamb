@@ -156,7 +156,15 @@ TEST_F(TableStatisticsTest, UpdateStatistics_WhenCalled_StoresStatistics) {
 
   ASSERT_SUCCESS(ts.Update(ctx.txn_, tbl));
   LOG(TRACE) << ts;
-  ASSERT_SUCCESS(db_->UpdateStatistics(ctx, "Sc2", ts));
+  EXPECT_EQ(db_->UpdateStatistics(ctx, "Sc2", ts), Status::kInvalidArgument);
+  ASSERT_SUCCESS(db_->UpdateStatistics(ctx, "Sc1", ts));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  auto reader = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, saved,
+                        db_->GetStatistics(reader, "Sc1"));
+  EXPECT_EQ(saved.Rows(), ts.Rows());
+  EXPECT_EQ(saved.Column(0), ts.Column(0));
 }
 
 TEST_F(TableStatisticsTest,

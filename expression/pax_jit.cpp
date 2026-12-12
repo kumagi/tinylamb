@@ -26,6 +26,8 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
+#include "expression/pax_jit_internal.hpp"
+#include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 #include "table/tlcs_compression.hpp"
 
@@ -2292,13 +2294,7 @@ Dict64MaskFn GetDict64MaskKernel(uint32_t cw, bool and_mode,
 // BitWeave, Plain, Const, Dict) ONLY at rows selected by `mask_words` (via
 // cttz sparse skipping!) and accumulates 128-bit sums in registers.
 
-enum class ColReadKind : uint8_t {
-  kForBp = 0,
-  kBitWeave = 1,
-  kPlain = 2,
-  kConst = 3,
-  kDict64 = 4,
-};
+using pax_jit_detail::ColReadKind;
 
 struct CompressedColDesc {
   ColReadKind kind{ColReadKind::kPlain};
@@ -5674,7 +5670,7 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
       }
     }
 
-    // Universal L1-stack LLVM ORC JIT for all remaining 68 INT64/DATE schemes.
+    // Universal L1-stack LLVM ORC JIT for remaining INT64/DATE schemes.
     if (n <= PaxChunk::kRowGroupSize && reg.begin != nullptr) {
       if (auto fn = GetUniversalIntMaskKernel(and_mode, &stats->compile_ms)) {
         RecordDecompressedJit(stats, reg.scheme, PaxJitOpKind::kFilterIntMask,
@@ -6301,7 +6297,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
         }
       }
 
-      // 12) Universal L1-stack LLVM ORC JIT for ALL remaining 68 INT64 schemes
+      // 12) Universal L1-stack LLVM ORC JIT for remaining INT64 schemes
       if (n <= PaxChunk::kRowGroupSize && reg.begin != nullptr) {
         if (auto fn = GetUniversalIntFilterSumKernel(&res.stats.compile_ms)) {
           int64_t slo = 0, shi = 0;
@@ -7917,14 +7913,9 @@ Q1DoubleFusedFn GetQ1DoubleFusedKernel(uint8_t rf_cw, uint8_t ls_cw,
                                        ColReadKind disc_k, uint8_t disc_w,
                                        ColReadKind tax_k, uint8_t tax_w,
                                        bool all_inside, double* compile_ms) {
-  uint64_t key = 0;
-  key = (key * 131U) ^ rf_cw;
-  key = (key * 131U) ^ ls_cw;
-  key = (key * 131U) ^ (static_cast<uint64_t>(qty_k) << 8U | qty_w);
-  key = (key * 131U) ^ (static_cast<uint64_t>(ext_k) << 8U | ext_w);
-  key = (key * 131U) ^ (static_cast<uint64_t>(disc_k) << 8U | disc_w);
-  key = (key * 131U) ^ (static_cast<uint64_t>(tax_k) << 8U | tax_w);
-  key = (key << 1U) | (all_inside ? 1ULL : 0ULL);
+  const auto key =
+      pax_jit_detail::Q1DoubleKey(rf_cw, ls_cw, qty_k, qty_w, ext_k, ext_w,
+                                  disc_k, disc_w, tax_k, tax_w, all_inside);
 
   static thread_local std::unordered_map<uint64_t, Q1DoubleFusedFn> tl_cache;
   if (auto it = tl_cache.find(key); it != tl_cache.end()) {
@@ -17822,7 +17813,8 @@ bool PaxCompressedJit::FusedDictDisjScalarAggChunk(
 bool PaxCompressedJit::MatchPaxNativeVarCharBlock(
     std::span<const uint8_t> raw_bytes, uint32_t row_count,
     const void* match_ctx, VarCharMatchFn match_fn,
-    const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out) {
+    const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out,
+    const FsstLikePattern* fsst_like) {
   if (mask_out == nullptr || match_fn == nullptr) {
     return false;
   }
@@ -18036,6 +18028,13 @@ bool PaxCompressedJit::MatchPaxNativeVarCharBlock(
             ep += slen;
           }
         }
+      }
+    } else if (reg.scheme == PaxChunk::Scheme::kFsst && fsst_like != nullptr &&
+               fsst_like->IsCompiled()) {
+      FsstLikeRegionMatcher matcher;
+      if (!matcher.Bind(*fsst_like, reg.begin, sub_n, reg.end) ||
+          !matcher.MatchMask({dst, sub_n})) {
+        return false;
       }
     } else if (reg.scheme == PaxChunk::Scheme::kFsst) {
       if (reg.Size() < 6) {

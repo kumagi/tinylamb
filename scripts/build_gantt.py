@@ -61,6 +61,8 @@ def _ensure_distcomp_binary(src: Path, binary: Path) -> None:
     process_src = platform_dir / "process.cpp"
     dependencies = [src, COORD_PROTO, process_src, platform_dir / "process.hpp",
                     platform_dir / "os.hpp", platform_dir / "socket.hpp"]
+    if src == WORKER_SRC:
+        dependencies.append(src.parent / "job_cache.hpp")
     source_mtime = max(path.stat().st_mtime for path in dependencies if path.exists())
     if binary.exists() and binary.stat().st_mtime >= source_mtime:
         return

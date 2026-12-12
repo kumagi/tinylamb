@@ -105,7 +105,7 @@ graph TD
 
 ## 関連 Rule との相互作用
 
-- `push_selection_into_scan` / `push_selection_through_join`: 本 Rule が導出した単項 NULL 排除述語をテーブルスキャンや結合入力へ押し込む消費者です。
+- `push_selection_into_scan` / `split_selection_over_join`: 本 Rule が導出した単項 NULL 排除述語をテーブルスキャンや結合入力へ押し込む消費者です。
 - `outer_to_inner_join_on_null_rejecting_filter`: 推論された `IS NOT NULL` 述語を根拠として外部結合を内部結合へ変換します。
 - `canonicalize_comparison`: 定数比較の正規化を担当し、非定数同士の等式を対象とする本 Rule と競合しません。
 - `merge_selections`: 複数の選択演算子が統合された後、巨大化した連言集合に対して一括して本推論が適用されます。

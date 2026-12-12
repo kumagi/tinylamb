@@ -30,6 +30,22 @@
 
 namespace tinylamb {
 
+TEST(BytecodeTest, StringSetBoundsProbesAndArenaReads) {
+  StringSetSpec set;
+  set.arena = "ab";
+  set.table.push_back({StringSetSpec::HashView("ab"), 0, 2});
+
+  EXPECT_TRUE(set.Contains("ab"));
+  EXPECT_FALSE(set.Contains("zz"));
+
+  set.table[0].offset = 1;
+  EXPECT_FALSE(set.Contains("ab"));
+  set.table[0].offset = 12345;
+  EXPECT_FALSE(set.Contains("ab"));
+  set.mask = 7;
+  EXPECT_FALSE(set.Contains("ab"));
+}
+
 TEST(BytecodeTest, IsTrueAndFalseRejectNonBooleanIntegerValues) {
   const Schema schema("input", {Column("x", ValueType::kInt64)});
   for (const auto op : {UnaryOperation::kIsTrue, UnaryOperation::kIsNotTrue,

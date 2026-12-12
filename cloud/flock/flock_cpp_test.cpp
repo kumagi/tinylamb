@@ -120,6 +120,71 @@ class FlockCppTest : public ::testing::Test {
   fs::path temp_dir_;
 };
 
+TEST_F(FlockCppTest, InvalidThresholdPlanFailsBeforeExchange) {
+  FlockNodeService node;
+  proto::LoadDatabaseRequest load;
+  load.set_db_prefix(CreateSampleDatabase(3, 2));
+  load.set_world_size(2);
+  proto::LoadDatabaseResponse loaded;
+  ASSERT_TRUE(node.LoadDatabase(nullptr, &load, &loaded).ok());
+  ASSERT_TRUE(loaded.ok()) << loaded.error();
+  proto::ExecuteQueryRequest req;
+  auto* plan = req.mutable_plan();
+  plan->set_strategy("count-threshold-top-k");
+  plan->set_map_sql("SELECT id FROM orders");
+
+  for (uint32_t limit : {0U, 1U}) {
+    plan->set_count_threshold_limit(limit);
+    proto::ExecuteQueryResponse res;
+
+    ASSERT_TRUE(node.ExecuteQuery(nullptr, &req, &res).ok());
+
+    EXPECT_FALSE(res.ok());
+    EXPECT_NE(res.error().find(limit ? "too few columns" : "must be positive"),
+              std::string::npos)
+        << res.error();
+  }
+}
+
+TEST_F(FlockCppTest, TransferRejectsOverflowAndKeepsNullSums) {
+  FlockNodeService node;
+  proto::LoadDatabaseRequest load;
+  load.set_db_prefix(CreateSampleDatabase(2, 2));
+  load.set_world_size(1);
+  proto::LoadDatabaseResponse loaded;
+  ASSERT_TRUE(node.LoadDatabase(nullptr, &load, &loaded).ok());
+  ASSERT_TRUE(loaded.ok()) << loaded.error();
+  proto::ExecuteQueryRequest req;
+  auto* plan = req.mutable_plan();
+  plan->set_strategy("sharded-transfer");
+  auto* tp = plan->mutable_transfer_plan();
+  tp->set_root_alias("o");
+  (*tp->mutable_columns())["o"].add_items("x");
+  tp->add_aggregates()->set_kind("count");
+  auto* sum = tp->add_aggregates();
+  sum->set_alias("o");
+  sum->set_kind("sum");
+  sum->set_column("x");
+  auto run = [&](const std::string& sql) {
+    (*tp->mutable_scans())["o"] = sql;
+    proto::ExecuteQueryResponse res;
+    EXPECT_TRUE(node.ExecuteQuery(nullptr, &req, &res).ok());
+    return res;
+  };
+
+  auto empty = run("SELECT CAST(NULL AS INT64) AS x FROM orders");
+  auto overflow = run("SELECT 9223372036854775807 AS x FROM orders");
+
+  ASSERT_TRUE(empty.ok()) << empty.error();
+  ASSERT_EQ(empty.rows_size(), 1);
+  ASSERT_EQ(empty.rows(0).values_size(), 2);
+  EXPECT_EQ(empty.rows(0).values(0).int_value(), 2);
+  EXPECT_TRUE(empty.rows(0).values(1).is_null());
+  EXPECT_FALSE(overflow.ok());
+  EXPECT_NE(overflow.error().find("overflow"), std::string::npos)
+      << overflow.error();
+}
+
 TEST_F(FlockCppTest, DomainFilterExactAndBloom) {
   FlockDomainFilter f1, f2;
   for (int64_t i = 0; i < 100; ++i) f1.Add(i);
@@ -288,6 +353,16 @@ TEST_F(FlockCppTest, EndToEndShardsJoinShuffleAndBroadcast) {
 
 TEST_F(FlockCppTest, EndToEndShardedTransferModes) {
   const std::string src_prefix = CreateSampleDatabase(300, 30);
+  {
+    auto db = Take(Database::Create(src_prefix));
+    auto ctx = db->BeginContext();
+    auto orders = Take(db->GetTable(ctx, "orders"));
+    Take(orders.Insert(ctx.txn_,
+                       Row({Value(300), Value(1), Value(), Value("O")})));
+    Take(orders.Insert(ctx.txn_,
+                       Row({Value(301), Value(), Value(42), Value("O")})));
+    Check(ctx.PreCommit());
+  }
 
   FlockNodeServer n0, n1;
   std::string ep0 = n0.Start("127.0.0.1:0");
@@ -352,7 +427,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
     check_local_only(actual);
   }
 
-  // 2. BroadcastBlocks & ScatterBlocksByKey: shards-join.
+  // 2. Single-rank joins use local shuffle regardless of broadcast budget.
   {
     const std::string sql_rows =
         "SELECT orders.id, customer.seg FROM orders "
@@ -362,7 +437,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
     PlannerOptions opt_bcast;
     opt_bcast.broadcast_budget_bytes = 64ULL << 20;
     auto res_bcast = coord.ExecuteJoinSql(sql_rows, opt_bcast);
-    EXPECT_EQ(res_bcast.strategy, "shards-join-broadcast");
+    EXPECT_EQ(res_bcast.strategy, "shards-join-shuffle");
     EXPECT_EQ(RowsToSortedStrings(res_bcast.rows),
               RowsToSortedStrings(expected));
     check_local_only(res_bcast);

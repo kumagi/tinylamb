@@ -18,6 +18,9 @@ produces its parser AST, a visitor converts that tree directly to tinylamb
 expressions and relational query nodes, and the resulting plan is executed by
 tinylamb.
 
+Install the ICU development libraries for `uc` and `i18n` before configuring
+(e.g. `libicu-dev` on Ubuntu or Debian).
+
 ```console
 cmake -S . -B build
 cmake --build build -j
@@ -174,6 +177,41 @@ client after creating a table named `read_scale` with an integer `id` column:
 cmake --build build -j --target tinylamb_pg_read_benchmark
 ./build/tinylamb_pg_read_benchmark --host 127.0.0.1 --port 54321 \
   --clients 8 --warmup 3 --seconds 15 --database warehouse
+```
+
+Embedded ADBC driver
+====================
+
+The optional ADBC driver opens a local TinyLamb database in the Python process
+and streams Arrow record batches. It supports read-only `SELECT` with autocommit
+and typed results for integers, floating-point values, strings, booleans, dates,
+and binary values. A query needs a supported result schema before the first
+batch. Create and populate the database with the TinyLamb CLI or PostgreSQL
+server, then close that process before opening the database with the driver.
+
+On Linux, build the driver with the ADBC headers shipped by the Python driver
+manager. The build uses TinyLamb's configured GoogleSQL parser executable.
+
+```console
+python -m pip install adbc-driver-manager pyarrow
+cmake -S . -B build-adbc -DTINYLAMB_ENABLE_ADBC=ON \
+  -DPython3_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')" \
+  -DTINYLAMB_ADBC_INCLUDE_DIR="$(python -c 'from pathlib import Path; import adbc_driver_manager as m; print(Path(m.__file__).parent)')"
+cmake --build build-adbc -j --target adbc_driver_tinylamb tinylamb
+ctest --test-dir build-adbc --output-on-failure -j "$(nproc)" -R '^tinylamb_adbc_python$'
+```
+
+```python
+from pathlib import Path
+from adbc_driver_manager import dbapi
+
+driver = Path("build-adbc/libadbc_driver_tinylamb.so").resolve()
+with dbapi.connect(driver=driver, uri="/tmp/demo.db", autocommit=True) as conn:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT k, v FROM t ORDER BY k")
+        with cursor.fetch_record_batch() as reader:
+            for batch in reader:
+                print(batch)
 ```
 
 Cascades optimizer

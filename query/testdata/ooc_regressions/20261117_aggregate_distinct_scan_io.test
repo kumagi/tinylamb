@@ -55,6 +55,11 @@ sweep io 56 :: q ord=1 heavy=1 take=16 nv=2 vs=127826315 ex=0 snap=0 :: SELECT k
 check joinrows t0 t3
 sweep mem 16 :: upd t3 range 959 1037 1 0 padapp 0 0 none 0 0
 create t4 1 133 1267
+-- Commit the sweep setup with room for the spilled write set. Restore
+-- the recorded limit before injecting faults into the copy.
+knob temp 0
+commit
+knob temp 121856
 sweep mem 16 :: ins_copy t4 t0 96 384 289
 check tag t1 3 348
 inject mem 361

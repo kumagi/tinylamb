@@ -317,6 +317,10 @@ Status HnswIndex::Search(std::string_view query_payload, size_t k,
                          const std::function<bool(RowPosition)>& is_visible,
                          std::vector<HnswHit>* out_hits,
                          HnswSearchStats* stats) const {
+  if (out_hits == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "HNSW search requires an output vector");
+  }
   out_hits->clear();
   uint16_t q_dim = 0;
   std::vector<float> query;

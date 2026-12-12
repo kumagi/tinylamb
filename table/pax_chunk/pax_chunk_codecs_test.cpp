@@ -2053,6 +2053,27 @@ TEST(PaxChunkCodecsTest, ParallelScanMergesFullSkippedAndPartialGroups) {
   EXPECT_EQ(product.Value().sum, expected_signed);
 }
 
+TEST(PaxChunkCodecsTest, CountNonNullRequiresExtendedStatistics) {
+  const Schema schema("stats", {Column("id", ValueType::kInt64)});
+  std::vector<char> bytes;
+  AppendBE64(bytes, 42);
+  auto chunk = AuditSingleColumnChunk(Scheme::kConst, 2, std::move(bytes));
+  auto footer = chunk.GetFooter();
+  footer.col_stats_present = true;
+  footer.col_counts = {2};
+  footer.ext_stats_present = false;
+  footer.col_nulls.clear();
+  uint64_t count = 42;
+
+  const PaxChunk legacy(chunk.Data(), footer);
+  footer.ext_stats_present = true;
+  const PaxChunk truncated(chunk.Data(), std::move(footer));
+
+  EXPECT_EQ(legacy.CountNonNull(0, schema, &count), Status::kNotImplemented);
+  EXPECT_EQ(truncated.CountNonNull(0, schema, &count), Status::kNotImplemented);
+  EXPECT_EQ(count, 42U);
+}
+
 TEST(PaxChunkCodecsTest, FooterCountsHandleNullsAndHistogramBounds) {
   const Schema schema("stats", {Column("id", ValueType::kInt64),
                                 Column("v", ValueType::kInt64)});

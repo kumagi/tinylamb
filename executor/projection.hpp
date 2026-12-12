@@ -63,6 +63,8 @@ class Projection : public ExecutorBase {
 
  private:
   std::vector<NamedExpression> expressions_;
+  std::vector<size_t> direct_columns_;
+  std::vector<uint32_t> direct_selection_;
   // Repeated scalar subexpressions are evaluated into hidden batch columns
   // and the visible expressions refer to those columns.  This keeps CSE
   // batch-local (and therefore safe across volatile/query expressions) while

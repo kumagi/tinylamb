@@ -76,7 +76,7 @@ class SublimeSketch {
   SublimeSketch();
   explicit SublimeSketch(Options options);
 
-  void Update(uint64_t key, uint64_t delta = 1) noexcept;
+  void Update(uint64_t key, uint64_t delta = 1);
   [[nodiscard]] uint64_t Estimate(uint64_t key) const noexcept;
 
   // Returns up to k highest-count keys currently tracked in the heavy-hitter
@@ -101,9 +101,8 @@ class SublimeSketch {
 
   static inline uint64_t Mix64(uint64_t x) noexcept;
   inline size_t TailCol(uint64_t hash, size_t row) const noexcept;
-  void EvictToTail(uint64_t key, uint64_t count) noexcept;
-  uint64_t UpdateTailConservative(uint64_t key, uint64_t hash,
-                                  uint64_t delta) noexcept;
+  void EvictToTail(uint64_t key, uint64_t count);
+  uint64_t UpdateTailConservative(uint64_t key, uint64_t hash, uint64_t delta);
   [[nodiscard]] uint64_t QueryTail(uint64_t key, uint64_t hash) const noexcept;
 
   size_t heavy_mask_{0};

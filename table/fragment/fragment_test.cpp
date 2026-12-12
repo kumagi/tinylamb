@@ -111,6 +111,23 @@ TEST(FragmentTombstoneAuditTest, NonInt64KeyTombstoneIsRejectedNotEmitted) {
       MaterializeKeyValue(Runtime::kNative, {ref}, fragment, sc, 1).HasValue());
 }
 
+TEST_F(FragmentAuditTest, NoneAggregatePreservesSelectionAndLimit) {
+  Fragment fragment;
+  fragment.aggregate = Aggregate{};
+  fragment.limit_rows = 2;
+  for (const auto& artifact : Artifacts()) {
+    const auto estimate = Estimate(Runtime::kNative, {artifact}, fragment);
+    const auto result =
+        Execute(Runtime::kNative, {artifact}, fragment, schema_);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_FALSE(result.Value().rejected);
+    EXPECT_EQ(result.Value().output_kind, OutputKind::kSelection);
+    EXPECT_EQ(result.Value().output_rows, estimate.output_rows);
+    EXPECT_EQ(result.Value().selection_count, 2U);
+  }
+}
+
 TEST_F(FragmentAuditTest, NonIntegerAggregateColumnDeclinesPushdown) {
   for (const auto& artifact : Artifacts()) {
     for (const auto kind :

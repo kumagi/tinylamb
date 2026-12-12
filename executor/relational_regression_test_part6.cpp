@@ -60,8 +60,9 @@ TEST_F(RelationalRegressionTest,
     ScopedQueryParallelismBudget budget(&active, workers);
     for (const bool trunc : {false, true}) {
       const Expression key =
-          trunc ? FunctionCallExp("timestamp_trunc", {ColumnValueExp("s"),
-                                                      ColumnValueExp("MINUTE")})
+          trunc ? FunctionCallExp(
+                      "timestamp_trunc",
+                      {ColumnValueExp("s"), ConstantValueExp(Value("MINUTE"))})
                 : FunctionCallExp("extract_minute", {ColumnValueExp("s")});
       const auto count =
           AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));

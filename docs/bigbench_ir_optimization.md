@@ -5,7 +5,7 @@
 - **SF=100 参照値**: `benchmark/comparison/reports/sf100/measurements.jsonl`（EVO-X2, 8 threads, compact/insert 中央値）
 - **重要な前提（IR ダンプの可視性）**:
   - `expression/jit.cpp` の `OptimizeAndCompileModule` は `TINYLAMB_JIT_DUMP_DIR` 指定時に `<dump_tag>-<seq>.ll` と `.o` をダンプする。
-  - 一方、`expression/pax_jit.cpp` の `CompileModuleO3` は `TINYLAMB_JIT_DISABLE_OPT` のみ対応しており、**`TINYLAMB_JIT_DUMP_DIR` での IR ダンプに未対応**である。そのため `pax_jit.cpp` 経路でコンパイルされた関数は `.ll` に現れないため、ソースコード側も併せて確認する。
+  - 調査時点（`74ce9a35`）の `expression/pax_jit.cpp` の `CompileModuleO3` は IR ダンプに未対応だったため、当時の実行経路はソースコードでも確認した。後述の P0 で `TINYLAMB_JIT_DUMP_DIR` による `.ll` と `.o` の出力に対応した。
 
 ## SF=100 ベースライン比較（参考）
 
@@ -427,7 +427,7 @@ B3 で拡張する `TrySmallDimStarDirectTlcsAggregate` / `PaxCompressedJit` の
 ## 横断まとめ・実装優先度ロードマップ
 
 ### 全 5 クエリ共通の最重要発見
-1. **BigBench B1〜B5 の全クエリで、現状 LLVM-IR は 1 本も生成・実行されていない**（`TINYLAMB_JIT_DUMP_DIR` 出力はすべて 0 件、`pax_jit.cpp` 経路もすべてゲート落ちで未発火）。
+1. **初回調査（`74ce9a35`）では BigBench B1〜B5 のいずれも LLVM IR を生成・実行しなかった**（`TINYLAMB_JIT_DUMP_DIR` 出力はすべて 0 件、`pax_jit.cpp` 経路もすべてゲート落ちで未発火）。
 2. **DuckDB に大きく負けている B4 (14.3x)・B3 (5.4x)・B5 (3.8x) の共通根因は「融合ゲート落ちによる大規模中間マテリアライズ」**:
    - **B4**: `OR` (`filter_disjunctions`) と `COALESCE` (`HasPostAggItem`) で全高速パスが弾かれ、600 万行 × 3 列（不要な文字列列含む）を中間マテリアライズ。
    - **B3**: ファクト列 `ss.yr` の GROUP BY で既存の TLCS Star Join JIT (`TrySmallDimStarDirectTlcsAggregate`) が弾かれ、3 段ハッシュ結合＋計 1,640 万行を中間マテリアライズ。

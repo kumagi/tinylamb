@@ -560,7 +560,7 @@ TEST(PostgresServerTest, ServerProtocolErrorResponses) {
         << explain;
 
     // Act -- send a simple query whose payload lacks the terminating NUL
-    ASSERT_TRUE(SendAll(client, std::string("Q\0\0\0\6", 5) + "SEL"));
+    ASSERT_TRUE(SendAll(client, std::string("Q\0\0\0\7", 5) + "SEL"));
     const std::string unterminated = ReadUntilReady(client);
     EXPECT_NE(unterminated.find('E'), std::string::npos);
     EXPECT_NE(unterminated.find("unterminated"), std::string::npos);
@@ -3562,7 +3562,7 @@ TEST(PostgresServerTest, SetNoopAnswersStandaloneAndMixed) {
 
     // SET inside an aborted block still gets rejected like any command.
     ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('T'));
     ASSERT_TRUE(SendAll(client, QueryMessage("THIS IS NOT SQL;")));
     EXPECT_NE(ReadUntilReady(client).find("42601"), std::string::npos);
     ASSERT_TRUE(SendAll(client, QueryMessage("SET x = 2;")));
@@ -4320,7 +4320,7 @@ TEST(PostgresServerTest,
 
     // Sync closes the implicit transaction and its suspended portal.
     ASSERT_TRUE(SendAll(client, frame('S', {})));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('I'));
 
     ASSERT_TRUE(
         SendAll(ddl_client, QueryMessage("CREATE INDEX idx_t_k ON t(k);")));
@@ -4367,7 +4367,7 @@ TEST(PostgresServerTest, SetTransactionModeSwapClosesSuspendedPortals) {
     };
 
     ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('T'));
 
     std::string parse_body;
     parse_body.append("q_ro", 5);
@@ -4408,10 +4408,10 @@ TEST(PostgresServerTest, SetTransactionModeSwapClosesSuspendedPortals) {
     EXPECT_EQ(after_ro_reply.back(), 'T') << after_ro_reply;
 
     ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('I'));
 
     ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN READ ONLY;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('T'));
 
     std::string bind_rw;
     bind_rw.append("p_rw", 5);
@@ -4522,7 +4522,7 @@ TEST(PostgresServerTest, SimpleQueryDestroysUnnamedStatementAndPortal) {
     // Wrap in an explicit transaction so named portals survive Sync;
     // named statement & portal should still survive a Simple Query.
     ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('T'));
 
     ASSERT_TRUE(SendAll(client, frame('P', make_parse("named", "SELECT 9")) +
                                     frame('B', make_bind("p_named", "named")) +
@@ -4543,7 +4543,7 @@ TEST(PostgresServerTest, SimpleQueryDestroysUnnamedStatementAndPortal) {
     EXPECT_NE(exec_unnamed.find("34000"), std::string::npos) << exec_unnamed;
 
     ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK; BEGIN;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('T'));
 
     ASSERT_TRUE(SendAll(client, frame('B', make_bind("p_named", "named")) +
                                     frame('P', make_parse("", "SELECT 1")) +
@@ -4569,7 +4569,7 @@ TEST(PostgresServerTest, SimpleQueryDestroysUnnamedStatementAndPortal) {
     EXPECT_NE(desc_unnamed.find("26000"), std::string::npos) << desc_unnamed;
 
     ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('I'));
 
     // Cached literal Simple Query path must also destroy unnamed statement.
     ASSERT_TRUE(SendAll(
@@ -4643,7 +4643,7 @@ TEST(PostgresServerTest, CloseStatementImplicitlyClosesDerivedPortals) {
     };
 
     ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('T'));
 
     ASSERT_TRUE(SendAll(
         client, frame('P', make_parse("stmt", "SELECT 3")) +
@@ -4670,7 +4670,7 @@ TEST(PostgresServerTest, CloseStatementImplicitlyClosesDerivedPortals) {
     EXPECT_NE(exec_closed.find("34000"), std::string::npos) << exec_closed;
 
     ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
-    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
+    ASSERT_TRUE(ReadUntilReady(client).ends_with('I'));
 
     close(client);
   }
@@ -4720,7 +4720,7 @@ TEST(PostgresServerTest, DisconnectCancelsInFlightQueryAndReleasesWriteIntent) {
     ASSERT_GE(client_b, 0);
 
     ASSERT_TRUE(SendAll(client_a, QueryMessage("BEGIN;")));
-    ASSERT_EQ(ReadUntilReady(client_a).back(), 'T');
+    ASSERT_TRUE(ReadUntilReady(client_a).ends_with('T'));
     ASSERT_TRUE(SendAll(
         client_a,
         QueryMessage(

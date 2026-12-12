@@ -25,6 +25,7 @@ option(TINYLAMB_TSAN_DETECT_DEADLOCKS
        "Run TSan tests with detect_deadlocks=1 (lock-order inversion detection; requires TINYLAMB_ENABLE_TSAN=ON)"
        OFF)
 option(TINYLAMB_ENABLE_LTO "Enable IPO/LTO for Release builds" OFF)
+option(TINYLAMB_ENABLE_ADBC "Build the embedded ADBC driver" OFF)
 
 if(TINYLAMB_TSAN_DETECT_DEADLOCKS AND NOT TINYLAMB_ENABLE_TSAN)
     message(FATAL_ERROR
@@ -428,6 +429,7 @@ tinylamb_add_layer(tinylamb_common
         common/decoder.cpp
         common/runtime_filter.cpp
         common/parallel_work.cpp
+        common/diva_range_filter.cpp
         common/fused_csv_parser.cpp
         common/sorted_distinct_runs.cpp
         common/fulltext_analyzer.cpp
@@ -513,7 +515,6 @@ tinylamb_add_layer(tinylamb_index
         index/index.cpp
         index/index_schema.cpp
         index/hnsw_index.cpp
-        index/diva_range_filter.cpp
         DEPENDS tinylamb::page)
 
 # Layer 5: table access (includes index_scan_iterator to avoid table<->index cycle).
@@ -893,6 +894,32 @@ tinylamb_apply_options(tinylamb_postgres_server)
 target_include_directories(tinylamb_postgres_server
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tinylamb_postgres_server PUBLIC tinylamb::sql)
+
+if(TINYLAMB_ENABLE_ADBC)
+    if(NOT TINYLAMB_ENABLE_GOOGLESQL)
+        message(FATAL_ERROR "The embedded ADBC driver requires the GoogleSQL parser")
+    endif()
+    find_path(TINYLAMB_ADBC_INCLUDE_DIR NAMES arrow-adbc/adbc.h REQUIRED)
+    include(FetchContent)
+    FetchContent_Declare(nanoarrow
+            URL https://codeload.github.com/apache/arrow-nanoarrow/tar.gz/refs/tags/apache-arrow-nanoarrow-0.7.0
+            URL_HASH SHA256=bb422ce7ed486abd95eb027a1ac092bbc1b5ed44955e89c098f0a1cb75109d5c)
+    FetchContent_MakeAvailable(nanoarrow)
+    set_property(TARGET ${TINYLAMB_LAYER_LIBS} tinylamb_sql nanoarrow_static
+                 PROPERTY POSITION_INDEPENDENT_CODE ON)
+    add_library(adbc_driver_tinylamb SHARED server/adbc_driver.cpp)
+    tinylamb_apply_options(adbc_driver_tinylamb)
+    set_target_properties(adbc_driver_tinylamb PROPERTIES
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON)
+    target_include_directories(adbc_driver_tinylamb SYSTEM PRIVATE ${TINYLAMB_ADBC_INCLUDE_DIR})
+    target_link_libraries(adbc_driver_tinylamb PRIVATE tinylamb::sql nanoarrow_static)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(adbc_driver_tinylamb PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:-z,defs")
+    elseif(APPLE)
+        target_link_options(adbc_driver_tinylamb PRIVATE "LINKER:-exported_symbol,_AdbcDriverInit")
+    endif()
+endif()
 
 add_library(tinylamb_tpcc STATIC benchmark/tpcc_workload.cpp)
 add_library(tinylamb::tpcc ALIAS tinylamb_tpcc)
@@ -1851,6 +1878,19 @@ endif()
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    if(TINYLAMB_ENABLE_ADBC)
+      execute_process(
+          COMMAND "${Python3_EXECUTABLE}" -c "import adbc_driver_manager.dbapi, pyarrow"
+          RESULT_VARIABLE _adbc_python_modules
+          OUTPUT_QUIET ERROR_QUIET)
+      if(_adbc_python_modules STREQUAL "0")
+        add_test(NAME tinylamb_adbc_python
+                 COMMAND "${Python3_EXECUTABLE}"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/server/adbc_driver_test.py"
+                         "$<TARGET_FILE:adbc_driver_tinylamb>" "$<TARGET_FILE:tinylamb>")
+        set_tests_properties(tinylamb_adbc_python PROPERTIES TIMEOUT 60)
+      endif()
+    endif()
     add_test(NAME tinylamb_offline_import
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/import_test.py"
                      "$<TARGET_FILE:tinylamb_import>")

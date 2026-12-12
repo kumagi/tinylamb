@@ -130,7 +130,7 @@ Memo 上では、`filter-before-sort:<input-group-id><predicate>` タグの派�
 ## 関連 Rule との相互作用
 
 
-- `eliminate_double_sort` / `sort_merge_of_compatible_orders`: ソートの
+- `sort_merge_of_compatible_orders`: ソートの
   統廃合。本 Rule で新しく作った Sort が既存の Sort と隣接した場合に
   起きます(通常は消える側にならないが、キーが一致すれば統合候補になる)。
 - `push_selection_into_scan`: 下がスキャン直下になれば、フィルタは

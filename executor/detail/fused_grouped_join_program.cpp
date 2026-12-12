@@ -492,10 +492,11 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
     TransactionContext& context, const Relation& left, const Relation& right,
     const std::vector<Expression>& predicates, const Scope* outer,
     const CteMap& ctes, const GroupedJoinFusionSpec& fusion) {
+  const auto right_rows = right.InMemoryRows();
   if (!fusion.group_keys.empty() || fusion.having ||
       fusion.post_having_active || fusion.rollup_count_distribution ||
       left.HasSpill() || right.HasSpill() || left.using_columns ||
-      right.using_columns || right.rows.size() >= UINT32_MAX) {
+      right.using_columns || right_rows.size() >= UINT32_MAX) {
     return std::optional<Relation>{};
   }
   const Schema schema = left.schema + right.schema;
@@ -579,7 +580,7 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
   // The ordinary grouped emitter can evaluate scalar expressions of the
   // finished aggregates; no input column may escape the aggregate boundary.
   const size_t signature_count = size_t{1} << null_columns.size();
-  const size_t bytes = (right.rows.size() * 128) + (signature_count * 16);
+  const size_t bytes = (right_rows.size() * 128) + (signature_count * 16);
   if (!QueryMemoryBudget::Global().CanReserve(bytes)) {
     return std::optional<Relation>{};
   }
@@ -599,16 +600,16 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
     return mask;
   };
   FlatJoinBuckets<CompositeIntKey, CompositeIntKeyHash> buckets;
-  buckets.reserve(right.rows.size());
-  for (const Row& row : right.rows) {
+  buckets.reserve(right_rows.size());
+  for (const Row& row : right_rows) {
     if (!HasNullKey(row, right_keys)) {
       buckets.emplace(EncodeCompositeIntKey(row, right_keys), &row);
     }
   }
   std::vector<uint64_t> counts(signature_count, 0);
-  std::vector<uint8_t> matched(right.rows.size(), 0);
+  std::vector<uint8_t> matched(right_rows.size(), 0);
   uint64_t comparisons = 0;
-  for (const Row& row : left.rows) {
+  for (const Row& row : left.InMemoryRows()) {
     bool found = false;
     if (!HasNullKey(row, left_keys)) {
       const auto [begin, end] =
@@ -616,7 +617,7 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
       for (auto iter = begin; iter != end; ++iter) {
         ++comparisons;
         ++counts[signature(&row, iter->second)];
-        matched[static_cast<size_t>(iter->second - right.rows.data())] = 1;
+        matched[static_cast<size_t>(iter->second - right_rows.data())] = 1;
         found = true;
       }
     }
@@ -624,9 +625,9 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
       ++counts[signature(&row, nullptr)];
     }
   }
-  for (size_t i = 0; i < right.rows.size(); ++i) {
+  for (size_t i = 0; i < right_rows.size(); ++i) {
     if (matched[i] == 0) {
-      ++counts[signature(nullptr, &right.rows[i])];
+      ++counts[signature(nullptr, &right_rows[i])];
     }
   }
   Row representative(std::vector<Value>(schema.ColumnCount(), Value(1)));

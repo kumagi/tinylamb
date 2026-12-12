@@ -90,9 +90,13 @@ def load(directory):
                 raise ValueError('transaction accounting mismatch')
             if not math.isclose(float(m[t+'.tps']), counts[1]/seconds, rel_tol=1e-5, abs_tol=.01):
                 raise ValueError('TPS mismatch')
-            latency = [float(m[t + '.' + p + '_ms']) for p in ('p50','p95','p99')]
-            if latency != sorted(latency) or any(not math.isfinite(v) or v < 0 for v in latency):
-                raise ValueError('invalid percentiles')
+            for prefix in ('', 'committed_'):
+                keys = [f'{t}.{prefix}{p}_ms' for p in ('p50', 'p95', 'p99')]
+                if not all(key in m for key in keys):
+                    raise ValueError('missing percentiles')
+                latency = [float(m[key]) for key in keys]
+                if latency != sorted(latency) or any(not math.isfinite(v) or v < 0 for v in latency):
+                    raise ValueError('invalid percentiles')
         if not math.isclose(float(m['tps']), sum(int(m[t+'.committed']) for t in TYPES)/seconds, rel_tol=1e-5, abs_tol=.01):
             raise ValueError('total TPS mismatch')
     for name, digest in env['runtime_source_sha256'].items():
@@ -130,8 +134,8 @@ def generate(directory, output):
     primary = markdown(['製品','合計成功TPS 中央値 [最小–最大]','New-Order成功TPS','engine abort率','意図したrollback率'],totals)
     latency_rows, tail_rows = [], []
     for t in TYPES:
-        latency_rows.append([t, *[f"{median(e,t+'.tps'):,.2f} / {median(e,t+'.p50_ms'):.3f}" for e in ENGINES]])
-        tail_rows.append([t, *[f"{median(e,t+'.p95_ms'):.3f} / {median(e,t+'.p99_ms'):.3f}" for e in ENGINES]])
+        latency_rows.append([t, *[f"{median(e,t+'.tps'):,.2f} / {median(e,t+'.committed_p50_ms'):.3f}" for e in ENGINES]])
+        tail_rows.append([t, *[f"{median(e,t+'.committed_p95_ms'):.3f} / {median(e,t+'.committed_p99_ms'):.3f}" for e in ENGINES]])
     latency = markdown(['処理', *[l+' 成功TPS / p50 ms' for l in LABELS]],latency_rows)
     tail = markdown(['処理', *[l+' p95 / p99 ms' for l in LABELS]],tail_rows)
     table = markdown(['製品','試行','合計成功TPS','成功件数','engine abort','意図したrollback'],trial_rows)
@@ -141,10 +145,10 @@ def generate(directory, output):
     (analysis/'errors.md').write_text(errors)
     with (analysis/'metrics.csv').open('w',newline='') as stream:
         writer=csv.writer(stream)
-        writer.writerow(['engine','trial','type','attempted','committed','engine_aborts','user_rollback','tps','p50_ms','p95_ms','p99_ms'])
+        writer.writerow(['engine','trial','type','attempted','committed','engine_aborts','user_rollback','tps','p50_ms','p95_ms','p99_ms','committed_p50_ms','committed_p95_ms','committed_p99_ms'])
         for r in records:
             for t in TYPES:
-                writer.writerow([r['engine'],r['trial'],t,*[r['metrics'][t+'.'+k] for k in ['attempted','committed','engine_aborts','user_rollback','tps','p50_ms','p95_ms','p99_ms']]])
+                writer.writerow([r['engine'],r['trial'],t,*[r['metrics'][t+'.'+k] for k in ['attempted','committed','engine_aborts','user_rollback','tps','p50_ms','p95_ms','p99_ms','committed_p50_ms','committed_p95_ms','committed_p99_ms']]])
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -161,7 +165,7 @@ def generate(directory, output):
     fig,axes=plt.subplots(1,3,figsize=(13,4))
     for ax,p in zip(axes,['p50','p95','p99']):
         for i,(e,label,color) in enumerate(zip(ENGINES,LABELS,colors)):
-            ax.bar([j+(i-1)*.25 for j in range(5)],[median(e,t+'.'+p+'_ms') for t in TYPES],width=.24,color=color,label=label)
+            ax.bar([j+(i-1)*.25 for j in range(5)],[median(e,t+'.committed_'+p+'_ms') for t in TYPES],width=.24,color=color,label=label)
         ax.set_xticks(range(5),['NewOrder','Payment','OrderStatus','Delivery','StockLevel'],rotation=35,ha='right')
         ax.set_yscale('log');ax.set_ylabel('Successful latency (ms; log)');ax.set_title(p);ax.grid(axis='y',alpha=.2);ax.set_axisbelow(True)
     handles, labels = axes[0].get_legend_handles_labels()

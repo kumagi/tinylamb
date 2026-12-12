@@ -236,8 +236,11 @@ TEST_F(TpccWorkloadTest, CommitsFiveTransactionsAndPreservesInvariants) {
   const std::string name_plan = ExplainText(
       "SELECT c_id FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND "
       "c_last = 'BARBARPRI' ORDER BY c_first;");
-  EXPECT_NE(name_plan.find("Index"), std::string::npos) << name_plan;
-  EXPECT_EQ(name_plan.find("ParallelSort"), std::string::npos) << name_plan;
+  // The equality prefix uses the name index. An unbounded STRING suffix
+  // still needs a sort because its ENUM ordering cannot be proven binary.
+  EXPECT_NE(name_plan.find("customer_name_idx"), std::string::npos)
+      << name_plan;
+  EXPECT_NE(name_plan.find("ParallelSort"), std::string::npos) << name_plan;
   const std::string queue_plan = ExplainText(
       "SELECT no_o_id FROM new_order WHERE no_w_id = 1 AND no_d_id = 1 "
       "ORDER BY no_o_id LIMIT 1;");

@@ -17,6 +17,7 @@
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_engine_internal.hpp"
 #include "query/statement.hpp"
 #include "table/table.hpp"
 #include "type/constraint.hpp"
@@ -532,6 +533,28 @@ TEST_F(SqlEngineCoverageTest, CaseInsensitiveGroupByCollatesEqualKeys) {
   EXPECT_EQ(rows[0][0], Value(int64_t{2}));
 }
 
+TEST_F(SqlEngineCoverageTest, AnalyzeTableCanNameTheTableItself) {
+  const auto single = ParseAnalyze("ANALYZE table;");
+  const auto list = ParseAnalyze("ANALYZE table , other;");
+  const auto keyword = ParseAnalyze("ANALYZE TABLE other;");
+
+  ASSERT_TRUE(single && list && keyword);
+  EXPECT_EQ(single->tables, std::vector<std::string>{"table"});
+  EXPECT_EQ(list->tables, (std::vector<std::string>{"table", "other"}));
+  EXPECT_EQ(keyword->tables, std::vector<std::string>{"other"});
+}
+
+TEST_F(SqlEngineCoverageTest, ForeignKeyChecksRequireDatabase) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE p (k INT64);");
+  auto table = context_->GetTable("p");
+  ASSERT_TRUE(table.HasValue());
+
+  const auto result =
+      ResolveReferencedByChecks(nullptr, *context_, *table.Value());
+
+  EXPECT_EQ(result.GetStatus(), Status::kInvalidArgument);
+}
+
 TEST_F(SqlEngineCoverageTest, DuplicateFromAliasDiffersOnlyInCaseRejected) {
   RunSql(engine_.get(), context_.get(), "CREATE TABLE p (k INT64);");
   RunSql(engine_.get(), context_.get(), "INSERT INTO p VALUES (1), (2);");
@@ -552,10 +575,13 @@ TEST_F(SqlEngineCoverageTest, DuplicateFromAliasDiffersOnlyInCaseRejected) {
   const std::string grouped_err = engine_->LastError();
 
   EXPECT_FALSE(join_res.HasValue());
+  EXPECT_EQ(join_res.GetStatus(), Status::kInvalidArgument);
   EXPECT_NE(join_err.find("duplicate FROM relation"), std::string::npos);
   EXPECT_FALSE(cross_res.HasValue());
+  EXPECT_EQ(cross_res.GetStatus(), Status::kInvalidArgument);
   EXPECT_NE(cross_err.find("duplicate FROM relation"), std::string::npos);
   EXPECT_FALSE(grouped_res.HasValue());
+  EXPECT_EQ(grouped_res.GetStatus(), Status::kInvalidArgument);
   EXPECT_NE(grouped_err.find("duplicate FROM relation"), std::string::npos);
 }
 

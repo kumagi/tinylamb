@@ -7,12 +7,17 @@
 削除した演算子の enum・DSL・専用テスト・旧ルール解説も除去しています。
 既存の未コミット変更とは別に監査開始時のファイルを保存して比較しました。
 
-2026-12-06 更新: 以下の現在一覧を作業ツリーの登録順に再生成しました。論理 100、物理 46、式 70 登録です。冒頭の削減数は 2026-10-02 当時の記録です。
+2026-12-12 更新: 重複した論理ルールを 2 本削除し、さらに 3 組を統合しました。現在は論理 95、物理 46、式 70 登録です。冒頭の削減数は 2026-10-02 当時の記録です。
 
 ## 判定と修正
 
 | 撤去した登録 | 理由と残す経路 |
 |---|---|
+| `inferred_inequality_pushdown` | `infer_join_predicates` が同じ等値結合キーを一度調べ、等式・範囲・IN・IS NOT NULL・LIKE の条件を両方向に推論する。 |
+| `push_extended_selection_over_join` | `split_selection_over_join` が一意に解決できる未修飾列と安全性を確認した拡張述語も処理する。 |
+| `intersect_to_semijoin` / `except_to_antijoin` | `setop_to_existence_join` が演算別に SemiJoin / AntiJoin を生成し、DISTINCT を残す。ALL 付きは対象外。 |
+| `push_selection_through_join` | `split_selection_over_join` が同じ安全条件で左右両方のスキャンに単一リレーションの述語を押し込む。 |
+| `eliminate_double_sort` | `sort_merge_of_compatible_orders` がキー式、方向、NULL 順序の一致を確認し、内外どちらが接頭辞でも長い順序を残す。 |
 | `aggregate_join_transpose` | 同型の eager 変換（`eager_aggregation_over_join`）とともに撤去。通常の JOIN 後の集約は維持。 |
 | `aggregate_projection_merge` | 射影の別名や計算式を代入せず射影を除去していた。入力列削減は出力射影を保持する push_projection_through_aggregation。 |
 | `apply_to_join` | 二子 Apply 専用だが SQL は一子 Apply + relational_statement を生成する。SQL の実際の decorrelation と unary Apply の経路を維持し、架空の二子変換を撤去。 |
@@ -205,98 +210,93 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 6. `eliminate_false_selection`
 7. `merge_selections`
 8. `push_selection_into_scan`
-9. `push_selection_through_join`
-10. `split_selection_over_join`
-11. `push_filter_past_setop`
-12. `push_filter_through_distinct`
-13. `push_projection_through_union`
-14. `push_projection_through_join`
-15. `merge_projections`
-16. `push_selection_through_projection`
-17. `push_limit_through_projection`
-18. `topn_push_through_projection`
-19. `union_all_push_limit`
-20. `push_selection_through_aggregation`
-21. `infer_join_predicates`
-22. `merge_limits`
-23. `sort_merge_of_compatible_orders`
-24. `eliminate_true_selection`
-25. `setop_empty_simplification`
-26. `setop_empty_identity`
-27. `union_to_union_all_plus_distinct`
-28. `union_all_merge`
-29. `push_filter_through_left_join_left_side`
-30. `join_on_false_to_empty`
-31. `eliminate_double_sort`
-32. `distinct_over_group_by`
-33. `push_projection_through_aggregation`
-34. `limit_push_through_sort`
-35. `limit_prefix_unordered_window`
-36. `limit_prefix_ordered_window`
-37. `push_filter_through_sort`
-38. `eliminate_sort_under_unordered_consumer`
-39. `distinct_over_distinct`
-40. `cross_to_inner_with_predicate`
-41. `join_empty_simplification`
-42. `intersect_to_semijoin`
-43. `except_to_antijoin`
-44. `distinct_and_group_by_interchange`
-45. `self_join_elimination`
-46. `unique_semi_to_inner`
-47. `outer_to_anti_join`
-48. `right_to_left_outer_join`
-49. `full_outer_join_decomposition`
-50. `outer_to_inner_join_on_null_rejecting_filter`
-51. `outer_join_associativity`
-52. `semi_join_inner_join_reorder`
-53. `semi_join_commutativity`
-54. `push_selection_through_window`
-55. `infer_filter_from_equivalence_class`
-56. `push_semi_join_through_inner_join`
-57. `push_limit_through_left_join`
-58. `window_halo_topn`
-59. `push_topn_with_ties_through_left_join`
-60. `merge_adjacent_windows`
-61. `push_not_through_expression`
-62. `no_op_window_elimination`
-63. `dynamic_filter_pushdown_join`
-64. `semi_reduction_pushdown_semi_join`
-65. `semi_reduction_pushdown_anti_join`
-66. `join_predicate_transitivity`
-67. `inferred_inequality_pushdown`
-68. `redundant_join_predicate_elimination`
-69. `unnest_filter_pushdown`
-70. `constant_unnest_to_values`
-71. `recursive_termination_predicate_pushdown`
-72. `in_list_to_semi_join`
-73. `functional_dependency_filter_reduction`
-74. `filter_aggregate_pushdown`
-75. `aggregate_union_transpose`
-76. `pk_unique_distinct_elimination`
-77. `not_null_is_not_null_elimination`
-78. `join_identity_dummy`
-79. `count_star_rewrite_on_not_null`
-80. `topn_push_through_proven_one_to_one_join`
-81. `limit_push_through_proven_one_to_one_join`
-82. `or_to_union`
-83. `distinct_eager_over_join`
-84. `topn_push_through_union_all`
-85. `split_window`
-86. `values_fold_into_union`
-87. `cast_pushdown_on_comparison`
-88. `extract_year_sargable`
-89. `comparison_self_predicates`
-90. `push_extended_selection_over_join`
-91. `push_extended_selection_through_aggregation`
-92. `distinct_idempotent_aggregate_elimination`
-93. `inner_join_to_semijoin_idempotent_aggs`
-94. `having_extremum_bound_pushdown`
-95. `outer_to_inner_join_on_null_rejecting_having`
-96. `eager_aggregation_over_join`
-97. `disjoint_union_group_by_bypass`
-98. `outer_to_anti_join_through_inner_join`
-99. `self_join_agg_to_window`
-100. `eager_distinct_fact_keys_before_join`
+9. `split_selection_over_join`
+10. `push_filter_past_setop`
+11. `push_filter_through_distinct`
+12. `push_projection_through_union`
+13. `push_projection_through_join`
+14. `merge_projections`
+15. `push_selection_through_projection`
+16. `push_limit_through_projection`
+17. `topn_push_through_projection`
+18. `union_all_push_limit`
+19. `push_selection_through_aggregation`
+20. `infer_join_predicates`
+21. `merge_limits`
+22. `sort_merge_of_compatible_orders`
+23. `eliminate_true_selection`
+24. `setop_empty_simplification`
+25. `setop_empty_identity`
+26. `union_to_union_all_plus_distinct`
+27. `union_all_merge`
+28. `push_filter_through_left_join_left_side`
+29. `join_on_false_to_empty`
+30. `distinct_over_group_by`
+31. `push_projection_through_aggregation`
+32. `limit_push_through_sort`
+33. `limit_prefix_unordered_window`
+34. `limit_prefix_ordered_window`
+35. `push_filter_through_sort`
+36. `eliminate_sort_under_unordered_consumer`
+37. `distinct_over_distinct`
+38. `cross_to_inner_with_predicate`
+39. `join_empty_simplification`
+40. `setop_to_existence_join`
+41. `distinct_and_group_by_interchange`
+42. `self_join_elimination`
+43. `unique_semi_to_inner`
+44. `outer_to_anti_join`
+45. `right_to_left_outer_join`
+46. `full_outer_join_decomposition`
+47. `outer_to_inner_join_on_null_rejecting_filter`
+48. `outer_join_associativity`
+49. `semi_join_inner_join_reorder`
+50. `semi_join_commutativity`
+51. `push_selection_through_window`
+52. `infer_filter_from_equivalence_class`
+53. `push_semi_join_through_inner_join`
+54. `push_limit_through_left_join`
+55. `window_halo_topn`
+56. `push_topn_with_ties_through_left_join`
+57. `merge_adjacent_windows`
+58. `push_not_through_expression`
+59. `no_op_window_elimination`
+60. `dynamic_filter_pushdown_join`
+61. `semi_reduction_pushdown_semi_join`
+62. `semi_reduction_pushdown_anti_join`
+63. `join_predicate_transitivity`
+64. `redundant_join_predicate_elimination`
+65. `unnest_filter_pushdown`
+66. `constant_unnest_to_values`
+67. `recursive_termination_predicate_pushdown`
+68. `in_list_to_semi_join`
+69. `functional_dependency_filter_reduction`
+70. `filter_aggregate_pushdown`
+71. `aggregate_union_transpose`
+72. `pk_unique_distinct_elimination`
+73. `not_null_is_not_null_elimination`
+74. `join_identity_dummy`
+75. `count_star_rewrite_on_not_null`
+76. `topn_push_through_proven_one_to_one_join`
+77. `limit_push_through_proven_one_to_one_join`
+78. `or_to_union`
+79. `distinct_eager_over_join`
+80. `topn_push_through_union_all`
+81. `split_window`
+82. `values_fold_into_union`
+83. `cast_pushdown_on_comparison`
+84. `extract_year_sargable`
+85. `comparison_self_predicates`
+86. `push_extended_selection_through_aggregation`
+87. `distinct_idempotent_aggregate_elimination`
+88. `inner_join_to_semijoin_idempotent_aggs`
+89. `having_extremum_bound_pushdown`
+90. `outer_to_inner_join_on_null_rejecting_having`
+91. `eager_aggregation_over_join`
+92. `disjoint_union_group_by_bypass`
+93. `outer_to_anti_join_through_inner_join`
+94. `self_join_agg_to_window`
+95. `eager_distinct_fact_keys_before_join`
 
 ### 物理
 

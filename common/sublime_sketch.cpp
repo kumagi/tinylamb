@@ -138,7 +138,7 @@ SublimeSketch::SublimeSketch(Options options) {
   tail_counters_.assign(tail_width_ * tail_depth_, 0U);
 }
 
-void SublimeSketch::EvictToTail(uint64_t key, uint64_t count) noexcept {
+void SublimeSketch::EvictToTail(uint64_t key, uint64_t count) {
   const uint64_t th = Mix64(key) * 0x9e3779b97f4a7c15ULL;
   if (count < kTailSat) {
     const auto clamped = static_cast<uint16_t>(count);
@@ -156,7 +156,7 @@ void SublimeSketch::EvictToTail(uint64_t key, uint64_t count) noexcept {
 }
 
 uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,
-                                               uint64_t delta) noexcept {
+                                               uint64_t delta) {
   const uint64_t th = hash * 0x9e3779b97f4a7c15ULL;
   if (tail_depth_ == 4) {
     const size_t i0 = TailCol(th, 0);
@@ -224,7 +224,7 @@ uint64_t SublimeSketch::QueryTail(uint64_t key, uint64_t hash) const noexcept {
   return kTailSat;
 }
 
-void SublimeSketch::Update(uint64_t key, uint64_t delta) noexcept {
+void SublimeSketch::Update(uint64_t key, uint64_t delta) {
   if (delta == 0) {
     return;
   }

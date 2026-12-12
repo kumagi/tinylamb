@@ -788,12 +788,14 @@ TEST_F(SqlBugfixRegressionTest, StructSetPathDepthIsCapped) {
     }
     return p;
   }();
-  EXPECT_EQ(Query("SELECT IF(LENGTH(__struct_set(CAST('{}' AS JSON), '" +
-                  deep_64 + "', 2)) > 400, 1, 0)"),
-            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(
+      Query(
+          "SELECT IF(LENGTH(TO_JSON_STRING(__struct_set(STRUCT(0 AS seed), '" +
+          deep_64 + "', 2))) > 400, 1, 0)"),
+      (std::vector<std::string>{"1"}));
   StatusOr<QueryResult> over =
-      engine_->Execute(*context_, "SELECT __struct_set(CAST('{}' AS JSON), '" +
-                                      deep_64 + ".a64.a65', 2)");
+      engine_->Execute(*context_, "SELECT __struct_set(STRUCT(0 AS seed), '" +
+                                      deep_64 + ".a64', 2)");
   ASSERT_TRUE(over.HasValue());
   over.Value().Drain();
   ASSERT_NE(over.Value().GetStatus(), Status::kSuccess);

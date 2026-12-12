@@ -90,9 +90,12 @@ class FullScan : public ExecutorBase {
                             double threshold, bool strict_less);
 
  private:
+  void UseRowIterator();
+  size_t NextTypedBatch(DataChunk* destination, size_t max_rows);
   Transaction* txn_;
   // Not owned; the executor must not outlive the Table.
   const Table* table_;
+  bool typed_batch_scan_{false};
   Iterator iter_;
   size_t max_rows_;
   bool lock_rows_{false};

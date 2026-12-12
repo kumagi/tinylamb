@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -2202,7 +2203,8 @@ struct PartitionedSetWorkerBuckets {
 bool HashAllChunksIntoPartitions(
     std::span<const ColumnarChunk* const> all_chunks, size_t split_chunk_idx,
     std::span<const ValueType> canon_types, size_t num_partitions,
-    std::vector<PartitionedSetWorkerBuckets>* out_workers) {
+    std::vector<PartitionedSetWorkerBuckets>* out_workers,
+    bool union_distinct = false) {
   struct ChunkSlice {
     uint32_t chunk_idx{0};
     uint32_t row_begin{0};
@@ -2248,12 +2250,30 @@ bool HashAllChunksIntoPartitions(
       auto& target_parts =
           slice.chunk_idx < split_chunk_idx ? wb.group0 : wb.group1;
       const uint32_t count = slice.row_end - slice.row_begin;
+      // UNION DISTINCT alone is insensitive to local multiplicity. A
+      // 64-bucket sample of 64 distinct keys fills about 41 buckets.
+      // Deduplicate a slice only for much lower occupancy. Hash collisions
+      // can affect the decision but never replace canonical row equality.
+      std::optional<ColumnarSetHashTable> local;
+      if (union_distinct && count >= 256) {
+        uint64_t occupied = 0;
+        for (size_t sample = 0; sample < 64; ++sample) {
+          occupied |= uint64_t{1} << (slice_hashes[sample * count / 64] & 63);
+        }
+        if (std::popcount(occupied) <= 24) {
+          local.emplace(all_chunks, canon_types, 64);
+        }
+      }
       for (uint32_t i = 0; i < count; ++i) {
-        const uint64_t h = slice_hashes[i];
-        target_parts[h & part_mask].push_back(
-            ColumnarSetHashTable::Ref{.hash = h,
-                                      .chunk_idx = slice.chunk_idx,
-                                      .row_idx = slice.row_begin + i});
+        const ColumnarSetHashTable::Ref ref{.hash = slice_hashes[i],
+                                            .chunk_idx = slice.chunk_idx,
+                                            .row_idx = slice.row_begin + i};
+        if (local) {
+          bool inserted = false;
+          local->FindOrInsert(ref, &inserted);
+          if (!inserted) continue;
+        }
+        target_parts[ref.hash & part_mask].push_back(ref);
       }
     }
   };
@@ -2621,7 +2641,8 @@ bool TryColumnarMultiUnion(std::span<Relation*> inputs) {
 
   std::vector<PartitionedSetWorkerBuckets> workers;
   if (!HashAllChunksIntoPartitions(all_chunks, all_chunks.size(), canon_types,
-                                   num_partitions, &workers)) {
+                                   num_partitions, &workers,
+                                   /*union_distinct=*/true)) {
     return false;
   }
 

@@ -119,6 +119,14 @@ std::vector<Row> RunRelationalSql(TransactionContext& ctx,
   return rows;
 }
 
+TEST(ExecutorDetailDirectPart5Test, TimestampVariantsBypassPlainHash) {
+  using relational_detail::disjunctive_detail::PlainHashableVarChar;
+
+  EXPECT_FALSE(PlainHashableVarChar(Value("2026-01-01t01:00:00+01:00")));
+  EXPECT_FALSE(PlainHashableVarChar(Value("\t2026-01-01T00:00:00Z")));
+  EXPECT_TRUE(PlainHashableVarChar(Value("regular")));
+}
+
 TEST(ExecutorDetailDirectPart5Test, ColumnarSliceAppendValueAndStructCoverage) {
   using relational_detail::ChunkGatherIndex;
   using relational_detail::ChunkStringArena;
@@ -1095,6 +1103,27 @@ TEST(ExecutorDetailDirectPart5Test,
       ASSERT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
       EXPECT_EQ(res.Value().input.TotalRows(), 60U);
     }
+  }
+
+  // Reject ragged flat input before the parallel window copy.
+  {
+    auto table = std::make_shared<ColumnarTable>();
+    for (size_t n : {2U, 1U}) {
+      ColumnarChunk ch;
+      ch.rows = 2;
+      ch.columns.resize(1);
+      ch.columns[0].Init(ValueType::kInt64, false, false, 2);
+      ch.columns[0].ints.assign(n, 1);
+      table->AppendChunk(std::move(ch));
+    }
+    Relation input(ro.execution_runtime());
+    input.schema = Schema("w", {Column("k", ValueType::kInt64)});
+    input.SetColumnarTable(std::move(table), false);
+    auto stmt = ParseSelectStmt("SELECT ROW_NUMBER() OVER (ORDER BY k) FROM w");
+
+    auto result = ApplyWindows(ro, *stmt, std::move(input), nullptr, {}, true);
+
+    EXPECT_EQ(result.GetStatus(), Status::kCorrupt);
   }
 
   // 3. ExternalSorter::AddRow single-row > budget spill & no-SpillStore error.

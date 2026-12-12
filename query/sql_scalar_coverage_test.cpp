@@ -269,19 +269,26 @@ TEST_F(SqlScalarCoverageTest, JsonFunctionFamily) {
 // Bug 68: both JSON parsers (ParseJsonSimple in rewrite.cpp used by the
 // constant-fold rule, and parse_j in executor/detail/expression_eval.cpp)
 // recursed once per '['/'{' with no depth bound -- a deeply nested document
-// overflowed the stack. Nesting beyond the 256-level bound now fails the parse
-// and yields NULL instead of crashing.
+// overflowed the stack. Both paths now reject excessive nesting with a
+// depth error.
 TEST_F(SqlScalarCoverageTest, JsonDeepNestingTerminatesCleanly) {
   const std::string deep_arr =
       std::string(600, '[') + "1" + std::string(600, ']');
-  // Constant arguments: exercises the fold-side parser.
-  ExpectValue("SELECT json_extract('" + deep_arr + "', '$') IS NULL",
-              Value(true));
+  auto expect_depth_error = [&](const std::string& sql) {
+    auto result = engine_->Execute(*context_, sql);
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    result.Value().Drain();
+    const auto status = result.Value().GetStatus();
+    EXPECT_EQ(status.GetCode(), StatusCode::kInvalidArgument);
+    EXPECT_NE(status.GetMessage().find("deeply nested"), std::string::npos)
+        << status;
+  };
+  expect_depth_error("SELECT json_extract('" + deep_arr + "', '$')");
   // Column-sourced JSON: exercises the row-evaluation parser.
   RunSql(engine_.get(), context_.get(), "CREATE TABLE jdeep (j STRING);");
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO jdeep VALUES ('" + deep_arr + "');");
-  ExpectValue("SELECT json_extract(j, '$') IS NULL FROM jdeep", Value(true));
+  expect_depth_error("SELECT json_extract(j, '$') FROM jdeep");
   // Just under the bound (kMaxJsonDepth = 256, shared with the strict
   // validator since T2407) still parses.
   const std::string ok_arr =

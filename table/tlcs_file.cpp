@@ -1448,9 +1448,9 @@ Status FlushStagedBlock(const BlockStaging& stage,
         }
       }
       // Lean: Compression/Container.lean (sound_PerChunkChoice,
-      // sound_RawEnvelope): pick the strictly smallest representation among
-      // TemporalText, FrontDict, ZstdVarChar, PaxNativeVarChar, PhraseTable,
-      // and raw kVarChar.
+      // sound_RawEnvelope): keep raw unless a candidate is smaller. If
+      // TemporalText (optionally Zstd-wrapped) beats raw, skip the remaining
+      // encoders. Otherwise compare the eligible general-purpose candidates.
       if (enable_compression) {
         const auto vc_bytes = std::span<const char>(
             reinterpret_cast<const char*>(sc.varchar_bytes.data()),

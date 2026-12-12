@@ -131,11 +131,19 @@ struct LsmRunEntry {
   lsn_t committed_lsn{0};
 };
 
+class DivaRangeFilter;
+
 struct LsmRunBlockMeta {
   std::string last_key;
   uint64_t offset{0};
   uint32_t length{0};
   uint32_t entry_count{0};
+  // Optional, immutable and never serialized. A missing filter admits all keys.
+  std::shared_ptr<const DivaRangeFilter> filter{};
+  [[nodiscard]] bool MayContain(std::string_view key) const;
+  [[nodiscard]] bool MayContainRange(std::string_view lo,
+                                     std::string_view hi) const;
+  [[nodiscard]] size_t FilterBytes() const;
 };
 
 struct DecodedLsmBlock {

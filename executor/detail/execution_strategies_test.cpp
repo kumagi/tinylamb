@@ -26,6 +26,39 @@
 namespace tinylamb::execution_strategies {
 namespace {
 
+TEST(ExecutionStrategiesTest, InvalidDivisorsReturnZero) {
+  EXPECT_EQ(TileArithmetic(10, 0, 0), 0U);
+  EXPECT_EQ(ModularLookup(0, 1, 0, 0), 0);
+  EXPECT_EQ(ModularLookup(-1, 1, 0, 0), 0);
+}
+
+TEST(ExecutionStrategiesTest, PrefixSumClampsOnlyTheRequestedRange) {
+  PrefixNullableSum sums;
+  constexpr int64_t hi = std::numeric_limits<int64_t>::max();
+
+  sums.Build({hi, 1, -2, std::nullopt});
+
+  EXPECT_EQ(sums.Query(0, 2).first, hi);
+  EXPECT_EQ(sums.Query(0, 3).first, hi - 1);
+  EXPECT_EQ(sums.Query(1, 3).first, -1);
+  EXPECT_EQ(sums.Query(2, 1).second, 0U);
+  EXPECT_EQ(sums.Query(0, 5).second, 0U);
+}
+
+TEST(ExecutionStrategiesTest, InvalidLanesAndJumpsAreBounded) {
+  BitPlane8x64 bits{};
+  BinaryLiftingTable jumps;
+
+  jumps.Build({1, 0}, 2);
+
+  EXPECT_EQ(bits.At(64), 0);
+  EXPECT_EQ(jumps.Jump(0, 3), 1U);
+  EXPECT_EQ(jumps.Jump(2, 1), SIZE_MAX);
+  EXPECT_EQ(jumps.Jump(0, 4), SIZE_MAX);
+  jumps.Build({5}, 3);
+  EXPECT_EQ(jumps.Jump(0, 1), SIZE_MAX);
+}
+
 // 1. FrameIndexes
 // (lean/TinylambOpt/ResearchProofs/ExecutionStrategies/FrameIndexes.lean)
 TEST(ExecutionStrategiesTest, FrameIndexesMatchBruteForce) {
@@ -295,7 +328,7 @@ TEST(ExecutionStrategiesTest, SearchBoundsHold) {
   EXPECT_GE(CollisionJoinBound(a, b), CappedJoinCount(a, b, 100));
   EXPECT_EQ(CappedJoinCount(a, b, 4), 4U);
   EXPECT_EQ(CappedJoinCount(a, b, 100), 5U);
-  EXPECT_EQ(TriangleAglBound(4, 9, 4), 12U);
+  EXPECT_EQ(TriangleAgmBound(4, 9, 4), 12U);
   const auto mg = MisraGriesCandidates({1, 1, 1, 2, 3, 1, 4}, 2);
   EXPECT_TRUE(mg.contains(1));
   EXPECT_TRUE(PredicateExchangePreferFirst(100, 1, 10, 10, 50));

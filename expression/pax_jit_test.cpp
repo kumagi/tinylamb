@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "common/platform/endian.hpp"
+#include "expression/pax_jit_internal.hpp"
+#include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/sorted_run/sorted_run.hpp"
 #include "type/column.hpp"
@@ -100,6 +102,52 @@ std::vector<Row> GenerateRows(size_t n) {
                            Value(std::move(ls)), Value(int64_t{42})});
   }
   return rows;
+}
+
+TEST(PaxJitTest, FsstLikeFiltersWithoutExpandingRows) {
+  constexpr uint32_t n = 1024;
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> ends;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto text =
+        "item_" + std::to_string(i) + (i % 2 ? "_blue" : "_green");
+    bytes.insert(bytes.end(), text.begin(), text.end());
+    ends.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "FSST");
+  const auto block = EncodePaxNativeVarcharBlock(bytes, ends, {}, n);
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
+  ASSERT_EQ(block.subs.at(0).scheme, PaxChunk::Scheme::kFsst);
+  std::vector<uint8_t> serialized;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &serialized));
+  FsstLikePattern pattern("item\\_%blue");
+  std::vector<uint8_t> mask;
+
+  ASSERT_TRUE(PaxCompressedJit::MatchPaxNativeVarCharBlock(
+      serialized, n, nullptr,
+      [](const void*, std::string_view) {
+        ADD_FAILURE() << "decoded FSST row";
+        return false;
+      },
+      nullptr, &mask, &pattern));
+
+  ASSERT_EQ(mask.size(), n);
+  for (uint32_t i = 0; i < n; ++i) EXPECT_EQ(mask[i], i % 2);
+}
+
+TEST(PaxCompressedJitTest, Q1CacheDistinguishesDiscountAndTaxEncodings) {
+  using enum pax_jit_detail::ColReadKind;
+  using pax_jit_detail::Q1DoubleKey;
+
+  // These two specializations collided under the former multiply-XOR key.
+  const auto a = Q1DoubleKey(1, 2, kBitWeave, 1, kBitWeave, 1, kBitWeave, 1,
+                             kConst, 0, false);
+  const auto b = Q1DoubleKey(1, 2, kBitWeave, 1, kBitWeave, 1, kBitWeave, 5,
+                             kBitWeave, 12, false);
+
+  EXPECT_NE(a, b);
+  EXPECT_NE(b, Q1DoubleKey(1, 2, kBitWeave, 1, kBitWeave, 1, kBitWeave, 5,
+                           kBitWeave, 12, true));
 }
 
 TEST(PaxCompressedJitTest, SingleColumnFilterCountSumMatchesScalar) {

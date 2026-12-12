@@ -121,7 +121,7 @@ that path.
   derived root-layer groups (`EnsureDerivedGroup`) tagged
   selection/aggregation/projection/limit/distinct/sort/topn/window.
 - Predicate pushdown: WHERE decomposition into `ConjunctInfo` at memo build;
-  rules `push_selection_through_join`, `split_selection_over_join`,
+  rules `split_selection_over_join`,
   `push_selection_into_scan` (scan-group filters), `merge_selections`.
   Join conditions attach to their deepest covering join (`Memo::NewJoin`),
   so every conjunct applies exactly once per root-to-leaf path.

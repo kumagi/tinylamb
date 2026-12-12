@@ -58,7 +58,14 @@ void PrefixNullableSum::Build(const std::vector<std::optional<int64_t>>& xs) {
 }
 
 std::pair<int64_t, size_t> PrefixNullableSum::Query(size_t l, size_t r) const {
-  return {prefix_sum[r] - prefix_sum[l], prefix_count[r] - prefix_count[l]};
+  if (l >= r || r >= prefix_sum.size()) {
+    return {};
+  }
+  const auto sum = prefix_sum[r] - prefix_sum[l];
+  constexpr platform::Int128 lo = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 hi = std::numeric_limits<int64_t>::max();
+  return {static_cast<int64_t>(std::clamp(sum, lo, hi)),
+          prefix_count[r] - prefix_count[l]};
 }
 
 std::vector<int64_t> SlidingMinimum(const std::vector<int64_t>& xs, size_t w) {
@@ -82,6 +89,9 @@ std::vector<int64_t> SlidingMinimum(const std::vector<int64_t>& xs, size_t w) {
 }
 
 size_t TileArithmetic(size_t n, size_t m, size_t i) {
+  if (m == 0) {
+    return 0;
+  }
   const size_t q = n / m;
   const size_t r = n % m;
   const size_t big_total = r * (q + 1);
@@ -345,6 +355,9 @@ IntInterval RoundedBucketPreimage(int64_t d, int64_t k) {
 }
 
 int64_t ModularLookup(int64_t m, int64_t inv, int64_t bias, int64_t target) {
+  if (m <= 0) {
+    return 0;
+  }
   const platform::Int128 diff = ((static_cast<platform::Int128>(target) -
                                   static_cast<platform::Int128>(bias)) %
                                      m +
@@ -767,6 +780,9 @@ BitPlane8x64 BitPlane8x64::FromBytes(
 }
 
 uint8_t BitPlane8x64::At(size_t lane) const noexcept {
+  if (lane >= 64) {
+    return 0;
+  }
   uint8_t v = 0;
   for (unsigned b = 0; b < 8; ++b) {
     v |= static_cast<uint8_t>(((planes[b] >> lane) & 1ULL) << b);
@@ -1001,7 +1017,7 @@ uint64_t CollisionJoinBound(const std::vector<int64_t>& a,
   return static_cast<uint64_t>(std::ceil(std::sqrt(sum_sq(a) * sum_sq(b))));
 }
 
-uint64_t TriangleAglBound(size_t nr, size_t ns, size_t nt) {
+uint64_t TriangleAgmBound(size_t nr, size_t ns, size_t nt) {
   const long double prod = static_cast<long double>(nr) *
                            static_cast<long double>(ns) *
                            static_cast<long double>(nt);
@@ -1207,10 +1223,13 @@ bool MeetFrontiersReachable(size_t n,
 
 void BinaryLiftingTable::Build(const std::vector<size_t>& next,
                                size_t max_log) {
-  up.assign(max_log, std::vector<size_t>(next.size(), 0));
-  if (max_log == 0 || next.empty()) {
+  up.clear();
+  if (max_log == 0 || next.empty() ||
+      std::ranges::any_of(next, [&](size_t v) { return v >= next.size(); })) {
     return;
   }
+  max_log = std::min<size_t>(64, max_log);
+  up.assign(max_log, std::vector<size_t>(next.size(), 0));
   up[0] = next;
   for (size_t k = 1; k < max_log; ++k) {
     for (size_t u = 0; u < next.size(); ++u) {
@@ -1220,6 +1239,10 @@ void BinaryLiftingTable::Build(const std::vector<size_t>& next,
 }
 
 size_t BinaryLiftingTable::Jump(size_t s, uint64_t k) const {
+  if (up.empty() || s >= up.front().size() ||
+      static_cast<size_t>(std::bit_width(k)) > up.size()) {
+    return std::numeric_limits<size_t>::max();
+  }
   size_t cur = s;
   for (size_t b = 0; b < up.size() && k != 0; ++b) {
     if ((k & (uint64_t{1} << b)) != 0) {

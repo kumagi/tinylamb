@@ -39,6 +39,14 @@ def adapt_sql(sql):
     return ''.join(result)
 
 
+def normalize_dates(rows, date_columns):
+    """Expose Oracle DATE values at midnight as the date-only fixture values."""
+    return [tuple(value.date()
+                  if i in date_columns and isinstance(value, datetime.datetime)
+                  and value.time() == datetime.time() else value
+                  for i, value in enumerate(row)) for row in rows]
+
+
 class Client:
     def __init__(self, ports, timeout=30):
         import oracledb
@@ -86,9 +94,7 @@ class Client:
         # Oracle DATE includes time; fixtures contain date-only values.
         date_columns = [i for i, d in enumerate(self.cursor.description)
                         if d.type_code == self.date_type]
-        rows = self.cursor.fetchall()
-        return [tuple(v.date() if i in date_columns and isinstance(v, datetime.datetime)
-                      and v.time() == datetime.time() else v for i, v in enumerate(row)) for row in rows]
+        return normalize_dates(self.cursor.fetchall(), date_columns)
 
     def load_batch(self, table, rows):
         placeholders = ','.join(f':{i + 1}' for i in range(len(rows[0])))

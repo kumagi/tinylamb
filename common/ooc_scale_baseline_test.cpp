@@ -61,7 +61,11 @@ TEST(OocScaleBaselineTest, SmallMemoryCapAdmitsValidBudgetQueries) {
   b.ResetForTest(0);
 }
 
-TEST(OocScaleBaselineTest, P1MemoryAccountingGateUnder16GiBAnd1GiB) {
+namespace {
+// Each budget needs its own CTest process. The larger run can leave
+// resident code and allocator pages behind after the database is closed,
+// while ResetForTest clears only the memory budget's accounting.
+void CheckMemoryAccountingGate(uint64_t limit_bytes) {
   ProcessMemoryBudget& b = ProcessMemoryBudget::Global();
   struct ResetGuard {
     explicit ResetGuard(ProcessMemoryBudget* b_ptr) : budget(b_ptr) {}
@@ -73,67 +77,73 @@ TEST(OocScaleBaselineTest, P1MemoryAccountingGateUnder16GiBAnd1GiB) {
     ProcessMemoryBudget* budget;
   } guard{&b};
 
-  for (const uint64_t limit_bytes : {uint64_t{16} << 30, uint64_t{1} << 30}) {
-    const uint64_t soft_limit = (limit_bytes / 5) * 4;  // M_t = 0.80 * M
-    b.ResetForTest(limit_bytes, soft_limit, soft_limit,
-                   /*check_rss_pressure=*/true);
-    b.SetPoolFloorsForTest(soft_limit / 4, 0, soft_limit / 4, soft_limit / 20);
+  const uint64_t soft_limit = (limit_bytes / 5) * 4;  // M_t = 0.80 * M
+  b.ResetForTest(limit_bytes, soft_limit, soft_limit,
+                 /*check_rss_pressure=*/true);
+  b.SetPoolFloorsForTest(soft_limit / 4, 0, soft_limit / 4, soft_limit / 20);
 
-    const std::string db_name = "ooc_p1_gate_" + RandomString();
-    auto db_or = Database::Create(db_name);
-    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus().GetMessage();
-    std::unique_ptr<Database> db = db_or.MoveValue();
+  const std::string db_name = "ooc_p1_gate_" + RandomString();
+  auto db_or = Database::Create(db_name);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus().GetMessage();
+  std::unique_ptr<Database> db = db_or.MoveValue();
 
-    SqlEngine engine(*db);
-    {
-      TransactionContext ctx = db->BeginContext();
-      ASSERT_TRUE(
-          engine
-              .Execute(ctx,
-                       "CREATE TABLE t(k INT64, g INT64, v1 INT64, s STRING)")
-              .HasValue());
-      ASSERT_EQ(ctx.PreCommit().GetCode(), StatusCode::kSuccess);
-    }
-
-    // Load 5,000 rows in uniform parameterized batches so plan templates stay
-    // small while exercising PageManager + WAL + query execution.
-    for (int batch = 0; batch < 50; ++batch) {
-      TransactionContext ctx = db->BeginContext();
-      std::string sql = "INSERT INTO t VALUES ";
-      for (int i = 0; i < 100; ++i) {
-        const int64_t id = (static_cast<int64_t>(batch) * 100) + i;
-        if (i > 0) {
-          sql += ",";
-        }
-        sql += "(" + std::to_string(id) + "," + std::to_string(id % 100) + "," +
-               std::to_string(id * 7) + ",'row_" + std::to_string(id % 50) +
-               "')";
-      }
-      auto res = engine.Execute(ctx, sql);
-      ASSERT_TRUE(res.HasValue()) << engine.LastError();
-      res.MoveValue().Drain();
-      ASSERT_EQ(ctx.PreCommit().GetCode(), StatusCode::kSuccess);
-    }
-
-    {
-      TransactionContext ctx = db->BeginContext();
-      auto res = engine.Execute(
-          ctx, "SELECT g, SUM(v1), COUNT(*) FROM t GROUP BY g ORDER BY g");
-      ASSERT_TRUE(res.HasValue()) << engine.LastError();
-      EXPECT_EQ(res.MoveValue().Drain(), 100U);
-      ASSERT_EQ(ctx.PreCommit().GetCode(), StatusCode::kSuccess);
-    }
-
-    const auto max_unaccounted =
-        static_cast<uint64_t>(0.075 * static_cast<double>(limit_bytes));
-    EXPECT_LE(b.CurrentUnaccountedRssBytes(), max_unaccounted)
-        << "limit_bytes=" << limit_bytes << " total_used=" << b.TotalUsed()
-        << " rss=" << platform::CurrentProcessRssBytes();
-    EXPECT_GT(b.TxUsed(), 0U);
-    EXPECT_GT(b.StorageUsed(), 0U);
-
-    db->DeleteAll();
+  SqlEngine engine(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_TRUE(
+        engine
+            .Execute(ctx,
+                     "CREATE TABLE t(k INT64, g INT64, v1 INT64, s STRING)")
+            .HasValue());
+    ASSERT_EQ(ctx.PreCommit().GetCode(), StatusCode::kSuccess);
   }
+
+  // Load 5,000 rows in uniform parameterized batches so plan templates stay
+  // small while exercising PageManager + WAL + query execution.
+  for (int batch = 0; batch < 50; ++batch) {
+    TransactionContext ctx = db->BeginContext();
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 0; i < 100; ++i) {
+      const int64_t id = (static_cast<int64_t>(batch) * 100) + i;
+      if (i > 0) {
+        sql += ",";
+      }
+      sql += "(" + std::to_string(id) + "," + std::to_string(id % 100) + "," +
+             std::to_string(id * 7) + ",'row_" + std::to_string(id % 50) + "')";
+    }
+    auto res = engine.Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue()) << engine.LastError();
+    res.MoveValue().Drain();
+    ASSERT_EQ(ctx.PreCommit().GetCode(), StatusCode::kSuccess);
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    auto res = engine.Execute(
+        ctx, "SELECT g, SUM(v1), COUNT(*) FROM t GROUP BY g ORDER BY g");
+    ASSERT_TRUE(res.HasValue()) << engine.LastError();
+    EXPECT_EQ(res.MoveValue().Drain(), 100U);
+    ASSERT_EQ(ctx.PreCommit().GetCode(), StatusCode::kSuccess);
+  }
+
+  const auto max_unaccounted =
+      static_cast<uint64_t>(0.075 * static_cast<double>(limit_bytes));
+  EXPECT_LE(b.CurrentUnaccountedRssBytes(), max_unaccounted)
+      << "limit_bytes=" << limit_bytes << " total_used=" << b.TotalUsed()
+      << " rss=" << platform::CurrentProcessRssBytes();
+  EXPECT_GT(b.TxUsed(), 0U);
+  EXPECT_GT(b.StorageUsed(), 0U);
+
+  db->DeleteAll();
+}
+}  // namespace
+
+TEST(OocScaleBaselineTest, P1MemoryAccountingGateUnder16GiB) {
+  CheckMemoryAccountingGate(uint64_t{16} << 30);
+}
+
+TEST(OocScaleBaselineTest, P1MemoryAccountingGateUnder1GiB) {
+  CheckMemoryAccountingGate(uint64_t{1} << 30);
 }
 
 TEST(OocScaleBaselineTest, G2ExternalSortOneGiBUnderOneMiBBudget) {

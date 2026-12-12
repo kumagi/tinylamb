@@ -301,6 +301,7 @@ class DifferentialTally {
   }
 
   void Summarize(const std::string& suite) const {
+    EXPECT_GT(compared_, 0) << suite << " had no comparable evaluation paths";
     std::cout << "[differential] " << suite << ": " << compared_
               << " cells compared, " << skipped_ << " path-skips" << '\n';
   }
@@ -807,6 +808,7 @@ TEST(DifferentialTest, Evaluate_StringConcatenation_MatchesAcrossPaths) {
     tally.Compare(
         "concat/row" + std::to_string(r), DescribeRow(StringSchema(), rows[r]),
         {{"ast", EvaluateAst(concat, rows[r], StringSchema())},
+         {"executor", EvaluateDetailPath(concat, rows[r], StringSchema())},
          {"bytecode", EvaluateBytecode(program, StringSchema(), rows[r])}});
   }
   const Schema mixed_schema("mixed", {Column("i", ValueType::kInt64),
@@ -818,6 +820,7 @@ TEST(DifferentialTest, Evaluate_StringConcatenation_MatchesAcrossPaths) {
   tally.Compare(
       "concat/mixed-type", DescribeRow(mixed_schema, mixed),
       {{"ast", EvaluateAst(mixed_expr, mixed, mixed_schema)},
+       {"executor", EvaluateDetailPath(mixed_expr, mixed, mixed_schema)},
        {"bytecode", EvaluateBytecode(mixed_program, mixed_schema, mixed)}});
   tally.Summarize("concat");
 }
@@ -891,6 +894,7 @@ TEST(DifferentialTest, EmptyInPreservesProbeErrorsAndReturnsFalseForNull) {
                    {"executor", EvaluateDetailPath(expr, row, schema)}},
                   overflow ? std::nullopt : std::optional(Value(false)));
   }
+  tally.Summarize("empty IN");
 }
 
 TEST(DifferentialTest, Evaluate_CaseAndIn_MatchesAcrossPaths) {

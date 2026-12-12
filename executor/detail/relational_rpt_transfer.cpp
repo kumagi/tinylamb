@@ -60,7 +60,7 @@ void ObserveRelationIntColumn(const Relation& rel, slot_t col_idx,
     }
     return;
   }
-  for (const Row& row : rel.rows) {
+  for (const Row& row : rel.InMemoryRows()) {
     if (col_idx < row.values_.size() && !row[col_idx].IsNull()) {
       builder->Observe(row[col_idx].value.int_value);
     }

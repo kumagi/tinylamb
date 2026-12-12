@@ -19,6 +19,7 @@ import argparse
 import fnmatch
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,12 @@ PATTERNS = (
     "*.last_checkpoint.tmp",
     "*.wal",
     "tinylamb-spill-*.bin",
+)
+
+# Sidecars can use either the raw database name or the .db path. Require
+# numeric segment, generation and column IDs to avoid matching user files.
+SIDECAR = re.compile(
+    r".+\.(?:(?:blob|blocks|lsm|tlcs|vsplit\..+)\.[0-9]+(?:\.tmp)?|tlcs)"
 )
 
 # Fuzzing byproducts worth deleting only with --fuzz-artifacts: a repro
@@ -76,7 +83,8 @@ def tracked_files(root: Path) -> set[str] | None:
 
 
 def is_artifact(name: str, fuzz_artifacts: bool) -> bool:
-    if any(fnmatch.fnmatch(name, pattern) for pattern in PATTERNS):
+    if SIDECAR.fullmatch(name) or any(
+            fnmatch.fnmatch(name, pattern) for pattern in PATTERNS):
         return True
     return fuzz_artifacts and any(
         fnmatch.fnmatch(name, pattern) for pattern in FUZZ_PATTERNS)

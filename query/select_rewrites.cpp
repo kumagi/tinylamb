@@ -4150,7 +4150,9 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
   outer->SetSelectList(std::move(new_select));
   outer->SetOrderBy(std::move(new_order));
   outer->SetGroupBy(std::move(new_group));
-  outer->SetDistinctOn(std::move(new_distinct_on));
+  if (!new_distinct_on.empty()) {
+    outer->SetDistinctOn(std::move(new_distinct_on));
+  }
   outer->SetHaving(std::move(*new_having));
   return true;
 }

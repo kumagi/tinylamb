@@ -3479,7 +3479,13 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
       (!graph.stages.empty() && graph.stages.back().source != nullptr &&
        graph.stages.back().source->RequiresBufferMemoryGrant());
   if (has_blocking_stage) {
-    const size_t raw_est = EstimatePlanMemoryBytes(plan);
+    size_t raw_est = EstimatePlanMemoryBytes(plan);
+    for (const PipelineStage& stage : graph.stages) {
+      if (const auto* sort =
+              dynamic_cast<const OocSortSink*>(stage.sink.get())) {
+        raw_est = std::max(raw_est, sort->PreferredColumnarGrantBytes());
+      }
+    }
     graph.estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);
     graph.min_grant_bytes = size_t{64} << 10;
   } else {

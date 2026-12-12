@@ -973,10 +973,7 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
     return Status::kSuccess;
   }
   worker_count_ = 1;
-  if (join_ctx_->semi_intake_completed && !join_ctx_->semi_probe_domain) {
-    semi_seen_keys_ = std::make_unique<JoinHashIndex>();
-    semi_seen_keys_->Init(JoinHashIndex::KeyMode::kBytes, 0);
-  }
+  semi_seen_capped_ = false;
   return Status::kSuccess;
 }
 
@@ -1386,6 +1383,7 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
 
     if (join_ctx_->semi_intake_completed) {
       ++join_ctx_->semi_build_rows;
+      bool dedup_exact = !join_ctx_->semi_probe_domain;
       if (join_ctx_->semi_probe_domain != nullptr) {
         const ExtractedJoinKey domain_sk = ExtractJoinKey(
             row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
@@ -1399,43 +1397,53 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
         if (entry == JoinHashIndex::kNil) {
           continue;
         }
-        const size_t ordinal = join_ctx_->semi_probe_domain->RowIndex(entry);
-        if (join_ctx_->semi_kept_ordinals[ordinal] != 0U) {
-          ++join_ctx_->semi_duplicate_keys_pruned;
-          continue;
+        // The folded domain is a conservative membership filter. A single
+        // ordinal can cover multiple distinct binary strings ("a" and "A").
+        dedup_exact = std::ranges::any_of(build_cols, [&](slot_t c) {
+          return c < row.Count() && row[c].type == ValueType::kVarChar;
+        });
+        if (!dedup_exact) {
+          const size_t ordinal = join_ctx_->semi_probe_domain->RowIndex(entry);
+          if (join_ctx_->semi_kept_ordinals[ordinal] != 0U) {
+            ++join_ctx_->semi_duplicate_keys_pruned;
+            continue;
+          }
+          join_ctx_->semi_kept_ordinals[ordinal] = 1;
         }
-        join_ctx_->semi_kept_ordinals[ordinal] = 1;
-      } else {
+      }
+      if (dedup_exact && !semi_seen_capped_) {
+        if (!semi_seen_keys_) {
+          semi_seen_keys_ = std::make_unique<JoinHashIndex>();
+          semi_seen_keys_->Init(JoinHashIndex::KeyMode::kBytes, 0);
+        }
         const ExtractedJoinKey sk = ExtractJoinKey(
             row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
             &key_scratch_, ns, join_ctx_->any_null_safe);
         if (!sk.valid) {
           continue;
         }
-        if (!semi_seen_capped_ && semi_seen_keys_ != nullptr) {
-          if (semi_seen_keys_->Find(sk.hash, 0, key_scratch_) !=
-              JoinHashIndex::kNil) {
-            ++join_ctx_->semi_duplicate_keys_pruned;
-            continue;
+        if (semi_seen_keys_->Find(sk.hash, 0, key_scratch_) !=
+            JoinHashIndex::kNil) {
+          ++join_ctx_->semi_duplicate_keys_pruned;
+          continue;
+        }
+        const size_t est = key_scratch_.size() + 32;
+        if ((budget_bytes_ > 0 &&
+             semi_seen_bytes_ + est >
+                 std::max<size_t>(budget_bytes_ / 2, 32768)) ||
+            (join_ctx_->resident_grant_cache != nullptr &&
+             !join_ctx_->resident_grant_cache->Reserve(est))) {
+          if (join_ctx_->resident_grant_cache != nullptr &&
+              semi_seen_bytes_ > 0) {
+            join_ctx_->resident_grant_cache->Release(semi_seen_bytes_);
           }
-          const size_t est = key_scratch_.size() + 32;
-          if ((budget_bytes_ > 0 &&
-               semi_seen_bytes_ + est >
-                   std::max<size_t>(budget_bytes_ / 2, 32768)) ||
-              (join_ctx_->resident_grant_cache != nullptr &&
-               !join_ctx_->resident_grant_cache->Reserve(est))) {
-            if (join_ctx_->resident_grant_cache != nullptr &&
-                semi_seen_bytes_ > 0) {
-              join_ctx_->resident_grant_cache->Release(semi_seen_bytes_);
-            }
-            semi_seen_capped_ = true;
-            semi_seen_keys_.reset();
-            semi_seen_bytes_ = 0;
-          } else {
-            // Membership set. No caller reads the index payload.
-            semi_seen_keys_->Insert(sk.hash, 0, key_scratch_, 0);
-            semi_seen_bytes_ += est;
-          }
+          semi_seen_capped_ = true;
+          semi_seen_keys_.reset();
+          semi_seen_bytes_ = 0;
+        } else {
+          // Membership set. No caller reads the index payload.
+          semi_seen_keys_->Insert(sk.hash, 0, key_scratch_, 0);
+          semi_seen_bytes_ += est;
         }
       }
       ++join_ctx_->semi_build_rows_kept;

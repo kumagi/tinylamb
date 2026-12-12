@@ -568,6 +568,26 @@ TEST(ValidityBitmapTest, BasicOperationsAndBitwiseOps) {
   EXPECT_TRUE(or_res.Get(129));
 }
 
+TEST(SelectionVectorTest, InPlaceFiltersPreserveOrderAndDuplicates) {
+  SelectionVector selection(std::vector<uint32_t>{7, 1, 2, 7, 99});
+  ValidityBitmap bitmap(8, false);
+  bitmap.SetBit(1);
+  bitmap.SetBit(7);
+
+  selection.Filter(bitmap, &selection);
+
+  ASSERT_EQ(selection.Size(), 3U);
+  EXPECT_EQ(selection[0], 7U);
+  EXPECT_EQ(selection[1], 1U);
+  EXPECT_EQ(selection[2], 7U);
+
+  selection.Filter([](uint32_t i) { return i > 1; }, &selection);
+
+  ASSERT_EQ(selection.Size(), 2U);
+  EXPECT_EQ(selection[0], 7U);
+  EXPECT_EQ(selection[1], 7U);
+}
+
 TEST(SelectionVectorTest, FilterAndToSelectionVector) {
   ValidityBitmap bm(10, false);
   bm.SetBit(1);
@@ -1101,7 +1121,7 @@ TEST(DataChunkTest, NullableSimdSelectionMatchesScalarAcrossNullRatios) {
   }
 }
 
-TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedAndSavesWideGather) {
+TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedOnWideInput) {
   std::vector<Column> cols;
   cols.emplace_back("k", ValueType::kInt64);
   for (int c = 1; c <= 14; ++c) {

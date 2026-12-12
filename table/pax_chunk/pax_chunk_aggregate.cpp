@@ -150,8 +150,8 @@ inline bool HasAvx512() {
 // fails with "requires target feature 'avx512f'" and the library does not
 // build at all. clang is this project's default compiler and what CI builds,
 // and the same file already uses the attribute form on DecodePlainAvx512, so
-// the pragma region (kept for GCC) and the attribute (honoured by clang) are
-// complementary: same ISA switch, same HasAvx512() runtime gate, no behaviour
+// the pragma region (kept for GCC) and the attribute (honored by clang) are
+// complementary: same ISA switch, same HasAvx512() runtime gate, no behavior
 // difference between the two compilers. The attribute goes AFTER the
 // template-head, which is the only position where it applies to the body. Clang
 // defers intrinsic resolution and rejects push_options, so the region is

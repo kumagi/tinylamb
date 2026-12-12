@@ -311,12 +311,13 @@ def measure(engine, suite, cases, repeats, records):
         modes = ["EXPLAIN", "SELECT"] if suite == "PBench" else ["SELECT"]
         for mode in modes:
             statement = "EXPLAIN " + sql if mode == "EXPLAIN" else sql
-            rec = dict(engine=engine.name, suite=suite, case=name, mode=mode, ms=[], sql=statement)
+            rec = dict(engine=engine.name, suite=suite, case=name, mode=mode, ms=[], sql=statement,
+                       transport=engine.transport)
             if mode == "SELECT":
                 rec["expected"] = expected
             try:
                 for i in range(repeats + 1):
-                    elapsed, result = duration(engine.query, statement)
+                    elapsed, result = ab.measure_query(engine, statement)
                     if mode == "EXPLAIN":
                         if not result:
                             raise ValueError("empty plan")
@@ -333,7 +334,7 @@ def measure(engine, suite, cases, repeats, records):
 
 
 @contextlib.contextmanager
-def session(engine):
+def native_session(engine):
     if engine.name == "clickhouse":
         yield engine.query, engine._request
     elif engine.name == "duckdb":
@@ -341,13 +342,37 @@ def session(engine):
             yield lambda sql: conn.execute(sql).fetchall(), conn.execute
     else:
         import psycopg2
-        with contextlib.closing(psycopg2.connect(**engine.endpoint)) as conn:
+        endpoint = engine.endpoint
+        conn = psycopg2.connect(**endpoint) if isinstance(endpoint, dict) else psycopg2.connect(endpoint)
+        with contextlib.closing(conn):
             conn.autocommit = True
             with conn.cursor() as cur:
                 def query(sql):
                     cur.execute(sql)
                     return cur.fetchall()
                 yield query, cur.execute
+
+
+@contextlib.contextmanager
+def session(engine, *, writing=False):
+    with contextlib.ExitStack() as stack:
+        open_adbc = getattr(engine, 'open_query_adbc', None)
+        arrow = open_adbc() if open_adbc is not None else None
+        if arrow is not None:
+            stack.callback(arrow.close)
+        native_query, write = None, None
+        if arrow is None or (writing and engine.name != 'duckdb'):
+            native_query, write = stack.enter_context(native_session(engine))
+        elif writing:
+            write = arrow.command
+        if arrow is None:
+            def sample(sql):
+                return duration(native_query, sql)
+        else:
+            def sample(sql):
+                elapsed, rows, _ = arrow.sample(sql)
+                return elapsed, rows
+        yield sample, write
 
 
 def quotes(batch):
@@ -365,15 +390,15 @@ def mixed(engine):
     samples = {key: [] for key in ("dashboard", "drilldown", "refresh", "ingest")}
     wall = []
     with contextlib.ExitStack() as stack:
-        writer, write = stack.enter_context(session(engine))
+        writer, write = stack.enter_context(session(engine, writing=True))
         readers = [stack.enter_context(session(engine))[0] for _ in range(READERS)]
 
         def ingest(b):
             write(insert_values("quotes", quotes(b)))
 
         def refresh(b):
-            rows = writer("SELECT sym,COUNT(*),SUM(bid) FROM quotes "
-                          f"WHERE batch_id={b} GROUP BY sym")
+            _, rows = writer("SELECT sym,COUNT(*),SUM(bid) FROM quotes "
+                             f"WHERE batch_id={b} GROUP BY sym")
             write(insert_values("quote_rollup", [(b, *row) for row in rows]))
 
         ingest(0)
@@ -391,7 +416,7 @@ def mixed(engine):
                     sql = f"SELECT {fields} FROM {rel} WHERE batch_id<{b} AND sym={sym}"
                     values = [price for j in range(b) for _, k, price in quotes(j) if k == sym]
                     barrier.wait()
-                    elapsed, rows = duration(readers[i], sql)
+                    elapsed, rows = readers[i](sql)
                     validate(rows, [(len(values), sum(values))])
                     return ("dashboard" if dashboard else "drilldown"), elapsed
                 jobs = [pool.submit(read, i) for i in range(READERS)]
@@ -407,7 +432,8 @@ def mixed(engine):
         for batch, symbol, bid in final:
             count, total = expected.get((batch, symbol), (0, 0))
             expected[batch, symbol] = count + 1, total + bid
-        validate(writer("SELECT batch_id,sym,n,total FROM quote_rollup ORDER BY batch_id,sym"),
+        _, rows = writer("SELECT batch_id,sym,n,total FROM quote_rollup ORDER BY batch_id,sym")
+        validate(rows,
                  [(*key, *values) for key, values in sorted(expected.items())])
     return [dict(engine=engine.name, suite="CostBench", case=k, mode="mixed", ms=vs)
             for k, vs in samples.items()] + [
@@ -488,6 +514,7 @@ def run(args):
                             if l.startswith("model name")), None), repeats=args.repeats, warmup=1,
                   git=subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip(),
                   inputs=[MLB, TRACE, PUBLISHED_COST], iceberg_revision=ICE_REV, versions={}, records=[],
+                  query_transport={},
                   expected_records_by_engine={}, expected_records=None,
                   mixed_config=dict(batches=BATCHES, batch_size=BATCH_SIZE, readers=READERS),
                   host_load_at_start=os.getloadavg())
@@ -529,6 +556,8 @@ def run(args):
             try:
                 engine.available()
                 engine.setup()
+                engine.prepare_queries()
+                report["query_transport"][name] = engine.transport
                 report["versions"][name] = engine.version()
                 if name == "tinylamb":
                     report["server_sha256"] = _sha256_file(args.server)
@@ -542,7 +571,7 @@ def run(args):
                     expected_for_engine += len(cases) * (2 if suite == "PBench" else 1)
                     measure(engine, suite, cases, args.repeats, report["records"])
                 if name == "duckdb":
-                    engine.query("LOAD iceberg")
+                    engine.command("LOAD iceberg")
                 if name in ("duckdb", "clickhouse"):
                     n_cases = native_cases(engine, native)
                     expected_for_engine += len(n_cases)

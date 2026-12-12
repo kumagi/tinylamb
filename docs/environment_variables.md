@@ -23,6 +23,9 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_CHECKPOINT_SECONDS` | Periodic checkpoint timer interval in seconds passed from `PageStorage` to `CheckpointManager` (default `10`, parsed integer; `0` disables background checkpointing altogether — `CheckpointManager` returns before starting its worker thread or registering the LSM compaction callback, and `PageStorage::Create` skips `Start()`, leaving only explicit `WriteCheckpoint()` calls and end-of-recovery checkpoints). |
 | `TINYLAMB_WAL_RETENTION_WARN_BYTES` | Warn threshold (bytes; default `64 MiB`; `0` disables the retention warning) for WAL segments pinned by long-running active transactions (`recovery/checkpoint_manager.cpp`). Also sets the background watchdog's WAL-lag checkpoint threshold to half this value (`warn_bytes >= 2 ? warn_bytes / 2 : warn_bytes`, `CheckpointManager::WalLagCheckpointBytes()`); setting `0` therefore does not disable lag checkpointing — it lowers the lag threshold to `0` so the watchdog triggers a checkpoint on every periodic tick while WAL is non-empty. |
 | `TINYLAMB_DISABLE_EOR_CHECKPOINT` | Skip the end-of-recovery checkpoint. |
+| `TINYLAMB_DISABLE_FASTLANES` | Any nonempty value except `0` or lowercase `false` disables FastLanes bit packing (`table/fastlanes_bitpack.cpp`). |
+| `TINYLAMB_DISABLE_OPTFSST` | Any value, including `0` or an empty string, disables OptFSST and selects the legacy greedy FSST encoder (`table/pax_chunk/pax_chunk_encode.cpp`). |
+| `TINYLAMB_DISABLE_OOC_FOR_BP` | Any value, including `0` or an empty string, disables frame-of-reference bit packing in spill chunks (`executor/detail/ooc/chunk_codec.cpp`). |
 | `TINYLAMB_DISABLE_CRC_LANES` | Disable the 8-lane CRC32C kernel. |
 
 ## Transactions
@@ -71,6 +74,12 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_INDEX_ONLY_VISIBILITY_MAP` | Index-only visibility-map fast path: a non-retained entry on a chain-free page is served from the index image (key + INCLUDE) instead of the heap. |
 | `TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH` | Index-scan look-ahead heap-page prefetcher (a second cursor warms the pages the serial `IndexScan` is about to fetch). |
 | `TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN` | ParallelIndexScan for large ascending single-range index scans (falls back to the serial `IndexScan`). |
+| `TINYLAMB_DISABLE_RPT` | Any value, including `0` or an empty string, disables robust predicate transfer (`executor/pipeline_lowering.cpp`, `executor/detail/relational_rpt_transfer.cpp`). |
+| `TINYLAMB_DISABLE_RPT_BACKWARD` | Any value, including `0` or an empty string, disables only the backward pass of robust predicate transfer (`executor/pipeline_lowering.cpp`, `executor/detail/relational_rpt_transfer.cpp`). |
+| `TINYLAMB_DISABLE_TOKEN_HASH` | Any value, including `0` or an empty string, disables dictionary token hashes for a single VARCHAR join key (`executor/detail/columnar_join.cpp`). |
+| `TINYLAMB_DISABLE_LPBOUND` | Any value, including `0` or an empty string, disables the Lp join cardinality bound at first use (`plan/implementation_rules.cpp`, cached for the process). |
+| `TINYLAMB_DISABLE_SPLIT_JOIN` | Any nonempty value except `0` or lowercase `false` disables split joins (`executor/detail/split_join.cpp`). |
+| `TINYLAMB_DISABLE_PER_SPLIT_PLAN` | Any nonempty value except `0` or lowercase `false` disables per-split join planning (`executor/detail/split_join.cpp`). |
 | `TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN` | Presence-based A/B hatch: disable the split-vector scan fast path (`executor/relational_factory.cpp`, `executor/pipeline_lowering.cpp`, `executor/full_scan.cpp`, `executor/relational.cpp`, `executor/detail/scan_source.cpp`). |
 | `TINYLAMB_DISABLE_INT_KEY_JOIN` | Fixed-width int-key fast path in the parallel hash join. |
 | `TINYLAMB_DISABLE_PACKED2X32_HJ` | Disable the `kPacked2x32` two-INT64 hash-join key mode in `executor/detail/columnar_join.cpp`; two-int joins then use the multi-INT64 composite key path. |
@@ -114,6 +123,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_DELIMITED_CAPTURE_JIT` | Use the checked regex evaluator for anchored group keys that can be lowered to a delimited capture. |
 | `TINYLAMB_DISABLE_FUSED_CAPTURE_HAVING` | Keep the ordinary two-stage aggregate for delimited capture group keys and do not collect reusable bucket proposals. |
 | `TINYLAMB_DISABLE_GROUP_HASH_JIT` | Use scalar hashing and the shared bitmap for near-unique TLCS numeric-key groups. |
+| `TINYLAMB_DISABLE_FAST_COMPOSE` | Any value, including `0` or an empty string, disables fast composition of branchless programs (`expression/jit.cpp`). |
+| `TINYLAMB_DISABLE_TPDE_JIT` | Any value, including `0` or an empty string, disables the ARM64 TPDE JIT backend (`expression/jit.cpp`). |
 | `TINYLAMB_DISABLE_JIT_DENSE_SPLIT` | Disable the JIT dense-split path for fused grouped joins (`executor/detail/fused_grouped_join.cpp`); falls back to the non-dense grouped-join execution. |
 | `TINYLAMB_DISABLE_JIT_PACKED_DEDUP` | Disable the JIT packed 2x32 radix dedup kernels for streaming grouped joins (`executor/detail/fused_grouped_join_stream.cpp`). |
 | `TINYLAMB_DISABLE_JIT_RADIX_AGG` | Disable the JIT radix-key aggregate kernel in `executor/detail/fused_compact_radix.cpp`. Distinct from `TINYLAMB_DISABLE_RADIX_AGG`, which gates the non-JIT radix aggregation path. |
@@ -181,6 +192,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | Variable | Meaning |
 | --- | --- |
 | `TINYLAMB_MAX_CONNECTIONS` | PostgreSQL server connection cap (`1..65536`; default `1024`). Overridden and ignored (not validated) when `--max-connections` is passed on the command line; when `--max-connections` is omitted, an invalid value causes `tinylamb_server` to exit with status 2. |
+| `TINYLAMB_SERVER` | Required path to the server executable launched by `cloud/engine.py`. |
 | `TINYLAMB_SERVER_PASSWORD` | Shared password required from PostgreSQL server clients via v3 cleartext authentication (`AuthenticationCleartextPassword`); unset or empty disables password auth on loopback and causes non-loopback listeners to fail closed unless `--allow-unauthenticated-remote` is passed. |
 | `TINYLAMB_PARSE_TIMEOUT_SEC` | External GoogleSQL parse child timeout in seconds (default 5). |
 | `TINYLAMB_DISABLE_AUTO_ZYGOTE` | Disable automatic GoogleSQL parser-zygote startup only when the value is exactly `1`; explicit socket or binary overrides also skip auto-start. |
@@ -230,7 +242,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_AUDIT_SPAWN_ENV` | Test fixture for `SpawnOverridesEnvironmentOnlyInChild` (`common/platform/platform_test.cpp`): set in the parent, verified overridden only inside the spawned child. |
 | `TINYLAMB_AUDIT_INVALID_OVERRIDE` | Test fixture for `ProcessAuditTest.InvalidOverrideLeavesEnvironmentUnchanged` (`common/platform/platform_test.cpp`): verifies an invalid environment override leaves the parent environment intact. |
 | `TINYLAMB_AUDIT_CHILD_ENV` | Test fixture for `ProcessAuditTest.ConcurrentChildrenReceiveIndependentEnvironmentBlocks` (`common/platform/platform_test.cpp`, Windows): verifies concurrent spawned children receive independent environment blocks. |
-| `TINYLAMB_DEBUG_ORDERED` | Presence-based diagnostic: dumps the ordered join visit order and match-domain row counts to stderr (`executor/detail/build_input{,_joins}.cpp`). |
+| `TINYLAMB_DEBUG_ORDERED` | When set, print the ordered join visit order and match-domain row counts to stderr (`executor/detail/ordered_join_input.cpp`, `executor/detail/build_input_joins.cpp`). |
 | `TINYLAMB_DISABLE_ARENA_MEMBERSHIP` | Disable membership construction from a cached base-relation arena. |
 | `TINYLAMB_DISABLE_BUILD_RESIDUAL_HOIST` | Disable build-side residual hoisting in fused grouped joins. |
 | `TINYLAMB_DISABLE_BULK_COUNT` | Disable bulk count updates in fused grouped joins. |
@@ -360,7 +372,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_FUZZ_WORK_ROOT` | Working root directory for remote fuzzing (`scripts/remote_fuzz_supervisor.sh`). |
 | `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED` | Allow building unpinned GoogleSQL source revision (`scripts/build_googlesql_parse.sh`). |
 | `TINYLAMB_GOOGLESQL_SRC_DIR` | Override GoogleSQL checkout path (`scripts/build_googlesql_parse.sh`). |
-| `TINYLAMB_GOOGLESQL_VERSION` | Override GoogleSQL git tag/branch (`scripts/build_googlesql_parse.sh`). On a full checkout, the script compares `git describe --tags --exact-match` against this value and fails unless they match or `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED=1` is set (so passing a raw commit hash on a full checkout requires `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED=1`; shallow clones without tag objects skip the comparison). |
+| `TINYLAMB_GOOGLESQL_VERSION` | Override the GoogleSQL revision in `scripts/build_googlesql_parse.sh`. The script compares this value with the exact tag returned by `git describe --tags --exact-match HEAD`. If no exact tag is found, it skips the comparison at any checkout depth. A tag mismatch fails the build unless `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED=1` is set. |
 | `TINYLAMB_OCI_DIR` | Remote working directory on OCI fuzz host (`scripts/oci_fuzz.sh`). |
 | `TINYLAMB_OCI_HOST` | SSH target host for OCI fuzzing (`scripts/oci_fuzz.sh`). |
 | `TINYLAMB_OCI_SMALL_DIR` | Remote working directory on small-VM OCI fuzz hosts (`scripts/oci_small_fuzz.sh`). |

@@ -822,8 +822,9 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     if (rel.HasColumnarOnly()) {
       return rel.columnar;
     }
-    ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, built,
-                     BuildColumnarTableFromRows(rel.schema, rel.rows));
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<ColumnarTable>, built,
+        BuildColumnarTableFromRows(rel.schema, rel.InMemoryRows()));
     return std::shared_ptr<const ColumnarTable>(std::move(built));
   };
   ASSIGN_OR_RETURN(std::shared_ptr<const ColumnarTable>, r_tbl,
@@ -1399,8 +1400,9 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
     if (rel.HasColumnarOnly()) {
       return rel.columnar;
     }
-    ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, built,
-                     BuildColumnarTableFromRows(rel.schema, rel.rows));
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<ColumnarTable>, built,
+        BuildColumnarTableFromRows(rel.schema, rel.InMemoryRows()));
     return std::shared_ptr<const ColumnarTable>(std::move(built));
   };
   ASSIGN_OR_RETURN(std::shared_ptr<const ColumnarTable>, r_tbl,

@@ -292,26 +292,34 @@ TEST(ExpressionRewriteTest, CanonicalizeComparison) {
             TypeTag::kConstantValue);
 }
 
+namespace {
+Column BooleanColumn(const char* name) {
+  Column column(name, ValueType::kInt64);
+  column.SetBool(true);
+  return column;
+}
+}  // namespace
+
 TEST(ExpressionRewriteTest, BooleanIdentity) {
+  const Schema schema("t", {BooleanColumn("x"), BooleanColumn("y")});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
   Expression x = ColumnValueExp("x");
-  EXPECT_EQ(ExpressionRewriter(ExpressionRuleSet::Default())
+  EXPECT_EQ(rewriter
                 .Rewrite(BinaryExpressionExp(x, BinaryOperation::kAnd,
                                              ConstantValueExp(Value(true))))
                 ->Type(),
             TypeTag::kColumnValue);
-  Expression rewritten_or =
-      ExpressionRewriter(ExpressionRuleSet::Default())
-          .Rewrite(BinaryExpressionExp(x, BinaryOperation::kOr,
-                                       ConstantValueExp(Value(1))));
+  Expression rewritten_or = rewriter.Rewrite(
+      BinaryExpressionExp(x, BinaryOperation::kOr, ConstantValueExp(Value(1))));
   ASSERT_EQ(rewritten_or->Type(), TypeTag::kConstantValue);
   EXPECT_EQ(rewritten_or->AsConstantValue().GetValue(), Value(true));
-  Expression rewritten_and =
-      ExpressionRewriter(ExpressionRuleSet::Default())
-          .Rewrite(BinaryExpressionExp(x, BinaryOperation::kAnd,
-                                       ConstantValueExp(Value(0))));
+  Expression rewritten_and = rewriter.Rewrite(BinaryExpressionExp(
+      x, BinaryOperation::kAnd, ConstantValueExp(Value(0))));
   ASSERT_EQ(rewritten_and->Type(), TypeTag::kConstantValue);
   EXPECT_EQ(rewritten_and->AsConstantValue().GetValue(), Value(false));
-  EXPECT_EQ(ExpressionRewriter(ExpressionRuleSet::Default())
+  EXPECT_EQ(rewriter
                 .Rewrite(BinaryExpressionExp(x, BinaryOperation::kOr,
                                              ConstantValueExp(Value(false))))
                 ->Type(),
@@ -386,19 +394,19 @@ TEST(ExpressionRewriteTest, BooleanIdentityRefusesNonBoolean) {
 }
 
 TEST(ExpressionRewriteTest, DoubleNegationAndDeMorgan) {
+  const Schema schema("t", {BooleanColumn("x"), BooleanColumn("y")});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
   Expression x = ColumnValueExp("x");
   Expression y = ColumnValueExp("y");
   Expression double_not = UnaryExpressionExp(
       UnaryExpressionExp(x, UnaryOperation::kNot), UnaryOperation::kNot);
-  EXPECT_EQ(ExpressionRewriter(ExpressionRuleSet::Default())
-                .Rewrite(double_not)
-                ->Type(),
-            TypeTag::kColumnValue);
+  EXPECT_EQ(rewriter.Rewrite(double_not)->Type(), TypeTag::kColumnValue);
 
   Expression not_and = UnaryExpressionExp(
       BinaryExpressionExp(x, BinaryOperation::kAnd, y), UnaryOperation::kNot);
-  Expression rewritten =
-      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(not_and);
+  Expression rewritten = rewriter.Rewrite(not_and);
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kOr);
   EXPECT_EQ(rewritten->AsBinaryExpression().Left()->Type(), TypeTag::kUnaryExp);
@@ -566,13 +574,16 @@ TEST(ExpressionRewriteTest, DeeplyNestedExpressionThrowsInsteadOfCrashing) {
 }
 
 TEST(ExpressionRewriteTest, NestedExpressionWithinDepthLimitStillRewrites) {
+  const Schema schema("t", {Column("v", ValueType::kInt64)});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
   Expression expression = ColumnValueExp("v");
   for (int i = 0; i < 400; ++i) {
     expression = BinaryExpressionExp(expression, BinaryOperation::kMultiply,
                                      ConstantValueExp(Value(1)));
   }
-  Expression rewritten =
-      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Expression rewritten = rewriter.Rewrite(expression);
   // The nested identities collapse back to the bare column.
   EXPECT_EQ(rewritten->Type(), TypeTag::kColumnValue);
 }
@@ -595,8 +606,7 @@ TEST(ExpressionRewriteTest, RewriteAppliesSingleRule) {
 }
 
 TEST(ExpressionRewriteTest, NotPushdownRewritesComparisons) {
-  const Schema schema(
-      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema schema("t", {BooleanColumn("x"), BooleanColumn("y")});
   auto rewrite = [&schema](const Expression& expression) {
     ExpressionRewriter rewriter(ExpressionRuleSet::Default());
     rewriter.set_schema(&schema);
@@ -692,8 +702,12 @@ TEST(ExpressionRewriteTest, NotPushdownRewritesLikeAndNullChecks) {
 }
 
 TEST(ExpressionRewriteTest, XorBooleanIdentity) {
-  auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  const Schema schema("t", {BooleanColumn("x"), BooleanColumn("y")});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
+  auto rewrite = [&](const Expression& expression) {
+    return rewriter.Rewrite(expression);
   };
   Expression x = ColumnValueExp("x");
 
@@ -2473,17 +2487,12 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
                        {str, ConstantValueExp(Value(std::string("und:ci")))}),
        ConstantValueExp(Value("^abc.*"))}));
 
-  // An all-constant call folds instead of surviving untouched, so the pin
-  // is that the fold keeps the regex' byte-wise answer rather than the
-  // coerced LIKE/`=` one.
-  // regex_match(AsString(1)='1', '^01$') is FALSE; '1' = '01' would fold
-  // TRUE through integer coercion.
+  // The invalid integer input must still raise a type error. Rewriting
+  // it as equality could silently coerce '01' to 1.
   Expression match_int = FunctionCallExp(
       "regexp_match",
       {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value("^01$"))});
-  Expression rewritten_int = rewriter.Rewrite(match_int);
-  ASSERT_EQ(rewritten_int->Type(), TypeTag::kConstantValue);
-  EXPECT_EQ(rewritten_int->AsConstantValue().GetValue(), Value(false));
+  assert_untouched(match_int);
 
   // regex on the CI-tagged input is still byte-wise: 'ABC' does not match
   // '^abc.*' (FALSE); a LIKE replacement would fold under the tag and
@@ -3240,12 +3249,14 @@ TEST(ExpressionRewriteTest, CanonicalizeBooleanKeepsBooleanExpression) {
 }
 
 TEST(ExpressionRewriteTest, CanonicalizeBooleanComplementsFalseComparison) {
+  const Schema schema("t", {BooleanColumn("a"), BooleanColumn("b")});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
   const Expression or_expr = BinaryExpressionExp(
       ColumnValueExp("a"), BinaryOperation::kOr, ColumnValueExp("b"));
-  const Expression rewritten =
-      ExpressionRewriter(ExpressionRuleSet::Default())
-          .Rewrite(BinaryExpressionExp(or_expr, BinaryOperation::kEquals,
-                                       ConstantValueExp(Value(0))));
+  const Expression rewritten = rewriter.Rewrite(BinaryExpressionExp(
+      or_expr, BinaryOperation::kEquals, ConstantValueExp(Value(0))));
   // = FALSE complements (NOT (a OR b)), and De Morgan then pushes the NOT
   // to (NOT a) AND (NOT b). Either shape proves the comparison folded.
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);

@@ -59,6 +59,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/pax_jit.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/pax_chunk/fsst_like.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_compression.hpp"
 #include "transaction/transaction.hpp"
@@ -765,17 +766,24 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
     const std::vector<slot_t>& projection, const Schema& qualified_schema,
     const Schema& table_schema, const TypedAggregationPlan& plan,
     ExecutionRuntime* runtime, bool dbg) {
+  const bool single_like =
+      plan.filter_disjunctions.empty() && plan.filter_compares.size() == 1 &&
+      plan.filter_compares.front().op == BinaryOperation::kLike;
   if (!PaxCompressedJit::IsAvailable() ||
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
       !plan.key_offsets.empty() || !stmt.GroupBy().empty() ||
       !plan.dependent_key_programs.empty() || !plan.filter_programs.empty() ||
-      !plan.null_filters.empty() || !plan.filter_compares.empty() ||
-      !plan.inlist_compares.empty() || plan.filter_disjunctions.size() != 1 ||
+      !plan.null_filters.empty() || !plan.inlist_compares.empty() ||
+      (!single_like && (!plan.filter_compares.empty() ||
+                        plan.filter_disjunctions.size() != 1)) ||
       plan.aggregates.empty() ||
       tlcs.TotalRows() > static_cast<uint64_t>(INT64_MAX)) {
     return std::optional<Relation>{};
   }
-  const auto& raw_branches = plan.filter_disjunctions[0];
+  using Branch = std::vector<TypedFilterCompare>;
+  const auto raw_branches =
+      single_like ? std::span<const Branch>(&plan.filter_compares, 1)
+                  : std::span<const Branch>(plan.filter_disjunctions.front());
   if (raw_branches.empty() ||
       raw_branches.size() >
           PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches) {
@@ -878,6 +886,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
     std::vector<uint64_t> narrow_bits;
     size_t narrow_match_cnt{0};
     std::optional<PaxCompressedJit::CompiledContainsDfa> contains_dfa;
+    std::optional<FsstLikePattern> fsst_like;
   };
   auto eval_branch_sv = [](const void* ctx, std::string_view sv) -> bool {
     const auto* cmps =
@@ -930,6 +939,41 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
         !br[0].string_constant.empty() && br[0].string_constant.size() <= 63) {
       pb.contains_dfa = PaxCompressedJit::CompiledContainsDfa::Compile(
           br[0].string_constant, /*allow_underscore_wildcard=*/false);
+    }
+
+    // Shift-And already handles literal contains. For other LIKE shapes,
+    // lift the DFA once per FSST region. SQL '_' counts UTF-8 characters,
+    // so never pass an unescaped wildcard to the byte-oriented automaton.
+    if (br.size() == 1 && br[0].op == BinaryOperation::kLike &&
+        !pb.contains_dfa) {
+      const auto& cmp = br.front();
+      using Kind = TypedFilterCompare::StringMatchKind;
+      auto escape = [](std::string_view literal) {
+        std::string result;
+        for (char c : literal) {
+          if (c == '%' || c == '_' || c == '\\') result += '\\';
+          result += c;
+        }
+        return result;
+      };
+      switch (cmp.string_match) {
+        case Kind::kPrefix:
+          pb.fsst_like.emplace(escape(cmp.string_constant) + "%");
+          break;
+        case Kind::kSuffix:
+          pb.fsst_like.emplace("%" + escape(cmp.string_constant));
+          break;
+        case Kind::kContainsTwo:
+          pb.fsst_like.emplace("%" + escape(cmp.string_constant) + "%" +
+                               escape(cmp.string_constant2) + "%");
+          break;
+        case Kind::kLikePattern:
+          if (cmp.string_constant.find_first_of("_\\") == std::string::npos)
+            pb.fsst_like.emplace(cmp.string_constant);
+          break;
+        default:
+          break;
+      }
     }
 
     // Pre-evaluate against file-wide narrow dictionary once if present.
@@ -1073,7 +1117,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
                    PaxCompressedJit::MatchPaxNativeVarCharBlock(
                        mcol.raw_bytes, n, pb.compares, eval_branch_sv,
                        pb.contains_dfa ? &*pb.contains_dfa : nullptr,
-                       &br_mask_bufs[bi])) {
+                       &br_mask_bufs[bi],
+                       pb.fsst_like ? &*pb.fsst_like : nullptr)) {
           auto& dst = spec.branches[spec.num_branches++];
           dst.match_kind =
               PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
@@ -1396,7 +1441,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     return dbg_bail("no clean tlcs");
   }
 
-  if (typed_plan != nullptr && !typed_plan->filter_disjunctions.empty() &&
+  if (typed_plan != nullptr &&
+      (!typed_plan->filter_disjunctions.empty() ||
+       (typed_plan->filter_compares.size() == 1 &&
+        typed_plan->filter_compares.front().op == BinaryOperation::kLike)) &&
       stream_rf == nullptr && !having_expr) {
     ASSIGN_OR_RETURN(std::optional<Relation>, disj_result,
                      TryRunColumnarTlcsDictDisjScalarAggregate(
@@ -4916,7 +4964,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           int64_t last_key = 0;
           uint32_t last_gid = 0;
 
-          for (const uint32_t r : cand_rows) {
+          const bool run_lengths = b0_no_null && k_no_null &&
+                                   !b0->dict_encoded && !cand_rows.empty() &&
+                                   b0->varchar_ends.size() > cand_rows.back();
+          for (size_t pos = 0; pos < cand_rows.size(); ++pos) {
+            const uint32_t r = cand_rows[pos];
             if (!k_no_null && kch->IsNull(r)) {
               if (single_int_count_star) {
                 itable.IncrementNullCount();
@@ -4987,6 +5039,27 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               ++itable.CountAt(gid);
             } else if (q28_fast) {
               RuntimeAggState* st_arr = itable.AggsAt(gid);
+              // Consecutive selected rows of one group share endpoints.
+              // Gaps (including rejected URLs) must never contribute bytes.
+              // Beyond the exact integer range of double, preserve the
+              // original row-by-row addition order.
+              if (run_lengths && st_arr[0].double_val <= 0x1p53 - 0x1p32) {
+                uint32_t last = r;
+                while (pos + 1 < cand_rows.size() &&
+                       cand_rows[pos + 1] == last + 1 &&
+                       kch->int_cells[last + 1] == kval) {
+                  ++pos;
+                  ++last;
+                }
+                const uint32_t start = r == 0 ? 0 : b0->varchar_ends[r - 1];
+                const auto length = b0->varchar_ends[last] - start;
+                const auto count = static_cast<int64_t>(last - r) + 1;
+                st_arr[0].double_val += static_cast<double>(length);
+                st_arr[0].count += count;
+                st_arr[1].count += count;
+                st_arr[0].has_value = st_arr[1].has_value = true;
+                continue;
+              }
               ++st_arr[1].count;
               st_arr[1].has_value = true;
               if (b0_no_null || !b0->IsNull(r)) {
@@ -6325,7 +6398,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       }
     }
   }
-  if (!is_group_all && (topk_two_stage_eligible || markov_having_bounded) &&
+  // When the filter already reads the length stream, deferring AVG
+  // would reread the same offsets and grouping keys after COUNT HAVING.
+  const bool reuse_lengths =
+      key_specs.size() == 1 &&
+      (key_specs[0].kind == ColKeyKind::kColInt64 ||
+       key_specs[0].kind == ColKeyKind::kColDate) &&
+      agg_specs.size() == 2 && agg_specs[0].kind == ColAggKind::kAvgByteLen &&
+      agg_specs[1].kind == ColAggKind::kCountStar &&
+      agg_specs[0].full_col < preds.col_referenced.size() &&
+      preds.col_referenced[agg_specs[0].full_col] != 0;
+  if (!reuse_lengths && !is_group_all &&
+      (topk_two_stage_eligible || markov_having_bounded) &&
       !candidate_blocks.empty() && !agg_specs.empty()) {
     std::vector<uint8_t> is_early(agg_specs.size(), 0);
     for (const PositionalHaving& h : positional_having) {

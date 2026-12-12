@@ -95,7 +95,7 @@ $$\text{cost} = N \cdot \log_2(\max(2.0, N))$$
 - `sort_incremental`: 接頭キーが整列済みの場合の増分整列。
 - `index_scan`: キー順序の提供者（`provided_order`）として機能し、本 Rule のバイパス判定を誘発します。
 - `topn`: ORDER BY と LIMIT が併存する場合に用いられる複合 Rule であり、全ソートを伴わない有界ヒープ処理を担います。
-- `eliminate_double_sort` / `eliminate_sort_under_unordered_consumer`: 論理最適化フェーズにおいて冗長な `kSort` ノードを事前に剪定します。
+- `sort_merge_of_compatible_orders` / `eliminate_sort_under_unordered_consumer`: 論理最適化フェーズにおいて冗長な `kSort` ノードを事前に剪定します。
 
 ## 検証テスト
 

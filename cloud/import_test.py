@@ -22,7 +22,8 @@ def check(binary, root, jobs):
     valid = b"1|0.25|2000-02-29| leading and trailing \n2|0|1999-01-01|\n"
     for invalid in (valid[:-1], valid.replace(b"0.25", b"1x"),
                     valid.replace(b"2000-02-29", b"2001-02-29"),
-                    valid.replace(b" trailing ", b"|trailing"), valid.splitlines(True)[0],
+                    valid.replace(b" trailing ", b"|trailing"),
+                    valid.replace(b" leading", b' "x|y"'), valid.splitlines(True)[0],
                     valid.replace(b" trailing ", b"a" * 65536)):
         data.write_bytes(invalid)
         assert invoke().returncode != 0, repr(invalid[:80])

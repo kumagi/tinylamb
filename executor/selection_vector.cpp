@@ -566,6 +566,12 @@ void SelectionVector::Initialize(size_t count) {
 void SelectionVector::Filter(const ValidityBitmap& validity,
                              SelectionVector* output) const {
   assert(output != nullptr);
+  if (output == this) {
+    std::erase_if(output->indices_, [&](uint32_t idx) {
+      return idx >= validity.Size() || !validity.Get(idx);
+    });
+    return;
+  }
   output->Clear();
   output->Reserve(indices_.size());
   for (uint32_t idx : indices_) {
@@ -578,6 +584,10 @@ void SelectionVector::Filter(const ValidityBitmap& validity,
 void SelectionVector::Filter(const std::function<bool(uint32_t)>& pred,
                              SelectionVector* output) const {
   assert(output != nullptr);
+  if (output == this) {
+    std::erase_if(output->indices_, std::not_fn(std::cref(pred)));
+    return;
+  }
   output->Clear();
   output->Reserve(indices_.size());
   for (uint32_t idx : indices_) {

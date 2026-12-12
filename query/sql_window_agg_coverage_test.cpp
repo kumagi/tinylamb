@@ -1316,7 +1316,8 @@ TEST_F(WindowSqlCov, ElementwiseWindowAggregatesOverArrays) {
   ASSERT_TRUE(r[2].IsArray());
   EXPECT_EQ(r[2].ArrayElements().size(), 2U);
   EXPECT_DOUBLE_EQ(r[2].ArrayElements()[0].value.double_value, 60.0);
-  EXPECT_EQ(r[2].ArrayElements()[1], Value(60));
+  // The array constructor promotes both elements to FLOAT64.
+  EXPECT_EQ(r[2].ArrayElements()[1], Value(60.0));
 }
 
 TEST_F(WindowSqlCov, WindowAggregatesOverDatesKeepElementTypes) {

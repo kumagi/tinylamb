@@ -1398,6 +1398,14 @@ bool TryFilterColumnarTable(TransactionContext& context,
           continue;
         }
       }
+      if (!has_rf && filter.witnessed_null_prefix) {
+        const auto& key = chunk.columns[*filter.witnessed_null_prefix];
+        for (size_t r = 0; r < nrows; ++r) {
+          if (key.IsNull(r)) sel.push_back(static_cast<uint32_t>(r));
+        }
+        has_sel = true;
+        if (empty_now()) continue;
+      }
       for (const SimpleComparePredicate& pred : filter.simple) {
         apply_simple_pred(w, chunk, pred, &scratch_row, &sel, &has_sel);
         if (empty_now()) {
@@ -2208,17 +2216,22 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
             const size_t end = std::min(src_rows.size(), begin + chunk_rows);
             for (size_t i = begin; i < end; ++i) {
               const Row& row = src_rows[i];
-              if (runtime_filter != nullptr && runtime_filter->enabled() &&
-                  runtime_filter->column < row.Count()) {
-                const Value& key = row[runtime_filter->column];
-                if (runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                           key.IsNull(), key.value.int_value)) {
+              if (runtime_filter != nullptr && runtime_filter->enabled()) {
+                const auto rejects = [&](const ScanRuntimeFilter& filter_key) {
+                  if (!filter_key.enabled() || filter_key.column >= row.Count())
+                    return false;
+                  const Value& key = row[filter_key.column];
+                  if (!key.IsNull() &&
+                      (key.type != filter_key.type ||
+                       !filter_key.Reject(key.value.int_value)))
+                    return false;
                   ++key_rejected;
-                  if (key.IsNull()) {
-                    ++key_null_rejected;
-                  }
+                  if (key.IsNull()) ++key_null_rejected;
+                  return true;
+                };
+                if (rejects(*runtime_filter) ||
+                    std::ranges::any_of(runtime_filter->extra, rejects))
                   continue;
-                }
               }
               switch (
                   MatchScanFilterWorker(row, match_schema, filter, programs)) {

@@ -1040,6 +1040,9 @@ bool UnionBranchesAgreeForScalarPushdown(
   std::vector<Schema> branch_schemas;
   branch_schemas.reserve(branches.size());
   for (const SelectStatement* b : branches) {
+    if (b == nullptr || b->SelectList().size() != referenced_cols.size()) {
+      return false;
+    }
     auto s = ResolveStaticBranchSchema(*b, inherited_ctes, context);
     if (!s.has_value()) {
       return false;

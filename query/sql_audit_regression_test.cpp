@@ -888,8 +888,8 @@ TEST_F(SqlAuditRegressionTest, NullSafeJoinFoldsSignedZero) {
 // ClickBench Q1 at 30M rows: `SELECT COUNT(*)` on a wide row table must not
 // decode (or demand a full-width columnar snapshot of) every column. The
 // pipeline lowering routes keyless scalar aggregates through
-// EmitScalarAggregation, whose COUNT(*) rule narrows the scan to one cell.
-TEST_F(SqlAuditRegressionTest, CountStarOnWideTableScansOneColumn) {
+// EmitScalarAggregation, whose COUNT(*) rule needs only the row count.
+TEST_F(SqlAuditRegressionTest, CountStarOnWideTableSkipsAllPayloadColumns) {
   Rows(
       "CREATE TABLE audit_wide (a INT64, b STRING, c INT64, d DOUBLE, "
       "e STRING, f INT64)");
@@ -908,7 +908,7 @@ TEST_F(SqlAuditRegressionTest, CountStarOnWideTableScansOneColumn) {
       text += value.AsString();
     }
   }
-  EXPECT_NE(text.find("columns=1/6"), std::string::npos) << text;
+  EXPECT_NE(text.find("columns=0/6"), std::string::npos) << text;
 }
 
 // bugs2.md P847: derived-table flattening could not see inside kQueryExp

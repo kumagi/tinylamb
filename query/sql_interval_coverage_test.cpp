@@ -84,6 +84,21 @@ class SqlIntervalCoverageTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
+TEST_F(SqlIntervalCoverageTest, UnsignedHoursMustFitSignedIntervalAmount) {
+  ExpectScalar(
+      "SELECT TIME_ADD(TIME '00:00:00', INTERVAL CAST(2 AS UINT64) HOUR)",
+      Value("02:00:00"));
+
+  ExpectThrow(
+      "SELECT TIME_ADD(TIME '00:00:00', INTERVAL 18446744073709551615 HOUR)");
+  ExpectThrow(
+      "SELECT TIME_SUB(TIME '00:00:00', INTERVAL CAST(18446744073709551615 AS "
+      "UINT64) HOUR)");
+  ExpectThrow(
+      "SELECT TIME_ADD(TIME '00:00:00', INTERVAL x HOUR) FROM (SELECT "
+      "CAST(18446744073709551615 AS UINT64) AS x)");
+}
+
 TEST_F(SqlIntervalCoverageTest, SingleUnitForms) {
   ExpectScalar("SELECT INTERVAL '1' YEAR", Value("1-0 0 0:0:0").WithInterval());
   ExpectScalar("SELECT INTERVAL '2' MONTH",

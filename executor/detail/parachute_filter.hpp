@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_PARACHUTE_FILTER_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_PARACHUTE_FILTER_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -65,10 +66,22 @@ struct ParachuteBinSpec {
       std::span<const int64_t> values) const noexcept;
 };
 
+// When the attribute is the PK itself we can fingerprint FK bits directly,
+// without a lookup. Each group of four bits gives a candidate 16-bin
+// partition. The filtered dimension supplies the allowed bins.
+struct ParachuteKeyMask {
+  std::array<uint16_t, 8> masks{};
+  void Observe(int64_t pk) noexcept;
+};
+
 class ParachuteFingerprintColumn {
  public:
   ParachuteFingerprintColumn() = default;
   explicit ParachuteFingerprintColumn(ParachuteBinSpec spec);
+
+  // Returns zero to bypass pruning when the sample is not selective.
+  [[nodiscard]] uint16_t PrepareKeys(std::span<const int64_t> keys,
+                                     const ParachuteKeyMask& allowed);
 
   // Build the FK-side fingerprint column from FK keys and a PK->attribute map.
   // Rows with NULL FK (null_flags[i] != 0) or unmatched PK receive bitmask 0

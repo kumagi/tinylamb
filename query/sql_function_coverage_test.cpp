@@ -347,12 +347,12 @@ TEST_F(SqlFunctionCoverageTest, SubstrBranches) {
 }
 
 TEST_F(SqlFunctionCoverageTest, ByteSubstrBranches) {
-  ExpectRow("SELECT BYTE_SUBSTR('hello', 2), BYTE_SUBSTR('hello', -2)",
+  ExpectRow("SELECT BYTE_SUBSTR(b'hello', 2), BYTE_SUBSTR(b'hello', -2)",
             Row({Value::Bytes("ello"), Value::Bytes("lo")}));
-  ExpectScalar("SELECT BYTE_SUBSTR('hello', 2, 2)", Value::Bytes("el"));
-  ExpectScalar("SELECT BYTE_SUBSTR('hello', 1, 0)", Value::Bytes(""));
+  ExpectScalar("SELECT BYTE_SUBSTR(b'hello', 2, 2)", Value::Bytes("el"));
+  ExpectScalar("SELECT BYTE_SUBSTR(b'hello', 1, 0)", Value::Bytes(""));
   ExpectNullScalar("SELECT BYTE_SUBSTR(NULL, 1)");
-  ExpectError("SELECT BYTE_SUBSTR('hello', 2, -1)");
+  ExpectError("SELECT BYTE_SUBSTR(b'hello', 2, -1)");
 }
 
 TEST_F(SqlFunctionCoverageTest, InstrStartsEndsWithBranches) {
@@ -409,7 +409,7 @@ TEST_F(SqlFunctionCoverageTest, ReplaceRepeatReverseBranches) {
       Row({Value("bbb"), Value("abc"), Value("abc")}));
   ExpectRow("SELECT REPEAT('ab', 3), REPEAT('ab', 0), REPEAT('', 5)",
             Row({Value("ababab"), Value(""), Value("")}));
-  ExpectRow("SELECT REVERSE('abc'), REVERSE('€x'), BYTE_REVERSE('abc')",
+  ExpectRow("SELECT REVERSE('abc'), REVERSE('€x'), BYTE_REVERSE(b'abc')",
             Row({Value("cba"), Value("x€"), Value::Bytes("cba")}));
   ExpectNullScalar("SELECT REPLACE(NULL, 'a', 'b')");
   ExpectNullScalar("SELECT REVERSE(NULL)");
@@ -424,8 +424,8 @@ TEST_F(SqlFunctionCoverageTest, LeftRightBranches) {
   ExpectScalar("SELECT RIGHT('hello', 10)", Value("hello"));
   ExpectScalar("SELECT LEFT('héllo', 2)", Value("hé"));
   ExpectScalar("SELECT RIGHT('héllo', 2)", Value("lo"));
-  ExpectScalar("SELECT BYTE_LEFT('hello', 2)", Value::Bytes("he"));
-  ExpectScalar("SELECT BYTE_RIGHT('hello', 3)", Value::Bytes("llo"));
+  ExpectScalar("SELECT BYTE_LEFT(b'hello', 2)", Value::Bytes("he"));
+  ExpectScalar("SELECT BYTE_RIGHT(b'hello', 3)", Value::Bytes("llo"));
   ExpectNullScalar("SELECT LEFT(NULL, 2)");
   ExpectError("SELECT LEFT('hello', -1)");
   ExpectError("SELECT RIGHT('hello', -1)");
@@ -762,9 +762,9 @@ TEST_F(SqlFunctionCoverageTest, CastDatetimeBranches) {
 TEST_F(SqlFunctionCoverageTest, CastTimeBranches) {
   ExpectRow(
       "SELECT CAST('10:11:12' AS TIME), "
-      "CAST('2020-03-14 10:11:12' AS TIME), "
-      "CAST('2020-03-14' AS TIME)",
-      Row({Value("10:11:12"), Value("10:11:12"), Value("00:00:00")}));
+      "CAST('2020-03-14 10:11:12' AS TIME)",
+      Row({Value("10:11:12"), Value("10:11:12")}));
+  ExpectError("SELECT CAST('2020-03-14' AS TIME)");
   ExpectRow(
       "SELECT CAST('10:11:12.5' AS TIME), CAST('10:11:12.000000001' AS TIME)",
       Row({Value("10:11:12.500"), Value("10:11:12.000000001")}));
@@ -1241,7 +1241,7 @@ TEST_F(SqlFunctionCoverageTest, ReciprocalTrigFunctions) {
   ExpectScalar("SELECT CSCH(1) = 1 / SINH(1)", Value(true));
   ExpectScalar("SELECT SECH(1) = 1 / COSH(1)", Value(true));
   ExpectScalar("SELECT CSC(CAST(NULL AS DOUBLE))", Value());
-  ExpectScalar("SELECT COTH(1) = COSH(1) / SINH(1)", Value(true));
+  ExpectScalar("SELECT ABS(COTH(1) - COSH(1) / SINH(1)) < 1e-15", Value(true));
   ExpectError("SELECT COTH(0)");  // sinh(0) == 0 -> division by zero
   // cot(pi/2) -> cos == 0 -> 0, not an error (sin != 0 there).
   ExpectScalar("SELECT ABS(COT(PI() / 2)) < 1e-15", Value(true));

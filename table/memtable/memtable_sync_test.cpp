@@ -56,6 +56,33 @@ class MemTableSyncTest : public ::testing::Test {
   Capture capture_;
 };
 
+TEST_F(MemTableSyncTest, MissingOutputsDoNotDrainOrChangeEntries) {
+  const auto schema = MakeSyncSchema();
+  MemTable table(schema);
+  const Row original({Value(7), Value(42)});
+  ASSERT_SUCCESS(table.Put(original));
+  std::vector<char> blob;
+  std::vector<uint32_t> keys, rows;
+  size_t generation = 42;
+  const auto key = KeyOf(schema, 7);
+
+  EXPECT_EQ(table.Lookup(key, nullptr), Status::kInvalidArgument);
+  EXPECT_EQ(table.Sync(nullptr, &keys, &rows, &generation),
+            Status::kInvalidArgument);
+  EXPECT_EQ(table.Sync(&blob, nullptr, &rows, &generation),
+            Status::kInvalidArgument);
+  EXPECT_EQ(table.Sync(&blob, &keys, nullptr, &generation),
+            Status::kInvalidArgument);
+  EXPECT_EQ(table.Sync(&blob, &keys, &rows, nullptr), Status::kInvalidArgument);
+
+  EXPECT_EQ(generation, 42U);
+  const auto value = table.Get(key);
+  ASSERT_TRUE(value.HasValue()) << value.GetStatus();
+  EXPECT_EQ(value.Value(), original);
+  ASSERT_SUCCESS(table.Sync(&blob, &keys, &rows, &generation));
+  EXPECT_EQ(keys.size(), 1U);
+}
+
 TEST_F(MemTableSyncTest, PutSyncFiresDurabilityHookAndDrainsEntryIntoRun) {
   Schema sc = MakeSyncSchema();
   MemTable mt(sc);

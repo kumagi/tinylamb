@@ -175,7 +175,7 @@ struct LsmTreeState {
     size_t bytes =
         sizeof(LsmSortedRun) + (r.blocks.size() * sizeof(LsmRunBlockMeta));
     for (const LsmRunBlockMeta& bm : r.blocks) {
-      bytes += bm.last_key.size();
+      bytes += bm.last_key.size() + bm.FilterBytes();
     }
     return bytes;
   }

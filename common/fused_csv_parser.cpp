@@ -282,6 +282,36 @@ bool FusedCsvParser::ParseChunk(
   const char delim = options.delimiter;
   const char quote = options.quote;
 
+  if (options.raw_fields) {
+    // A record belongs to the chunk containing its first byte. No quote
+    // parity pass or speculative replay is necessary in this dialect.
+    std::size_t start = chunk_begin;
+    if ((is_first_chunk && options.has_header) ||
+        (start > 0 && data[start - 1] != '\n')) {
+      const auto lf = data.find('\n', start);
+      if (lf == std::string_view::npos) return false;
+      start = lf + 1;
+    }
+    std::vector<std::string_view> columns;
+    while (start < chunk_end && start < len) {
+      const auto lf = data.find('\n', start);
+      auto line = data.substr(start, lf - start);
+      columns.clear();
+      for (;;) {
+        const auto sep = line.find(delim);
+        columns.push_back(line.substr(0, sep));
+        if (sep == std::string_view::npos ||
+            columns.size() == options.max_fields)
+          break;
+        line.remove_prefix(sep + 1);
+      }
+      on_row(CsvRowView(columns.data(), columns.size()));
+      if (lf == std::string_view::npos) break;
+      start = lf + 1;
+    }
+    return false;
+  }
+
   // Compute exact quote parity over [chunk_begin, chunk_end) for O(T)
   // reconciliation in the parallel driver.
   const bool parity =

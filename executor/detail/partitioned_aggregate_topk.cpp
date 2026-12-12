@@ -487,7 +487,7 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
 // CB-7: Exact heavy-hitter pruning via quotient hash-bucket upper bounds for
 // `GROUP BY keys ORDER BY COUNT(*) DESC LIMIT K` (ClickBench Q13, Q15, Q17,
 // Q19, Q34, Q35, Q37, Q38). Eliminates multi-GB VARCHAR slab serialization and
-// disk spilling by counting quotient buckets in L2/L3 cache first (2^16 buckets
+// disk spilling by counting quotient buckets in L2/L3 cache first (2^18 buckets
 // for 16..127 filtered blocks, 2^20 buckets for >= 128 blocks), then
 // aggregating exact key tuples only for the <= 2,048 heaviest buckets and
 // certifying `tau > max_bucket_outside_S` before returning!

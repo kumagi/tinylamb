@@ -851,6 +851,17 @@ StatusOr<Value> EvaluateTypedIntExprOnRow(const TypedIntExprInput& expr,
                        "typed INT expression operand stack overflow");
   }
   for (const TypedIntExprOp& op : expr.ops) {
+    using Kind = TypedIntExprOp::Kind;
+    if ((op.kind == Kind::kAdd || op.kind == Kind::kSub ||
+         op.kind == Kind::kMul) &&
+        sp < 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "typed INT expression stack underflow");
+    }
+    if (op.kind == Kind::kLoadIntCol && op.column >= row.Count()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "typed INT expression column out of bounds");
+    }
     switch (op.kind) {
       case TypedIntExprOp::Kind::kLoadIntCol: {
         const Value& v = row[op.column];
@@ -866,7 +877,7 @@ StatusOr<Value> EvaluateTypedIntExprOnRow(const TypedIntExprInput& expr,
       case TypedIntExprOp::Kind::kAdd: {
         int64_t out = 0;
         if (__builtin_add_overflow(stack[sp - 2], stack[sp - 1], &out)) {
-          return StatusError(StatusCode::kInvalidArgument,
+          return StatusError(StatusCode::kIsInfinity,
                              "integer overflow on '+'");
         }
         stack[sp - 2] = out;
@@ -876,7 +887,7 @@ StatusOr<Value> EvaluateTypedIntExprOnRow(const TypedIntExprInput& expr,
       case TypedIntExprOp::Kind::kSub: {
         int64_t out = 0;
         if (__builtin_sub_overflow(stack[sp - 2], stack[sp - 1], &out)) {
-          return StatusError(StatusCode::kInvalidArgument,
+          return StatusError(StatusCode::kIsInfinity,
                              "integer overflow on '-'");
         }
         stack[sp - 2] = out;
@@ -886,7 +897,7 @@ StatusOr<Value> EvaluateTypedIntExprOnRow(const TypedIntExprInput& expr,
       case TypedIntExprOp::Kind::kMul: {
         int64_t out = 0;
         if (__builtin_mul_overflow(stack[sp - 2], stack[sp - 1], &out)) {
-          return StatusError(StatusCode::kInvalidArgument,
+          return StatusError(StatusCode::kIsInfinity,
                              "integer overflow on '*'");
         }
         stack[sp - 2] = out;
@@ -894,6 +905,10 @@ StatusOr<Value> EvaluateTypedIntExprOnRow(const TypedIntExprInput& expr,
         break;
       }
     }
+  }
+  if (sp != 1) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "typed INT expression requires one result");
   }
   return Value(stack[0]);
 }
@@ -935,6 +950,17 @@ Value EvaluateTypedDoubleExprOnRow(const TypedDoubleExprInput& expr,
     return {};
   }
   for (const TypedDoubleExprOp& op : expr.ops) {
+    using Kind = TypedDoubleExprOp::Kind;
+    if ((op.kind == Kind::kAdd || op.kind == Kind::kSub ||
+         op.kind == Kind::kMul) &&
+        sp < 2) {
+      return {};
+    }
+    if ((op.kind == Kind::kLoadDoubleCol ||
+         op.kind == Kind::kLoadIntColAsDouble) &&
+        op.column >= row.Count()) {
+      return {};
+    }
     switch (op.kind) {
       case TypedDoubleExprOp::Kind::kLoadDoubleCol: {
         const Value& v = row[op.column];
@@ -987,7 +1013,7 @@ Value EvaluateTypedDoubleExprOnRow(const TypedDoubleExprInput& expr,
         break;
     }
   }
-  return Value(stack[0]);
+  return sp == 1 ? Value(stack[0]) : Value();
 }
 
 Value EvaluateTypedCoalesceDoubleOnRow(const TypedCoalesceDoubleInput& coalesce,

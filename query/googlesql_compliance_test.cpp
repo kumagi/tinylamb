@@ -523,6 +523,17 @@ TEST(GoogleSqlComplianceFile,
   EXPECT_EQ(FormatComplianceValue(confused_bytes), "ARRAY<BYTES>[3]");
 }
 
+TEST(GoogleSqlComplianceFile, NamedStructArrayRequiresMatchingFieldTypes) {
+  const Value rows =
+      Value::Array({Value::Struct({{"a", Value(1)}, {"b", Value("x")}})},
+                   "STRUCT<INT64, STRING>");
+
+  EXPECT_TRUE(ComplianceValueMatches(
+      rows, R"(ARRAY<STRUCT<a INT64, b STRING>>[{1, "x"}])"));
+  EXPECT_FALSE(ComplianceValueMatches(
+      rows, R"(ARRAY<STRUCT<a STRING, b INT64>>[{1, "x"}])"));
+}
+
 TEST(GoogleSqlComplianceFile, MatchesIntBoolAndNull) {
   EXPECT_TRUE(ComplianceValueMatches(Value(int64_t{1}), "1"));
   EXPECT_TRUE(ComplianceValueMatches(Value(int64_t{1}), "true"));

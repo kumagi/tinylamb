@@ -162,6 +162,9 @@ bool ParseProbeSpec(const std::string& spec, int* kind, int64_t* p1,
   *part = static_cast<int>(vals[4]);
   *flags = vals[5];
   *def = vals[6];
+  if (*kind == 50 && *p1 <= 0) {
+    return false;  // NTILE requires a positive bucket count.
+  }
   *sql = spec.substr(pos);
   return !sql->empty();
 }

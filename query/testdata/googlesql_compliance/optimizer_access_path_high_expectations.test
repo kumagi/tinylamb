@@ -130,10 +130,10 @@ SELECT COUNT(*) AS n FROM access_input
 ARRAY<STRUCT<n INT64>>[{10}]
 ==
 
-# The primary key is unique, so DISTINCT is redundant. The cheap projected
-# full scan retains the proven physical ordering on this unchanged fixture.
+# The primary key is unique, so DISTINCT is redundant. The covering index
+# provides the requested order without reading the other columns.
 [mode=explain]
-[plan_contains=FullScan: access_input]
+[plan_contains=IndexOnlyScan: access_input]
 [plan_not_contains=HashDistinct]
 [plan_not_contains=SortDistinct]
 [name=distinct_primary_key_is_eliminated]

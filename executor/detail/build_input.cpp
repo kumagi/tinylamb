@@ -105,6 +105,168 @@ void CollectColumnsRecursive(  // NOLINT(misc-no-recursion)
   }
 }
 
+// For a positive WHERE disjunction over two dimensions, propagate each
+// branch's possible keys to the fact. Keep the original joins and residual:
+// non-unique keys can only enlarge the candidate set. Test the OR once per
+// fact position, never once per matching dimension row.
+void PruneDisjunctiveFact(TransactionContext& context, const CteMap& ctes,
+                          const std::vector<PredicateInfo>& predicates,
+                          std::vector<Relation>& inputs) {
+  const auto it = std::ranges::find_if(predicates, [](const auto& p) {
+    return p.contains_query && p.expression &&
+           p.expression->Type() == TypeTag::kBinaryExp &&
+           p.expression->AsBinaryExpression().Op() == BinaryOperation::kOr;
+  });
+  if (it == predicates.end() || !Relation::HasAmpleMemoryBudget()) return;
+  const auto& disjunction = it->expression->AsBinaryExpression();
+  Expression prefix_expr = disjunction.Left();
+  Expression membership = disjunction.Right();
+  if (prefix_expr->Type() == TypeTag::kQueryExp)
+    std::swap(prefix_expr, membership);
+  if (membership->Type() != TypeTag::kQueryExp) return;
+  const auto& query = membership->AsQueryExpression();
+  if (!query.Query() || !query.Test() ||
+      query.Test()->Type() != TypeTag::kColumnValue ||
+      query.Mode() != QuantifierMode::kIn || query.Negated() ||
+      StatementContainsVolatileFunction(*query.Query()))
+    return;
+  const Schema schema = ConcatRelationSchemas(inputs);
+  auto prefix = TryCompilePrefixIn(prefix_expr, schema);
+  if (!prefix) return;
+  const auto probe =
+      LocalColumnOffset(schema, query.Test()->AsColumnValue().GetColumnName());
+  if (!probe || schema.GetColumn(*probe).Type() != ValueType::kVarChar ||
+      schema.GetColumn(*probe).GetCollation() != 0 ||
+      schema.GetColumn(prefix->column).GetCollation() != 0)
+    return;
+  struct Slot {
+    size_t rel;
+    size_t col;
+  };
+  const auto locate = [&](size_t offset) {
+    size_t i = 0;
+    while (i < inputs.size() && offset >= inputs[i].schema.ColumnCount()) {
+      offset -= inputs[i++].schema.ColumnCount();
+    }
+    return Slot{i, offset};
+  };
+  const Slot a = locate(prefix->column), b = locate(*probe);
+  if (a.rel == b.rel) return;
+  struct Edge {
+    Slot from;
+    Slot to;
+  };
+  std::vector<Edge> edges;
+  for (const auto& p : predicates) {
+    if (!p.resolved || p.contains_query || p.sources.size() != 2 ||
+        !IsColumnEqualityPredicate(p.expression))
+      continue;
+    const auto& eq = p.expression->AsBinaryExpression();
+    if (eq.Op() != BinaryOperation::kEquals) continue;
+    auto l =
+        LocalColumnOffset(schema, eq.Left()->AsColumnValue().GetColumnName());
+    auto r =
+        LocalColumnOffset(schema, eq.Right()->AsColumnValue().GetColumnName());
+    if (!l || !r || schema.GetColumn(*l).Type() != ValueType::kInt64 ||
+        schema.GetColumn(*r).Type() != ValueType::kInt64 ||
+        schema.GetColumn(*l).IsUnsigned() || schema.GetColumn(*r).IsUnsigned())
+      continue;
+    const auto x = locate(*l), y = locate(*r);
+    if (x.rel == y.rel || !inputs[x.rel].HasColumnarOnly() ||
+        !inputs[y.rel].HasColumnarOnly())
+      continue;
+    edges.push_back({x, y});
+    edges.push_back({y, x});
+  }
+  // The prefix may be on a snowflake dimension one hop further away.
+  for (const auto& right : edges) {
+    if (right.from.rel != b.rel || right.to.rel == a.rel) continue;
+    auto& fact = inputs[right.to.rel];
+    if (fact.TotalRows() < 1024 || fact.schema.ColumnCount() > 32) continue;
+    for (const auto& left : edges) {
+      if (left.from.rel != a.rel || left.to.rel == b.rel) continue;
+      const Edge* bridge = nullptr;
+      if (left.to.rel != right.to.rel) {
+        auto e = std::ranges::find_if(edges, [&](const Edge& edge) {
+          return edge.from.rel == left.to.rel && edge.to.rel == right.to.rel;
+        });
+        if (e == edges.end()) continue;
+        bridge = &*e;
+      }
+      const FilterCompileEnv env{.context = &context, .ctes = &ctes};
+      auto filter = CompileScanFilter({membership}, schema, &env);
+      if (filter.prebuilt_membership.size() != 1) return;
+      auto& members = filter.prebuilt_membership.front();
+      if (!members.string_values || members.negated) return;
+      // Keep the scan filter's non-binary and special-value comparison.
+      members.column = 0;
+      Row probe_row;
+      probe_row.values_.resize(1);
+      // Bound speculative work and storage. Dense matches use the normal join.
+      constexpr size_t cap = 8192;
+      const auto collect = [&](Slot key, size_t col, auto match,
+                               FlatIntSet& keys) {
+        for (const auto& chunk : inputs[key.rel].columnar->chunks) {
+          for (size_t r = 0; r < chunk.rows; ++r) {
+            int64_t k;
+            if (match(chunk.columns[col], r) &&
+                chunk.columns[key.col].TryReadNonNullInt(r, &k)) {
+              keys.Insert(k);
+              if (keys.Size() > cap) return false;
+            }
+          }
+        }
+        return true;
+      };
+      FlatIntSet first, second, via;
+      if (!collect(
+              left.from, a.col,
+              [&](const ColumnarColumn& c, size_t r) {
+                std::string_view v;
+                return c.TryReadNonNullString(r, &v) && prefix->Matches(v);
+              },
+              first) ||
+          !collect(
+              right.from, b.col,
+              [&](const ColumnarColumn& c, size_t r) {
+                c.WriteValueInto(r, &probe_row.values_.front());
+                return MatchPrebuiltMembership(probe_row, members);
+              },
+              second))
+        return;
+      if (bridge && !collect(
+                        bridge->from, left.to.col,
+                        [&](const ColumnarColumn& c, size_t r) {
+                          int64_t k;
+                          return c.TryReadNonNullInt(r, &k) &&
+                                 first.Contains(k);
+                        },
+                        via))
+        return;
+      const auto& keys = bridge ? via : first;
+      const auto fk = bridge ? bridge->to : left.to;
+      std::vector<Row> selected;
+      for (const auto& chunk : fact.columnar->chunks) {
+        for (size_t r = 0; r < chunk.rows; ++r) {
+          int64_t k;
+          if ((chunk.columns[fk.col].TryReadNonNullInt(r, &k) &&
+               keys.Contains(k)) ||
+              (chunk.columns[right.to.col].TryReadNonNullInt(r, &k) &&
+               second.Contains(k))) {
+            if (selected.size() >= std::min(cap, fact.TotalRows() / 4)) return;
+            chunk.MaterializeRowInto(r, &selected.emplace_back());
+          }
+        }
+      }
+      auto reduced = BuildColumnarTableFromRows(fact.schema, selected);
+      if (reduced.HasValue()) {
+        fact.SetColumnarTable(reduced.MoveValue(), fact.uniform_cell_types);
+      }
+      return;
+    }
+  }
+}
+
 }  // namespace
 
 StatusOr<Relation> BuildInput(TransactionContext& context,
@@ -837,13 +999,16 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         relations[i] = std::move(loaded_rel);
       }
     }
-    Relation prefix = std::move(relations.front());
-    for (size_t i = 1; i < nested_begin; ++i) {
-      ASSIGN_OR_RETURN(
-          Relation, prefix_r,
-          (Join(context, std::move(prefix), std::move(relations[i]),
-                statement.Sources()[i], outer, ctes)));
-      prefix = std::move(prefix_r);
+    Relation prefix;
+    if (nested_begin != 0) {
+      prefix = std::move(relations.front());
+      for (size_t i = 1; i < nested_begin; ++i) {
+        ASSIGN_OR_RETURN(
+            Relation, prefix_r,
+            (Join(context, std::move(prefix), std::move(relations[i]),
+                  statement.Sources()[i], outer, ctes)));
+        prefix = std::move(prefix_r);
+      }
     }
     Relation nested = std::move(relations[nested_begin]);
     for (size_t i = nested_begin + 1; i < relations.size(); ++i) {
@@ -852,6 +1017,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           (Join(context, std::move(nested), std::move(relations[i]),
                 statement.Sources()[i], outer, ctes)));
       nested = std::move(nested_r);
+    }
+    if (nested_begin == 0) {
+      return nested;
     }
     return Join(context, std::move(prefix), std::move(nested),
                 statement.Sources()[nested_begin], outer, ctes);
@@ -5712,6 +5880,13 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     propagate_small_domain(idx);
   }
 
+  if (plain_inner_sources && !outer && !deferred_probe_rel &&
+      !*where_fully_applied && relations.size() >= 3 && !has_nested_join &&
+      std::ranges::all_of(base_sources, [](bool base) { return base; }) &&
+      !StatementContainsVolatileFunction(statement)) {
+    PruneDisjunctiveFact(context, ctes, where_predicates, relations);
+  }
+
   // Exact PK Semi-Join Absorption: when a loaded LSTable base table only
   // projects its single Primary Key column (not referenced in SELECT,
   // GROUP BY, HAVING, ORDER BY, DistinctOn, or non-equality predicates) and
@@ -7710,9 +7885,17 @@ run_zero_payload_first:
   // VLDB'26 Per-Split Query Plans: execute 3-way chain equi-joins by
   // partitioning the bridge relation into skew splits with opposite join
   // orders per split, avoiding monolithic intermediate blowup.
-  if (!star_joined && all_inner_equi_sources && non_absorbed_count == 3 &&
-      !deferred_probe_rel.has_value() && IsSplitJoinEnabled() &&
-      IsPerSplitPlanEnabled()) {
+  // A residual subquery needs the joined columns for filtering before
+  // grouping. Prefer the late-materializing hash joins over copying both
+  // dimension payloads into the split-chain intermediate.
+  const bool grouped_probe =
+      !*where_fully_applied && statement.HasLimit() &&
+      !statement.GroupBy().empty() && !statement.OrderBy().empty() &&
+      std::ranges::any_of(where_predicates,
+                          [](const auto& p) { return p.contains_query; });
+  if (!grouped_probe && !star_joined && all_inner_equi_sources &&
+      non_absorbed_count == 3 && !deferred_probe_rel.has_value() &&
+      IsSplitJoinEnabled() && IsPerSplitPlanEnabled()) {
     ASSIGN_OR_RETURN(
         std::optional<Relation>, chain_split_joined,
         TryPerSplitChainJoin(context, relations, absorbed, predicates,

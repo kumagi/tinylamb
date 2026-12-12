@@ -4,6 +4,38 @@
 
 共通SQLをローカルTCP経由で実行し、OLAP、OLTP、読み書き混在の性能と結果の正しさを比較する。データベース本体の変更は不要。測定値はクライアントでのSQL送信から全結果の取得までを含む。
 
+## 分析クエリの ADBC 計測
+
+`run.py`、`tpch_pg.py`、`tpch.py`、`tpcds.py`、`clickbench.py`、
+`analytics_bench.py`、`cloud_bi_bench.py` は、利用可能な ADBC ドライバーを既定で使う。
+ADBC では `execute()` の直前から Arrow バッチを最後まで読み切るまでを測り、
+既存の正解照合に必要な Python 行への変換は計測後に行う。実際に選んだ接続経路は
+各実行の JSON に `transport` または `query_transport` として保存する。
+
+| DB／接続経路 | ADBC の準備 |
+| --- | --- |
+| TinyLamb 組み込み | `-DTINYLAMB_ENABLE_ADBC=ON` で `adbc_driver_tinylamb` をビルドする。比較バイナリと同じビルドの共有ライブラリを使う。別の場所にある場合は `TINYLAMB_BENCH_ADBC_LIBRARY` に絶対パスを指定する |
+| TinyLamb サーバー | `adbc-driver-postgresql` を使う。型解決を `builtin` にし、`COPY` を無効にする |
+| PostgreSQL | `adbc-driver-postgresql` を使う |
+| DuckDB 組み込み | `duckdb` wheel 同梱のドライバーを使う |
+| DuckDB Quack | `dbc install quack` |
+| ClickHouse | `dbc install clickhouse` |
+| MySQL | `dbc install mysql` |
+| Oracle Free | `dbc install oracle --pre` |
+| Lakeserve | 0.2.1 以降の PostgreSQL エンドポイントに `adbc-driver-postgresql` で接続する。0.2.0 は HTTP JSON API を使う |
+
+Python 側の依存関係は `requirements.txt` または `requirements-tpcds.txt` から
+インストールできる。追加ドライバーは [dbc の手順](https://docs.columnar.tech/dbc/guides/installing/)
+に従ってインストールする。全対応エンジンで ADBC が必須の計測には
+`TINYLAMB_BENCH_QUERY_DRIVER=adbc` を指定する。
+既定の `auto` ではドライバーが見つからないときに既存クライアントを使う。
+過去の計時条件を再現するときは `TINYLAMB_BENCH_QUERY_DRIVER=native` を指定する。
+
+データ投入には各ランナーのロード処理を使う。TCP 版の測定後の EXPLAIN、
+TPC-C／OLTP のトランザクション計測、TPC-DS の `--profile` での TinyLamb プラン計測は
+従来のクライアントを使う。
+既存の ClickBench データセットの SQL は `prepare --queries-only` で更新できる。
+
 ## TPC-Cの3製品比較
 
 2026-11-06 の TPC-C W=1 比較（Tinylamb C8・PostgreSQL・MySQL、10 接続、warmup 5 秒＋30 秒、3 試行）は完了済みですが、結果ディレクトリは削除されています。測定条件と履歴は `BenchmarkHistory.md` を参照してください。

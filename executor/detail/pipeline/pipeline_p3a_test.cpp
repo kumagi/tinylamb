@@ -314,6 +314,55 @@ TEST(PipelineP3aTest, OocSortSinkValidatesSlotsAndWidthsAgainstChunks) {
   EXPECT_EQ(output.RowAt(1), Row({Value(2)}));
 }
 
+TEST(PipelineP3aTest, BufferedIntSortGathersPayloadInStableOrder) {
+  const Schema schema("t", {Column("key", ValueType::kInt64),
+                            Column("payload", ValueType::kVarChar)});
+  DataChunk first(schema);
+  first.Append(Row({Value(2), Value("first two")}));
+  first.Append(Row({Value(), Value("null")}));
+  DataChunk second(schema);
+  second.Append(Row({Value(2), Value("second two")}));
+  second.Append(Row({Value(-1), Value("negative")}));
+  const std::vector<Row> expected = {
+      Row({Value("negative")}), Row({Value("first two")}),
+      Row({Value("second two")}), Row({Value("null")})};
+
+  for (const bool request_spill : {false, true}) {
+    SCOPED_TRACE(request_spill);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocSortSink sink(
+        {{.expression = ColumnValueExp("key"), .nulls_first = false}}, schema,
+        std::nullopt, 0, "BufferedSort");
+    sink.SetOutputProjection({1}, Schema("t", {schema.GetColumn(1)}));
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, first));
+    if (request_spill) {
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, second));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk output;
+    std::vector<Row> actual;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, produced,
+                            source->NextBatch(&ctx, &output, 2));
+      if (!produced) {
+        break;
+      }
+      ASSERT_LE(output.Size(), 2U);
+      for (size_t i = 0; i < output.Size(); ++i) {
+        actual.push_back(output.RowAt(i));
+      }
+    }
+
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(source->Describe().find("columnar INT64") != std::string::npos,
+              !request_spill);
+  }
+}
+
 TEST(PipelineP3aTest, OocGroupAggSinkSpillsCombinableDistinctAndHandlesSkew) {
   OpBudgetOverrideGuard guard(64ULL << 10);
 

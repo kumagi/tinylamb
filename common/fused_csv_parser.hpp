@@ -20,6 +20,10 @@ struct CsvParseOptions {
   std::size_t num_threads = 0;
   // Minimum input size in bytes before enabling parallel chunked parsing.
   std::size_t min_parallel_bytes = 64 * 1024;
+  // Raw delimited files use LF alone as a record boundary, with no quoting.
+  bool raw_fields = false;
+  // In raw mode retain at most this many views (zero means unlimited).
+  std::size_t max_fields = 0;
 };
 
 // Zero-copy view over a single parsed CSV record.

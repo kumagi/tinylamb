@@ -5514,6 +5514,110 @@ StatusOr<bool> TryApplySkylineAntiJoin(
   return true;
 }
 
+// A NULLS FIRST leading group key gives an exact top-K boundary once K
+// different groups in that bucket have passed the complete WHERE. Probe
+// only a bounded sample, then retain the entire bucket (including peers).
+std::optional<slot_t> WitnessNullGroupPrefix(TransactionContext& context,
+                                             const SelectStatement& stmt,
+                                             const Relation& input,
+                                             const CompiledScanFilter& filter,
+                                             const CteMap& ctes) {
+  if (!stmt.HasLimit() || stmt.Limit() == 0 || stmt.Limit() > 256 ||
+      stmt.Offset() != 0 || stmt.Distinct() || stmt.Having() ||
+      stmt.Qualify() || stmt.IsGroupAll() || stmt.GroupBy().size() < 2 ||
+      stmt.GroupBy().size() > 16 ||
+      stmt.GroupBy().size() != stmt.OrderBy().size() ||
+      !input.HasColumnarOnly() || input.TotalRows() < 16384 ||
+      filter.compile_decided_reject || !filter.residual.empty() ||
+      filter.prebuilt_membership.empty() ||
+      !filter.prebuilt_scalar_compare.empty() ||
+      !std::ranges::all_of(filter.disjunctive_branches,
+                           [](const auto& b) {
+                             return b.residual.empty() && b.simple.empty() &&
+                                    !b.prebuilt_membership.empty();
+                           }) ||
+      HasWindowFunctions(stmt) || StatementContainsVolatileFunction(stmt))
+    return {};
+  const auto& first = stmt.OrderBy().front();
+  if (!first.nulls_first.value_or(first.ascending)) return {};
+  std::vector<slot_t> keys;
+  for (size_t i = 0; i < stmt.GroupBy().size(); ++i) {
+    const auto& key = stmt.GroupBy()[i];
+    const auto& order = stmt.OrderBy()[i].expression;
+    if (!key || !order || key->Type() != TypeTag::kColumnValue ||
+        order->Type() != TypeTag::kColumnValue)
+      return {};
+    const auto& name = key->AsColumnValue().GetColumnName();
+    if (name != order->AsColumnValue().GetColumnName()) return {};
+    const auto col = LocalColumnOffset(input.schema, name);
+    if (!col) return {};
+    const auto& field = input.schema.GetColumn(*col);
+    if ((field.Type() != ValueType::kInt64 &&
+         field.Type() != ValueType::kVarChar) ||
+        field.IsUnsigned() || field.IsInterval() || field.GetCollation() != 0)
+      return {};
+    keys.push_back(static_cast<slot_t>(*col));
+  }
+  // Reject computed outputs and alias shadowing: a discarded group must
+  // neither raise an error nor change which key ORDER BY references.
+  for (const auto& item : stmt.SelectList()) {
+    if (!item.expression) return {};
+    if (item.expression->Type() == TypeTag::kColumnValue) {
+      const auto& name = item.expression->AsColumnValue().GetColumnName();
+      if (!item.name.empty() && item.name != name.name) return {};
+      auto slot = LocalColumnOffset(input.schema, name);
+      if (!slot || std::ranges::find(keys, *slot) == keys.end()) return {};
+      continue;
+    }
+    if (item.expression->Type() != TypeTag::kAggregateExp) return {};
+    const auto& agg = item.expression->AsAggregateExpression();
+    if (agg.Distinct() || agg.HasWhereFilter() || !agg.InnerOrderBy().empty() ||
+        agg.Having() != AggregateHavingModifier::kNone || agg.InnerLimit() ||
+        agg.HasInnerGroupBy() || agg.SecondaryArg() ||
+        !agg.ExtraArgs().empty() || !agg.TrailingArgs().empty())
+      return {};
+    for (const auto& order : stmt.OrderBy()) {
+      if (!item.name.empty() &&
+          AsciiToLower(item.name) ==
+              AsciiToLower(
+                  order.expression->AsColumnValue().GetColumnName().name))
+        return {};
+    }
+    if (IsCountStar(agg)) continue;
+    if ((agg.GetType() != AggregationType::kMin &&
+         agg.GetType() != AggregationType::kMax &&
+         agg.GetType() != AggregationType::kAvg) ||
+        !agg.Child() || agg.Child()->Type() != TypeTag::kColumnValue)
+      return {};
+    auto col = LocalColumnOffset(input.schema,
+                                 agg.Child()->AsColumnValue().GetColumnName());
+    if (!col || std::ranges::find(keys, *col) == keys.end() ||
+        input.schema.GetColumn(*col).Type() != ValueType::kInt64)
+      return {};
+  }
+  GroupKeyMap witnessed;
+  Row row;
+  size_t sampled = 0;
+  Status error = Status::kSuccess;
+  for (const auto& chunk : input.columnar->chunks) {
+    for (size_t r = 0; r < chunk.rows; ++r) {
+      if (++sampled > 65536) return {};
+      if (!chunk.columns[keys.front()].IsNull(r)) continue;
+      chunk.MaterializeRowInto(r, &row);
+      const bool passes = MatchScanFilter(row, input.schema, filter, nullptr,
+                                          context, ctes, &error);
+      if (!error.ok()) return {};
+      if (!passes) continue;
+      Row key;
+      for (auto col : keys)
+        key.values_.push_back(CanonicalDistinctValue(row[col]));
+      witnessed.emplace(std::move(key), 0);
+      if (witnessed.size() >= stmt.Limit()) return keys.front();
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 StatusOr<Relation> FinishQuery(TransactionContext& context,
@@ -5556,6 +5660,10 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
             .input_relation = &input};
         compiled = relational_detail::CompileScanFilter(
             where_predicates, input.schema, &compile_env);
+        if (!outer && hidden_columns == 0) {
+          compiled.witnessed_null_prefix =
+              WitnessNullGroupPrefix(context, statement, input, compiled, ctes);
+        }
         use_compiled_filter = !compiled.simple.empty() ||
                               !compiled.prebuilt_membership.empty() ||
                               !compiled.prebuilt_scalar_compare.empty() ||

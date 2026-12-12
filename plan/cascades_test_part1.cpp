@@ -1851,6 +1851,10 @@ TEST(CascadesTest, EliminateTrueSelectionCopiesChildScan) {
 
 TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   const RuleSet& rules = RuleSet::Default();
+  EXPECT_TRUE(rules.Contains("split_selection_over_join"));
+  EXPECT_FALSE(rules.Contains("push_selection_through_join"));
+  EXPECT_TRUE(rules.Contains("sort_merge_of_compatible_orders"));
+  EXPECT_FALSE(rules.Contains("eliminate_double_sort"));
   EXPECT_TRUE(rules.Contains("merge_projections"));
   EXPECT_TRUE(rules.Contains("push_selection_through_projection"));
   EXPECT_TRUE(rules.Contains("push_limit_through_projection"));

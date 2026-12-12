@@ -214,7 +214,10 @@ class LengthRollupIndex {
 
   [[nodiscard]] LengthRollupSlice QuerySlice(size_t start,
                                              size_t count) const noexcept {
-    const size_t lo = std::min(start, row_count_);
+    if (start >= row_count_) {
+      return {};
+    }
+    const size_t lo = start;
     const size_t hi = lo + std::min(count, row_count_ - lo);
     return {.byte_sum = byte_prefix_[hi] - byte_prefix_[lo],
             .non_empty_count = present_prefix_[hi] - present_prefix_[lo]};
@@ -363,16 +366,18 @@ struct LexMarkKey {
   return (a.x < b.x) || (a.x == b.x && a.y <= b.y);
 }
 
-[[nodiscard]] constexpr LexMarkKey SparseMarkLeast(LexMarkKey fence,
-                                                   int64_t x_lo, int64_t y_lo,
-                                                   int64_t y_hi) noexcept {
+[[nodiscard]] constexpr std::optional<LexMarkKey> SparseMarkLeast(
+    LexMarkKey fence, int64_t x_lo, int64_t y_lo, int64_t y_hi) noexcept {
   if (fence.x < x_lo) {
-    return {.x = x_lo, .y = y_lo};
+    return LexMarkKey{.x = x_lo, .y = y_lo};
   }
   if (fence.y <= y_hi) {
-    return {.x = fence.x, .y = std::max(y_lo, fence.y)};
+    return LexMarkKey{.x = fence.x, .y = std::max(y_lo, fence.y)};
   }
-  return {.x = fence.x + 1, .y = y_lo};
+  if (fence.x == std::numeric_limits<int64_t>::max()) {
+    return std::nullopt;
+  }
+  return LexMarkKey{.x = fence.x + 1, .y = y_lo};
 }
 
 [[nodiscard]] constexpr bool SparseMarkMayOverlap(LexMarkKey first,
@@ -382,8 +387,8 @@ struct LexMarkKey {
   if (x_lo > x_hi || y_lo > y_hi) {
     return false;
   }
-  const LexMarkKey cand = SparseMarkLeast(first, x_lo, y_lo, y_hi);
-  return cand.x <= x_hi && LexMarkLE(cand, last);
+  const auto cand = SparseMarkLeast(first, x_lo, y_lo, y_hi);
+  return cand && cand->x <= x_hi && LexMarkLE(*cand, last);
 }
 
 // ============================================================================

@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -100,6 +101,9 @@ class FsstLikeRegionMatcher final {
   }
   [[nodiscard]] uint32_t RowCount() const noexcept { return row_count_; }
 
+  // Strict block evaluation for TLCS. Reject malformed codes and offsets
+  // even if a terminal DFA state is reached before the end of a row.
+  [[nodiscard]] bool MatchMask(std::span<uint8_t> out) const;
   [[nodiscard]] bool MatchRow(uint32_t idx) const;
   [[nodiscard]] uint64_t CountMatches() const;
   [[nodiscard]] PaxSelectionVector MatchSelection() const;
