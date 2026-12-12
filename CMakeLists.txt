@@ -752,6 +752,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/ooc/chunk_codec.cpp
         executor/detail/ooc/join_memory_planner.cpp
         executor/detail/ooc/spillable_store.cpp
+        executor/detail/ooc/crocsort_merge.cpp
         executor/detail/ooc/external_sorter.cpp
         executor/detail/ooc/recursive_partitioner.cpp
         executor/detail/pipeline/pipeline_ir.cpp
@@ -1751,6 +1752,7 @@ if(TARGET tinylamb::flock)
     add_simple_test(cloud/flock/flock_cpp_test.cpp LIBS tinylamb::flock)
 endif()
 add_simple_test(executor/detail/ooc/ooc_primitives_test.cpp)
+add_simple_test(executor/detail/ooc/crocsort_merge_test.cpp)
 add_simple_test(executor/detail/ooc/join_memory_planner_test.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3a_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3a_test_part2.cpp)

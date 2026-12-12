@@ -15,6 +15,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/ooc/crocsort_merge.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value_type.hpp"
@@ -629,6 +630,30 @@ Status ExternalSorter::RefreshStreamKey(MergeStream* stream) noexcept {
     }
     stream->key_cells = std::move(cells);
     stream->key_present = std::move(present);
+    stream->prefix_valid = false;
+    if (!stream->eof && stream->has_row && nk > 0 && stream->key_present[0]) {
+      const Value& v0 = stream->key_cells[0];
+      bool allow_vc = false;
+      if (v0.type == ValueType::kVarChar && !v0.IsInterval()) {
+        const bool ignore_c = options_.keys[0].ignore_collation_tags;
+        if (ignore_c) {
+          allow_vc = true;
+        } else {
+          const std::string_view sv = v0.value.varchar_value;
+          allow_vc = EnumRank(sv) < 0 &&
+                     ResolveCollation(options_.keys[0].collation,
+                                      CollationOf(v0)) !=
+                         Collation::kCaseInsensitive;
+        }
+      }
+      const CrocSortKeyPrefix pfx = EncodeCrocSortKeyPrefix(
+          v0, key_orders_[0].Ascending(), key_orders_[0].NullsFirst(),
+          allow_vc);
+      stream->prefix_key = pfx.key;
+      stream->prefix_null_rank = pfx.null_rank;
+      stream->prefix_type_tag = pfx.type_tag;
+      stream->prefix_valid = pfx.valid;
+    }
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "ExternalSorter key refresh out of memory");
@@ -792,6 +817,7 @@ void ExternalSorter::DropRunSegments() noexcept {
                                    id);
   }
   run_segments_.clear();
+  run_segment_bytes_.clear();
 }
 
 void ExternalSorter::Reset() noexcept {
@@ -829,7 +855,8 @@ void ExternalSorter::Reset() noexcept {
 }
 
 Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
-                                      SpillSegmentId* seg_out) {
+                                      SpillSegmentId* seg_out,
+                                      uint64_t* bytes_out) {
   if (options_.spill_store != nullptr && spill_store_alive_.expired()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "spill store is no longer alive");
@@ -918,8 +945,12 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
     }
   }
   ASSIGN_OR_RETURN(SpillSegmentId, id, writer.Finish(true));
-  spilled_bytes_ += writer.BytesWritten();
+  const uint64_t written_bytes = writer.BytesWritten();
+  spilled_bytes_ += written_bytes;
   *seg_out = id;
+  if (bytes_out != nullptr) {
+    *bytes_out = written_bytes;
+  }
   return Status::kSuccess;
 }
 
@@ -932,13 +963,16 @@ Status ExternalSorter::FlushCurrentRun() {
   }
   try {
     run_segments_.reserve(run_segments_.size() + 1);
+    run_segment_bytes_.reserve(run_segment_bytes_.size() + 1);
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "ExternalSorter run directory out of memory");
   }
   SpillSegmentId seg = kInvalidSpillSegmentId;
-  RETURN_IF_FAIL(WriteSortedRun(&run_rows_, &seg));
+  uint64_t seg_bytes = 0;
+  RETURN_IF_FAIL(WriteSortedRun(&run_rows_, &seg, &seg_bytes));
   run_segments_.push_back(seg);
+  run_segment_bytes_.push_back(seg_bytes);
   ++run_count_;
   run_rows_.clear();
   run_bytes_ = 0;
@@ -1201,7 +1235,8 @@ void ExternalSorter::ComputeMergeGeometry(
 Status ExternalSorter::MergeRunGroup(std::span<const SpillSegmentId> inputs,
                                      size_t reader_buf_bytes,
                                      size_t writer_buf_bytes,
-                                     SpillSegmentId* merged_out) {
+                                     SpillSegmentId* merged_out,
+                                     uint64_t* bytes_out) {
   if (options_.spill_store != nullptr && spill_store_alive_.expired()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "spill store is no longer alive");
@@ -1215,10 +1250,24 @@ Status ExternalSorter::MergeRunGroup(std::span<const SpillSegmentId> inputs,
       RETURN_IF_FAIL(AdvanceMergeStream(&streams[i]));
       RETURN_IF_FAIL(RefreshStreamKey(&streams[i]));
     }
-    // P34/61: loser tree on cached key cells; equal keys break by stream
-    // index (run order), keeping the merge deterministic.
-    const auto key_beats = [this, &streams](int a, int b) {
-      const int cmp = CompareKeyCells(streams[a], streams[b]);
+    const bool use_crocsort = CrocSortMergeEnabled();
+    // PVLDB'26 CrocSort: 64-bit order-preserving prefix fast-path before full
+    // key-cell comparison; equal keys break by stream index (run order).
+    const auto key_beats = [this, &streams, use_crocsort](int a, int b) {
+      const MergeStream& sa = streams[a];
+      const MergeStream& sb = streams[b];
+      if (use_crocsort && sa.prefix_valid && sb.prefix_valid) {
+        if (sa.prefix_null_rank != sb.prefix_null_rank) {
+          RecordCrocSortPrefixDecision();
+          return sa.prefix_null_rank < sb.prefix_null_rank;
+        }
+        if (sa.prefix_type_tag == sb.prefix_type_tag &&
+            sa.prefix_key != sb.prefix_key) {
+          RecordCrocSortPrefixDecision();
+          return sa.prefix_key < sb.prefix_key;
+        }
+      }
+      const int cmp = CompareKeyCells(sa, sb);
       return cmp < 0 || (cmp == 0 && a < b);
     };
     std::vector<uint8_t> initial_active(inputs.size(), 1);
@@ -1271,8 +1320,12 @@ Status ExternalSorter::MergeRunGroup(std::span<const SpillSegmentId> inputs,
       batch.clear();
     }
     ASSIGN_OR_RETURN(SpillSegmentId, out_id, writer.Finish(true));
-    spilled_bytes_ += writer.BytesWritten();
+    const uint64_t written_bytes = writer.BytesWritten();
+    spilled_bytes_ += written_bytes;
     *merged_out = out_id;
+    if (bytes_out != nullptr) {
+      *bytes_out = written_bytes;
+    }
     return Status::kSuccess;
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
@@ -1295,8 +1348,22 @@ Status ExternalSorter::OpenFinalMergeStreams(size_t reader_buf_bytes) {
       RETURN_IF_FAIL(AdvanceMergeStream(&final_streams_[i]));
       RETURN_IF_FAIL(RefreshStreamKey(&final_streams_[i]));
     }
-    const auto key_beats = [this](int a, int b) {
-      const int cmp = CompareKeyCells(final_streams_[a], final_streams_[b]);
+    const bool use_crocsort = CrocSortMergeEnabled();
+    const auto key_beats = [this, use_crocsort](int a, int b) {
+      const MergeStream& sa = final_streams_[a];
+      const MergeStream& sb = final_streams_[b];
+      if (use_crocsort && sa.prefix_valid && sb.prefix_valid) {
+        if (sa.prefix_null_rank != sb.prefix_null_rank) {
+          RecordCrocSortPrefixDecision();
+          return sa.prefix_null_rank < sb.prefix_null_rank;
+        }
+        if (sa.prefix_type_tag == sb.prefix_type_tag &&
+            sa.prefix_key != sb.prefix_key) {
+          RecordCrocSortPrefixDecision();
+          return sa.prefix_key < sb.prefix_key;
+        }
+      }
+      const int cmp = CompareKeyCells(sa, sb);
       return cmp < 0 || (cmp == 0 && a < b);
     };
     std::vector<uint8_t> initial_active(run_segments_.size(), 1);
@@ -1364,34 +1431,91 @@ Status ExternalSorter::Finish() {
   size_t writer_buf = 16384;
   ComputeMergeGeometry(&merge_fan_in, &reader_buf, &writer_buf);
 
-  while (run_segments_.size() > merge_fan_in) {
-    // Compact completed groups into the front of the ownership list. On
-    // failure the remaining suffix still owns the original, unmerged runs.
-    size_t completed = 0;
-    for (size_t i = 0; i < run_segments_.size();) {
-      const auto group =
-          std::span<const SpillSegmentId>(run_segments_)
-              .subspan(i, std::min(merge_fan_in, run_segments_.size() - i));
-      SpillSegmentId output = group.front();
-      if (group.size() > 1) {
-        const Status merged =
-            MergeRunGroup(group, reader_buf, writer_buf, &output);
-        if (merged != Status::kSuccess) {
-          run_segments_.erase(
-              run_segments_.begin() + static_cast<ptrdiff_t>(completed),
-              run_segments_.begin() + static_cast<ptrdiff_t>(i));
-          return merged;
-        }
-        for (const auto input : group) {
-          SpillStore::DropSegmentIfAlive(options_.spill_store,
-                                         spill_store_alive_, input);
-        }
+  if (CrocSortMergeEnabled() &&
+      run_segment_bytes_.size() == run_segments_.size()) {
+    // PVLDB'26 CrocSort §4: optimal F-ary Huffman shortest-first greedy merge.
+    // Repeatedly merges only the `k` shortest runs (with dummy-run alignment on
+    // the first step) until `run_segments_.size() <= merge_fan_in`, minimizing
+    // intermediate spill I/O.
+    while (run_segments_.size() > merge_fan_in) {
+      const std::vector<size_t> picked =
+          SelectHuffmanMergeGroup(run_segment_bytes_, merge_fan_in);
+      std::vector<SpillSegmentId> group;
+      group.reserve(picked.size());
+      for (const size_t idx : picked) {
+        group.push_back(run_segments_[idx]);
       }
-      i += group.size();
-      run_segments_[completed++] = output;
+      SpillSegmentId output = group.front();
+      uint64_t output_bytes = 0;
+      RETURN_IF_FAIL(MergeRunGroup(group, reader_buf, writer_buf, &output,
+                                   &output_bytes));
+      for (const auto input : group) {
+        SpillStore::DropSegmentIfAlive(options_.spill_store, spill_store_alive_,
+                                       input);
+      }
+      // Replace the contiguous merged window in place so cross-run tie
+      // ordering stays strictly stable.
+      const size_t first_idx = picked.front();
+      run_segments_[first_idx] = output;
+      run_segment_bytes_[first_idx] = output_bytes;
+      if (picked.size() > 1) {
+        const auto erase_begin =
+            static_cast<std::ptrdiff_t>(first_idx + 1);
+        const auto erase_end =
+            static_cast<std::ptrdiff_t>(first_idx + picked.size());
+        run_segments_.erase(run_segments_.begin() + erase_begin,
+                            run_segments_.begin() + erase_end);
+        run_segment_bytes_.erase(run_segment_bytes_.begin() + erase_begin,
+                                 run_segment_bytes_.begin() + erase_end);
+      }
+      RecordCrocSortHuffmanStep();
+      ++merge_passes_;
     }
-    run_segments_.resize(completed);
-    ++merge_passes_;
+  } else {
+    while (run_segments_.size() > merge_fan_in) {
+      // Compact completed groups into the front of the ownership list. On
+      // failure the remaining suffix still owns the original, unmerged runs.
+      size_t completed = 0;
+      for (size_t i = 0; i < run_segments_.size();) {
+        const auto group =
+            std::span<const SpillSegmentId>(run_segments_)
+                .subspan(i, std::min(merge_fan_in, run_segments_.size() - i));
+        SpillSegmentId output = group.front();
+        uint64_t output_bytes =
+            (i < run_segment_bytes_.size()) ? run_segment_bytes_[i] : 0;
+        if (group.size() > 1) {
+          const Status merged = MergeRunGroup(group, reader_buf, writer_buf,
+                                              &output, &output_bytes);
+          if (merged != Status::kSuccess) {
+            run_segments_.erase(
+                run_segments_.begin() + static_cast<ptrdiff_t>(completed),
+                run_segments_.begin() + static_cast<ptrdiff_t>(i));
+            if (run_segment_bytes_.size() >= i) {
+              run_segment_bytes_.erase(
+                  run_segment_bytes_.begin() +
+                      static_cast<ptrdiff_t>(completed),
+                  run_segment_bytes_.begin() + static_cast<ptrdiff_t>(i));
+            }
+            return merged;
+          }
+          for (const auto input : group) {
+            SpillStore::DropSegmentIfAlive(options_.spill_store,
+                                           spill_store_alive_, input);
+          }
+        }
+        i += group.size();
+        run_segments_[completed] = output;
+        if (completed < run_segment_bytes_.size()) {
+          run_segment_bytes_[completed] = output_bytes;
+        }
+        ++completed;
+      }
+      run_segments_.resize(completed);
+      if (run_segment_bytes_.size() > completed) {
+        run_segment_bytes_.resize(completed);
+      }
+      ++merge_passes_;
+    }
   }
 
   if (!run_segments_.empty()) {

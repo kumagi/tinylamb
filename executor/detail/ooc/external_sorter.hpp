@@ -118,6 +118,12 @@ class ExternalSorter {
     // cells instead of chasing Row -> values_ -> Value per comparison.
     std::vector<Value> key_cells;
     std::vector<uint8_t> key_present;  // 1 = cells[i] valid for this row
+    // PVLDB'26 CrocSort 64-bit order-preserving primary-key prefix for fast
+    // K-way loser-tree comparisons.
+    uint64_t prefix_key{0};
+    uint8_t prefix_null_rank{1};
+    uint8_t prefix_type_tag{0};
+    bool prefix_valid{false};
   };
 
   // P34/61: loser tree over the merge streams (memory.md §3.4).  Each pop
@@ -141,11 +147,13 @@ class ExternalSorter {
                                     const MergeStream& rhs) const noexcept;
   [[nodiscard]] Status RefreshStreamKey(MergeStream* stream) noexcept;
   [[nodiscard]] Status WriteSortedRun(std::vector<Row>* rows,
-                                      SpillSegmentId* seg_out);
+                                      SpillSegmentId* seg_out,
+                                      uint64_t* bytes_out = nullptr);
   [[nodiscard]] Status MergeRunGroup(std::span<const SpillSegmentId> inputs,
                                      size_t reader_buf_bytes,
                                      size_t writer_buf_bytes,
-                                     SpillSegmentId* merged_out);
+                                     SpillSegmentId* merged_out,
+                                     uint64_t* bytes_out = nullptr);
   [[nodiscard]] static Status AdvanceMergeStream(MergeStream* stream);
   [[nodiscard]] Status OpenFinalMergeStreams(size_t reader_buf_bytes);
   void ComputeMergeGeometry(size_t* merge_fan_in_out, size_t* reader_buf_out,
@@ -167,6 +175,7 @@ class ExternalSorter {
   bool in_limit_heap_{false};
 
   std::vector<SpillSegmentId> run_segments_;
+  std::vector<uint64_t> run_segment_bytes_;
   std::vector<MergeStream> final_streams_;
   std::unique_ptr<LoserMerge> final_merge_;  // stream-idx loser tree
   std::vector<Row> next_chunk_pushback_;
