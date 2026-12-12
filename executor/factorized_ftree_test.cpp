@@ -22,9 +22,17 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "common/random_string.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/analytics_factorized_join.hpp"
+#include "query/sql_engine.hpp"
 
 namespace tinylamb {
 namespace {
@@ -166,6 +174,98 @@ TEST(FactorizedFTreeTest, MicrobenchmarkThreeWayJoinFlatVsFactorized) {
       flat_ms, fact_ms, flat_ms / fact_ms);
 
   EXPECT_LT(fact_ms * 5.0, flat_ms);
+}
+
+TEST(FactorizedFTreeTest, SqlThreeWayMNKCrossBranchAggParityAndActivation) {
+  auto db = Database::Create("ftree_sql_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  auto exec_dml = [&](const std::string& sql) {
+    TransactionContext ctx = db->BeginContext();
+    auto res = engine.Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << " -> " << engine.LastError();
+    res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  };
+  auto run_query = [&](const std::string& sql) -> std::vector<Row> {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    auto res = engine.Execute(ctx, sql);
+    if (!res.HasValue()) {
+      ADD_FAILURE() << "Execute failed: " << engine.LastError()
+                    << " SQL: " << sql;
+      return {};
+    }
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+
+  exec_dml("CREATE TABLE fa (k1 INT64, va INT64)");
+  exec_dml("CREATE TABLE fb (k1 INT64, k2 INT64, vb INT64)");
+  exec_dml("CREATE TABLE fb_disjoint (k1 INT64, k2 INT64, vb INT64)");
+  exec_dml("CREATE TABLE fc (k2 INT64, vc INT64)");
+  {
+    TransactionContext ctx = db->BeginContext();
+    Table ta = db->GetTable(ctx, "fa").MoveValue();
+    Table tb = db->GetTable(ctx, "fb").MoveValue();
+    Table tbd = db->GetTable(ctx, "fb_disjoint").MoveValue();
+    Table tc = db->GetTable(ctx, "fc").MoveValue();
+    for (int64_t i = 0; i < 80; ++i) {
+      Value k = (i % 17 == 0) ? Value() : Value(i % 12);
+      ASSERT_TRUE(ta.Insert(ctx.txn_, Row({k, Value((i % 25) - 10)})).HasValue());
+      ASSERT_TRUE(tc.Insert(ctx.txn_, Row({k, Value((i % 31) - 15)})).HasValue());
+    }
+    for (int64_t i = 0; i < 40; ++i) {
+      Value k1 = (i % 13 == 0) ? Value() : Value(i % 14);
+      Value k2 = (i % 19 == 0) ? Value() : Value((i * 3) % 14);
+      ASSERT_TRUE(
+          tb.Insert(ctx.txn_, Row({k1, k2, Value((i % 19) - 9)})).HasValue());
+    }
+    ASSERT_TRUE(
+        tbd.Insert(ctx.txn_, Row({Value(int64_t{99}), Value(int64_t{1}),
+                                  Value(int64_t{5})}))
+            .HasValue());
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  exec_dml("ANALYZE TABLE fa");
+  exec_dml("ANALYZE TABLE fb");
+  exec_dml("ANALYZE TABLE fb_disjoint");
+  exec_dml("ANALYZE TABLE fc");
+
+  const std::vector<std::string> queries = {
+      "SELECT COUNT(*), SUM(fa.va), SUM(fb.vb), SUM(fc.vc), "
+      "SUM(fa.va * fc.vc), MIN(fa.va + fc.vc), MAX(fa.va + fc.vc) "
+      "FROM fa JOIN fb ON fa.k1 = fb.k1 JOIN fc ON fb.k2 = fc.k2",
+      "SELECT COUNT(*), SUM(fa.va * fc.vc), MIN(fa.va + fc.vc), "
+      "MAX(fa.va + fc.vc) "
+      "FROM fa JOIN fb_disjoint ON fa.k1 = fb_disjoint.k1 "
+      "JOIN fc ON fb_disjoint.k2 = fc.k2",
+  };
+
+  for (size_t qi = 0; qi < queries.size(); ++qi) {
+    const auto& sql = queries[qi];
+    ::unsetenv("TINYLAMB_DISABLE_FACTORIZED_FTREE");
+    relational_detail::ResetFactorizedFTreeHitsForTest();
+    const auto ftree_rows = run_query(sql);
+    const uint64_t hits_enabled =
+        relational_detail::FactorizedFTreeHitsForTest();
+
+    ::setenv("TINYLAMB_DISABLE_FACTORIZED_FTREE", "1", 1);
+    relational_detail::ResetFactorizedFTreeHitsForTest();
+    const auto flat_rows = run_query(sql);
+    const uint64_t hits_disabled =
+        relational_detail::FactorizedFTreeHitsForTest();
+    ::unsetenv("TINYLAMB_DISABLE_FACTORIZED_FTREE");
+
+    if (qi == 0) {
+      EXPECT_GT(hits_enabled, 0U) << sql;
+    }
+    EXPECT_EQ(hits_disabled, 0U) << sql;
+    ASSERT_EQ(ftree_rows.size(), flat_rows.size()) << sql;
+    for (size_t i = 0; i < ftree_rows.size(); ++i) {
+      EXPECT_EQ(ftree_rows[i].ToString(), flat_rows[i].ToString()) << sql;
+    }
+  }
 }
 
 }  // namespace
