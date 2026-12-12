@@ -17,6 +17,7 @@
 #include "selection.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -246,20 +247,49 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
   // a function / LIKE conjunct is enough), compile the conjuncts that CAN be
   // lowered so NextBatch evaluates them batch-wise and pays the per-row AST
   // walk only for the conjuncts that need it and the rows that survive.
-  if (!bytecode_ && BytecodeEnabled() && conjuncts_.size() >= 2) {
+  const bool enable_polar_conjuncts =
+      PolarRouterEnabled() && conjuncts_.size() >= 2 &&
+      conjuncts_.size() <= PolarAdaptiveRouter::kMaxPredicates;
+  if (BytecodeEnabled() && conjuncts_.size() >= 2 &&
+      (!bytecode_ || enable_polar_conjuncts)) {
     conjunct_plans_.reserve(conjuncts_.size());
     bool any_compiled = false;
-    for (const Expression& conjunct : conjuncts_) {
+    for (size_t c = 0; c < conjuncts_.size(); ++c) {
+      const Expression& conjunct = conjuncts_[c];
       ConjunctPlan plan;
       if (conjunct) {
         plan.program = BytecodeCompiler::Compile(
             conjunct, schema_, BytecodeCompiler::Context::kFilter);
-        any_compiled = any_compiled || plan.program.has_value();
+        if (plan.program.has_value()) {
+          any_compiled = true;
+          polar_compiled_indices_.push_back(c);
+        } else {
+          polar_uncompiled_indices_.push_back(c);
+        }
       }
       conjunct_plans_.push_back(std::move(plan));
     }
     if (!any_compiled) {
       conjunct_plans_.clear();
+      polar_compiled_indices_.clear();
+    }
+  }
+  if (enable_polar_conjuncts) {
+    if (polar_compiled_indices_.size() >= 2 &&
+        polar_compiled_indices_.size() <= PolarAdaptiveRouter::kMaxPredicates) {
+      polar_compiled_router_.emplace(polar_compiled_indices_.size());
+    }
+    if (!bytecode_ && conjunct_plans_.empty()) {
+      polar_uncompiled_indices_.clear();
+      for (size_t c = 0; c < conjuncts_.size(); ++c) {
+        polar_uncompiled_indices_.push_back(c);
+      }
+    }
+    if (polar_uncompiled_indices_.size() >= 2 &&
+        polar_uncompiled_indices_.size() <=
+            PolarAdaptiveRouter::kMaxPredicates) {
+      polar_per_row_router_.emplace(polar_uncompiled_indices_.size());
+      polar_ordered_exprs_.reserve(polar_uncompiled_indices_.size());
     }
   }
 }
@@ -644,13 +674,13 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
       // arithmetic/domain error. Fall straight to the tolerant per-row
       // conjunct path below (skipping whole-expression `TryEvaluateBatch`,
       // which would fail on the same row anyway).
-    } else if (bytecode_) {
+    } else if (bytecode_ && !polar_compiled_router_.has_value()) {
       StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
       if (batch.HasValue()) {
         predicates.emplace(batch.MoveValue());
       }
     }
-  } else if (bytecode_) {
+  } else if (bytecode_ && !polar_compiled_router_.has_value()) {
     StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
     if (batch.HasValue()) {
       predicates.emplace(batch.MoveValue());
@@ -664,31 +694,29 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
   selection_vector_.clear();
   if (!predicates && !conjunct_plans_.empty()) {
     // Two-tier conjunct evaluation: tier 1 batch-evaluates every compiled
-    // conjunct and drops rows where any of them is FALSE or NULL (a clean
-    // reject also suppresses sibling errors, matching the tolerant WHERE
-    // semantics below); tier 2 runs the remaining conjuncts per row and
-    // only on the survivors.  Conjuncts whose batch evaluation failed this
-    // batch rejoin the per-row set, mirroring the whole-predicate fallback.
+    // conjunct (ordered adaptively by POLAR when >= 2 compiled conjuncts
+    // exist) and drops rows where any of them is FALSE or NULL; tier 2 runs
+    // the remaining conjuncts per row (also POLAR-ordered when >= 2) only on
+    // the survivors.
     selection_vector_.reserve(input.Size());
     for (uint32_t i = 0; i < input.Size(); ++i) {
       selection_vector_.push_back(i);
     }
     std::vector<size_t> per_row;
     per_row.reserve(conjunct_plans_.size());
-    for (size_t c = 0; c < conjunct_plans_.size(); ++c) {
-      if (selection_vector_.empty()) {
-        break;
-      }
+    bool compiled_fallback_added = false;
+    auto eval_compiled_conjunct = [&](size_t c) {
       const std::optional<BytecodeProgram>& program =
           conjunct_plans_[c].program;
       if (!program) {
         per_row.push_back(c);
-        continue;
+        return;
       }
       StatusOr<ColumnVector> batch = program->TryEvaluateBatch(input);
       if (!batch.HasValue()) {
         per_row.push_back(c);
-        continue;
+        compiled_fallback_added = true;
+        return;
       }
       const ColumnVector& column = batch.Value();
       scratch_indices_.clear();
@@ -708,17 +736,65 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         }
       }
       selection_vector_.swap(scratch_indices_);
+    };
+    if (polar_compiled_router_.has_value()) {
+      const size_t arm = polar_compiled_router_->SelectArm();
+      const auto& order = polar_compiled_router_->ArmOrder(arm);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (size_t local_idx : order) {
+        if (selection_vector_.empty()) {
+          break;
+        }
+        const size_t in_n = selection_vector_.size();
+        const auto pt0 = std::chrono::steady_clock::now();
+        eval_compiled_conjunct(polar_compiled_indices_[local_idx]);
+        const double p_ns =
+            std::chrono::duration<double, std::nano>(
+                std::chrono::steady_clock::now() - pt0)
+                .count();
+        polar_compiled_router_->RecordPredicateObservation(
+            local_idx, in_n, selection_vector_.size(), p_ns);
+      }
+      const double elapsed_ns =
+          std::chrono::duration<double, std::nano>(
+              std::chrono::steady_clock::now() - t0)
+              .count();
+      polar_compiled_router_->RecordFeedback(arm, input.Size(), elapsed_ns);
+      RecordPolarRouterActivation();
+      for (size_t c : polar_uncompiled_indices_) {
+        per_row.push_back(c);
+      }
+    } else {
+      for (size_t c = 0; c < conjunct_plans_.size(); ++c) {
+        if (selection_vector_.empty()) {
+          break;
+        }
+        eval_compiled_conjunct(c);
+      }
     }
     if (!per_row.empty() && !selection_vector_.empty()) {
-      std::vector<Expression> per_row_exprs;
-      per_row_exprs.reserve(per_row.size());
-      for (size_t c : per_row) {
-        per_row_exprs.push_back(conjuncts_[c]);
+      const bool use_polar_row =
+          polar_per_row_router_.has_value() && !compiled_fallback_added &&
+          per_row.size() == polar_uncompiled_indices_.size();
+      size_t row_arm = 0;
+      polar_ordered_exprs_.clear();
+      if (use_polar_row) {
+        row_arm = polar_per_row_router_->SelectArm();
+        for (size_t local_idx : polar_per_row_router_->ArmOrder(row_arm)) {
+          polar_ordered_exprs_.push_back(
+              conjuncts_[polar_uncompiled_indices_[local_idx]]);
+        }
+      } else {
+        for (size_t c : per_row) {
+          polar_ordered_exprs_.push_back(conjuncts_[c]);
+        }
       }
+      const size_t survivors_in = selection_vector_.size();
+      const auto t0 = std::chrono::steady_clock::now();
       scratch_indices_.clear();
       for (uint32_t idx : selection_vector_) {
         StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
-            per_row_exprs, [&](const Expression& conjunct) {
+            polar_ordered_exprs_, [&](const Expression& conjunct) {
               return conjunct->TryEvaluate(input.RowAt(idx), schema_);
             });
         if (!pass.HasValue()) {
@@ -728,6 +804,15 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         if (pass.Value()) {
           scratch_indices_.push_back(idx);
         }
+      }
+      if (use_polar_row) {
+        const double elapsed_ns =
+            std::chrono::duration<double, std::nano>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        polar_per_row_router_->RecordFeedback(row_arm, survivors_in,
+                                              elapsed_ns);
+        RecordPolarRouterActivation();
       }
       selection_vector_.swap(scratch_indices_);
     }
@@ -745,15 +830,42 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         selection_vector_.push_back(static_cast<uint32_t>(i));
       }
     }
+  } else if (predicates) {
+    for (size_t i = 0; i < input.Size(); ++i) {
+      const Value predicate = predicates->ValueAt(i);
+      if (!predicate.IsNull() && predicate.Truthy()) {
+        selection_vector_.push_back(static_cast<uint32_t>(i));
+      }
+    }
+  } else if (polar_per_row_router_.has_value()) {
+    const size_t row_arm = polar_per_row_router_->SelectArm();
+    polar_ordered_exprs_.clear();
+    for (size_t local_idx : polar_per_row_router_->ArmOrder(row_arm)) {
+      polar_ordered_exprs_.push_back(
+          conjuncts_[polar_uncompiled_indices_[local_idx]]);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < input.Size(); ++i) {
+      StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
+          polar_ordered_exprs_, [&](const Expression& conjunct) {
+            return conjunct->TryEvaluate(input.RowAt(i), schema_);
+          });
+      if (!pass.HasValue()) {
+        FailWith(pass.GetStatus());
+        return;
+      }
+      if (pass.Value()) {
+        selection_vector_.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    const double elapsed_ns =
+        std::chrono::duration<double, std::nano>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    polar_per_row_router_->RecordFeedback(row_arm, input.Size(), elapsed_ns);
+    RecordPolarRouterActivation();
   } else {
     for (size_t i = 0; i < input.Size(); ++i) {
-      if (predicates) {
-        const Value predicate = predicates->ValueAt(i);
-        if (!predicate.IsNull() && predicate.Truthy()) {
-          selection_vector_.push_back(static_cast<uint32_t>(i));
-        }
-        continue;
-      }
       StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
           conjuncts_, [&](const Expression& conjunct) {
             return conjunct->TryEvaluate(input.RowAt(i), schema_);
