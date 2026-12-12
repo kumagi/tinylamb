@@ -382,6 +382,11 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     const std::vector<BytecodeProgram>& child_programs, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion);
 
+// Observability hooks for Linear-Chained Hash Table adaptive factorization
+// inside TryCollapsedRightGroupedJoin.
+uint64_t LinearChainedFactorizedJoinHitsForTest() noexcept;
+void ResetLinearChainedFactorizedJoinHitsForTest() noexcept;
+
 // Bottom-up weight propagation and star-hub branch folding over acyclic inner
 // multi-way join trees with grouped or scalar aggregates (e.g. L1, L2, L5, C1,
 // C2, C5, J4, J5).

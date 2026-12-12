@@ -24,8 +24,14 @@
 #include <cstdio>
 #include <limits>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "executor/detail/analytics_factorized_join.hpp"
+#include "query/sql_engine.hpp"
 
 namespace tinylamb {
 namespace {
@@ -263,6 +269,98 @@ TEST(LinearChainedHashTableTest, CyclicTriangleIntersectionParity) {
 
   EXPECT_EQ(lcht_triangles, flat_triangles);
   EXPECT_GT(lcht_triangles, 0U);
+}
+
+TEST(LinearChainedHashTableTest, RealSqlGroupedJoinAdaptiveFactorizationParity) {
+  const std::string prefix =
+      "lcht_real_sql_test_" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        engine.Execute(ctx, "CREATE TABLE p_fact (gid BIGINT, jkey BIGINT)")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        engine.Execute(ctx, "CREATE TABLE b_dim (jkey BIGINT, val BIGINT)")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, p_fact, db->GetTable(ctx, "p_fact"));
+    ASSIGN_OR_ASSERT_FAIL(Table, b_dim, db->GetTable(ctx, "b_dim"));
+
+    // High-multiplicity build side (avg chain length = 20 >> 2.0) with
+    // negative, zero, and positive int64 payloads plus unmatched keys.
+    for (int64_t k = 1; k <= 25; ++k) {
+      for (int64_t m = 0; m < 20; ++m) {
+        const int64_t val = ((k * 13 + m * 7) % 100) - 40;
+        ASSERT_SUCCESS(
+            b_dim.Insert(ctx.txn_, Row({Value(k), Value(val)})).GetStatus());
+      }
+    }
+    // Probe side with multiple groups (including NULL group key and unmatched
+    // join keys 26..30).
+    for (int64_t i = 0; i < 300; ++i) {
+      const int64_t jkey = (i % 30) + 1;
+      const Value gid = (i % 15 == 0) ? Value() : Value(i % 7);
+      ASSERT_SUCCESS(
+          p_fact.Insert(ctx.txn_, Row({gid, Value(jkey)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string q_grouped =
+      "SELECT p.gid, COUNT(*), COUNT(b.val), SUM(b.val), MIN(b.val), "
+      "MAX(b.val) "
+      "FROM p_fact p JOIN b_dim b ON p.jkey = b.jkey "
+      "GROUP BY p.gid ORDER BY p.gid";
+  const std::string q_grouped_jkey =
+      "SELECT p.jkey, COUNT(*), SUM(b.val), MIN(b.val), MAX(b.val) "
+      "FROM p_fact p JOIN b_dim b ON p.jkey = b.jkey "
+      "GROUP BY p.jkey ORDER BY p.jkey";
+  const std::string q_scalar =
+      "SELECT COUNT(*), SUM(b.val), MIN(b.val), MAX(b.val) "
+      "FROM p_fact p JOIN b_dim b ON p.jkey = b.jkey";
+
+  auto run_query = [&](const std::string& sql) {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    auto qr_or = engine.Execute(rctx, sql);
+    EXPECT_TRUE(qr_or.HasValue()) << qr_or.GetStatus().GetMessage();
+    QueryResult qr = qr_or.MoveValue();
+    std::vector<Row> rows = qr.Collect();
+    EXPECT_EQ(Status::kSuccess, qr.GetStatus());
+    return rows;
+  };
+
+  relational_detail::ResetLinearChainedFactorizedJoinHitsForTest();
+  const std::vector<Row> lcht_grouped = run_query(q_grouped);
+  const std::vector<Row> lcht_grouped_jkey = run_query(q_grouped_jkey);
+  const std::vector<Row> lcht_scalar = run_query(q_scalar);
+  EXPECT_GE(relational_detail::LinearChainedFactorizedJoinHitsForTest(), 2U);
+  EXPECT_FALSE(lcht_grouped.empty());
+  EXPECT_FALSE(lcht_grouped_jkey.empty());
+  EXPECT_EQ(lcht_scalar.size(), 1U);
+
+  // Compare bit-for-bit against standard collapsed join (LCHT disabled).
+  {
+    ScopedEnvVar disable_lcht("TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION",
+                              "1");
+    EXPECT_EQ(lcht_grouped, run_query(q_grouped));
+    EXPECT_EQ(lcht_grouped_jkey, run_query(q_grouped_jkey));
+    EXPECT_EQ(lcht_scalar, run_query(q_scalar));
+  }
+
+  // Compare bit-for-bit against fully general hash join + aggregate.
+  {
+    ScopedEnvVar disable_collapsed("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN",
+                                   "1");
+    EXPECT_EQ(lcht_grouped, run_query(q_grouped));
+    EXPECT_EQ(lcht_grouped_jkey, run_query(q_grouped_jkey));
+    EXPECT_EQ(lcht_scalar, run_query(q_scalar));
+  }
+
+  db->DeleteAll();
 }
 
 }  // namespace
