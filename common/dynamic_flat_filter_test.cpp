@@ -1,0 +1,208 @@
+/**
+ * Copyright 2026 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "common/dynamic_flat_filter.hpp"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+namespace tinylamb {
+namespace {
+
+// Classic Dynamic Chained Bloom Filter baseline: when the active Bloom slice
+// fills up, appends a new sub-filter; negative queries must probe every slice.
+class ChainedDynamicBloomFilter {
+ public:
+  explicit ChainedDynamicBloomFilter(size_t slice_capacity = 8192)
+      : slice_cap_(slice_capacity) {
+    AddSlice();
+  }
+
+  void Insert(uint64_t key) {
+    if (active_count_ >= slice_cap_) {
+      AddSlice();
+    }
+    auto& bits = slices_.back();
+    const uint64_t h1 = Mix64(key);
+    const uint64_t h2 = Mix64(h1 ^ 0x517cc1b727220a95ULL);
+    const size_t mask = (bits.size() * 64) - 1;
+    for (uint64_t k = 0; k < 4; ++k) {
+      const size_t bit = static_cast<size_t>((h1 + k * h2) & mask);
+      bits[bit >> 6U] |= (uint64_t{1} << (bit & 63U));
+    }
+    ++active_count_;
+  }
+
+  [[nodiscard]] bool Contains(uint64_t key) const noexcept {
+    const uint64_t h1 = Mix64(key);
+    const uint64_t h2 = Mix64(h1 ^ 0x517cc1b727220a95ULL);
+    for (const auto& bits : slices_) {
+      const size_t mask = (bits.size() * 64) - 1;
+      bool hit = true;
+      for (uint64_t k = 0; k < 4; ++k) {
+        const size_t bit = static_cast<size_t>((h1 + k * h2) & mask);
+        if ((bits[bit >> 6U] & (uint64_t{1} << (bit & 63U))) == 0) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] size_t SliceCount() const noexcept { return slices_.size(); }
+
+ private:
+  static inline uint64_t Mix64(uint64_t x) noexcept {
+    x ^= 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  }
+
+  void AddSlice() {
+    size_t n_bits = 1024;
+    while (n_bits < slice_cap_ * 10) {
+      n_bits <<= 1;
+    }
+    slices_.emplace_back(n_bits / 64, 0ULL);
+    active_count_ = 0;
+  }
+
+  size_t slice_cap_{8192};
+  size_t active_count_{0};
+  std::vector<std::vector<uint64_t>> slices_;
+};
+
+TEST(DynamicFlatFilterTest, ZeroFalseNegativesDynamicGrowthAndDelete) {
+  // Start tiny (2,048 expected keys) and dynamically grow 16x to 32,768 keys.
+  DynamicFlatFilter dff(2048);
+  std::vector<uint64_t> inserted;
+  inserted.reserve(32768);
+  for (uint64_t k = 1; k <= 32768; ++k) {
+    const uint64_t key = k * 0x9e3779b97f4a7c15ULL;
+    inserted.push_back(key);
+    dff.Insert(key);
+  }
+
+  EXPECT_EQ(dff.Size(), 32768U);
+  EXPECT_GE(dff.Doublings(), 3U);
+
+  // 0% false negatives across all dynamically grown keys.
+  for (const uint64_t key : inserted) {
+    ASSERT_TRUE(dff.Contains(key));
+  }
+
+  // Verify low false positive rate on 50,000 disjoint keys.
+  size_t fps = 0;
+  for (uint64_t q = 100000; q < 150000; ++q) {
+    if (dff.Contains(q * 0xbf58476d1ce4e5b9ULL)) {
+      ++fps;
+    }
+  }
+  const double fpr = static_cast<double>(fps) / 50000.0;
+  EXPECT_LT(fpr, 0.05);
+
+  // Verify Delete removes keys cleanly without breaking remaining keys.
+  for (size_t i = 0; i < 1000; ++i) {
+    EXPECT_TRUE(dff.Delete(inserted[i]));
+  }
+  EXPECT_EQ(dff.Size(), 31768U);
+  for (size_t i = 1000; i < inserted.size(); ++i) {
+    ASSERT_TRUE(dff.Contains(inserted[i]));
+  }
+}
+
+TEST(DynamicFlatFilterTest, MicrobenchmarkFlatQueryThroughputVsChainedDynamic) {
+  // Streaming unknown-cardinality build: start at 8,192 capacity, insert
+  // 120,000 keys (15x growth), then run 2,000,000 negative-heavy probes.
+  constexpr size_t kInitialCap = 8192;
+  constexpr size_t kBuildKeys = 120000;
+  constexpr size_t kProbes = 2000000;
+
+  std::mt19937_64 rng(20260601ULL);
+  std::vector<uint64_t> build_keys(kBuildKeys);
+  for (size_t i = 0; i < kBuildKeys; ++i) {
+    build_keys[i] = rng();
+  }
+  std::vector<uint64_t> probe_keys(kProbes);
+  for (size_t i = 0; i < kProbes; ++i) {
+    probe_keys[i] = (i % 10 == 0) ? build_keys[i % kBuildKeys] : rng();
+  }
+
+  ChainedDynamicBloomFilter chained(kInitialCap);
+  auto t0 = std::chrono::steady_clock::now();
+  for (const uint64_t k : build_keys) {
+    chained.Insert(k);
+  }
+  auto t1 = std::chrono::steady_clock::now();
+  uint64_t chained_hits = 0;
+  for (const uint64_t q : probe_keys) {
+    chained_hits += chained.Contains(q) ? 1U : 0U;
+  }
+  auto t2 = std::chrono::steady_clock::now();
+
+  DynamicFlatFilter dff(kInitialCap);
+  auto t3 = std::chrono::steady_clock::now();
+  for (const uint64_t k : build_keys) {
+    dff.Insert(k);
+  }
+  auto t4 = std::chrono::steady_clock::now();
+  uint64_t dff_hits = 0;
+  for (const uint64_t q : probe_keys) {
+    dff_hits += dff.Contains(q) ? 1U : 0U;
+  }
+  auto t5 = std::chrono::steady_clock::now();
+
+  EXPECT_GE(dff_hits, kProbes / 10);
+  EXPECT_GE(chained_hits, kProbes / 10);
+
+  const double ch_ins_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double ch_qry_ms =
+      std::chrono::duration<double, std::milli>(t2 - t1).count();
+  const double dff_ins_ms =
+      std::chrono::duration<double, std::milli>(t4 - t3).count();
+  const double dff_qry_ms =
+      std::chrono::duration<double, std::milli>(t5 - t4).count();
+
+  std::printf(
+      "[DynamicFlatFilterBench] 15x dynamic growth (8k -> 120k keys, 2M "
+      "probes):\n"
+      "  Chained Dynamic Bloom (%zu slices): insert=%.2f ms, query=%.2f ms, "
+      "hits=%llu\n"
+      "  SIGMOD'26 DFF (doublings=%u, ov=%zu): insert=%.2f ms, query=%.2f ms, "
+      "hits=%llu\n"
+      "  Query speedup=%.2fx\n",
+      chained.SliceCount(), ch_ins_ms, ch_qry_ms,
+      static_cast<unsigned long long>(chained_hits),
+      static_cast<unsigned>(dff.Doublings()), dff.OverflowCount(), dff_ins_ms,
+      dff_qry_ms, static_cast<unsigned long long>(dff_hits),
+      ch_qry_ms / dff_qry_ms);
+
+  EXPECT_LT(dff_qry_ms * 1.5, ch_qry_ms);
+}
+
+}  // namespace
+}  // namespace tinylamb
