@@ -525,6 +525,7 @@ set(TINYLAMB_PAX_SOURCES
         table/pax_chunk/pax_chunk_encode.cpp
         table/pax_chunk/pax_chunk_scan.cpp
         table/pax_chunk/pax_chunk_aggregate.cpp
+        table/pax_chunk/fsst_like.cpp
         table/workload/workload.cpp
         table/fragment/fragment.cpp)
 option(TINYLAMB_ENABLE_PAX_AVX2
@@ -1470,6 +1471,7 @@ add_simple_test(expression/json_text_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)
 add_simple_test(query/select_rewrites_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
+add_simple_test(table/pax_chunk/fsst_like_test.cpp)
 add_simple_test(table/fragment/fragment_test.cpp)
 add_simple_test(table/memtable/memtable_sync_test.cpp)
 add_simple_test(table/sorted_run/sorted_run_test.cpp)
