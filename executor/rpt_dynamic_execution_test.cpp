@@ -13,10 +13,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
+#include "common/runtime_filter.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
 #include "executor/detail/rpt_transfer_graph.hpp"
+#include "query/sql_engine.hpp"
 
 namespace tinylamb {
 namespace {
@@ -187,6 +192,120 @@ TEST(RptDynamicExecutionTest, MicrobenchmarkStaticRptVsDynamicRptPlus) {
 
   EXPECT_EQ(dyn_res.filters_aborted_unselective, 3U);
   EXPECT_LT(dyn_ms * 1.5, static_ms);
+}
+
+TEST(RptDynamicExecutionTest, RuntimeFilterGroupDynamicBypassAndRealSqlParity) {
+  // 1. Direct RuntimeFilterGroup::EnableDynamicBypass verification.
+  RuntimeFilterBuilder unsel_builder;
+  for (int64_t k = 0; k < 950; ++k) {
+    unsel_builder.Observe(k);
+  }
+  auto unsel_rf = unsel_builder.Build();
+  ASSERT_NE(unsel_rf, nullptr);
+  unsel_rf->EnableDynamicBypass(/*sample_window=*/2048,
+                                /*max_useful_pass_rate=*/0.80);
+
+  RuntimeFilterBuilder sel_builder;
+  for (int64_t k = 0; k < 50; ++k) {
+    sel_builder.Observe(k);
+  }
+  auto sel_rf = sel_builder.Build();
+  ASSERT_NE(sel_rf, nullptr);
+  sel_rf->EnableDynamicBypass(/*sample_window=*/2048,
+                              /*max_useful_pass_rate=*/0.80);
+
+  for (int64_t i = 0; i < 10000; ++i) {
+    const int64_t key = i % 1000;
+    const bool u_rej = unsel_rf->Reject(key);
+    const bool s_rej = sel_rf->Reject(key);
+    // Soundness invariant: never reject a matching key (0% false negatives).
+    if (key < 950) {
+      ASSERT_FALSE(u_rej);
+    }
+    if (key < 50) {
+      ASSERT_FALSE(s_rej);
+    }
+  }
+  EXPECT_TRUE(unsel_rf->IsDynamicallyBypassed());
+  EXPECT_GT(unsel_rf->DynamicBypassSavedProbes(), 7000U);
+  EXPECT_FALSE(sel_rf->IsDynamicallyBypassed());
+  EXPECT_EQ(sel_rf->DynamicBypassSavedProbes(), 0U);
+
+  // 2. End-to-end real SQL 3-way join parity with RPT+ dynamic adaptation.
+  const std::string prefix =
+      "rpt_plus_e2e_" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  SqlEngine engine(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(engine
+                       .Execute(ctx,
+                                "CREATE TABLE fact (k1 BIGINT, k2 BIGINT, "
+                                "val BIGINT)")
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        engine.Execute(ctx, "CREATE TABLE d_unsel (k BIGINT, tag BIGINT)")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        engine.Execute(ctx, "CREATE TABLE d_sel (k BIGINT, tag BIGINT)")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "fact"));
+    ASSIGN_OR_ASSERT_FAIL(Table, d_unsel, db->GetTable(ctx, "d_unsel"));
+    ASSIGN_OR_ASSERT_FAIL(Table, d_sel, db->GetTable(ctx, "d_sel"));
+    for (int64_t i = 0; i < 6000; ++i) {
+      ASSERT_SUCCESS(
+          fact.Insert(ctx.txn_, Row({Value(i % 1000), Value(i % 1000),
+                                     Value(i % 17)}))
+              .GetStatus());
+    }
+    for (int64_t k = 0; k < 950; ++k) {
+      ASSERT_SUCCESS(
+          d_unsel.Insert(ctx.txn_, Row({Value(k), Value(1)})).GetStatus());
+    }
+    for (int64_t k = 0; k < 40; ++k) {
+      ASSERT_SUCCESS(
+          d_sel.Insert(ctx.txn_, Row({Value(k), Value(2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "fact"));
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "d_unsel"));
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "d_sel"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string sql =
+      "SELECT COUNT(*), SUM(f.val) "
+      "FROM fact f "
+      "JOIN d_unsel u ON f.k1 = u.k "
+      "JOIN d_sel s ON f.k2 = s.k";
+
+  int64_t expected_cnt = 0;
+  int64_t expected_sum = 0;
+  for (int64_t i = 0; i < 6000; ++i) {
+    if ((i % 1000) < 40) {
+      ++expected_cnt;
+      expected_sum += (i % 17);
+    }
+  }
+
+  for (const bool disable_dyn : {false, true}) {
+    ScopedEnvVar dyn_guard("TINYLAMB_DISABLE_RPT_DYNAMIC",
+                           disable_dyn ? "1" : nullptr);
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, engine.Execute(rctx, sql));
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_SUCCESS(qr.GetStatus());
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].value.int_value, expected_cnt);
+    EXPECT_EQ(rows[0][1].value.int_value, expected_sum);
+  }
+
+  db->DeleteAll();
 }
 
 }  // namespace

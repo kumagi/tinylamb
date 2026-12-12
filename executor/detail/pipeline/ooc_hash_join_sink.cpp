@@ -2154,6 +2154,12 @@ OocTransferFilterBuildSink::Finalize(PipelineContext* /*ctx*/) {
     if (rf == nullptr || rf->empty()) {
       continue;
     }
+    if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
+        !rf->RejectsAll() &&
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_DYNAMIC") ==
+            nullptr) {
+      rf->EnableDynamicBypass();
+    }
     bool any_attached = false;
     for (const auto& target : targets_) {
       if (target->AttachRuntimeFilter(rf, col.dst_slot, col.type)) {

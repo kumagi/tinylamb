@@ -5420,7 +5420,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       const auto& proj = projections[idx];
       for (const RelationalRptFilter& rf :
            rpt_transfer.filters_per_source[idx]) {
-        if (!rf.group || rf.group->empty()) {
+        if (!rf.group || rf.group->empty() ||
+            rf.group->IsDynamicallyBypassed()) {
           continue;
         }
         slot_t target_col = rf.full_col;
