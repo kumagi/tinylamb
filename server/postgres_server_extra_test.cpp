@@ -1247,6 +1247,41 @@ TEST(PostgresServerExtraTest, LiteralRepliesStayInsideTheirConnection) {
   close(second);
 }
 
+TEST(PostgresServerExtraTest, IdleSweepKeepsInFlightStatement) {
+  const std::string path = "postgres_busy_idle-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  options.read_worker_threads = 2;
+  options.idle_timeout = std::chrono::seconds(1);
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread thread([&] { EXPECT_EQ(server.Run(&error), 0) << error; });
+  StopGuard stop{&server};
+  const int busy = ConnectClient(server.BoundPort());
+  FdGuard busy_guard{busy};
+  ASSERT_GE(busy, 0);
+  ASSERT_TRUE(SendAll(busy, QueryMessage("CREATE TABLE t (id INT64)")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(busy)), 'I');
+
+  SyncGate gate;
+  ASSERT_TRUE(SendAll(busy, QueryMessage("INSERT INTO t VALUES (42)")));
+  ASSERT_TRUE(gate.Wait());
+  // A newer idle connection must expire while the INSERT awaits durability.
+  // This witnesses a sweep past the deadline without a timing-sensitive sleep.
+  const int idle = ConnectClient(server.BoundPort());
+  FdGuard idle_guard{idle};
+  ASSERT_GE(idle, 0);
+  pollfd peer{.fd = idle, .events = POLLIN, .revents = 0};
+  ASSERT_GT(poll(&peer, 1, 10000), 0);
+  gate.Release();
+
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(busy)), 'I');
+  ASSERT_TRUE(SendAll(busy, QueryMessage("SELECT id FROM t")));
+  EXPECT_NE(ReadUntilReady(busy).find(pgwire::DataRow(Row({Value(42)}))),
+            std::string::npos);
+}
+
 TEST(PostgresServerExtraTest, DirectReplyRestartsIdleTimeout) {
   const std::string path = "postgres_direct_idle-" + RandomString();
   PostgresServerOptions options;
@@ -1289,7 +1324,7 @@ TEST(PostgresServerExtraTest, DirectReplyRestartsIdleTimeout) {
   ASSERT_TRUE(SendAll(fd, QueryMessage("UPDATE idle_rows SET id = 2")));
   ASSERT_TRUE(gate.Wait());
   // Separate "idle since request arrival" from "idle since reply", but stay
-  // well below idle_timeout so the in-flight read is never swept itself.
+  // below idle_timeout so the passive peer is still open at reply time.
   std::this_thread::sleep_for(std::chrono::milliseconds(1000));
   gate.Release();
   ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
@@ -5301,7 +5336,7 @@ TEST(PostgresServerExtraTest, VectorOidPgTypeAndExtendedQueryWireFormats) {
           std::vector<std::optional<std::string>> row;
           row.reserve(count);
           for (uint16_t i = 0; i < count; ++i) {
-            const int32_t cell_len =
+            const auto cell_len =
                 std::bit_cast<int32_t>(pgwire::ReadUint32(msg, off).Value());
             off += 4;
             if (cell_len == -1) {
@@ -5481,13 +5516,15 @@ TEST(PostgresServerExtraTest, VectorOidPgTypeAndExtendedQueryWireFormats) {
 
     // Row id=2: NULL vector (-1 length) + raw bytea "cd".
     EXPECT_FALSE(bin_rows[0][0].has_value());
-    ASSERT_TRUE(bin_rows[0][1].has_value());
-    EXPECT_EQ(*bin_rows[0][1], "cd");
+    EXPECT_EQ(bin_rows[0][1], std::string("cd"));
 
     // Row id=3: text-inserted [1.5, -2.25, 3.0] decoded from pgvector binary.
-    ASSERT_TRUE(bin_rows[1][0].has_value());
+    const auto& text_inserted_vector = bin_rows[1][0];
+    if (!text_inserted_vector.has_value()) {
+      FAIL() << "Expected non-NULL binary result";
+    }
     std::string decoded_payload;
-    ASSERT_EQ(DecodeVectorPgBinary(*bin_rows[1][0], 3, &decoded_payload),
+    ASSERT_EQ(DecodeVectorPgBinary(*text_inserted_vector, 3, &decoded_payload),
               Status::kSuccess);
     uint16_t dim = 0;
     std::vector<float> elems;
@@ -5497,12 +5534,11 @@ TEST(PostgresServerExtraTest, VectorOidPgTypeAndExtendedQueryWireFormats) {
     EXPECT_FLOAT_EQ(elems[0], 1.5F);
     EXPECT_FLOAT_EQ(elems[1], -2.25F);
     EXPECT_FLOAT_EQ(elems[2], 3.0F);
-    EXPECT_EQ(*bin_rows[1][1], "ef");
+    EXPECT_EQ(bin_rows[1][1], std::string("ef"));
 
     // Row id=4: binary-inserted [0.5, -1.25, 4.0] round-trips bit-exact.
-    ASSERT_TRUE(bin_rows[2][0].has_value());
-    EXPECT_EQ(*bin_rows[2][0], bin_wire);
-    EXPECT_EQ(*bin_rows[2][1], "ef");
+    EXPECT_EQ(bin_rows[2][0], bin_wire);
+    EXPECT_EQ(bin_rows[2][1], std::string("ef"));
   }
   auto database = Database::Create(path).MoveValue();
   if (database != nullptr) {
@@ -5639,11 +5675,11 @@ TEST(PostgresServerExtraTest,
     pgwire::AppendUint16(&bind_body, 0);
     pgwire::AppendUint16(&bind_body, 0);
     pgwire::AppendUint16(&bind_body, 0);
-    std::string exec1("p1\0", 3);
-    pgwire::AppendUint32(&exec1, 1);
+    std::string first_execute("p1\0", 3);
+    pgwire::AppendUint32(&first_execute, 1);
 
     ASSERT_TRUE(SendAll(fd, frame('P', parse_body) + frame('B', bind_body) +
-                                frame('E', exec1) + frame('S', {})));
+                                frame('E', first_execute) + frame('S', {})));
     const std::string first_fetch = ReadUntilReady(fd);
     ASSERT_EQ(ReadyForQueryStatus(first_fetch), 'T');
     ASSERT_NE(first_fetch.find('s'), std::string::npos);
@@ -5823,7 +5859,7 @@ TEST(PostgresServerExtraTest, TemplatedSelectMetadataSkipsFrontendReparse) {
           if (p + 2 > pos + 1 + len) {
             break;
           }
-          const uint16_t count = static_cast<uint16_t>(
+          const auto count = static_cast<uint16_t>(
               (static_cast<uint16_t>(static_cast<unsigned char>(wire[p]))
                << 8) |
               static_cast<uint16_t>(static_cast<unsigned char>(wire[p + 1])));
@@ -6024,7 +6060,7 @@ TEST(PostgresServerExtraTest,
             static_cast<uint32_t>(static_cast<uint8_t>(wire[pos + 4]));
         if (type == 'T' && pos + 1 + len <= wire.size()) {
           size_t off = pos + 5;
-          const uint16_t ncols = static_cast<uint16_t>(
+          const auto ncols = static_cast<uint16_t>(
               (static_cast<uint16_t>(static_cast<uint8_t>(wire[off])) << 8) |
               static_cast<uint8_t>(wire[off + 1]));
           off += 2;
@@ -6203,7 +6239,7 @@ TEST(PostgresServerExtraTest,
             static_cast<uint32_t>(static_cast<uint8_t>(wire[pos + 4]));
         if (type == 'T' && pos + 1 + len <= wire.size()) {
           size_t off = pos + 5;
-          const uint16_t ncols = static_cast<uint16_t>(
+          const auto ncols = static_cast<uint16_t>(
               (static_cast<uint16_t>(static_cast<uint8_t>(wire[off])) << 8) |
               static_cast<uint8_t>(wire[off + 1]));
           off += 2;
@@ -6220,7 +6256,7 @@ TEST(PostgresServerExtraTest,
                 (static_cast<uint32_t>(static_cast<uint8_t>(wire[off + 2]))
                  << 8) |
                 static_cast<uint32_t>(static_cast<uint8_t>(wire[off + 3]));
-            const uint16_t raw_len = static_cast<uint16_t>(
+            const auto raw_len = static_cast<uint16_t>(
                 (static_cast<uint16_t>(static_cast<uint8_t>(wire[off + 4]))
                  << 8) |
                 static_cast<uint8_t>(wire[off + 5]));

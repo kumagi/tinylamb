@@ -18,6 +18,33 @@ import subprocess
 import sys
 
 
+DIAGNOSTIC = re.compile(r"^(.+?):(\d+):(\d+): (warning|error): (.*)$")
+LLVM_HEADER = re.compile(r"^/usr/lib/llvm-[0-9]+/include/")
+PROMOTED_WARNINGS = re.compile(r"(?m)^(\d+) warnings? treated as errors?\s*\Z")
+
+
+def read_result(log_text, exit_code):
+    """Apply the LLVM header exclusion to diagnostics and their exit status."""
+    findings = []
+    excluded_errors = 0
+    for line in log_text.splitlines():
+        match = DIAGNOSTIC.match(line)
+        if match is None:
+            continue
+        if LLVM_HEADER.match(match[1]) and "[clang-analyzer-" in match[5]:
+            # LLVM's inline implementation details can reach the analyzer
+            # even when the clang-tidy header filter excludes their files.
+            if match[4] == "error" and match[5].endswith(",-warnings-as-errors]"):
+                excluded_errors += 1
+            continue
+        findings.append(line)
+    promoted = PROMOTED_WARNINGS.search(log_text)
+    if (exit_code == 1 and not findings and excluded_errors > 0
+            and promoted and int(promoted[1]) == excluded_errors):
+        exit_code = 0
+    return findings, exit_code
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=pathlib.Path, default=pathlib.Path("build"))
@@ -118,7 +145,6 @@ def main():
         sources = requested
     if shutil.which(args.clang_tidy) is None:
         parser.error(f"clang-tidy executable not found: {args.clang_tidy}")
-    diagnostic = re.compile(r"^(.+?):(\d+):(\d+): (warning|error): (.*)$")
     tidy_args = [args.clang_tidy, "-p", str(database),
                  "--header-filter=" + header_filter,
                  # Analyzer diagnostics inside LLVM's installed headers are
@@ -139,18 +165,8 @@ def main():
                 [*tidy_args, str(source)],
                 stdout=log, stderr=subprocess.STDOUT, check=False,
             )
-        findings = []
-        for line in log_path.read_text().splitlines():
-            match = diagnostic.match(line)
-            if match is None:
-                continue
-            # clang-analyzer can report inline implementation details from
-            # LLVM headers even when clang-tidy's header filter excludes them.
-            # They are dependency findings, not diagnostics in this project.
-            if re.match(r"^/usr/lib/llvm-[0-9]+/include/", match.group(1)):
-                continue
-            findings.append(line)
-        return {"source": str(relative), "exit_code": result.returncode,
+        findings, exit_code = read_result(log_path.read_text(), result.returncode)
+        return {"source": str(relative), "exit_code": exit_code,
                 "log": str(log_path), "diagnostics": findings}
 
     results = []

@@ -24,6 +24,7 @@
 
 #include "common/byte_stream.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "database/database.hpp"
 #include "database/database_files.hpp"
 #include "database/page_storage.hpp"
@@ -42,26 +43,24 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
   ByteStream stream(data, size);
   std::string db_name = RandomString();
   std::unique_ptr<Database> db;
-  struct CleanupGuard {
-    const std::string& name;
-    std::unique_ptr<Database>& db_ref;
-    ~CleanupGuard() {
-      if (db_ref != nullptr) {
-        db_ref->DeleteAll();
-        db_ref.reset();
-      }
-      std::error_code ec;
-      for (const char* suffix :
-           {".db", ".tmp", ".db.tmp", ".db.ckpt", ".db.ckpt.tmp", ".ckpt",
-            ".ckpt.tmp", ".log", ".log.meta", ".log.meta.tmp",
-            ".last_checkpoint", ".last_checkpoint.tmp"}) {
-        std::filesystem::remove(name + suffix, ec);
-      }
-      database_files::RemoveCompanionStorageFiles(name + ".db");
-      database_files::RemoveCompanionStorageFiles(name);
-      database_files::RemoveWalSegmentFiles(name + ".log");
+  const ScopeExit cleanup_guard([&] {
+    const std::string& name = db_name;
+    auto& db_ref = db;
+    if (db_ref != nullptr) {
+      db_ref->DeleteAll();
+      db_ref.reset();
     }
-  } cleanup_guard{.name = db_name, .db_ref = db};
+    std::error_code ec;
+    for (const char* suffix :
+         {".db", ".tmp", ".db.tmp", ".db.ckpt", ".db.ckpt.tmp", ".ckpt",
+          ".ckpt.tmp", ".log", ".log.meta", ".log.meta.tmp", ".last_checkpoint",
+          ".last_checkpoint.tmp"}) {
+      std::filesystem::remove(name + suffix, ec);
+    }
+    database_files::RemoveCompanionStorageFiles(name + ".db");
+    database_files::RemoveCompanionStorageFiles(name);
+    database_files::RemoveWalSegmentFiles(name + ".log");
+  });
 
   auto db_or = Database::Create(db_name);
   if (!db_or.HasValue()) {

@@ -1818,8 +1818,8 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   }
   const int64_t min_k = fact_store->column_min_int[fk_slot];
   const int64_t max_k = fact_store->column_max_int[fk_slot];
-  const __int128 k_span =
-      static_cast<__int128>(max_k) - static_cast<__int128>(min_k) + 1;
+  const __int128_t k_span =
+      static_cast<__int128_t>(max_k) - static_cast<__int128_t>(min_k) + 1;
   if (k_span <= 0 || k_span > 65536) {
     return std::optional<Relation>{};
   }
@@ -1928,14 +1928,14 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
              {nblocks,
               QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
               size_t{16}}));
-  std::vector<__int128> w_sum(nworkers, 0);
+  std::vector<__int128_t> w_sum(nworkers, 0);
   std::vector<char> w_any(nworkers, 0);
   std::atomic<bool> w_err{false};
 
   auto run_w = [&](size_t w) {
     const size_t b_begin = (nblocks * w) / nworkers;
     const size_t b_end = (nblocks * (w + 1)) / nworkers;
-    __int128 lsum = 0;
+    __int128_t lsum = 0;
     bool lany = false;
     const int64_t* __restrict wp = weights.data();
     const uint8_t* __restrict wpres = weight_present.data();
@@ -1964,7 +1964,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
                 w_err.store(true, std::memory_order_relaxed);
                 return;
               }
-              lsum += static_cast<__int128>(prod);
+              lsum += static_cast<__int128_t>(prod);
             }
             lany = true;
           }
@@ -1982,7 +1982,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
                 w_err.store(true, std::memory_order_relaxed);
                 return;
               }
-              lsum += static_cast<__int128>(prod);
+              lsum += static_cast<__int128_t>(prod);
               lany = true;
             }
             continue;
@@ -1996,7 +1996,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
                 w_err.store(true, std::memory_order_relaxed);
                 return;
               }
-              lsum += static_cast<__int128>(prod);
+              lsum += static_cast<__int128_t>(prod);
             }
             lany = true;
           }
@@ -2020,7 +2020,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     return std::optional<Relation>{};
   }
 
-  __int128 total_sum = 0;
+  __int128_t total_sum = 0;
   bool any_val = false;
   for (size_t w = 0; w < nworkers; ++w) {
     if (w_any[w] != 0) {
@@ -2028,8 +2028,8 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
       any_val = true;
     }
   }
-  constexpr __int128 kMinI64 = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMaxI64 = std::numeric_limits<int64_t>::max();
+  constexpr __int128_t kMinI64 = std::numeric_limits<int64_t>::min();
+  constexpr __int128_t kMaxI64 = std::numeric_limits<int64_t>::max();
   if (any_val && (total_sum < kMinI64 || total_sum > kMaxI64)) {
     return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
   }
@@ -2236,7 +2236,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
 
   const size_t naggs = aggs.size();
   std::vector<int64_t> total_cnt(naggs, 0);
-  std::vector<__int128> total_sum(naggs, 0);
+  std::vector<__int128_t> total_sum(naggs, 0);
   std::vector<bool> total_any(naggs, false);
 
   if (!always_reject && !store->blocks.empty()) {
@@ -2247,7 +2247,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
                 QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
                 size_t{16}}));
     std::vector<std::array<int64_t, 4>> w_cnt(nworkers);
-    std::vector<std::array<__int128, 4>> w_sum(nworkers);
+    std::vector<std::array<__int128_t, 4>> w_sum(nworkers);
     std::vector<std::array<char, 4>> w_any(nworkers);
     for (size_t w = 0; w < nworkers; ++w) {
       w_cnt[w].fill(0);
@@ -2280,7 +2280,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
       const size_t b_begin = (nblocks * w) / nworkers;
       const size_t b_end = (nblocks * (w + 1)) / nworkers;
       std::array<int64_t, 4> lcnt{};
-      std::array<__int128, 4> lsum{};
+      std::array<__int128_t, 4> lsum{};
       std::array<char, 4> lany{};
 
       for (size_t bi = b_begin; bi < b_end; ++bi) {
@@ -2447,8 +2447,8 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
     }
   }
 
-  constexpr __int128 kMinI64 = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMaxI64 = std::numeric_limits<int64_t>::max();
+  constexpr __int128_t kMinI64 = std::numeric_limits<int64_t>::min();
+  constexpr __int128_t kMaxI64 = std::numeric_limits<int64_t>::max();
   Relation out;
   std::vector<Column> out_cols;
   std::vector<Value> out_vals;

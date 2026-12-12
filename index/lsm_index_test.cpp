@@ -414,20 +414,25 @@ TEST_F(LsmIndexTest, MovedFromLsmIndexIteratorIsInvalid) {
 
   LsmIndexIterator dst(std::move(src));
 
+  // These operations are part of the documented moved-from contract.
+  // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_FALSE(src.IsValid());
   EXPECT_EQ(src.GetStatus(), Status::kSuccess);
   EXPECT_TRUE(src.Key().empty());
   EXPECT_TRUE(src.Value().empty());
+  // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_TRUE(dst.IsValid());
   EXPECT_EQ(dst.Key(), "k2");
 
   LsmIndexIterator dst2;
   dst2 = std::move(dst);
 
+  // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_FALSE(dst.IsValid());
   EXPECT_EQ(dst.GetStatus(), Status::kSuccess);
   EXPECT_TRUE(dst.Key().empty());
   EXPECT_TRUE(dst.Value().empty());
+  // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_TRUE(dst2.IsValid());
   EXPECT_EQ(dst2.Key(), "k2");
 
@@ -437,8 +442,8 @@ TEST_F(LsmIndexTest, MovedFromLsmIndexIteratorIsInvalid) {
 TEST(HnswIndexTest, RejectsZeroNormAndDuplicatePositionsOnBuildAndDeserialize) {
   std::string v1;
   std::string v2;
-  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0f, 0.0f}, &v1));
-  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0f, 1.0f}, &v2));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0F, 0.0F}, &v1));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0F, 1.0F}, &v2));
   const std::vector<std::pair<RowPosition, std::string>> dup_rows = {
       {RowPosition(1, 0), v1},
       {RowPosition(1, 0), v2},
@@ -467,8 +472,8 @@ TEST(HnswIndexTest, RejectsZeroNormAndDuplicatePositionsOnBuildAndDeserialize) {
       kHeaderSize + sizeof(page_id_t) + sizeof(slot_t);
 
   std::string zero_blob = blob;
-  const uint32_t tiny_bits = std::bit_cast<uint32_t>(1e-30f);
-  const uint32_t zero_bits = std::bit_cast<uint32_t>(0.0f);
+  const auto tiny_bits = std::bit_cast<uint32_t>(1e-30F);
+  const auto zero_bits = std::bit_cast<uint32_t>(0.0F);
   std::memcpy(zero_blob.data() + kNode0VecOff, &tiny_bits, sizeof(uint32_t));
   std::memcpy(zero_blob.data() + kNode0VecOff + sizeof(uint32_t), &zero_bits,
               sizeof(uint32_t));

@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -36,6 +37,7 @@
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -555,6 +557,53 @@ TEST(TlcsFileTest, ResidentBatchDecodesShortDictionaryStrings) {
     EXPECT_EQ(id, 300);
   }
   ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST(TlcsFileTest, NonLockingPortalScanLeavesCleanStubsOnDisk) {
+  ScopedEnvVar force_paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  auto db = Database::Create("portal_stub_" + RandomString()).MoveValue();
+  const Schema schema("events", {Column("id", ValueType::kInt64),
+                                 Column("payload", ValueType::kVarChar)});
+  {
+    auto setup = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(setup, schema));
+    for (int64_t i = 0; i < 128; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value("old")})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "events"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto portal = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(portal, "events"));
+  ASSERT_FALSE(portal.txn_.IsReadOnly());
+  ASSERT_NE(table.GetBackingTlcsStore(), nullptr);
+
+  const auto rows = ScanAllRows(portal.txn_, table);
+
+  ASSERT_EQ(rows.size(), 128U);
+  EXPECT_EQ(rows.back()[0], Value(127));
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                          portal.txn_.GetPageManager()->GetPage(
+                              table.FirstPageId(), /*shared=*/true));
+    EXPECT_TRUE(page->body.row_page.IsColumnarStub());
+  }
+  // A later Execute in the same implicit transaction may still write.
+  const Row replacement({Value(0), Value("new")});
+  ASSERT_TRUE(
+      table
+          .Update(portal.txn_, RowPosition(table.FirstPageId(), 0), replacement)
+          .HasValue());
+  const auto updated = ScanAllRows(portal.txn_, table);
+  ASSERT_EQ(updated.size(), 128U);
+  EXPECT_EQ(updated.front(), replacement);
+  ASSERT_SUCCESS(portal.PreCommit());
+  db->DeleteAll();
 }
 
 TEST(TlcsFileTest, PagedStubBatchDecodeZoneMapsProjectionRuntimeFilterAndTail) {
@@ -2007,6 +2056,57 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
   cleanup_db->DeleteAll();
 }
 
+TEST(TlcsFileTest, DenseIntKeyProofChecksEveryBlockAndRetriesAfterDenial) {
+  TlcsBudgetResetGuard guard;
+  ScopedEnvVar force_paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  auto db = Database::Create("tlcs_dense_key_" + RandomString()).MoveValue();
+  Schema schema("keys_tbl", {Column("id", ValueType::kInt64),
+                             Column("dup", ValueType::kInt64),
+                             Column("nullable", ValueType::kInt64)});
+  constexpr int64_t kRows = 40001;
+  {
+    auto ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t key = (kRows / 2) - i;
+      // Same bounds and row count, but a duplicate across two blocks.
+      const int64_t dup = i == kRows - 2 ? kRows / 2 : key;
+      ASSERT_TRUE(table
+                      .Insert(ctx.txn_, Row({Value(key), Value(dup),
+                                             i == 10 ? Value() : Value(key)}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "keys_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(ctx, "keys_tbl"));
+    const auto file = table.GetBackingTlcsStore();
+    ASSERT_NE(file, nullptr);
+    ASSERT_GT(file->BlockCount(), 1U);
+    auto& budget = ProcessMemoryBudget::Global();
+    const auto before = budget.QueryUsed();
+
+    budget.SetTestMemoryFailCountdown(1);
+    EXPECT_FALSE(file->VerifyDenseIntKey(0, schema, ctx.txn_));
+    EXPECT_TRUE(file->VerifyDenseIntKey(0, schema, ctx.txn_));
+    const auto decodes = TlcsFile::DecodeCallsForTest();
+    EXPECT_TRUE(file->VerifyDenseIntKey(0, schema, ctx.txn_));
+    EXPECT_EQ(TlcsFile::DecodeCallsForTest(), decodes);
+
+    EXPECT_FALSE(file->VerifyDenseIntKey(1, schema, ctx.txn_));
+    EXPECT_FALSE(file->VerifyDenseIntKey(2, schema, ctx.txn_));
+    EXPECT_EQ(budget.QueryUsed(), before);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 TEST(TlcsFileTest, TlcsV3PersistsColumnSynopsesAndLoadsInO1) {
   const std::string prefix = "tlcs_v3_syn_" + RandomString();
   Schema schema("v3_syn", {Column("id", ValueType::kInt64),
@@ -2543,9 +2643,17 @@ TEST(TlcsFileTest,
     budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed() + 64);
 
     LSTableStore::LazyBlockScratch scratch;
+    budget.SetTestMemoryFailCountdown(1);
+
+    EXPECT_EQ(lazy_store->MaterializeBlockView(0, &scratch), nullptr);
+    EXPECT_TRUE(scratch.memory_limited);
+    EXPECT_EQ(lazy_store->MaterializeBlockView(kRows, &scratch), nullptr);
+    EXPECT_FALSE(scratch.memory_limited);
+
     const LSTablePageBlock* mat0 =
         lazy_store->MaterializeBlockView(0, &scratch);
     ASSERT_NE(mat0, nullptr);
+    EXPECT_FALSE(scratch.memory_limited);
     EXPECT_FALSE(scratch.transient.empty());
     for (const auto& t : scratch.transient) {
       ASSERT_NE(t->memory_charge, nullptr);
@@ -3404,7 +3512,7 @@ TEST(TlcsFileTest, PaxNativeParallelBuildRespectsBudgetAndDegradesGracefully) {
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
     ASSIGN_OR_ASSERT_FAIL(Table, tbl2, db->CreateTable(ctx, schema2));
     for (int64_t i = 0; i < kRows; ++i) {
-      Row r({Value(i), Value(i * 3 + 7)});
+      Row r({Value(i), Value((i * 3) + 7)});
       ASSERT_SUCCESS(tbl.Insert(ctx.txn_, r).GetStatus());
       ASSERT_SUCCESS(tbl2.Insert(ctx.txn_, r).GetStatus());
     }
@@ -4683,7 +4791,7 @@ TEST(TlcsFileTest,
     size_t seen = 0;
     for (; it.IsValid(); ++it, ++seen) {
       ASSERT_LT(seen, expected.size());
-      const Row r = *it;
+      const Row& r = *it;
       EXPECT_EQ(r[0], expected[seen][0]);
       if (expected[seen][1].IsNull()) {
         EXPECT_TRUE(r[1].IsNull());
@@ -4751,7 +4859,7 @@ TEST(TlcsFileTest, VersionMismatchedTlcsDiscardedAndRebuiltFromRowPagesOnOpen) {
     Iterator it = tbl.BeginFullScan(ctx.txn_);
     int64_t count = 0;
     for (; it.IsValid(); ++it, ++count) {
-      const Row r = *it;
+      const Row& r = *it;
       EXPECT_EQ(r[0].AsInt64(), count);
       EXPECT_EQ(r[1].AsStringView(), "row_" + std::to_string(count));
     }
@@ -4843,8 +4951,11 @@ TEST(
     ASSERT_NE(store, nullptr);
     EXPECT_GT(store->total_rows, PaxChunk::kRowGroupSize);
     EXPECT_TRUE(store->has_unsigned_column);
-    ASSERT_TRUE(store->lstable_schema.has_value());
-    EXPECT_EQ(store->lstable_schema->GetColumn(2).GetCollation(),
+    const auto& store_schema = store->lstable_schema;
+    if (!store_schema.has_value()) {
+      FAIL() << "Expected a persisted schema";
+    }
+    EXPECT_EQ(store_schema->GetColumn(2).GetCollation(),
               static_cast<uint8_t>(Collation::kCaseInsensitive));
   }
 
@@ -4873,8 +4984,11 @@ TEST(
     std::shared_ptr<const PaxChunk> chunk =
         store->GetOrBuildFullPaxChunk(tbl.GetSchema());
     ASSERT_NE(chunk, nullptr);
-    ASSERT_TRUE(store->lstable_schema.has_value());
-    EXPECT_EQ(store->lstable_schema->GetColumn(2).GetCollation(),
+    const auto& store_schema = store->lstable_schema;
+    if (!store_schema.has_value()) {
+      FAIL() << "Expected a persisted schema";
+    }
+    EXPECT_EQ(store_schema->GetColumn(2).GetCollation(),
               static_cast<uint8_t>(Collation::kCaseInsensitive));
   }
   db->DeleteAll();
@@ -5009,15 +5123,14 @@ TEST(TlcsFileTest,
       }
       const uint32_t sec = i % 60;
       const uint32_t min = (i / 60) % 60;
-      char ts_buf[32];
-      std::snprintf(ts_buf, sizeof(ts_buf), "2013-07-15 12:%02u:%02u+00", min,
-                    sec);
+      std::string timestamp =
+          std::format("2013-07-15 12:{:02}:{:02}+00", min, sec);
       raw_url_bytes += url.size();
       raw_title_bytes += title.size();
-      ASSERT_SUCCESS(
-          tbl.Insert(ctx.txn_, Row({Value(std::move(url)),
-                                    Value(std::move(title)), Value(ts_buf)}))
-              .GetStatus());
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(std::move(url)),
+                                               Value(std::move(title)),
+                                               Value(std::move(timestamp))}))
+                         .GetStatus());
     }
     ASSERT_SUCCESS(ctx.PreCommit());
   }
@@ -5129,7 +5242,7 @@ TEST(TlcsFileTest, NarrowDictDoublePreservesNegativeZero) {
     double d0 = 0.0;
     double d1 = 0.0;
     double d2 = 0.0;
-    std::memcpy(&d0, &cols[1].int_cells[0], sizeof(double));
+    std::memcpy(&d0, cols[1].int_cells.data(), sizeof(double));
     std::memcpy(&d1, &cols[1].int_cells[1], sizeof(double));
     std::memcpy(&d2, &cols[1].int_cells[2], sizeof(double));
     EXPECT_EQ(d0, 0.0);
@@ -5173,11 +5286,8 @@ TEST(TlcsFileTest, LargeZstdVarCharDecodesUnderTightColumnarBudget) {
 
   auto& budget = ProcessMemoryBudget::Global();
   const size_t prev_limit = budget.ColumnarPoolLimit();
-  struct RestoreLimit {
-    ProcessMemoryBudget* b;
-    size_t prev;
-    ~RestoreLimit() { b->SetColumnarPoolLimitForTest(prev); }
-  } restore{&budget, prev_limit};
+  const ScopeExit restore(
+      [&] { budget.SetColumnarPoolLimitForTest(prev_limit); });
   budget.SetColumnarPoolLimitForTest(65536);
 
   {
@@ -5323,7 +5433,8 @@ TEST(TlcsFileTest, AlpDoubleEncodingCompactsScansAndPointReadsBitExact) {
             const uint64_t h =
                 (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL) ^
                 (static_cast<uint64_t>(i) >> 3U);
-            const double v = static_cast<double>(h % 100000ULL) * 0.01 - 250.0;
+            const double v =
+                (static_cast<double>(h % 100000ULL) * 0.01) - 250.0;
             expected[i] = v;
             ASSERT_SUCCESS(
                 tbl.Insert(ctx.txn_, Row({Value(i), Value(v)})).GetStatus());
@@ -5378,7 +5489,7 @@ TEST(TlcsFileTest, AlpDoubleEncodingCompactsScansAndPointReadsBitExact) {
           EXPECT_TRUE(price_col.IsNull(r)) << "id=" << id;
         } else {
           ASSERT_FALSE(price_col.IsNull(r)) << "id=" << id;
-          const double got = std::bit_cast<double>(price_col.int_cells[r]);
+          const auto got = std::bit_cast<double>(price_col.int_cells[r]);
           if (std::isnan(*expected[id])) {
             EXPECT_TRUE(std::isnan(got)) << "id=" << id;
           } else {
@@ -5482,11 +5593,12 @@ TEST(TlcsFileTest, OnPair16EncodingCompactsScansSelectedRowsAndPointReads) {
       ASSERT_GE(id, 0);
       ASSERT_LT(id, kRows);
       seen[id] = 1;
-      if (!expected[id].has_value()) {
+      const auto& label = expected[id];
+      if (!label.has_value()) {
         EXPECT_TRUE(str_col.IsNull(r)) << "id=" << id;
       } else {
         ASSERT_FALSE(str_col.IsNull(r)) << "id=" << id;
-        EXPECT_EQ(str_col.VarcharAt(r), *expected[id]) << "id=" << id;
+        EXPECT_EQ(str_col.VarcharAt(r), *label) << "id=" << id;
       }
     }
 
@@ -5499,10 +5611,13 @@ TEST(TlcsFileTest, OnPair16EncodingCompactsScansSelectedRowsAndPointReads) {
           /*read_projected_streams_directly=*/false, sel));
       for (const uint32_t r : sel) {
         const int64_t id = sblk.Column(0).int_cells[r];
-        if (!expected[id].has_value()) {
+        ASSERT_GE(id, 0);
+        ASSERT_LT(id, kRows);
+        const auto& label = expected[id];
+        if (!label.has_value()) {
           EXPECT_TRUE(sblk.Column(1).IsNull(r));
         } else {
-          EXPECT_EQ(sblk.Column(1).VarcharAt(r), *expected[id]);
+          EXPECT_EQ(sblk.Column(1).VarcharAt(r), *label);
         }
       }
     }
@@ -5510,10 +5625,13 @@ TEST(TlcsFileTest, OnPair16EncodingCompactsScansSelectedRowsAndPointReads) {
     Row pt;
     ASSERT_SUCCESS(tlcs->DecodeSingleRowByBlockIndex(b, 7, sc, &pt));
     const int64_t pid = pt[0].value.int_value;
-    if (!expected[pid].has_value()) {
+    ASSERT_GE(pid, 0);
+    ASSERT_LT(pid, kRows);
+    const auto& label = expected[pid];
+    if (!label.has_value()) {
       EXPECT_TRUE(pt[1].IsNull());
     } else {
-      EXPECT_EQ(pt[1].value.varchar_value, *expected[pid]);
+      EXPECT_EQ(pt[1].value.varchar_value, *label);
     }
   }
   for (int64_t i = 0; i < kRows; ++i) {

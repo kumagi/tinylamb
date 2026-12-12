@@ -61,11 +61,29 @@
 namespace tinylamb::relational_detail {
 
 Status FusedGroupEmitter::Emit() const {
-  const auto active_group_count = [&]() noexcept -> size_t {
-    return use_group_ptrs ? group_ptrs.size() : groups.size();
-  };
-  const auto active_group_at = [&](size_t idx) noexcept -> const FusedGroup& {
+  if (!filtered_counts.empty()) {
+    return EmitGroups([&](size_t idx) {
+      const auto& entry = filtered_counts[idx];
+      FusedGroup group;
+      group.key_hash = entry.key;
+      group.has_key_hash = true;
+      group.rep_right_idx = entry.right;
+      group.raw_count = entry.count;
+      return group;
+    });
+  }
+  return EmitGroups([&](size_t idx) noexcept -> const FusedGroup& {
     return use_group_ptrs ? *group_ptrs[idx] : groups[idx];
+  });
+}
+
+template <class GroupAt>
+Status FusedGroupEmitter::EmitGroups(GroupAt active_group_at) const {
+  const auto active_group_count = [&]() noexcept -> size_t {
+    if (!filtered_counts.empty()) {
+      return filtered_counts.size();
+    }
+    return use_group_ptrs ? group_ptrs.size() : groups.size();
   };
 
   // Emit: finish the accumulators into an AggregateResultMap keyed by the
@@ -838,8 +856,8 @@ Status FusedGroupEmitter::Emit() const {
       fusion->post_having_applied = true;
     }
   }
-  bool direct_having_applied = false;
-  if (can_direct_emit && having_prog.has_value() &&
+  bool direct_having_applied = !filtered_counts.empty();
+  if (!direct_having_applied && can_direct_emit && having_prog.has_value() &&
       !fusion->post_having_applied) {
     const size_t group_count = active_group_count();
     if (group_count > 0) {

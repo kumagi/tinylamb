@@ -40,7 +40,6 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/aggregation.hpp"
-#include "executor/constant_executor.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -219,12 +218,10 @@ bool ExpressionReferencesCte(  // NOLINT(misc-no-recursion)
     }
     return ExpressionReferencesCte(qe.Test(), cte_name);
   }
-  for (const Expression& child : ExpressionChildren(expr)) {
-    if (ExpressionReferencesCte(child, cte_name)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(ExpressionChildren(expr),
+                             [&](const Expression& child) {
+                               return ExpressionReferencesCte(child, cte_name);
+                             });
 }
 
 bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
@@ -237,13 +234,10 @@ bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
       StatementReferencesCte(*node->first, cte_name)) {
     return true;
   }
-  for (const auto& branch : node->branches) {
-    if (branch != nullptr && branch.get() != self &&
-        StatementReferencesCte(*branch, cte_name)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(node->branches, [&](const auto& branch) {
+    return branch != nullptr && branch.get() != self &&
+           StatementReferencesCte(*branch, cte_name);
+  });
 }
 
 bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
@@ -1174,6 +1168,17 @@ StatusOr<Relation> FoldLowPrecedenceSetTerms(
         j = run_end + 1;
         continue;
       }
+      if (std::ranges::any_of(batch,
+                              [](const auto* t) { return t->HasSpill(); })) {
+        // Partition the entire UNION DISTINCT chain once, without writing
+        // or reading an intermediate union for each additional branch.
+        Relation folded(combined.runtime());
+        RETURN_IF_FAIL(SetOperationExecutor::FoldRelations(
+            batch, SetOperationKind::kUnion, folded));
+        combined = std::move(folded);
+        j = run_end + 1;
+        continue;
+      }
     }
     ASSIGN_OR_RETURN(
         Relation, folded_pair,
@@ -2034,6 +2039,17 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     }
   }
   if (outer == nullptr && output_sink == nullptr) {
+    if (const auto& prefix = statement.OrderedPrefixTrial();
+        prefix && statement.HasLimit() &&
+        prefix->Limit() == statement.Limit() &&
+        prefix->Offset() == statement.Offset() && inherited_ctes.empty()) {
+      ASSIGN_OR_RETURN(Relation, trial,
+                       ExecuteQuery(context, *prefix, nullptr, inherited_ctes,
+                                    nullptr, columnar_output));
+      if (trial.TotalRows() == statement.Limit()) {
+        return trial;
+      }
+    }
     ASSIGN_OR_RETURN(std::optional<Relation>, banded,
                      TryExecutePartitionBandedOrderByLimit(
                          context, statement, inherited_ctes, columnar_output));
@@ -2086,6 +2102,12 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                                                           inherited_ctes));
     if (promo_ret_thresh) {
       return std::move(*promo_ret_thresh);
+    }
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, margin,
+        TryExecuteYearlyMargin(context, statement, inherited_ctes));
+    if (margin) {
+      return std::move(*margin);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, mkt_share,
@@ -2412,33 +2434,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           return left;
         }
       }
-      std::vector<Row> left_rows;
-      std::vector<Row> right_rows;
-      RETURN_IF_FAIL(left.FinishSpill());
-      RETURN_IF_FAIL(left.GetStatus());
-      RETURN_IF_FAIL(
-          left.ForEachRow([&](const Row& row) { left_rows.push_back(row); }));
-      RETURN_IF_FAIL(right.FinishSpill());
-      RETURN_IF_FAIL(right.GetStatus());
-      RETURN_IF_FAIL(
-          right.ForEachRow([&](const Row& row) { right_rows.push_back(row); }));
-      SetOperationExecutor set_operation(
-          {std::make_shared<ConstantExecutor>(std::move(left_rows)),
-           std::make_shared<ConstantExecutor>(std::move(right_rows))},
-          operation);
       Relation folded(context.execution_runtime());
-      folded.schema = left.schema;
-      DataChunk batch;
-      while (set_operation.NextBatch(&batch) != 0) {
-        for (size_t i = 0; i < batch.Size(); ++i) {
-          folded.AddRow(batch.RowAt(i));
-        }
-      }
-      if (set_operation.GetStatus() != Status::kSuccess) {
-        return set_operation.GetStatus();
-      }
-      RETURN_IF_FAIL(folded.FinishSpill());
-      RETURN_IF_FAIL(folded.GetStatus());
+      RETURN_IF_FAIL(
+          SetOperationExecutor::FoldRelations(left, right, operation, folded));
       return folded;
     };
 
@@ -2917,36 +2915,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           return left;
         }
       }
-      std::vector<Row> left_rows;
-      std::vector<Row> right_rows;
-      RETURN_IF_FAIL(left.FinishSpill());
-      RETURN_IF_FAIL(left.GetStatus());
-      RETURN_IF_FAIL(
-          left.ForEachRow([&](const Row& row) { left_rows.push_back(row); }));
-      RETURN_IF_FAIL(right.FinishSpill());
-      RETURN_IF_FAIL(right.GetStatus());
-      RETURN_IF_FAIL(
-          right.ForEachRow([&](const Row& row) { right_rows.push_back(row); }));
-      SetOperationExecutor set_operation(
-          {std::make_shared<ConstantExecutor>(std::move(left_rows)),
-           std::make_shared<ConstantExecutor>(std::move(right_rows))},
-          operation);
       Relation folded(context.execution_runtime());
-      folded.schema = left.schema;
-      DataChunk batch;
-      while (set_operation.NextBatch(&batch) != 0) {
-        for (size_t i = 0; i < batch.Size(); ++i) {
-          folded.AddRow(batch.RowAt(i));
-        }
-      }
-      if (set_operation.GetStatus() != Status::kSuccess) {
-        return set_operation.GetStatus();
-      }
-      RETURN_IF_FAIL(folded.FinishSpill());
-      RETURN_IF_FAIL(folded.GetStatus());
-      if (folded.TotalRows() != 0) {
-        folded.schema = left.schema;
-      }
+      RETURN_IF_FAIL(
+          SetOperationExecutor::FoldRelations(left, right, operation, folded));
       return folded;
     };
     Relation combined(context.execution_runtime());
@@ -5807,7 +5778,9 @@ Status RelationalExecutor::Initialize() {
   const ScopedExecutionRuntime runtime_guard(*context_, runtime);
   const auto execute_begin = std::chrono::steady_clock::now();
   relational_detail::CteMap inputs;
-  if (input_) inputs.emplace(input_name_, input_);
+  if (input_) {
+    inputs.emplace(input_name_, input_);
+  }
   StatusOr<Relation> executed =
       ExecuteQuery(*context_, *statement_, nullptr, inputs, nullptr, true);
   runtime.execute_ms += relational_detail::ElapsedMs(execute_begin);

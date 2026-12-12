@@ -65,7 +65,7 @@ LsmIndexIterator::LsmIndexIterator(LsmIndexIterator&& other) noexcept
       emitted_(std::move(other.emitted_)),
       scan_cursor_(std::move(other.scan_cursor_)),
       valid_(other.valid_),
-      status_(other.status_) {
+      status_(std::move(other.status_)) {
   other.Clear();
 }
 LsmIndexIterator& LsmIndexIterator::operator=(
@@ -81,7 +81,7 @@ LsmIndexIterator& LsmIndexIterator::operator=(
   emitted_ = std::move(other.emitted_);
   scan_cursor_ = std::move(other.scan_cursor_);
   valid_ = other.valid_;
-  status_ = other.status_;
+  status_ = std::move(other.status_);
   other.Clear();
   return *this;
 }
@@ -187,7 +187,8 @@ std::string LsmIndexIterator::Value() const {
       // is exactly what a deleted entry's index image looks like. Consumers
       // (IndexScanIterator::UpdateIteratorState) recognise this encoding and
       // skip the stale entry instead of decoding it as a RowPosition.
-      return std::string(sizeof(uint64_t), '\0');
+      const std::string deleted_key(sizeof(uint64_t), '\0');
+      return deleted_key;
     }
     // A real read failure (I/O error, corruption, ...) must reach GetStatus()
     // instead of silently falling through to the stale snapshot value.

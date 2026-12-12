@@ -1798,7 +1798,9 @@ TEST_F(RelationalFunctionSweepTest, BatchMatchesAstOnProtoDateMarkerAndGates) {
     const auto escaped_ast = escaped_call->TryEvaluate(Row(), Schema("t", {}));
     const auto escaped_batch = Evaluate("get_field", escaped_args);
     ASSERT_TRUE(escaped_ast.HasValue()) << escaped_ast.GetStatus().GetMessage();
-    ASSERT_TRUE(escaped_batch.has_value());
+    if (!escaped_batch.has_value()) {
+      FAIL() << "Batch evaluation did not return a value";
+    }
     EXPECT_EQ(*escaped_batch, escaped_ast.Value());
   }
 
@@ -1829,7 +1831,9 @@ TEST_F(RelationalFunctionSweepTest, BatchMatchesAstOnProtoDateMarkerAndGates) {
     const auto ast = call->TryEvaluate(Row(), Schema("t", {}));
     const auto batch = Evaluate("__get_field_safe", args);
     ASSERT_TRUE(ast.HasValue());
-    ASSERT_TRUE(batch.has_value());
+    if (!batch.has_value()) {
+      FAIL() << "Batch evaluation did not return a value";
+    }
     EXPECT_EQ(*batch, ast.Value());
   }
 
@@ -1837,13 +1841,17 @@ TEST_F(RelationalFunctionSweepTest, BatchMatchesAstOnProtoDateMarkerAndGates) {
   // COLLATE(value, NULL) -> NULL
   {
     const auto batch = Evaluate("collate", {Value("abc"), Value()});
-    ASSERT_TRUE(batch.has_value());
+    if (!batch.has_value()) {
+      FAIL() << "Batch evaluation did not return a value";
+    }
     EXPECT_TRUE(batch->IsNull());
   }
   // EXTRACT(YEAR FROM 'garbage', NULL) -> NULL
   {
     const auto batch = Evaluate("extract_year", {Value("garbage"), Value()});
-    ASSERT_TRUE(batch.has_value());
+    if (!batch.has_value()) {
+      FAIL() << "Batch evaluation did not return a value";
+    }
     EXPECT_TRUE(batch->IsNull());
   }
   // BYTE_REVERSE('abc') / BYTE_LEFT('abc', 2) / MD5(123) /

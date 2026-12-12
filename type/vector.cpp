@@ -28,6 +28,7 @@
 #include <limits>
 #include <locale>
 #include <sstream>
+#include <utility>
 
 #include "common/platform/file_io.hpp"
 
@@ -101,7 +102,8 @@ bool ParseVectorElement(std::string_view number, float* out) {
   const auto format = hex ? std::chars_format::hex : std::chars_format::general;
   const char* end = number.data() + number.size();
   float value = 0;
-  const auto [ptr, ec] = std::from_chars(number.data(), end, value, format);
+  const auto [ptr, ec] = std::from_chars(
+      number.data(), number.data() + number.size(), value, format);
   if (ptr != end) {
     return false;
   }
@@ -156,7 +158,8 @@ Status PeekVectorDimension(std::string_view raw, uint16_t* out_dim) {
   if (raw.size() < sizeof(uint16_t)) {
     return StatusError(StatusCode::kCorrupt, "truncated vector payload");
   }
-  const uint16_t dim = ReadU16LE(raw.data());
+  const char* bytes = raw.data();
+  const uint16_t dim = ReadU16LE(bytes);
   if (dim == 0 || dim > kMaxVectorDimension) {
     return StatusError(StatusCode::kCorrupt, "invalid vector dimension");
   }
@@ -177,7 +180,7 @@ Status DecodeVectorPayload(std::string_view raw, uint16_t* out_dim,
   const char* p = raw.data() + sizeof(uint16_t);
   out_elems->resize(dim);
   for (uint16_t i = 0; i < dim; ++i) {
-    const float f = std::bit_cast<float>(ReadU32LE(p));
+    const auto f = std::bit_cast<float>(ReadU32LE(p));
     if (!std::isfinite(f)) {
       return StatusError(StatusCode::kCorrupt,
                          "non-finite element in stored vector payload");
@@ -298,8 +301,9 @@ Status DecodeVectorPgBinary(std::string_view wire,
     return StatusError(StatusCode::kInvalidArgument,
                        "truncated pgvector binary payload");
   }
-  const uint16_t dim = ReadU16BE(wire.data());
-  const uint16_t unused = ReadU16BE(wire.data() + 2);
+  const char* bytes = wire.data();
+  const uint16_t dim = ReadU16BE(bytes);
+  const uint16_t unused = ReadU16BE(bytes + 2);
   if (unused != 0) {
     return StatusError(StatusCode::kInvalidArgument,
                        "non-zero reserved field in pgvector binary payload");
@@ -319,7 +323,7 @@ Status DecodeVectorPgBinary(std::string_view wire,
   std::vector<float> elems(dim);
   const char* p = wire.data() + 4;
   for (uint16_t i = 0; i < dim; ++i) {
-    const float f = std::bit_cast<float>(ReadU32BE(p));
+    const auto f = std::bit_cast<float>(ReadU32BE(p));
     if (!std::isfinite(f)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "non-finite element in pgvector binary payload");
@@ -345,9 +349,9 @@ StatusOr<double> VectorCosineDistanceRaw(std::span<const float> a,
   // pgvector reference kernel (vector_cosine_distance in vector.c):
   // accumulates dot, norma, normb in float, computes double similarity,
   // clamps to [-1.0, 1.0], returns 1.0 - similarity (NaN for zero vector).
-  float dot = 0.0f;
-  float norm_a = 0.0f;
-  float norm_b = 0.0f;
+  float dot = 0.0F;
+  float norm_a = 0.0F;
+  float norm_b = 0.0F;
   for (size_t i = 0; i < a.size(); ++i) {
     dot += a[i] * b[i];
     norm_a += a[i] * a[i];
@@ -356,7 +360,7 @@ StatusOr<double> VectorCosineDistanceRaw(std::span<const float> a,
   const double denom =
       std::sqrt(static_cast<double>(norm_a) * static_cast<double>(norm_b));
   if (denom == 0.0 || !std::isfinite(denom) || !std::isfinite(dot)) {
-    if (norm_a == 0.0f || norm_b == 0.0f) {
+    if (norm_a == 0.0F || norm_b == 0.0F) {
       return std::numeric_limits<double>::quiet_NaN();
     }
     // Fallback to double accumulation if float squares overflowed to +inf
@@ -365,8 +369,8 @@ StatusOr<double> VectorCosineDistanceRaw(std::span<const float> a,
     double d_na = 0.0;
     double d_nb = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
-      const double ai = static_cast<double>(a[i]);
-      const double bi = static_cast<double>(b[i]);
+      const auto ai = static_cast<double>(a[i]);
+      const auto bi = static_cast<double>(b[i]);
       d_dot += ai * bi;
       d_na += ai * ai;
       d_nb += bi * bi;
@@ -418,12 +422,13 @@ StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
   bool all_lo_zero = true;
   std::vector<float> elems;
   for (uint32_t r = 0; r < blk.row_count; ++r) {
-    if (!payloads[r].has_value()) {
+    const auto& payload = payloads[r];
+    if (!payload.has_value()) {
       blk.nulls[r] = 1;
       continue;
     }
     uint16_t row_dim = 0;
-    RETURN_IF_FAIL(DecodeVectorPayload(*payloads[r], &row_dim, &elems));
+    RETURN_IF_FAIL(DecodeVectorPayload(*payload, &row_dim, &elems));
     if (row_dim != dim) {
       return StatusError(StatusCode::kInvalidArgument,
                          "row vector dimension mismatch in SplitVectorBlock");
@@ -431,9 +436,9 @@ StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
     const size_t base = static_cast<size_t>(r) * dim;
     double norm_sq = 0.0;
     double err_sq = 0.0;
-    float norm_sq_f = 0.0f;
+    float norm_sq_f = 0.0F;
     for (uint16_t j = 0; j < dim; ++j) {
-      const uint32_t bits = std::bit_cast<uint32_t>(elems[j]);
+      const auto bits = std::bit_cast<uint32_t>(elems[j]);
       const auto hi = static_cast<uint16_t>(bits >> 16U);
       const auto lo = static_cast<uint16_t>(bits & 0xFFFFU);
       blk.hi_stream[base + j] = hi;
@@ -441,9 +446,8 @@ StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
       if (lo != 0) {
         all_lo_zero = false;
       }
-      const float h_val =
-          std::bit_cast<float>(static_cast<uint32_t>(hi) << 16U);
-      const double v_d = static_cast<double>(elems[j]);
+      const auto h_val = std::bit_cast<float>(static_cast<uint32_t>(hi) << 16U);
+      const auto v_d = static_cast<double>(elems[j]);
       const double diff = v_d - static_cast<double>(h_val);
       norm_sq += v_d * v_d;
       err_sq += diff * diff;
@@ -456,7 +460,7 @@ StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
     // If FP32 squared-norm accumulation underflows, enters subnormal precision,
     // or overflows to Inf, leave norm_lo = 0 so CosineDistanceInterval returns
     // false and FilterRange always falls back to the exact reference kernel.
-    constexpr float kMinSafeFloatSq = 1e-30f;
+    constexpr float kMinSafeFloatSq = 1e-30F;
     if (!std::isfinite(norm_sq_f) || norm_sq_f < kMinSafeFloatSq) {
       blk.norm_lo[r] = 0.0;
       blk.norm_hi[r] = std::sqrt(norm_sq);
@@ -466,7 +470,7 @@ StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
     const double nrm = std::sqrt(norm_sq);
     // Outward-rounded norm interval covering float-accumulation rounding.
     const double rel_margin =
-        static_cast<double>(dim + 4) * 1.1920929e-7 + 1e-6;
+        (static_cast<double>(dim + 4) * 1.1920929e-7) + 1e-6;
     blk.norm_lo[r] = std::max(0.0, nrm * (1.0 - rel_margin));
     blk.norm_hi[r] = nrm * (1.0 + rel_margin);
     blk.err_bound[r] = std::sqrt(err_sq) * (1.0 + 1e-9);
@@ -517,8 +521,8 @@ bool SplitVectorBlock::CosineDistanceInterval(uint32_t row_idx,
   }
   // Guard against FP32 squared-norm underflow/subnormal/overflow on the query
   // side and FP32 dot-product overflow.
-  constexpr float kMinSafeFloatSq = 1e-30f;
-  float q_norm_sq_f = 0.0f;
+  constexpr float kMinSafeFloatSq = 1e-30F;
+  float q_norm_sq_f = 0.0F;
   for (uint16_t j = 0; j < dim; ++j) {
     q_norm_sq_f += q[j] * q[j];
   }
@@ -532,7 +536,7 @@ bool SplitVectorBlock::CosineDistanceInterval(uint32_t row_idx,
   const size_t base = static_cast<size_t>(row_idx) * dim;
   double h_dot_q = 0.0;
   for (uint16_t j = 0; j < dim; ++j) {
-    const float h_val =
+    const auto h_val =
         std::bit_cast<float>(static_cast<uint32_t>(hi_stream[base + j]) << 16U);
     h_dot_q += static_cast<double>(h_val) * static_cast<double>(q[j]);
   }
@@ -545,7 +549,7 @@ bool SplitVectorBlock::CosineDistanceInterval(uint32_t row_idx,
       static_cast<double>(dim + 4) *
       static_cast<double>(std::numeric_limits<float>::min());
   const double fp_slack =
-      (static_cast<double>(dim + 8) * 1.1920929e-7) * n_hi * q_norm +
+      ((static_cast<double>(dim + 8) * 1.1920929e-7) * n_hi * q_norm) +
       subnormal_slack;
   const double margin = (err_bound[row_idx] * q_norm) + fp_slack;
   const double dot_lo = h_dot_q - margin;
@@ -904,7 +908,7 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
   const uint64_t expected_file_size = hdr.lo_offset + expected_lo_bytes;
   int64_t file_size = 0;
   if (platform::FileSize(fd, &file_size) != 0 || file_size < 0 ||
-      static_cast<uint64_t>(file_size) != expected_file_size) {
+      std::cmp_not_equal(file_size, expected_file_size)) {
     return StatusError(StatusCode::kCorrupt,
                        "split vector file size does not match header");
   }
@@ -989,20 +993,20 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
     const size_t base = static_cast<size_t>(r) * hdr.dim;
     double h_norm_sq = 0.0;
     for (uint16_t j = 0; j < hdr.dim; ++j) {
-      const float h_val = std::bit_cast<float>(
+      const auto h_val = std::bit_cast<float>(
           static_cast<uint32_t>(reader.block_.hi_stream[base + j]) << 16U);
       if (!std::isfinite(h_val)) {
         return StatusError(StatusCode::kCorrupt,
                            "non-finite hi_stream element in split vector file");
       }
-      const double hd = static_cast<double>(h_val);
+      const auto hd = static_cast<double>(h_val);
       h_norm_sq += hd * hd;
     }
     const double h_norm = std::sqrt(h_norm_sq);
     // Triangle inequality: ||h|| - err_bound <= ||v|| <= ||h|| + err_bound,
     // and [norm_lo, norm_hi] must enclose ||v|| (norm_lo may be 0 when Build
     // forces exact fallback).
-    if (n_lo > (h_norm + eb) * (1.0 + 1e-6) + 1e-12 ||
+    if (n_lo > ((h_norm + eb) * (1.0 + 1e-6)) + 1e-12 ||
         n_hi + eb < h_norm * (1.0 - 1e-6)) {
       return StatusError(
           StatusCode::kCorrupt,

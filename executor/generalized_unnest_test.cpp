@@ -18,6 +18,7 @@
 
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -47,17 +48,6 @@ std::vector<Row> RunSql(Database& db, TransactionContext& ctx,
   }
   return rows;
 }
-
-struct ScopedUnnestToggle {
-  explicit ScopedUnnestToggle(bool disable) {
-    if (disable) {
-      setenv("TINYLAMB_DISABLE_GENERALIZED_UNNEST", "1", 1);
-    } else {
-      unsetenv("TINYLAMB_DISABLE_GENERALIZED_UNNEST");
-    }
-  }
-  ~ScopedUnnestToggle() { unsetenv("TINYLAMB_DISABLE_GENERALIZED_UNNEST"); }
-};
 
 class GeneralizedUnnestTest : public ::testing::Test {
  protected:
@@ -121,11 +111,11 @@ TEST_F(GeneralizedUnnestTest, ParityResidualPredicatesNullsAndDerivedUnion) {
     std::vector<Row> baseline;
     std::vector<Row> unnested;
     {
-      ScopedUnnestToggle off(/*disable=*/true);
+      const ScopedEnvVar off("TINYLAMB_DISABLE_GENERALIZED_UNNEST", "1");
       baseline = RunSql(*db_, *ctx_, sql);
     }
     {
-      ScopedUnnestToggle on(/*disable=*/false);
+      const ScopedEnvVar on("TINYLAMB_DISABLE_GENERALIZED_UNNEST", nullptr);
       unnested = RunSql(*db_, *ctx_, sql);
     }
     EXPECT_EQ(unnested, baseline);
@@ -143,7 +133,9 @@ TEST_F(GeneralizedUnnestTest, MicrobenchmarkResidualAggregateAndDerived) {
   {
     std::string sql = "INSERT INTO bench_outer VALUES ";
     for (int i = 0; i < 400; ++i) {
-      if (i > 0) sql += ',';
+      if (i > 0) {
+        sql += ',';
+      }
       sql += '(' + std::to_string(i) + ',' + std::to_string(i % 200) + ',' +
              std::to_string((i % 10) * 10) + ')';
     }
@@ -152,8 +144,10 @@ TEST_F(GeneralizedUnnestTest, MicrobenchmarkResidualAggregateAndDerived) {
   for (int batch = 0; batch < 8; ++batch) {
     std::string sql = "INSERT INTO bench_inner VALUES ";
     for (int j = 0; j < 500; ++j) {
-      const int idx = batch * 500 + j;
-      if (j > 0) sql += ',';
+      const int idx = (batch * 500) + j;
+      if (j > 0) {
+        sql += ',';
+      }
       sql += '(' + std::to_string(idx % 200) + ',' +
              std::to_string((idx * 17) % 100) + ')';
     }
@@ -181,14 +175,14 @@ TEST_F(GeneralizedUnnestTest, MicrobenchmarkResidualAggregateAndDerived) {
     double base_ms = 0.0;
     double opt_ms = 0.0;
     {
-      ScopedUnnestToggle off(/*disable=*/true);
+      const ScopedEnvVar off("TINYLAMB_DISABLE_GENERALIZED_UNNEST", "1");
       const auto t0 = std::chrono::steady_clock::now();
       base_rows = RunSql(*db_, *ctx_, sql);
       const auto t1 = std::chrono::steady_clock::now();
       base_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
     {
-      ScopedUnnestToggle on(/*disable=*/false);
+      const ScopedEnvVar on("TINYLAMB_DISABLE_GENERALIZED_UNNEST", nullptr);
       const auto t0 = std::chrono::steady_clock::now();
       opt_rows = RunSql(*db_, *ctx_, sql);
       const auto t1 = std::chrono::steady_clock::now();

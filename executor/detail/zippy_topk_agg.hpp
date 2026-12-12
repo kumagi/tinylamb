@@ -73,13 +73,13 @@ class ZippyTopKAggregator {
   bool TryExtractExactTopK(size_t topk_cap, std::vector<Entry>* out,
                            int64_t* out_tau = nullptr) const;
 
-  bool IsInvalid() const noexcept { return invalid_; }
-  bool IsFrozen() const noexcept { return frozen_; }
-  size_t HotCount() const noexcept { return hot_count_; }
-  int64_t MaxColdUpper() const noexcept;
+  [[nodiscard]] bool IsInvalid() const noexcept { return invalid_; }
+  [[nodiscard]] bool IsFrozen() const noexcept { return frozen_; }
+  [[nodiscard]] size_t HotCount() const noexcept { return hot_count_; }
+  [[nodiscard]] int64_t MaxColdUpper() const noexcept;
 
  private:
-  static inline uint64_t FastHash(uint64_t x) noexcept {
+  static uint64_t FastHash(uint64_t x) noexcept {
     x *= 0x9e3779b97f4a7c15ULL;
     return x ^ (x >> 32);
   }

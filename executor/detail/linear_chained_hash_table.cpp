@@ -124,7 +124,8 @@ bool LinearChainedHashTable::ProbeFactorizedAgg(
       mx = std::max(mx, v);
       cur = next_[cur];
     }
-    b.cached_agg = ChainAggregate{b.chain_len, sum, mn, mx};
+    b.cached_agg = ChainAggregate{
+        .count = b.chain_len, .sum = sum, .min_val = mn, .max_val = mx};
     b.agg_cached = true;
   }
   *out = b.cached_agg;

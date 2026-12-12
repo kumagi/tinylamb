@@ -88,15 +88,10 @@ size_t PolarAdaptiveRouter::SelectArm() noexcept {
   double max_mean = 0.0;
   for (size_t a = 0; a < n_arms; ++a) {
     const double m = arm_stats_[a].mean_cost;
-    if (m < min_mean) {
-      min_mean = m;
-    }
-    if (m > max_mean) {
-      max_mean = m;
-    }
+    min_mean = std::min(m, min_mean);
+    max_mean = std::max(m, max_mean);
   }
-  const double scale =
-      std::max(1e-3, std::max(max_mean - min_mean, min_mean * 0.1));
+  const double scale = std::max({1e-3, max_mean - min_mean, min_mean * 0.1});
   const double log_t = std::log(std::max(2.0, total_eff_pulls_));
 
   size_t best_arm = 0;
@@ -151,7 +146,7 @@ void PolarAdaptiveRouter::RecordPredicateObservation(size_t pred_idx,
   if (pred_idx >= pred_stats_.size() || in_rows == 0) {
     return;
   }
-  const double denom = static_cast<double>(in_rows);
+  const auto denom = static_cast<double>(in_rows);
   const double c = std::max(0.0, cost) / denom;
   const double s =
       std::clamp(static_cast<double>(out_rows) / denom, 0.0, 1.0);

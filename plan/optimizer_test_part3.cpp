@@ -2246,8 +2246,7 @@ TEST_F(OptimizerTest, OrderedUnionAllPropagatesCollationAndNullsFirst) {
   ASSERT_NE(set_op, nullptr);
   ASSERT_EQ(set_op->OrderKeys().size(), 1U);
   EXPECT_EQ(set_op->OrderKeys()[0].collation, Collation::kCaseInsensitive);
-  ASSERT_TRUE(set_op->OrderKeys()[0].nulls_first.has_value());
-  EXPECT_FALSE(*set_op->OrderKeys()[0].nulls_first);
+  EXPECT_EQ(set_op->OrderKeys()[0].nulls_first, std::optional(false));
   EXPECT_EQ(set_op->OrderCollation(), Collation::kCaseInsensitive);
   EXPECT_TRUE(set_op->IsOrderedBy({ColumnValueExp(ColumnName("t", "k"))},
                                   {true}, {false}));

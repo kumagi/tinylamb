@@ -145,6 +145,9 @@ LogStream::~LogStream() noexcept {
     } catch (...) {
       // Destructors must never throw: swallow stream/allocation failures so
       // stack unwinding does not std::terminate and FATAL still aborts.
+      if (!fatal_) {
+        return;
+      }
     }
   }
   if (fatal_) {

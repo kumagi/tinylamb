@@ -1272,8 +1272,8 @@ bool TryEncodeBitPackedFor(std::span<const int64_t> ints, const uint8_t* nulls,
   const uint32_t rem_rows = use_fastlanes ? (n % fastlanes::kTileSize) : n;
   const size_t tile_bytes = fastlanes::TileByteSize(bw);
   const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
-  const size_t total_size = 9U + static_cast<size_t>(full_tiles) * tile_bytes +
-                            rem_bytes;
+  const size_t total_size =
+      9U + (static_cast<size_t>(full_tiles) * tile_bytes) + rem_bytes;
   if (total_size >= byte_aligned_size) {
     return false;
   }
@@ -1395,12 +1395,13 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     const uint8_t* tile_ptr = encoded.data() + pos;
     for (uint32_t t = 0; t < full_tiles; ++t) {
       fastlanes::UnpackTile1024ForI64(
-          tile_ptr + static_cast<size_t>(t) * tile_bytes, bw, base_u, stride,
-          out + static_cast<size_t>(t) * fastlanes::kTileSize);
+          tile_ptr + (static_cast<size_t>(t) * tile_bytes), bw, base_u, stride,
+          out + (static_cast<size_t>(t) * fastlanes::kTileSize));
     }
     if (rem_rows > 0) {
       const size_t tail_pos = pos + tiles_total_bytes;
-      int64_t* tail_out = out + static_cast<size_t>(full_tiles) * fastlanes::kTileSize;
+      int64_t* tail_out =
+          out + (static_cast<size_t>(full_tiles) * fastlanes::kTileSize);
       if (bw <= 56U) {
         const uint8_t* tail_payload = encoded.data() + tail_pos;
         if (stride == 1ULL) {
@@ -1489,7 +1490,7 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
         const uint32_t tile_idx = r / fastlanes::kTileSize;
         const uint32_t local_idx = r % fastlanes::kTileSize;
         q = fastlanes::UnpackOneFromTile1024(
-            tiles_base + static_cast<size_t>(tile_idx) * tile_bytes, bw,
+            tiles_base + (static_cast<size_t>(tile_idx) * tile_bytes), bw,
             local_idx);
       } else {
         const uint32_t tr = r - tiled_rows;
@@ -2189,9 +2190,9 @@ bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
       return false;
     }
     try {
-      // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
-      frame_out->owned_buf =
-          std::make_unique_for_overwrite<uint8_t[]>(orig_len);
+      // The buffer is dynamically sized and the decompressor overwrites it.
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      frame_out->owned_buf = std::make_unique_for_overwrite<uint8_t[]>(orig_len);
     } catch (...) {
       frame_out->memory_charge.ReleaseAll();
       return false;

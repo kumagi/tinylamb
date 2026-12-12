@@ -1654,21 +1654,10 @@ TEST_F(DatabaseExtraTest,
 }
 
 TEST_F(DatabaseExtraTest, LogSegmentBytesEnvAboveOneTiBFallsBackToDefault) {
-  const char* prev_env = std::getenv("TINYLAMB_LOG_SEGMENT_BYTES");
-  const std::optional<std::string> saved =
-      prev_env != nullptr ? std::optional<std::string>(prev_env) : std::nullopt;
-  const std::string two_tib = std::to_string(static_cast<uint64_t>(2) << 40);
-  ASSERT_EQ(::setenv("TINYLAMB_LOG_SEGMENT_BYTES", two_tib.c_str(), 1), 0);
-  const auto restore_env = [&]() {
-    if (saved.has_value()) {
-      ::setenv("TINYLAMB_LOG_SEGMENT_BYTES", saved->c_str(), 1);
-    } else {
-      ::unsetenv("TINYLAMB_LOG_SEGMENT_BYTES");
-    }
-  };
-
   const std::string name = "huge_seg_env_" + RandomString();
   {
+    const std::string two_tib = std::to_string(uint64_t{2} << 40);
+    const ScopedEnvVar env("TINYLAMB_LOG_SEGMENT_BYTES", two_tib.c_str());
     auto db_or = Database::Create(name);
     ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
     TransactionContext ctx = db_or.Value()->BeginContext();
@@ -1678,8 +1667,6 @@ TEST_F(DatabaseExtraTest, LogSegmentBytesEnvAboveOneTiBFallsBackToDefault) {
             .HasValue());
     ASSERT_SUCCESS(ctx.PreCommit());
   }
-  restore_env();
-
   auto reopened = Database::Create(name);
   ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
   reopened.Value()->DeleteAll();
@@ -1903,7 +1890,7 @@ TEST_F(DatabaseExtraTest, CollectOutOfLineGarbagePreservesTempTableValues) {
       MakeTempTablePhysicalName(TempTableSessionScope(), "temp_ool_gc");
   const Schema schema(phys, {Column("id", ValueType::kInt64),
                              Column("payload", ValueType::kVarChar)});
-  const std::string big(40 * 1024, 'Z');
+  const std::string big(size_t{40} * 1024, 'Z');
   {
     TransactionContext ctx = db_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, schema));

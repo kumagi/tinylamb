@@ -50,7 +50,7 @@ struct ColumnarSortPosition {
 
 size_t BufferedChunkBytes(const DataChunk& chunk) {
   return EstimateChunkMemoryBytes(chunk) +
-         chunk.Size() * sizeof(ColumnarSortPosition);
+         (chunk.Size() * sizeof(ColumnarSortPosition));
 }
 
 class ColumnarIntSortOutput final : public PipelineSource {
@@ -110,7 +110,7 @@ class ColumnarIntSortOutput final : public PipelineSource {
       return false;
     }
     const size_t end = cursor_ + count;
-    std::array<uint32_t, kDefaultVectorSize> selection;
+    std::array<uint32_t, kDefaultVectorSize> selection{};
     while (cursor_ < end) {
       const size_t batch = order_[cursor_].batch_index;
       size_t selected = 0;
@@ -137,7 +137,9 @@ class ColumnarIntSortOutput final : public PipelineSource {
     return true;
   }
 
-  std::string Describe() const override { return label_ + " (columnar INT64)"; }
+  [[nodiscard]] std::string Describe() const override {
+    return label_ + " (columnar INT64)";
+  }
 
  private:
   std::vector<DataChunk> batches_;
@@ -1033,12 +1035,16 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
 
 Status OocSortSink::FallBackToRowSort(PipelineContext* ctx) {
   if (!columnar_batches_.empty()) {
+    if (!columnar_memory_.has_value()) {
+      return Status::kCorrupt;
+    }
+    auto* memory = &*columnar_memory_;
     RETURN_IF_FAIL(
         EnsureWorkerSorter(ctx, 0, columnar_batches_.front().ColumnCount()));
     for (DataChunk& buffered : columnar_batches_) {
       DataChunk batch = std::move(buffered);
-      columnar_memory_->Release(BufferedChunkBytes(batch));
-      columnar_memory_->FlushUnusedCache();
+      memory->Release(BufferedChunkBytes(batch));
+      memory->FlushUnusedCache();
       RETURN_IF_FAIL(workers_[0].sorter->AddChunk(batch));
       workers_[0].input_rows += batch.Size();
     }
@@ -1059,14 +1065,17 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
     return Status::kSuccess;
   }
   if (columnar_memory_.has_value()) {
-    const size_t key_slot = *direct_slots_[0];
+    const auto key_slot = direct_slots_.front();
+    if (!key_slot.has_value()) {
+      return Status::kCorrupt;
+    }
     const size_t bytes = BufferedChunkBytes(input);
     const size_t held = columnar_memory_->HeldBytes();
     if (worker_id == 0 && input.HasLayout(input_schema_) &&
         input.Size() <= std::numeric_limits<uint32_t>::max() &&
-        input.ColumnAt(key_slot).Type() == ValueType::kInt64 &&
-        !input.ColumnAt(key_slot).IsUnsigned() &&
-        !input.ColumnAt(key_slot).IsHeterogeneous() &&
+        input.ColumnAt(*key_slot).Type() == ValueType::kInt64 &&
+        !input.ColumnAt(*key_slot).IsUnsigned() &&
+        !input.ColumnAt(*key_slot).IsHeterogeneous() &&
         !ctx->grant.SpillRequested() &&
         bytes <= per_worker_budget_ - std::min(per_worker_budget_, held) &&
         columnar_memory_->Reserve(bytes)) {
@@ -1116,6 +1125,10 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
 StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     PipelineContext* /*ctx*/) {
   if (columnar_memory_.has_value()) {
+    const auto key_slot = direct_slots_.front();
+    if (!key_slot.has_value()) {
+      return Status::kCorrupt;
+    }
     input_rows_ = 0;
     for (const DataChunk& batch : columnar_batches_) {
       input_rows_ += batch.Size();
@@ -1123,7 +1136,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     output_rows_ = input_rows_;
     finalized_ = true;
     auto source = std::make_shared<ColumnarIntSortOutput>(
-        std::move(columnar_batches_), *direct_slots_[0], keys_[0].ascending,
+        std::move(columnar_batches_), *key_slot, keys_[0].ascending,
         keys_[0].nulls_first.value_or(keys_[0].ascending), output_projection_,
         label_ + "Output", std::move(*columnar_memory_));
     columnar_memory_.reset();
@@ -1497,8 +1510,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
         w.grant_cache.reset();
       }
       w.index_map.clear();
-      for (size_t ri = 0; ri < w.unique_rows.size(); ++ri) {
-        Row row = std::move(w.unique_rows[ri]);
+      for (auto& unique_row : w.unique_rows) {
+        Row row = std::move(unique_row);
         if (overflowed) {
           RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(row)));
           RETURN_IF_FAIL(merged_key_status);

@@ -6,7 +6,6 @@
 // collation (byte order when no COLLATE tag is present).
 #include <gtest/gtest.h>
 
-#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -17,6 +16,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/test_util.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -1148,7 +1148,9 @@ TEST(ExprExtraTest, ProtoWireSgroupNonFiniteDoubleAndAbsentEnumDefault) {
   const std::string group_bytes("\x08\x01\xdb\x01\x08\x07\xdc\x01", 8);
   const std::optional<std::string> decoded =
       DecodeProtoWireBytes("googlesql_test.KitchenSinkPB", group_bytes);
-  ASSERT_TRUE(decoded.has_value());
+  if (!(decoded.has_value())) {
+    FAIL() << "Expected a value for decoded";
+  }
   Value key1;
   ASSERT_TRUE(TryReadProtoTextField(*decoded, "int64_key_1", &key1).Value());
   EXPECT_EQ(key1, Value(int64_t{1}));
@@ -1230,16 +1232,7 @@ TEST(ExprExtraTest, ProtoWireSgroupNonFiniteDoubleAndAbsentEnumDefault) {
 }
 
 TEST(ExprExtraTest, LocaleIndependentProtoTextCastAndUnsignedRewrite) {
-  const char* prev_locale = std::setlocale(LC_ALL, nullptr);
-  const std::string saved_locale = prev_locale != nullptr ? prev_locale : "C";
-  struct LocaleGuard {
-    std::string saved;
-    ~LocaleGuard() { std::setlocale(LC_ALL, saved.c_str()); }
-  } guard{saved_locale};
-
-  // Switch to Turkish locale if installed on this host (still exercises the
-  // ASCII-only paths under C locale otherwise).
-  std::setlocale(LC_ALL, "tr_TR.UTF-8");
+  const ScopedTestLocale turkish("tr_TR.UTF-8");
 
   Value insert_val;
   Value limit_val;

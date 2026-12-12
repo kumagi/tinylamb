@@ -20,10 +20,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <limits>
+#include <new>
 #include <numeric>
+#include <span>
+#include <stdexcept>
 #include <vector>
+
+#include "common/constants.hpp"
+#include "common/spill/spill_store.hpp"
 
 namespace tinylamb {
 
@@ -116,52 +121,9 @@ class PartitionBatchHashTable {
   std::vector<uint32_t> next_;
 };
 
-// Simple file-backed spill writer/reader for external partitions.
 struct SpillSlice {
-  int64_t offset{0};
+  uint64_t offset{0};
   size_t count{0};
-};
-
-class TempSpillFile {
- public:
-  TempSpillFile() : fp_(std::tmpfile()) {}
-  ~TempSpillFile() {
-    if (fp_ != nullptr) {
-      std::fclose(fp_);
-    }
-  }
-  TempSpillFile(const TempSpillFile&) = delete;
-  TempSpillFile& operator=(const TempSpillFile&) = delete;
-
-  SpillSlice WritePartition(
-      const std::vector<AdaptiveExternalHashJoin::PairRow>& rows) {
-    SpillSlice s{write_pos_, rows.size()};
-    if (fp_ != nullptr && !rows.empty()) {
-      std::fseek(fp_, static_cast<long>(write_pos_), SEEK_SET);
-      const size_t written = std::fwrite(
-          rows.data(), sizeof(AdaptiveExternalHashJoin::PairRow), rows.size(),
-          fp_);
-      write_pos_ += static_cast<int64_t>(
-          written * sizeof(AdaptiveExternalHashJoin::PairRow));
-    }
-    return s;
-  }
-
-  void ReadPartition(
-      const SpillSlice& s,
-      std::vector<AdaptiveExternalHashJoin::PairRow>* out) const {
-    out->resize(s.count);
-    if (fp_ != nullptr && s.count > 0) {
-      std::fseek(fp_, static_cast<long>(s.offset), SEEK_SET);
-      const size_t n = std::fread(
-          out->data(), sizeof(AdaptiveExternalHashJoin::PairRow), s.count, fp_);
-      out->resize(n);
-    }
-  }
-
- private:
-  FILE* fp_{nullptr};
-  int64_t write_pos_{0};
 };
 
 constexpr size_t kBytesPerBuildRowInMemory = 48;
@@ -234,10 +196,10 @@ JoinMemoryAllocation AssignConcurrentJoinMemory(
   return result;
 }
 
-AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
+StatusOr<AdaptiveExternalHashJoin::Stats> AdaptiveExternalHashJoin::Execute(
     const std::vector<PairRow>& build_rows,
     const std::vector<PairRow>& probe_rows, size_t memory_budget_bytes,
-    size_t num_partitions, bool adaptive_packing) {
+    size_t num_partitions, bool adaptive_packing) try {
   Stats stats;
   const size_t p_count = NextPow2(std::max<size_t>(num_partitions, 2));
   const size_t p_mask = p_count - 1;
@@ -265,14 +227,39 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
     build_parts[pid].push_back(r);
   }
 
-  TempSpillFile spill_file;
+  SpillStore spill_store;
+  ASSIGN_OR_RETURN(SpillSegmentId, spill_segment,
+                   spill_store.AllocateSegment());
+  uint64_t write_offset = 0;
+  const auto write_partition =
+      [&](std::span<const PairRow> rows) -> StatusOr<SpillSlice> {
+    const SpillSlice slice{.offset = write_offset, .count = rows.size()};
+    if (!rows.empty()) {
+      const auto bytes = std::as_bytes(rows);
+      RETURN_IF_FAIL(
+          spill_store.Append(spill_segment, bytes.data(), bytes.size()));
+      write_offset += bytes.size();
+    }
+    return slice;
+  };
+  const auto read_partition = [&](SpillSlice slice,
+                                  std::vector<PairRow>& rows) -> Status {
+    rows.resize(slice.count);
+    if (rows.empty()) {
+      return Status::kSuccess;
+    }
+    const auto bytes = std::as_writable_bytes(std::span(rows));
+    return spill_store.Read(spill_segment, slice.offset, bytes.data(),
+                            bytes.size());
+  };
 
   if (!adaptive_packing) {
     // Baseline: classic GRACE external hash join — spills all build and probe
     // partitions to disk, then reads back one partition at a time.
     std::vector<SpillSlice> spilled_build(p_count);
     for (size_t pid = 0; pid < p_count; ++pid) {
-      spilled_build[pid] = spill_file.WritePartition(build_parts[pid]);
+      ASSIGN_OR_RETURN(SpillSlice, slice, write_partition(build_parts[pid]));
+      spilled_build[pid] = slice;
       stats.build_rows_spilled += build_parts[pid].size();
       build_parts[pid].clear();
       build_parts[pid].shrink_to_fit();
@@ -285,7 +272,8 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
     }
     std::vector<SpillSlice> spilled_probe(p_count);
     for (size_t pid = 0; pid < p_count; ++pid) {
-      spilled_probe[pid] = spill_file.WritePartition(probe_parts[pid]);
+      ASSIGN_OR_RETURN(SpillSlice, slice, write_partition(probe_parts[pid]));
+      spilled_probe[pid] = slice;
       stats.probe_rows_spilled += probe_parts[pid].size();
       probe_parts[pid].clear();
       probe_parts[pid].shrink_to_fit();
@@ -299,8 +287,8 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
       if (spilled_build[pid].count == 0 || spilled_probe[pid].count == 0) {
         continue;
       }
-      spill_file.ReadPartition(spilled_build[pid], &b_buf);
-      spill_file.ReadPartition(spilled_probe[pid], &p_buf);
+      RETURN_IF_FAIL(read_partition(spilled_build[pid], b_buf));
+      RETURN_IF_FAIL(read_partition(spilled_probe[pid], p_buf));
       ht.Build(b_buf);
       for (const PairRow& pr : p_buf) {
         ht.Probe(pr.key, pr.payload, &stats.matched_pairs, &stats.payload_sum);
@@ -322,7 +310,8 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
       loaded_rows += build_parts[pid].size();
       ++stats.initial_in_mem_partitions;
     } else {
-      spilled_build[pid] = spill_file.WritePartition(build_parts[pid]);
+      ASSIGN_OR_RETURN(SpillSlice, slice, write_partition(build_parts[pid]));
+      spilled_build[pid] = slice;
       stats.build_rows_spilled += build_parts[pid].size();
       build_parts[pid].clear();
       build_parts[pid].shrink_to_fit();
@@ -358,7 +347,9 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
   std::vector<SpillSlice> spilled_probe(p_count);
   for (size_t pid = 0; pid < p_count; ++pid) {
     if (in_initial[pid] == 0 && !probe_spill_bufs[pid].empty()) {
-      spilled_probe[pid] = spill_file.WritePartition(probe_spill_bufs[pid]);
+      ASSIGN_OR_RETURN(SpillSlice, slice,
+                       write_partition(probe_spill_bufs[pid]));
+      spilled_probe[pid] = slice;
       probe_spill_bufs[pid].clear();
       probe_spill_bufs[pid].shrink_to_fit();
     }
@@ -395,7 +386,7 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
     }
     batch_build.reserve(batch_rows);
     for (size_t pid : batch_pids) {
-      spill_file.ReadPartition(spilled_build[pid], &tmp_part);
+      RETURN_IF_FAIL(read_partition(spilled_build[pid], tmp_part));
       batch_build.insert(batch_build.end(), tmp_part.begin(), tmp_part.end());
     }
     ht.Build(batch_build);
@@ -404,7 +395,7 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
       if (spilled_probe[pid].count == 0) {
         continue;
       }
-      spill_file.ReadPartition(spilled_probe[pid], &tmp_part);
+      RETURN_IF_FAIL(read_partition(spilled_probe[pid], tmp_part));
       for (const PairRow& pr : tmp_part) {
         ht.Probe(pr.key, pr.payload, &stats.matched_pairs, &stats.payload_sum);
       }
@@ -412,6 +403,12 @@ AdaptiveExternalHashJoin::Stats AdaptiveExternalHashJoin::Execute(
   }
 
   return stats;
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "External hash join ran out of memory");
+} catch (const std::length_error&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "External hash join partition exceeds supported size");
 }
 
 }  // namespace tinylamb

@@ -301,8 +301,7 @@ TEST(ColumnTest, IndependentNotNullAndDefaultSurviveSerializationAndCombine) {
                                       Value("parent(id)")));
   EXPECT_TRUE(col.IsNotNull());
   EXPECT_TRUE(col.HasDefault());
-  ASSERT_TRUE(col.DefaultValue().has_value());
-  EXPECT_EQ(*col.DefaultValue(), Value(int64_t{42}));
+  EXPECT_EQ(col.DefaultValue(), std::optional(Value(int64_t{42})));
   EXPECT_EQ(col.GetConstraint().ctype, Constraint::kForeign);
   SerializeDeserializeTest(col);
 

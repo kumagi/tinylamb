@@ -127,7 +127,7 @@ inline size_t GroupOwner(const Value& key, size_t partitions) {
   if (key.type == ValueType::kInt64) {
     return MixJoinHash(static_cast<uint64_t>(key.value.int_value)) % partitions;
   }
-  if (key.type == ValueType::kVarChar && !key.Collation() &&
+  if (key.type == ValueType::kVarChar && (key.Collation() == 0U) &&
       !key.IsInterval()) {
     return platform::StableHashBytes(key.AsStringView()) % partitions;
   }
@@ -222,8 +222,11 @@ inline void StreamRows(Next next, size_t partitions = 0,
     buffer.rows.clear();
     buffer.bytes = 0;
   };
-  Row row;
-  while (next(row)) {
+  while (true) {
+    Row row;
+    if (!next(row)) {
+      break;
+    }
     const size_t dest = partitions ? GroupOwner(row[0], partitions) : 0;
     auto& buffer = buffers[dest];
     buffer.bytes += EstimateRowMemoryBytes(row);
@@ -295,7 +298,7 @@ inline void Scan(Database& db, const char* layout, const char* nonempty) {
     offsets.push_back(static_cast<slot_t>(i));
   }
   std::optional<size_t> filter;
-  for (size_t i = 0; nonempty && i < names.size(); ++i) {
+  for (size_t i = 0; (nonempty != nullptr) && i < names.size(); ++i) {
     if (names[i] == nonempty &&
         schema.GetColumn(offsets[i]).Type() == ValueType::kVarChar) {
       filter = i;
@@ -321,7 +324,7 @@ inline void Scan(Database& db, const char* layout, const char* nonempty) {
 // Pull one validated native row at a time. The pipe owns at most one block.
 class RowBlockInput {
  public:
-  uint64_t BytesRead() const { return bytes_read_; }
+  [[nodiscard]] uint64_t BytesRead() const { return bytes_read_; }
   StatusOr<bool> Next(Row& out) {
     ASSIGN_OR_RETURN(bool, present, cursor_.Next(out));
     if (present) {
@@ -349,10 +352,14 @@ class RowBlockInput {
     if (!std::cin.read(block_.data(), n)) {
       return Status::kCorrupt;
     }
-    uint32_t rows;
-    if (block_.size() < sizeof(rows)) return Status::kCorrupt;
+    uint32_t rows = 0;
+    if (block_.size() < sizeof(rows)) {
+      return Status::kCorrupt;
+    }
     std::memcpy(&rows, block_.data(), sizeof(rows));
-    if (rows > 1024) return Status::kCorrupt;
+    if (rows > 1024) {
+      return Status::kCorrupt;
+    }
     RETURN_IF_FAIL(cursor_.Open(block_));
     ASSIGN_OR_RETURN(bool, first, cursor_.Next(out));
     if (!first) {
@@ -395,7 +402,7 @@ inline Schema ExchangeSchema(Database& db, const char* layout) {
     cols.push_back(std::move(c));
   }
   Check(ctx.PreCommit());
-  return Schema("tlflock_exchange", std::move(cols));
+  return {"tlflock_exchange", std::move(cols)};
 }
 
 inline void ImportMap(Database& db, const char* layout) {

@@ -625,7 +625,7 @@ void ColumnarColumn::MaterializeFlatInto(size_t row_count, ColumnarColumn* dst,
             } else {
               dd[r] = m->doubles[lr];
             }
-          } else if (m->kind == 2) {
+          } else if (!want_double && m->kind == 2) {
             if (m->has_null && m->nulls[lr] != 0) [[unlikely]] {
               if (dn != nullptr) {
                 dn[r] = 1;

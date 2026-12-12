@@ -1511,9 +1511,8 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
   std::vector<Value> non_null;
   non_null.reserve(values.size());
   for (Value& value : values) {
-    if (fn == "APPROX_QUANTILES" && window.respect_nulls) {
-      non_null.push_back(std::move(value));
-    } else if ((fn != "ARRAY_AGG" || window.ignore_nulls) && !value.IsNull()) {
+    if ((fn == "APPROX_QUANTILES" && window.respect_nulls) ||
+        ((fn != "ARRAY_AGG" || window.ignore_nulls) && !value.IsNull())) {
       non_null.push_back(std::move(value));
     }
   }
@@ -2104,8 +2103,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
           static_cast<platform::ExtendedFloat>(number) - mean;
       ss += d * d;
     }
-    const platform::ExtendedFloat denom =
-        static_cast<platform::ExtendedFloat>(samp ? (n - 1) : n);
+    const auto denom = static_cast<platform::ExtendedFloat>(samp ? (n - 1) : n);
     const platform::ExtendedFloat variance = ss / denom;
     return Value(
         static_cast<double>(take_sqrt ? platform::Sqrt(variance) : variance));
@@ -5749,8 +5747,7 @@ StatusOr<Value> ComputeWindowSingleRowFrame(
         ASSIGN_OR_RETURN(
             Value, kv, runtime.EvalAt(window.order_by[t].expression, rows, i));
         order_values[i][t] = ApplyKeyCollation(
-            std::move(kv),
-            CollationOfExpression(window.order_by[t].expression));
+            kv, CollationOfExpression(window.order_by[t].expression));
       }
     }
   }
@@ -5839,24 +5836,34 @@ std::optional<CoEvalTask> TryClassifyCoEvalTask(
       window.inner_order_by.empty() && !window.inner_limit &&
       window.exclusion == WindowFrameExclusion::kNone) {
     if (fn == "ROW_NUMBER") {
-      return CoEvalTask{output_idx, CoEvalKind::kRowNumber,
-                        PrefixFrameMode::kRows, 0};
+      return CoEvalTask{.output_idx = output_idx,
+                        .kind = CoEvalKind::kRowNumber,
+                        .mode = PrefixFrameMode::kRows,
+                        .col_slot = 0};
     }
     if (fn == "RANK") {
-      return CoEvalTask{output_idx, CoEvalKind::kRank, PrefixFrameMode::kPeer,
-                        0};
+      return CoEvalTask{.output_idx = output_idx,
+                        .kind = CoEvalKind::kRank,
+                        .mode = PrefixFrameMode::kPeer,
+                        .col_slot = 0};
     }
     if (fn == "DENSE_RANK") {
-      return CoEvalTask{output_idx, CoEvalKind::kDenseRank,
-                        PrefixFrameMode::kPeer, 0};
+      return CoEvalTask{.output_idx = output_idx,
+                        .kind = CoEvalKind::kDenseRank,
+                        .mode = PrefixFrameMode::kPeer,
+                        .col_slot = 0};
     }
     if (fn == "PERCENT_RANK") {
-      return CoEvalTask{output_idx, CoEvalKind::kPercentRank,
-                        PrefixFrameMode::kPeer, 0};
+      return CoEvalTask{.output_idx = output_idx,
+                        .kind = CoEvalKind::kPercentRank,
+                        .mode = PrefixFrameMode::kPeer,
+                        .col_slot = 0};
     }
     if (fn == "CUME_DIST") {
-      return CoEvalTask{output_idx, CoEvalKind::kCumeDist,
-                        PrefixFrameMode::kPeer, 0};
+      return CoEvalTask{.output_idx = output_idx,
+                        .kind = CoEvalKind::kCumeDist,
+                        .mode = PrefixFrameMode::kPeer,
+                        .col_slot = 0};
     }
   }
 
@@ -5877,21 +5884,26 @@ std::optional<CoEvalTask> TryClassifyCoEvalTask(
          window.frame_end.type == WindowFrameBoundType::kCurrentRow &&
          !window.frame_start.offset && !window.frame_end.offset);
     if ((whole_partition || prefix_frame) &&
-        !(window.frame_unit == WindowFrameUnit::kGroups &&
-          window.order_by.empty())) {
-      return CoEvalTask{output_idx, CoEvalKind::kCountStar,
-                        ClassifyPrefixFrame(window), 0};
+        (window.frame_unit != WindowFrameUnit::kGroups ||
+         !window.order_by.empty())) {
+      return CoEvalTask{.output_idx = output_idx,
+                        .kind = CoEvalKind::kCountStar,
+                        .mode = ClassifyPrefixFrame(window),
+                        .col_slot = 0};
     }
   }
 
   std::optional<size_t> slot;
-  if (!IsPrefixWindowEligible(window, schema, &slot)) {
+  if (!IsPrefixWindowEligible(window, schema, &slot) || !slot.has_value()) {
     return std::nullopt;
   }
   const PrefixFrameMode mode = ClassifyPrefixFrame(window);
   const PrefixOp op = ClassifyPrefixOp(fn);
   if (op == PrefixOp::kCount) {
-    return CoEvalTask{output_idx, CoEvalKind::kCountCol, mode, *slot};
+    return CoEvalTask{.output_idx = output_idx,
+                      .kind = CoEvalKind::kCountCol,
+                      .mode = mode,
+                      .col_slot = *slot};
   }
   const Column& col = schema.GetColumn(*slot);
   if (col.IsUnsigned()) {
@@ -5900,13 +5912,25 @@ std::optional<CoEvalTask> TryClassifyCoEvalTask(
   if (col.Type() == ValueType::kInt64) {
     switch (op) {
       case PrefixOp::kSum:
-        return CoEvalTask{output_idx, CoEvalKind::kSumInt64, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kSumInt64,
+                          .mode = mode,
+                          .col_slot = *slot};
       case PrefixOp::kAvg:
-        return CoEvalTask{output_idx, CoEvalKind::kAvgInt64, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kAvgInt64,
+                          .mode = mode,
+                          .col_slot = *slot};
       case PrefixOp::kMin:
-        return CoEvalTask{output_idx, CoEvalKind::kMinInt64, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kMinInt64,
+                          .mode = mode,
+                          .col_slot = *slot};
       case PrefixOp::kMax:
-        return CoEvalTask{output_idx, CoEvalKind::kMaxInt64, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kMaxInt64,
+                          .mode = mode,
+                          .col_slot = *slot};
       default:
         return std::nullopt;
     }
@@ -5914,13 +5938,25 @@ std::optional<CoEvalTask> TryClassifyCoEvalTask(
   if (col.Type() == ValueType::kDouble) {
     switch (op) {
       case PrefixOp::kSum:
-        return CoEvalTask{output_idx, CoEvalKind::kSumDouble, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kSumDouble,
+                          .mode = mode,
+                          .col_slot = *slot};
       case PrefixOp::kAvg:
-        return CoEvalTask{output_idx, CoEvalKind::kAvgDouble, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kAvgDouble,
+                          .mode = mode,
+                          .col_slot = *slot};
       case PrefixOp::kMin:
-        return CoEvalTask{output_idx, CoEvalKind::kMinDouble, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kMinDouble,
+                          .mode = mode,
+                          .col_slot = *slot};
       case PrefixOp::kMax:
-        return CoEvalTask{output_idx, CoEvalKind::kMaxDouble, mode, *slot};
+        return CoEvalTask{.output_idx = output_idx,
+                          .kind = CoEvalKind::kMaxDouble,
+                          .mode = mode,
+                          .col_slot = *slot};
       default:
         return std::nullopt;
     }
@@ -5935,7 +5971,7 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
       ++st.count;
       return true;
     case CoEvalKind::kCountCol:
-      st.count += !row[task.col_slot].IsNull();
+      st.count += static_cast<int64_t>(!row[task.col_slot].IsNull());
       return true;
     case CoEvalKind::kSumInt64: {
       const Value& v = row[task.col_slot];
@@ -6045,7 +6081,7 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
     case CoEvalKind::kMaxDouble:
       return st.has_best ? Value(st.dbl_acc) : Value();
     default:
-      return Value();
+      return {};
   }
 }
 
@@ -6123,8 +6159,8 @@ Status ComputeWindowColumns(
     const WindowFunctionCallExpression* representative{nullptr};
     bool need_order_values{false};
     bool need_peer_end{false};
-    std::vector<size_t> member_indices;
-    std::vector<bool> folded_unordered;
+    std::vector<size_t> member_indices{};
+    std::vector<bool> folded_unordered{};
   };
   std::vector<CoEvalGroup> groups;
   std::unordered_map<std::string, size_t> layout_key_to_group;
@@ -6256,7 +6292,8 @@ Status ComputeWindowColumns(
         size_t cur_peer_end = 0;
         int64_t dense_rank = 0;
         const double denom = m > 1 ? static_cast<double>(m - 1) : 1.0;
-        const double inv_m = 1.0 / static_cast<double>(m);
+        // Match the scalar CUME_DIST division exactly (e.g. 3/5).
+        const auto partition_size = static_cast<double>(m);
 
         for (size_t k = 0; k < m; ++k) {
           const size_t row_idx = ordered[k];
@@ -6290,8 +6327,8 @@ Status ComputeWindowColumns(
                     Value(static_cast<double>(peer_start) / denom);
                 break;
               case CoEvalKind::kCumeDist:
-                (*outputs)[task.output_idx][row_idx] =
-                    Value(static_cast<double>(cur_peer_end + 1) * inv_m);
+                (*outputs)[task.output_idx][row_idx] = Value(
+                    static_cast<double>(cur_peer_end + 1) / partition_size);
                 break;
               default: {
                 if (!AdvanceCoEvalAgg(task, states[t], row)) {

@@ -111,7 +111,7 @@ class SpillFile {
     std::string decode_buf;
     for (uint64_t i = 0; i < stored; ++i) {
       Row row;
-      const Status st = ReadNextRow(&row, &decode_buf);
+      Status st = ReadNextRow(&row, &decode_buf);
       if (st != Status::kSuccess) {
         stream_.close();
         return st;
@@ -136,7 +136,7 @@ class SpillFile {
     for (uint64_t i = 0; i < stored; ++i) {
       Row row;
       RowPosition position;
-      const Status st = ReadNextPositionedRow(&row, &position, &decode_buf);
+      Status st = ReadNextPositionedRow(&row, &position, &decode_buf);
       if (st != Status::kSuccess) {
         stream_.close();
         return st;

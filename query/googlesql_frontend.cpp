@@ -363,7 +363,7 @@ std::string ParserBinaryIdentity() {
     id.append(std::to_string(static_cast<uint64_t>(st.st_size)));
     id.push_back(':');
     id.append(std::to_string(static_cast<int64_t>(st.st_mtime)));
-#if defined(__linux__)
+#ifdef __linux__
     id.push_back('.');
     id.append(std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec)));
 #endif
@@ -1380,12 +1380,8 @@ GoogleSqlParseResult ParseRawSubprocess(
   if (!reaped) {
     const pid_t check = waitpid(
         child, &status, WNOHANG);  // NOLINT(misc-include-cleaner) glibc macro
-    if (check == child) {
-      reaped = true;
-    } else if (check < 0 && errno == ECHILD) {
-      reaped = true;
-      auto_reaped = true;
-    } else {
+    auto_reaped = check < 0 && errno == ECHILD;
+    if (check != child && !auto_reaped) {
       kill(child, SIGKILL);
       while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
       }

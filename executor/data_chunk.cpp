@@ -670,7 +670,7 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
     PromoteToHeterogeneous();
     mixed_collation_ = true;
     EnsureNullBit(size_, true);
-    nested_.push_back(Value());
+    nested_.emplace_back();
     ++size_;
     return;
   }

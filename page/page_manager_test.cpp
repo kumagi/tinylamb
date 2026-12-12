@@ -380,6 +380,37 @@ TEST_F(PageManagerTest, LsmInsertBatchSkipsLiveKeysAndCommitsTheRest) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST_F(PageManagerTest, DivaRejectsGapsWithoutReadingRunBlocks) {
+  pm_->SetBufferPoolLimitBytesForTest(size_t{2} << 20);
+  constexpr page_id_t tree = 772005;
+  auto writer = tm_->Begin();
+  for (int chunk = 0; chunk < 16; ++chunk) {
+    std::vector<std::string> keys;
+    keys.reserve(128);
+    for (int i = 0; i < 128; ++i) {
+      keys.push_back("tenant/" +
+                     std::to_string(100000 + (4 * (128 * chunk + i))));
+    }
+    ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "", keys));
+  }
+  ASSERT_SUCCESS(writer.PreCommit());
+  pm_->FlushLsmBuffersForTest(tree);
+  ASSERT_EQ(pm_->LsmBlockCacheBytes(), 0U);
+
+  const auto point = pm_->LsmRead(tree, "tenant/100001");
+  auto range =
+      pm_->OpenLsmScanCursor(tree, "tenant/100001", "tenant/100003", nullptr);
+
+  EXPECT_EQ(point.GetStatus(), Status::kNotExists);
+  ASSERT_NE(range, nullptr);
+  std::pair<std::string, std::string> row;
+  EXPECT_FALSE(range->Next(&row));
+  EXPECT_EQ(range->status(), Status::kSuccess);
+  EXPECT_EQ(pm_->LsmBlockCacheBytes(), 0U);
+  EXPECT_TRUE(pm_->LsmRead(tree, "tenant/100004").HasValue());
+  EXPECT_GT(pm_->LsmBlockCacheBytes(), 0U);
+}
+
 TEST_F(PageManagerTest, LsmEstimateRangeCountRanksRangesBySize) {
   constexpr page_id_t tree = 772004;
   auto writer = tm_->Begin();

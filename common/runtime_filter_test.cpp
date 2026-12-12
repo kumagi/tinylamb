@@ -776,7 +776,7 @@ TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
   build_keys.reserve(kKeys);
   RuntimeFilterBuilder builder;
   for (size_t i = 0; i < kKeys; ++i) {
-    const int64_t k = static_cast<int64_t>(i) * 100003LL - 500'000'000LL;
+    const int64_t k = (static_cast<int64_t>(i) * 100003LL) - 500'000'000LL;
     build_keys.push_back(k);
     builder.Observe(k);
   }
@@ -798,7 +798,8 @@ TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
   constexpr size_t kProbes = 50000;
   size_t fp = 0;
   for (size_t i = 0; i < kProbes; ++i) {
-    const int64_t probe = static_cast<int64_t>(i) * 100003LL - 500'000'000LL + 7;
+    const int64_t probe =
+        (static_cast<int64_t>(i) * 100003LL) - 500'000'000LL + 7;
     if (!group->Reject(probe)) {
       ++fp;
     }

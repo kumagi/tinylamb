@@ -720,7 +720,7 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
       }
       const Value& ord_param = parameters[(*index)++];
       if (ord_param.type != ValueType::kInt64 ||
-          ord_param.value.int_value != static_cast<int64_t>(ord) ||
+          std::cmp_not_equal(ord_param.value.int_value, ord) ||
           ord > items.size() || !items[ord - 1].expression) {
         return Status(Status::kNotImplemented,
                       "GROUP BY ordinal mismatch in SQL template");
@@ -759,8 +759,8 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
       }
       const Value& ord_param = parameters[(*index)++];
       if (ord_param.type != ValueType::kInt64 ||
-          ord_param.value.int_value !=
-              static_cast<int64_t>(term.resolved_ordinal) ||
+          std::cmp_not_equal(ord_param.value.int_value,
+                             term.resolved_ordinal) ||
           term.resolved_ordinal > items.size() ||
           !items[term.resolved_ordinal - 1].expression) {
         return Status(Status::kNotImplemented,

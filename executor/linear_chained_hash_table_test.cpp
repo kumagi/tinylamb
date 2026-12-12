@@ -72,7 +72,7 @@ class FlatChainedHashTable {
   }
 
  private:
-  static inline uint64_t Mix64(uint64_t x) noexcept {
+  static uint64_t Mix64(uint64_t x) noexcept {
     x ^= 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
@@ -94,6 +94,7 @@ struct GroupAgg {
 };
 
 TEST(LinearChainedHashTableTest, ParityAndAdaptiveDecision) {
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(42);
   constexpr size_t kBuild = 10000;
   constexpr size_t kDistinct = 200;
@@ -161,6 +162,7 @@ TEST(LinearChainedHashTableTest, MicrobenchmarkFactorizedJoinAggregation) {
   constexpr size_t kDistinct = 10000;
   constexpr size_t kProbe = 500000;
 
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250119ULL);
   std::vector<uint64_t> b_keys(kBuild);
   std::vector<int64_t> b_vals(kBuild);
@@ -230,6 +232,7 @@ TEST(LinearChainedHashTableTest, CyclicTriangleIntersectionParity) {
   // Sparse graph with 400 nodes, ~4,000 directed edges. Count triangles
   // (a->b, b->c, a->c) by intersecting chain(a) and chain(b) via LCHT.
   constexpr uint64_t kNodes = 400;
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(777);
   std::vector<uint64_t> src;
   std::vector<int64_t> dst;
@@ -250,7 +253,7 @@ TEST(LinearChainedHashTableTest, CyclicTriangleIntersectionParity) {
   uint64_t flat_triangles = 0;
   for (size_t i = 0; i < src.size(); ++i) {
     const uint64_t a = src[i];
-    const uint64_t b = static_cast<uint64_t>(dst[i]);
+    const auto b = static_cast<uint64_t>(dst[i]);
     flat.ForEachMatch(b, [&](int64_t c1) {
       flat.ForEachMatch(a, [&](int64_t c2) {
         if (c1 == c2) {
@@ -263,7 +266,7 @@ TEST(LinearChainedHashTableTest, CyclicTriangleIntersectionParity) {
   uint64_t lcht_triangles = 0;
   for (size_t i = 0; i < src.size(); ++i) {
     const uint64_t a = src[i];
-    const uint64_t b = static_cast<uint64_t>(dst[i]);
+    const auto b = static_cast<uint64_t>(dst[i]);
     lcht_triangles += adj.CountChainIntersection(a, adj, b);
   }
 

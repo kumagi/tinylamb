@@ -7,7 +7,6 @@
 
 #include <gtest/gtest.h>
 
-#include <clocale>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -1651,26 +1650,8 @@ TEST_F(SqlEngineExtraTest, UpdateFromMultiMatchReportsUpdateNotMerge) {
 }
 
 TEST_F(SqlEngineExtraTest, PlanOptToggleBitsTrackExecEngineAndSiblingFusion) {
-  struct EnvRestore {
-    const char* name;
-    std::optional<std::string> prev;
-    explicit EnvRestore(const char* n) : name(n) {
-      if (const char* v = ::tinylamb::platform::GetEnv(n); v != nullptr) {
-        prev = v;
-      }
-    }
-    ~EnvRestore() {
-      if (prev.has_value()) {
-        ::tinylamb::platform::SetEnv(name, prev->c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
-  EnvRestore restore_engine("TINYLAMB_EXEC_ENGINE");
-  EnvRestore restore_fuse("TINYLAMB_FUSE_SIBLING_AGG");
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+  ScopedEnvVar restore_engine("TINYLAMB_EXEC_ENGINE", nullptr);
+  ScopedEnvVar restore_fuse("TINYLAMB_FUSE_SIBLING_AGG", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
 
   ::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
@@ -2186,14 +2167,7 @@ TEST_F(SqlEngineExtraTest, ParseExplainAndAnalyzeUseAsciiCaseFolding) {
       RunSql(engine_.get(), context_.get(), "explain (pipeline) select 1");
   EXPECT_FALSE(c_pipeline.empty());
 
-  const char* prev = std::setlocale(LC_ALL, nullptr);
-  const std::string saved = prev != nullptr ? prev : "C";
-  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
-    struct LocaleGuard {
-      std::string saved_locale;
-      ~LocaleGuard() { std::setlocale(LC_ALL, saved_locale.c_str()); }
-    } guard{saved};
-
+  if (const ScopedTestLocale turkish("tr_TR.UTF-8"); turkish.Active()) {
     const auto tr_explain =
         RunSql(engine_.get(), context_.get(), "explain select 1");
     const auto tr_analyze =
@@ -2307,14 +2281,7 @@ TEST_F(SqlEngineExtraTest, ForeignKeyReferencedByCheckUsesAsciiLowering) {
   del_c.Value().Drain();
   EXPECT_EQ(del_c.Value().GetStatus(), Status::kConflicts);
 
-  const char* prev = std::setlocale(LC_ALL, nullptr);
-  const std::string saved = prev != nullptr ? prev : "C";
-  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
-    struct LocaleGuard {
-      std::string saved_locale;
-      ~LocaleGuard() { std::setlocale(LC_ALL, saved_locale.c_str()); }
-    } guard{saved};
-
+  if (const ScopedTestLocale turkish("tr_TR.UTF-8"); turkish.Active()) {
     auto del_tr = engine_->Execute(*context_, "DELETE FROM ITEM WHERE id = 1");
     ASSERT_TRUE(del_tr.HasValue()) << engine_->LastError();
     del_tr.Value().Drain();

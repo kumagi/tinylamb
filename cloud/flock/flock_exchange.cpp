@@ -41,8 +41,8 @@ void FlockExchange::SetTopology(const std::vector<std::string>& endpoints) {
 
 std::shared_ptr<FlockExchange::ChannelBox> FlockExchange::GetOrCreateBox(
     uint64_t attempt, const std::string& channel) {
-  std::lock_guard<std::mutex> lk(boxes_mu_);
-  ChannelKey key{attempt, channel};
+  std::scoped_lock lk(boxes_mu_);
+  ChannelKey key{.attempt = attempt, .channel = channel};
   auto& box = boxes_[key];
   if (!box) {
     box = std::make_shared<ChannelBox>();
@@ -51,14 +51,14 @@ std::shared_ptr<FlockExchange::ChannelBox> FlockExchange::GetOrCreateBox(
 }
 
 void FlockExchange::EraseBox(uint64_t attempt, const std::string& channel) {
-  std::lock_guard<std::mutex> lk(boxes_mu_);
-  boxes_.erase(ChannelKey{attempt, channel});
+  std::scoped_lock lk(boxes_mu_);
+  boxes_.erase(ChannelKey{.attempt = attempt, .channel = channel});
 }
 
 void FlockExchange::OnIncomingPacket(const proto::ExchangePacket& packet) {
   auto box = GetOrCreateBox(packet.attempt(), packet.channel());
   {
-    std::lock_guard<std::mutex> lk(box->mu);
+    std::scoped_lock lk(box->mu);
     if (packet.is_end()) {
       box->ended_peers++;
     } else {
@@ -200,10 +200,12 @@ ExchangeCounters FlockExchange::GatherBlocks(
   buf.reserve(kMaxBlockRows);
   size_t bytes = 0;
   auto flush_remote = [&]() {
-    if (buf.empty()) return;
+    if (buf.empty()) {
+      return;
+    }
     std::string block;
     Check(EncodeRowBlock(buf, &block));
-    const uint32_t n = static_cast<uint32_t>(buf.size());
+    const auto n = static_cast<uint32_t>(buf.size());
     counters.mapped_rows += n;
     counters.cross_rows += n;
     sender.SendBlock(0, block, n);
@@ -276,7 +278,7 @@ ExchangeCounters FlockExchange::ScatterBlocksByKey(
           while (Take(cursor.Next(r))) {
             decoded.push_back(std::move(r));
           }
-          std::lock_guard<std::mutex> lk(sink_mu);
+          std::scoped_lock lk(sink_mu);
           for (auto& dr : decoded) {
             on_row(std::move(dr));
           }
@@ -306,15 +308,17 @@ ExchangeCounters FlockExchange::ScatterBlocksByKey(
   }
   auto flush_dest = [&](uint32_t dest) {
     auto& b = bufs[dest];
-    if (b.rows.empty()) return;
-    const uint32_t n = static_cast<uint32_t>(b.rows.size());
+    if (b.rows.empty()) {
+      return;
+    }
+    const auto n = static_cast<uint32_t>(b.rows.size());
     counters.mapped_rows += n;
     if (dest == rank_) {
       // Bypass EncodeRowBlock / RowBlockCursor on the local path; batch under
       // sink_mu once per kMaxBlockRows to keep lock contention low.
       counters.local_rows += n;
       counters.received_rows += n;
-      std::lock_guard<std::mutex> lk(sink_mu);
+      std::scoped_lock lk(sink_mu);
       for (auto& r : b.rows) {
         on_row(std::move(r));
       }
@@ -336,7 +340,7 @@ ExchangeCounters FlockExchange::ScatterBlocksByKey(
       if (key_col >= row.Count()) {
         throw std::invalid_argument("scatter key column out of range");
       }
-      const uint32_t dest =
+      const auto dest =
           static_cast<uint32_t>(GroupOwner(row[key_col], world_size_));
       auto& b = bufs[dest];
       if (dest == rank_) {
@@ -366,8 +370,12 @@ ExchangeCounters FlockExchange::ScatterBlocksByKey(
 
   receiver.join();
   EraseBox(attempt, channel);
-  if (send_err) std::rethrow_exception(send_err);
-  if (recv_err) std::rethrow_exception(recv_err);
+  if (send_err) {
+    std::rethrow_exception(send_err);
+  }
+  if (recv_err) {
+    std::rethrow_exception(recv_err);
+  }
 
   counters.received_rows += remote_rows;
   counters.peer_bytes_received += remote_bytes;
@@ -401,9 +409,13 @@ ExchangeCounters FlockExchange::BroadcastBlocks(
             return !box->queue.empty() || box->ended_peers >= expected_peers ||
                    box->failed;
           });
-          if (box->failed) throw std::runtime_error(box->error);
+          if (box->failed) {
+            throw std::runtime_error(box->error);
+          }
           if (box->queue.empty()) {
-            if (box->ended_peers >= expected_peers) break;
+            if (box->ended_peers >= expected_peers) {
+              break;
+            }
             continue;
           }
           pkt = std::move(box->queue.front());
@@ -420,7 +432,7 @@ ExchangeCounters FlockExchange::BroadcastBlocks(
           while (Take(cursor.Next(r))) {
             decoded.push_back(std::move(r));
           }
-          std::lock_guard<std::mutex> lk(sink_mu);
+          std::scoped_lock lk(sink_mu);
           for (auto& dr : decoded) {
             on_row(std::move(dr));
           }
@@ -444,12 +456,14 @@ ExchangeCounters FlockExchange::BroadcastBlocks(
   size_t bytes = 0;
   uint64_t sent_per_peer = 0;
   auto flush = [&]() {
-    if (buf.empty()) return;
+    if (buf.empty()) {
+      return;
+    }
     // Encode once for remote peers, then move local rows directly without
     // decoding back from the encoded RowBlock.
     std::string block;
     Check(EncodeRowBlock(buf, &block));
-    const uint32_t n = static_cast<uint32_t>(buf.size());
+    const auto n = static_cast<uint64_t>(buf.size());
     counters.mapped_rows += n * world_size_;
     counters.local_rows += n;
     counters.received_rows += n;
@@ -461,7 +475,7 @@ ExchangeCounters FlockExchange::BroadcastBlocks(
       }
     }
     {
-      std::lock_guard<std::mutex> lk(sink_mu);
+      std::scoped_lock lk(sink_mu);
       for (auto& r : buf) {
         on_row(std::move(r));
       }
@@ -492,8 +506,12 @@ ExchangeCounters FlockExchange::BroadcastBlocks(
 
   receiver.join();
   EraseBox(attempt, channel);
-  if (send_err) std::rethrow_exception(send_err);
-  if (recv_err) std::rethrow_exception(recv_err);
+  if (send_err) {
+    std::rethrow_exception(send_err);
+  }
+  if (recv_err) {
+    std::rethrow_exception(recv_err);
+  }
 
   counters.received_rows += remote_rows;
   counters.peer_bytes_received += remote_bytes;
@@ -506,7 +524,7 @@ std::vector<Row> FlockExchange::BroadcastRows(uint64_t attempt,
                                               ExchangeCounters* counters) {
   std::vector<Row> all = local_rows;
   const uint64_t n = local_rows.size();
-  if (counters) {
+  if (counters != nullptr) {
     counters->mapped_rows += n * world_size_;
     counters->local_rows += n;
     counters->received_rows += n;
@@ -530,9 +548,13 @@ std::vector<Row> FlockExchange::BroadcastRows(uint64_t attempt,
             return !box->queue.empty() || box->ended_peers >= expected_peers ||
                    box->failed;
           });
-          if (box->failed) throw std::runtime_error(box->error);
+          if (box->failed) {
+            throw std::runtime_error(box->error);
+          }
           if (box->queue.empty()) {
-            if (box->ended_peers >= expected_peers) break;
+            if (box->ended_peers >= expected_peers) {
+              break;
+            }
             continue;
           }
           pkt = std::move(box->queue.front());
@@ -554,7 +576,9 @@ std::vector<Row> FlockExchange::BroadcastRows(uint64_t attempt,
   uint64_t sent_bytes = 0;
   try {
     for (uint32_t d = 0; d < world_size_; ++d) {
-      if (d == rank_) continue;
+      if (d == rank_) {
+        continue;
+      }
       PeerSender sender(stubs_[d].get(), attempt, channel, rank_);
       if (!local_rows.empty()) {
         sender.SendRows(local_rows);
@@ -567,10 +591,14 @@ std::vector<Row> FlockExchange::BroadcastRows(uint64_t attempt,
 
   receiver.join();
   EraseBox(attempt, channel);
-  if (send_err) std::rethrow_exception(send_err);
-  if (recv_err) std::rethrow_exception(recv_err);
+  if (send_err) {
+    std::rethrow_exception(send_err);
+  }
+  if (recv_err) {
+    std::rethrow_exception(recv_err);
+  }
 
-  if (counters) {
+  if (counters != nullptr) {
     counters->received_rows += remote_rows.size();
     counters->peer_bytes_sent += sent_bytes;
     counters->peer_bytes_received += remote_bytes;
@@ -588,7 +616,7 @@ std::vector<Row> FlockExchange::GatherRows(uint64_t attempt,
   const uint64_t n = local_rows.size();
   if (rank_ == 0) {
     std::vector<Row> all = local_rows;
-    if (counters) {
+    if (counters != nullptr) {
       counters->mapped_rows += n;
       counters->local_rows += n;
       counters->received_rows += n;
@@ -607,9 +635,13 @@ std::vector<Row> FlockExchange::GatherRows(uint64_t attempt,
           return !box->queue.empty() || box->ended_peers >= expected_peers ||
                  box->failed;
         });
-        if (box->failed) throw std::runtime_error(box->error);
+        if (box->failed) {
+          throw std::runtime_error(box->error);
+        }
         if (box->queue.empty()) {
-          if (box->ended_peers >= expected_peers) break;
+          if (box->ended_peers >= expected_peers) {
+            break;
+          }
           continue;
         }
         pkt = std::move(box->queue.front());
@@ -623,7 +655,7 @@ std::vector<Row> FlockExchange::GatherRows(uint64_t attempt,
       }
     }
     EraseBox(attempt, channel);
-    if (counters) {
+    if (counters != nullptr) {
       counters->received_rows += (all.size() - n);
       counters->peer_bytes_received += remote_bytes;
     }
@@ -635,7 +667,7 @@ std::vector<Row> FlockExchange::GatherRows(uint64_t attempt,
     sender.SendRows(local_rows);
   }
   uint64_t sent_bytes = sender.Finish(n);
-  if (counters) {
+  if (counters != nullptr) {
     counters->mapped_rows += n;
     counters->cross_rows += n;
     counters->peer_bytes_sent += sent_bytes;
@@ -647,7 +679,7 @@ FlockDomainFilter FlockExchange::BroadcastDomainFilter(
     uint64_t attempt, const std::string& channel,
     const FlockDomainFilter& local_filter, ExchangeCounters* counters) {
   FlockDomainFilter combined = local_filter;
-  if (counters) {
+  if (counters != nullptr) {
     counters->mapped_rows += world_size_;
     counters->local_rows += 1;
     counters->received_rows += 1;
@@ -671,9 +703,13 @@ FlockDomainFilter FlockExchange::BroadcastDomainFilter(
             return !box->queue.empty() || box->ended_peers >= expected_peers ||
                    box->failed;
           });
-          if (box->failed) throw std::runtime_error(box->error);
+          if (box->failed) {
+            throw std::runtime_error(box->error);
+          }
           if (box->queue.empty()) {
-            if (box->ended_peers >= expected_peers) break;
+            if (box->ended_peers >= expected_peers) {
+              break;
+            }
             continue;
           }
           pkt = std::move(box->queue.front());
@@ -694,7 +730,9 @@ FlockDomainFilter FlockExchange::BroadcastDomainFilter(
   uint64_t sent_bytes = 0;
   try {
     for (uint32_t d = 0; d < world_size_; ++d) {
-      if (d == rank_) continue;
+      if (d == rank_) {
+        continue;
+      }
       PeerSender sender(stubs_[d].get(), attempt, channel, rank_);
       sender.SendDomainFilter(local_filter);
       sent_bytes += sender.Finish(1);
@@ -705,13 +743,17 @@ FlockDomainFilter FlockExchange::BroadcastDomainFilter(
 
   receiver.join();
   EraseBox(attempt, channel);
-  if (send_err) std::rethrow_exception(send_err);
-  if (recv_err) std::rethrow_exception(recv_err);
+  if (send_err) {
+    std::rethrow_exception(send_err);
+  }
+  if (recv_err) {
+    std::rethrow_exception(recv_err);
+  }
 
   for (const auto& f : received_filters) {
     combined.MergeFromProto(f);
   }
-  if (counters) {
+  if (counters != nullptr) {
     counters->received_rows += received_filters.size();
     counters->peer_bytes_sent += sent_bytes;
     counters->peer_bytes_received += remote_bytes;

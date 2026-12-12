@@ -113,6 +113,8 @@ class ScopedRptTracker {
   }
   ScopedRptTracker(const ScopedRptTracker&) = delete;
   ScopedRptTracker& operator=(const ScopedRptTracker&) = delete;
+  ScopedRptTracker(ScopedRptTracker&&) = delete;
+  ScopedRptTracker& operator=(ScopedRptTracker&&) = delete;
   ~ScopedRptTracker() { g_rpt_tracker = prev_; }
 
  private:
@@ -1192,7 +1194,7 @@ std::shared_ptr<PipelineSink> TryFuseFilterStageAggregate(
   }
 
   const Schema agg_input_schema = plan.Child()->GetSchema();
-  const Schema out_schema = plan.GetSchema();
+  const Schema& out_schema = plan.GetSchema();
   if (out_schema.ColumnCount() != plan.Aggregates().size()) {
     return nullptr;
   }
@@ -1340,9 +1342,10 @@ std::shared_ptr<PipelineSink> TryFuseFilterStageAggregate(
   std::vector<JitStageAggSpec> specs;
   specs.reserve(agg_kinds.size());
   for (size_t i = 0; i < agg_kinds.size(); ++i) {
+    const auto& bytecode = agg_bcs[i];
     specs.push_back(JitStageAggSpec{
         .kind = agg_kinds[i],
-        .expr = agg_bcs[i].has_value() ? &*agg_bcs[i] : nullptr,
+        .expr = bytecode.has_value() ? &*bytecode : nullptr,
     });
   }
 
@@ -1645,7 +1648,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               dynamic_cast<const DeferredPipelineSource*>(out->source.get())) {
         if (const auto stage_id = deferred->UpstreamStageId();
             stage_id.has_value() && *stage_id < graph->stages.size()) {
-          OocGroupAggSink* agg_sink = dynamic_cast<OocGroupAggSink*>(
+          auto* agg_sink = dynamic_cast<OocGroupAggSink*>(
               graph->stages[*stage_id].sink.get());
           if (agg_sink == nullptr) {
             if (auto* fused_sink = dynamic_cast<OocFusedHashProbeAggSink*>(
@@ -1758,7 +1761,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               dynamic_cast<const DeferredPipelineSource*>(out->source.get())) {
         if (const auto stage_id = deferred->UpstreamStageId();
             stage_id.has_value() && *stage_id < graph->stages.size()) {
-          OocGroupAggSink* agg_sink = dynamic_cast<OocGroupAggSink*>(
+          auto* agg_sink = dynamic_cast<OocGroupAggSink*>(
               graph->stages[*stage_id].sink.get());
           if (agg_sink == nullptr) {
             if (auto* fused_sink = dynamic_cast<OocFusedHashProbeAggSink*>(

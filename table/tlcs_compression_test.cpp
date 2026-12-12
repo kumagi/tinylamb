@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -649,11 +650,8 @@ TEST(TlcsCompressionTest,
 
   auto& budget = ProcessMemoryBudget::Global();
   const size_t prev_col_limit = budget.ColumnarPoolLimit();
-  struct RestoreLimit {
-    ProcessMemoryBudget* b;
-    size_t prev;
-    ~RestoreLimit() { b->SetColumnarPoolLimitForTest(prev); }
-  } restore{&budget, prev_col_limit};
+  const ScopeExit restore(
+      [&] { budget.SetColumnarPoolLimitForTest(prev_col_limit); });
 
   const size_t baseline = budget.ColumnarUsed();
   {

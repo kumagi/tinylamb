@@ -147,7 +147,9 @@ struct FlatNumericColumn {
     size_t acc = 0;
     for (const ColumnarChunk& ch : table.chunks) {
       chunk_offsets.push_back(acc);
-      if (ch.rows == 0) continue;
+      if (ch.rows == 0) {
+        continue;
+      }
       if (slot >= ch.columns.size() || ch.rows > n - acc) {
         return Status::kCorrupt;
       }
@@ -166,9 +168,13 @@ struct FlatNumericColumn {
                        (c.encoding == ColumnarColumn::Encoding::kConstant &&
                         c.const_is_null);
     }
-    if (acc != n) return Status::kCorrupt;
+    if (acc != n) {
+      return Status::kCorrupt;
+    }
     owned_vals.assign(n, T{0});
-    if (may_have_null) owned_nulls.assign(n, 0);
+    if (may_have_null) {
+      owned_nulls.assign(n, 0);
+    }
 
     std::atomic<bool> saw_null{false};
     const size_t workers =

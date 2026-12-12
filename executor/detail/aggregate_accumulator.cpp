@@ -380,8 +380,8 @@ Status AggregateAccumulator::TryApplyCore(
   }
   if (value.IsNull() && core_type != AggregationType::kPercentileCont &&
       core_type != AggregationType::kPercentileDisc &&
-      !(core_type == AggregationType::kApproxQuantiles &&
-        expression->RespectNulls())) {
+      (core_type != AggregationType::kApproxQuantiles ||
+       !expression->RespectNulls())) {
     return Status::kSuccess;
   }
   if (distinct_mode_) {

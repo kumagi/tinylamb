@@ -4254,14 +4254,16 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
         *matched_is_pk = true;
         return true;
       }
-      for (const auto& candidate : unique_constraints) {
-        if (sorted_copy(candidate) == sorted_req) {
-          *matched_offsets = candidate;
-          *matched_is_pk = false;
-          return true;
-        }
+      const auto match =
+          std::ranges::find_if(unique_constraints, [&](const auto& candidate) {
+            return sorted_copy(candidate) == sorted_req;
+          });
+      if (match == unique_constraints.end()) {
+        return false;
       }
-      return false;
+      *matched_offsets = *match;
+      *matched_is_pk = false;
+      return true;
     };
     auto& oc = insert.MutableOnConflict();
     if (!oc.conflict_columns.empty()) {

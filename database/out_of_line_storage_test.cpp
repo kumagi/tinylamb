@@ -504,7 +504,7 @@ TEST(OutOfLineStorageTest, SharedSegmentsSelectiveCompactionGcAndPinSafety) {
   // Small 64 KiB segment capacity so multiple sealed segments are created.
   OutOfLineStore* store = db->GetOutOfLineStore();
   ASSERT_NE(store, nullptr);
-  store->SetSegmentCapacity(64 * 1024);
+  store->SetSegmentCapacity(size_t{64} * 1024);
 
   {
     auto ctx = db->BeginContext();
@@ -716,6 +716,8 @@ class ScopedMemoryBudgetGuard {
   }
   ScopedMemoryBudgetGuard(const ScopedMemoryBudgetGuard&) = delete;
   ScopedMemoryBudgetGuard& operator=(const ScopedMemoryBudgetGuard&) = delete;
+  ScopedMemoryBudgetGuard(ScopedMemoryBudgetGuard&&) = delete;
+  ScopedMemoryBudgetGuard& operator=(ScopedMemoryBudgetGuard&&) = delete;
   ~ScopedMemoryBudgetGuard() {
     auto& budget = ProcessMemoryBudget::Global();
     budget.ResetTestKnobs();
@@ -725,8 +727,10 @@ class ScopedMemoryBudgetGuard {
 
 TEST(OutOfLineStorageTest, TightTxBudgetSpillsPendingReadsAndReleasesOnAbort) {
   const std::string db_name = "ool_spill_abort_" + RandomString();
-  const std::string payload = MakePattern(160 * 1024, 17, /*include_nul=*/true);
-  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/12 * 1024 * 1024);
+  const std::string payload =
+      MakePattern(size_t{160} * 1024, 17, /*include_nul=*/true);
+  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/size_t{12} * 1024 *
+                                       1024);
   auto db_or = Database::Create(db_name);
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   std::unique_ptr<Database> db = db_or.MoveValue();
@@ -742,7 +746,7 @@ TEST(OutOfLineStorageTest, TightTxBudgetSpillsPendingReadsAndReleasesOnAbort) {
   ASSERT_NE(store, nullptr);
   EXPECT_EQ(store->IoStats().pending_spill_bytes, 0U);
   ProcessMemoryCharge tx_pressure(MemoryPoolKind::kTx);
-  while (tx_pressure.TryAdd(64 * 1024)) {
+  while (tx_pressure.TryAdd(size_t{64} * 1024)) {
   }
 
   auto ctx = db->BeginContext();
@@ -782,8 +786,9 @@ TEST(OutOfLineStorageTest,
      TightTxBudgetSpilledValuePersistsAcrossCheckpointAndReopen) {
   const std::string db_name = "ool_spill_ckpt_" + RandomString();
   const std::string payload =
-      MakePattern(160 * 1024, 33, /*include_nul=*/false);
-  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/12 * 1024 * 1024);
+      MakePattern(size_t{160} * 1024, 33, /*include_nul=*/false);
+  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/size_t{12} * 1024 *
+                                       1024);
   {
     auto db_or = Database::Create(db_name);
     ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
@@ -799,7 +804,7 @@ TEST(OutOfLineStorageTest,
     OutOfLineStore* store = db->GetOutOfLineStore();
     ASSERT_NE(store, nullptr);
     ProcessMemoryCharge tx_pressure(MemoryPoolKind::kTx);
-    while (tx_pressure.TryAdd(64 * 1024)) {
+    while (tx_pressure.TryAdd(size_t{64} * 1024)) {
     }
 
     {
@@ -839,7 +844,8 @@ TEST(OutOfLineStorageTest,
 
 TEST(OutOfLineStorageTest, WalOnlyRecoveryUnderTightTxBudgetSpillsAndRecovers) {
   const std::string db_name = "ool_spill_rec_" + RandomString();
-  const std::string payload = MakePattern(160 * 1024, 51, /*include_nul=*/true);
+  const std::string payload =
+      MakePattern(size_t{160} * 1024, 51, /*include_nul=*/true);
   {
     auto db_or = Database::Create(db_name);
     ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
@@ -864,9 +870,10 @@ TEST(OutOfLineStorageTest, WalOnlyRecoveryUnderTightTxBudgetSpillsAndRecovers) {
     db->EmulateCrash();
   }
 
-  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/12 * 1024 * 1024);
+  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/size_t{12} * 1024 *
+                                       1024);
   ProcessMemoryCharge tx_pressure(MemoryPoolKind::kTx);
-  ASSERT_TRUE(tx_pressure.TryAdd(1580 * 1024));
+  ASSERT_TRUE(tx_pressure.TryAdd(size_t{1580} * 1024));
   const uint64_t spill_bytes_before =
       ProcessMemoryBudget::Global().TelemetrySnapshot().spill_bytes;
   auto reopened_or = Database::Create(db_name);

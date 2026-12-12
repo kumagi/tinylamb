@@ -22,12 +22,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <random>
 #include <vector>
 
 #include "common/runtime_filter.hpp"
+#include "common/test_util.hpp"
 
 namespace tinylamb {
 namespace {
@@ -49,7 +49,7 @@ TEST(MementoFilterTest, ZeroFalseNegativesDynamicGrowthAndSignedExtremes) {
   for (int64_t cluster = 0; cluster < 40; ++cluster) {
     const int64_t base = cluster * 100000LL;
     for (int64_t j = 0; j < 20; ++j) {
-      keys.push_back(base + j * 13);
+      keys.push_back(base + (j * 13));
     }
   }
   for (const int64_t k : keys) {
@@ -73,7 +73,7 @@ TEST(MementoFilterTest, ZeroFalseNegativesDynamicGrowthAndSignedExtremes) {
   size_t empty_queries = 0;
   size_t false_positives = 0;
   for (int64_t cluster = 0; cluster < 39; ++cluster) {
-    const int64_t gap_start = cluster * 100000LL + 10000LL;
+    const int64_t gap_start = (cluster * 100000LL) + 10000LL;
     for (int64_t off = 0; off < 80000LL; off += 1000LL) {
       ++empty_queries;
       if (mf.MayContainRange(gap_start + off, gap_start + off + 500LL)) {
@@ -89,13 +89,14 @@ TEST(MementoFilterTest, ZeroFalseNegativesDynamicGrowthAndSignedExtremes) {
 TEST(MementoFilterTest, MicrobenchmarkRangeQueriesVsSortedBinarySearch) {
   // 200K sparse keys across [0, 2e9] (typical wide join-key domain).
   constexpr size_t kNumKeys = 200000;
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250615ULL);
   std::vector<int64_t> keys;
   keys.reserve(kNumKeys);
   for (size_t i = 0; i < kNumKeys; ++i) {
     // 1000 sparse clusters of 200 keys each, separated by 2M-wide gaps.
-    const int64_t cluster = static_cast<int64_t>(i / 200);
-    keys.push_back(cluster * 2000000LL + static_cast<int64_t>(rng() % 20000));
+    const auto cluster = static_cast<int64_t>(i / 200);
+    keys.push_back((cluster * 2000000LL) + static_cast<int64_t>(rng() % 20000));
   }
   std::sort(keys.begin(), keys.end());
   keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
@@ -107,9 +108,9 @@ TEST(MementoFilterTest, MicrobenchmarkRangeQueriesVsSortedBinarySearch) {
   std::vector<std::pair<int64_t, int64_t>> queries;
   queries.reserve(kQueries);
   for (size_t q = 0; q < kQueries; ++q) {
-    const int64_t cluster = static_cast<int64_t>(rng() % 999);
-    const int64_t lo =
-        cluster * 2000000LL + 100000LL + static_cast<int64_t>(rng() % 1700000);
+    const auto cluster = static_cast<int64_t>(rng() % 999);
+    const int64_t lo = (cluster * 2000000LL) + 100000LL +
+                       static_cast<int64_t>(rng() % 1700000);
     queries.emplace_back(lo, lo + 2048LL);
   }
 
@@ -158,14 +159,14 @@ TEST(MementoFilterTest, RuntimeFilterGroupRangePruningEndToEnd) {
   for (int64_t c = 0; c < 100; ++c) {
     const int64_t base = c * 10000000LL;
     for (int64_t j = 0; j < 60; ++j) {
-      const int64_t k = base + j * 10;
+      const int64_t k = base + (j * 10);
       build_keys.push_back(k);
       builder.Observe(k);
     }
   }
   ASSERT_GT(build_keys.size(), RuntimeFilterBuilder::kMaxExactKeys);
 
-  ::unsetenv("TINYLAMB_DISABLE_MEMENTO_FILTER");
+  ScopedEnvVar memento("TINYLAMB_DISABLE_MEMENTO_FILTER", nullptr);
   auto group_on = builder.Build();
   ASSERT_NE(group_on, nullptr);
   EXPECT_TRUE(group_on->HasMementoRangeFilter());
@@ -179,7 +180,7 @@ TEST(MementoFilterTest, RuntimeFilterGroupRangePruningEndToEnd) {
   // Interior empty ranges inside [lo, hi] must be pruned by MementoFilter.
   size_t pruned_on = 0;
   for (int64_t c = 0; c < 99; ++c) {
-    const int64_t gap_lo = c * 10000000LL + 5000000LL;
+    const int64_t gap_lo = (c * 10000000LL) + 5000000LL;
     if (group_on->RejectRange(gap_lo, gap_lo + 4000LL)) {
       ++pruned_on;
     }
@@ -187,14 +188,13 @@ TEST(MementoFilterTest, RuntimeFilterGroupRangePruningEndToEnd) {
   EXPECT_GT(pruned_on, 95U);
 
   // With TINYLAMB_DISABLE_MEMENTO_FILTER=1, interior ranges cannot be pruned.
-  ::setenv("TINYLAMB_DISABLE_MEMENTO_FILTER", "1", 1);
+  memento.Set("1");
   auto group_off = builder.Build();
-  ::unsetenv("TINYLAMB_DISABLE_MEMENTO_FILTER");
   ASSERT_NE(group_off, nullptr);
   EXPECT_FALSE(group_off->HasMementoRangeFilter());
   size_t pruned_off = 0;
   for (int64_t c = 0; c < 99; ++c) {
-    const int64_t gap_lo = c * 10000000LL + 5000000LL;
+    const int64_t gap_lo = (c * 10000000LL) + 5000000LL;
     if (group_off->RejectRange(gap_lo, gap_lo + 4000LL)) {
       ++pruned_off;
     }

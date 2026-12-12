@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -248,14 +249,14 @@ inline bool RecvFrame(int fd, std::string& payload,
   // Appending received chunks keeps memory proportional to bytes actually
   // on the wire.
   payload.clear();
-  char chunk[64 * 1024];
+  std::array<char, size_t{64} * 1024> chunk{};
   uint32_t remaining = len;
   while (remaining > 0) {
-    const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-    if (!ReadExact(fd, chunk, want, deadline, stop_requested)) {
+    const size_t want = std::min<size_t>(remaining, chunk.size());
+    if (!ReadExact(fd, chunk.data(), want, deadline, stop_requested)) {
       return false;
     }
-    payload.append(chunk, want);
+    payload.append(chunk.data(), want);
     remaining -= static_cast<uint32_t>(want);
   }
   return true;

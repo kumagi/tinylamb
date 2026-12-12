@@ -629,7 +629,9 @@ TEST(CascadesTest, SplitJoinSelectionResolvesOnlyUniqueUnqualifiedColumns) {
                                                    EqExp("z", Value(2)))}));
   RuleSet rules;
   for (const auto& rule : RuleSet::Default().Rules()) {
-    if (rule.Name() == "split_selection_over_join") rules.Add(rule);
+    if (rule.Name() == "split_selection_over_join") {
+      rules.Add(rule);
+    }
   }
   SearchEngine search(std::move(memo), rules);
 

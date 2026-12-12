@@ -2337,7 +2337,7 @@ TEST(ValueTest, TypedStructRoundTripAndOrdering) {
 
 TEST(ValueTest, PeekSerializedSizeAcceptsArrayOfVectorElements) {
   std::string payload;
-  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0f, 2.0f}, &payload),
+  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0F, 2.0F}, &payload),
             Status::kSuccess);
   const Value vec = Value::VectorFromPayload(payload);
   ASSERT_TRUE(vec.IsVector());
@@ -2478,7 +2478,7 @@ TEST(ValueTest, NumericRoundTripOrderingHashAndMemcomparable) {
 TEST(ValueTest, StructWithJsonAndBytesVectorRoundTripsAndFormats) {
   const Value json_field = Value("{\"a\":1}").WithJson();
   std::string vec_payload;
-  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0f, 2.5f}, &vec_payload),
+  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0F, 2.5F}, &vec_payload),
             Status::kSuccess);
   const Value vec_field = Value::VectorFromPayload(vec_payload);
   const Value bytes_field = Value::Bytes("raw");

@@ -1,9 +1,13 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
+#include <array>
 #include <limits>
 
 #include "common/serdes.hpp"
+#include "common/test_util.hpp"
+#include "executor/detail/relation.hpp"
 #include "executor/executor_feature_test.hpp"
+#include "executor/relational_order_domain.hpp"
 
 namespace tinylamb {
 TEST(MergeJoinTest, ResidualFiltersPairsAndPadsUnmatchedOuterRows) {
@@ -559,6 +563,159 @@ TEST(SetOperationExecutorTest, SpillPathNormalizesIntDoubleAndDedups) {
   const std::vector<Row> out2 = Drain(&intersect);
   // Every key appears 10 times per side; INTERSECT ALL keeps min(10, 10).
   EXPECT_EQ(out2.size(), 300U);
+}
+
+TEST(SetOperationExecutorTest, DrainsSpilledIntersectionAcrossEmptyPartitions) {
+  BudgetGuard guard(1024);
+  std::vector<Row> lhs;
+  std::vector<Row> rhs;
+  for (int64_t i = 0; i < 512; ++i) {
+    lhs.push_back(IRow(i));
+    if (i % 73 == 0) {
+      rhs.push_back(IRow(i));
+    }
+  }
+  SetOperationExecutor op({Src(lhs), Src(rhs)}, SetOperationKind::kIntersect);
+  DataChunk chunk;
+  std::vector<Row> found;
+
+  while (op.NextBatch(&chunk, 3) > 0) {
+    ASSERT_LE(chunk.Size(), 3U);
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      found.push_back(chunk.RowAt(i));
+    }
+  }
+
+  EXPECT_EQ(op.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(op.NextBatch(&chunk, 3), 0U);
+  ASSERT_EQ(found.size(), rhs.size());
+  for (const auto& row : rhs) {
+    EXPECT_EQ(std::count(found.begin(), found.end(), row), 1);
+  }
+}
+
+TEST(SetOperationExecutorTest, FoldConsumesSpillsAndPreservesGlobalCoercion) {
+  BudgetGuard guard(2048);
+  relational_detail::Relation lhs, rhs, out;
+  for (int64_t i = 0; i < 500; ++i) {
+    lhs.AddRow(IRow(i));
+    rhs.AddRow(Row({Value(static_cast<double>(i + 250))}));
+  }
+  lhs.EnsureSpill();
+  rhs.EnsureSpill();
+  ASSERT_TRUE(lhs.HasSpill());
+  ASSERT_TRUE(rhs.HasSpill());
+
+  ASSERT_EQ(SetOperationExecutor::FoldRelations(lhs, rhs,
+                                                SetOperationKind::kUnion, out),
+            Status::kSuccess);
+
+  EXPECT_EQ(lhs.TotalRows(), 0U);
+  EXPECT_EQ(rhs.TotalRows(), 0U);
+  EXPECT_TRUE(out.HasSpill());
+  EXPECT_EQ(out.TotalRows(), 750U);
+  std::vector<double> values;
+  ASSERT_EQ(out.ForEachRow([&](const Row& row) {
+    EXPECT_EQ(row[0].type, ValueType::kDouble);
+    values.push_back(row[0].value.double_value);
+  }),
+            Status::kSuccess);
+  std::ranges::sort(values);
+  ASSERT_EQ(values.size(), 750U);
+  for (size_t i = 0; i < values.size(); ++i) {
+    EXPECT_EQ(values[i], static_cast<double>(i));
+  }
+}
+
+TEST(SetOperationExecutorTest, ThreeSpilledInputsShareOneDistinctDomain) {
+  BudgetGuard guard(2048);
+  relational_detail::Relation a, b, c, out;
+  for (int i = 0; i < 1000; ++i) {
+    a.AddRow(IRow(7));
+    b.AddRow(IRow(i % 100));
+    c.AddRow(Row({Value(static_cast<double>(50 + (i % 100)))}));
+  }
+  std::array inputs{&a, &b, &c};
+  for (auto* input : inputs) {
+    input->EnsureSpill();
+    ASSERT_TRUE(input->HasSpill());
+  }
+
+  ASSERT_SUCCESS(SetOperationExecutor::FoldRelations(
+      inputs, SetOperationKind::kUnion, out));
+
+  EXPECT_TRUE(out.HasSpill());
+  EXPECT_EQ(out.TotalRows(), 150U);
+  std::vector<double> values;
+  ASSERT_SUCCESS(out.ForEachRow([&](const Row& row) {
+    EXPECT_EQ(row[0].type, ValueType::kDouble);
+    values.push_back(row[0].value.double_value);
+  }));
+  std::ranges::sort(values);
+  ASSERT_EQ(values.size(), 150U);
+  for (size_t i = 0; i < values.size(); ++i) {
+    EXPECT_EQ(values[i], static_cast<double>(i));
+  }
+}
+
+TEST(OrderWitnessTest, CombinesSeparatedLateRunsAndIgnoresOnTimeSuppliers) {
+  relational_detail::OrderWitness state;
+  ASSERT_TRUE(state.MergeRun(42, 0, false, false));
+  ASSERT_TRUE(state.MergeRun(0, 2, false, false));
+  ASSERT_TRUE(state.MergeRun(42, 0, false, false));
+  ASSERT_TRUE(state.MergeRun(0, 3, true, false));
+
+  EXPECT_TRUE(state.Qualifies());
+  EXPECT_EQ(state.Supplier(), 0);
+  EXPECT_EQ(state.LateCount(), 5U);
+}
+
+TEST(OrderWitnessTest, ConflictingLateSuppliersPermanentlyDisqualify) {
+  relational_detail::OrderWitness state;
+  ASSERT_TRUE(state.MergeRun(2, 1, false, false));
+  EXPECT_FALSE(state.Qualifies());
+
+  ASSERT_TRUE(state.MergeRun(7, 1, false, false));
+  ASSERT_TRUE(state.MergeRun(2, 2, true, false));
+
+  EXPECT_FALSE(state.Qualifies());
+}
+
+TEST(OrderWitnessTest, RequestsFullWidthFallbackInsteadOfTruncation) {
+  relational_detail::OrderWitness state;
+
+  EXPECT_FALSE(state.MergeRun(-1, 1, false, false));
+  EXPECT_FALSE(state.MergeRun(1LL << 32, 1, false, false));
+  ASSERT_TRUE(state.MergeRun(1, state.kMaxCount, true, false));
+  EXPECT_FALSE(state.MergeRun(1, 1, false, false));
+}
+
+TEST(OrderKeyDomainTest, WideKeysShareStrideAcrossWorkerBoundaries) {
+  relational_detail::OrderKeyDomain left, right;
+  left.Observe(3);
+  left.Observe(7);
+  right.Observe(1800000000);
+  right.Observe(1799999996);
+
+  left.Merge(right);
+
+  EXPECT_EQ(left.stride, 1U);
+  EXPECT_EQ(left.Words(), 28125000U);
+  EXPECT_EQ(left.count, 4U);
+}
+
+TEST(OrderKeyDomainTest, HandlesEmptySlicesAndFullSignedRange) {
+  relational_detail::OrderKeyDomain all, sparse;
+  sparse.Observe(std::numeric_limits<int64_t>::min());
+  sparse.Observe(std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(sparse.Words(), 1U);
+
+  all.Merge(sparse);
+  all.Merge({});
+  all.Observe(0);
+
+  EXPECT_EQ(all.stride, 1U);
+  EXPECT_EQ(all.Words(), uint64_t{1} << 58);
 }
 
 TEST(SetOperationExecutorTest, SpillPathRejectsWidthMismatch) {

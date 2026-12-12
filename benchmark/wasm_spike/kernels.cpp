@@ -3,24 +3,27 @@
 // native and memory64. Inputs are initialized once, outside timed regions.
 using U64 = __UINT64_TYPE__;
 using I64 = __INT64_TYPE__;
-using U32 = __UINT32_TYPE__;
 using U8 = unsigned char;
 
-static U64 Hash(U64 key) { return key * 0x9e3779b97f4a7c15ULL; }
+namespace {
 
-extern "C" I64 filter_sum(U64 column, U64 count, U64 literal, U64 /*unused*/) {
-  const auto* values = reinterpret_cast<const I64*>(column);
+U64 Hash(U64 key) { return key * 0x9e3779b97f4a7c15ULL; }
+
+}  // namespace
+
+extern "C" I64 filter_sum(const I64* values, U64 count, I64 literal,
+                          U64 /*unused*/) {
   I64 sum = 0;
   for (U64 i = 0; i < count; ++i) {
-    sum += values[i] < static_cast<I64>(literal) ? values[i] : 0;
+    sum += values[i] < literal ? values[i] : 0;
   }
   return sum;
 }
 
 // 17-bit FOR deltas, with eight zero padding bytes after the final value.
 // Byte loads deliberately support unaligned source addresses on both targets.
-extern "C" I64 packed_sum(U64 column, U64 count, U64 literal, U64 /*unused*/) {
-  const auto* bytes = reinterpret_cast<const U8*>(column);
+extern "C" I64 packed_sum(const U8* bytes, U64 count, I64 literal,
+                          U64 /*unused*/) {
   I64 sum = 0;
   for (U64 i = 0; i < count; ++i) {
     const U64 bit = i * 17;
@@ -28,17 +31,19 @@ extern "C" I64 packed_sum(U64 column, U64 count, U64 literal, U64 /*unused*/) {
     U64 word = 0;
     __builtin_memcpy(&word, p, sizeof(word));
     const I64 value = static_cast<I64>((word >> (bit % 8)) & 131071) - 65536;
-    sum += value < static_cast<I64>(literal) ? value : 0;
+    sum += value < literal ? value : 0;
   }
   return sum;
 }
+
+namespace {
 
 struct Entry {
   U64 key;
   U64 payload;
 };
 
-static const Entry* Find(const Entry* slots, U64 key) {
+const Entry* Find(const Entry* slots, U64 key) {
   U64 slot = Hash(key) >> 48;
   for (U64 steps = 0; steps != 65536; ++steps) {
     if (slots[slot].key == key) {
@@ -59,15 +64,14 @@ struct Fact {
 };
 static_assert(sizeof(Fact) == 24);
 
+}  // namespace
+
 // Independent dimension keys and a stored measure, matching S0's P3 shape.
 // No synthetic remainder/division is added to the measured aggregate loop.
-extern "C" I64 probe_aggregate(U64 column, U64 count, U64 auxiliary,
-                               U64 output) {
-  const auto* facts = reinterpret_cast<const Fact*>(column);
-  const auto* first = reinterpret_cast<const Entry*>(auxiliary);
+extern "C" I64 probe_aggregate(const Fact* facts, U64 count, const Entry* first,
+                               I64* groups) {
   const auto* second = first + 65536;
   const auto* bloom = reinterpret_cast<const U64*>(second + 65536);
-  auto* groups = reinterpret_cast<I64*>(output);
   for (U64 i = 0; i < 256; ++i) {
     groups[i] = 0;
   }
@@ -93,12 +97,8 @@ extern "C" I64 probe_aggregate(U64 column, U64 count, U64 auxiliary,
 }
 
 #ifndef __wasm__
-extern "C" void initialize(U64 column, U64 packed, U64 keys, U64 count,
-                           U64 auxiliary) {
-  auto* values = reinterpret_cast<I64*>(column);
-  auto* bytes = reinterpret_cast<U8*>(packed);
-  auto* fact = reinterpret_cast<Fact*>(keys);
-  auto* first = reinterpret_cast<Entry*>(auxiliary);
+extern "C" void initialize(I64* values, U8* bytes, Fact* fact, U64 count,
+                           Entry* first) {
   auto* second = first + 65536;
   auto* bloom = reinterpret_cast<U64*>(second + 65536);
   U64 random = 17;

@@ -21,12 +21,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
@@ -35,7 +35,20 @@
 namespace tinylamb {
 namespace {
 
+TEST(FastLanesForTest, EmptyPayloadRoundTrips) {
+  std::vector<uint8_t> encoded;
+  std::vector<int64_t> values{42};
+  std::vector<uint8_t> nulls{1};
+
+  ASSERT_TRUE(TryEncodeFastLanesForInt64(nullptr, nullptr, 0, &encoded));
+  ASSERT_TRUE(DecodeFastLanesForInt64(encoded, 0, &values, &nulls));
+
+  EXPECT_TRUE(values.empty());
+  EXPECT_TRUE(nulls.empty());
+}
+
 TEST(FastLanesForTest, RoundTripNullsSelectedRowsAndCompressedFilter) {
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250501ULL);
   constexpr size_t kRows = 3500;
   std::vector<int64_t> vals(kRows);
@@ -103,9 +116,10 @@ TEST(FastLanesForTest, RoundTripNullsSelectedRowsAndCompressedFilter) {
 TEST(FastLanesForTest, MicrobenchmarkTransposedNeonVsSequentialUnpack) {
   // PVLDB'25 FastLanes benchmark: 1,048,576 int64 values (1024 vectors of 1024)
   // with 13-bit deltas (non-byte-aligned bit-width).
-  constexpr size_t kRows = 1024 * 1024;
+  constexpr size_t kRows = size_t{1024} * 1024;
   constexpr int64_t kBase = 1700000000LL;
   constexpr uint8_t kBw = 13;
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250911ULL);
   std::vector<int64_t> vals(kRows);
   std::vector<uint32_t> deltas(kRows);
@@ -168,21 +182,21 @@ TEST(FastLanesForTest, TlcsEndToEndCompactionScanAndPointRead) {
     ASSERT_TRUE(db->CreateTable(ctx, schema).HasValue());
     Table tbl = db->GetTable(ctx, "metrics").MoveValue();
     for (int64_t i = 0; i < 4096; ++i) {
-      Value v = (i % 23 == 0) ? Value() : Value((i / 1024) * 100000 + (i % 97));
-      ASSERT_TRUE(
-          tbl.Insert(ctx.txn_, Row({Value(i), Value(1700000000LL + i * 3), v}))
-              .HasValue());
+      Value v =
+          (i % 23 == 0) ? Value() : Value(((i / 1024) * 100000) + (i % 97));
+      ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                             Row({Value(i), Value(1700000000LL + (i * 3)), v}))
+                      .HasValue());
     }
     ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
   }
 
-  ::setenv("TINYLAMB_FORCE_SCHEME", "FASTLANES_FOR", 1);
   {
+    const ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", "FASTLANES_FOR");
     TransactionContext ctx = db->BeginContext();
     ASSERT_EQ(db->CompactTableToTlcs(ctx, "metrics"), Status::kSuccess);
     ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
   }
-  ::unsetenv("TINYLAMB_FORCE_SCHEME");
 
   // Verify TLCS actually encoded columns with kFastLanesFor = 16.
   {
@@ -219,7 +233,7 @@ TEST(FastLanesForTest, TlcsEndToEndCompactionScanAndPointRead) {
     for (int64_t i = 0; i < 4096; ++i) {
       if (i % 23 != 0) {
         ++exp_cnt;
-        exp_sum += (i / 1024) * 100000 + (i % 97);
+        exp_sum += ((i / 1024) * 100000) + (i % 97);
       }
     }
     EXPECT_EQ(rows1[0][0].value.int_value, 4096);
@@ -236,9 +250,11 @@ TEST(FastLanesForTest, TlcsEndToEndCompactionScanAndPointRead) {
     EXPECT_EQ(rows2[1][0].value.int_value, 23);
     EXPECT_TRUE(rows2[1][2].IsNull());
     EXPECT_EQ(rows2[2][0].value.int_value, 1500);
-    EXPECT_EQ(rows2[2][2].value.int_value, (1500 / 1024) * 100000 + (1500 % 97));
+    EXPECT_EQ(rows2[2][2].value.int_value,
+              ((1500 / 1024) * 100000) + (1500 % 97));
     EXPECT_EQ(rows2[3][0].value.int_value, 4095);
-    EXPECT_EQ(rows2[3][2].value.int_value, (4095 / 1024) * 100000 + (4095 % 97));
+    EXPECT_EQ(rows2[3][2].value.int_value,
+              ((4095 / 1024) * 100000) + (4095 % 97));
   }
 }
 

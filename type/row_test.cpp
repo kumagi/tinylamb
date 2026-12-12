@@ -16,6 +16,7 @@
 
 #include "type/row.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "gtest/gtest.h"
 #include "type/column.hpp"
 #include "type/date.hpp"
@@ -531,13 +533,14 @@ TEST(RowTest, TruncatedOutOfLineInlinePayloadReturnsCorrupt) {
   class StubResolver final : public OutOfLineResolver {
    public:
     explicit StubResolver(std::string payload) : payload_(std::move(payload)) {}
-    StatusOr<std::string> ReadFull(const OutOfLineValueId&,
-                                   uint64_t) const override {
+    [[nodiscard]] StatusOr<std::string> ReadFull(
+        const OutOfLineValueId& /*id*/,
+        uint64_t /*expected_length*/) const override {
       return payload_;
     }
-    StatusOr<std::string> ReadRange(const OutOfLineValueId&, uint64_t,
-                                    uint64_t offset,
-                                    uint64_t count) const override {
+    [[nodiscard]] StatusOr<std::string> ReadRange(
+        const OutOfLineValueId& /*id*/, uint64_t /*expected_length*/,
+        uint64_t offset, uint64_t count) const override {
       return payload_.substr(offset, count);
     }
 
@@ -591,6 +594,28 @@ TEST(RowTest, TruncatedOutOfLineInlinePayloadReturnsCorrupt) {
   EXPECT_EQ(planned_skip_res.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
+TEST(RowTest, ResolverDecodersRejectTruncatedRowHeader) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const std::string_view truncated("\x01", 1);
+  const std::vector<slot_t> columns{0};
+  ASSIGN_OR_ASSERT_FAIL(RowDecodePlan, plan,
+                        RowDecodePlan::Build(schema, columns));
+
+  Row row;
+  const auto full = row.TryDeserializeWithResolver(truncated, schema, nullptr);
+  const auto projected = row.TryDeserializeProjectedWithResolver(
+      truncated, schema, columns, nullptr);
+  const auto sparse =
+      row.TryDeserializeSparseWithResolver(truncated, schema, columns, nullptr);
+  const auto planned =
+      row.TryDeserializePlannedWithResolver(truncated, plan, nullptr);
+
+  EXPECT_EQ(full.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(projected.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(sparse.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(planned.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
 TEST(RowTest, TypeTagBytesEncodeDecodeAndIsVariableLength) {
   EXPECT_TRUE(Type(TypeTag::kBytes).IsVariableLength());
   EXPECT_TRUE(Type(TypeTag::kVarChar).IsVariableLength());
@@ -638,11 +663,9 @@ TEST(RowTest, VectorTextKeepsDecimalPointUnderCommaLocale) {
   struct Comma : std::numpunct<char> {
     char do_decimal_point() const override { return ','; }
   };
-  struct RestoreLocale {
-    std::locale saved;
-    ~RestoreLocale() { std::locale::global(saved); }
-  } restore;
-  std::locale::global(std::locale(std::locale::classic(), new Comma));
+  const auto previous =
+      std::locale::global(std::locale(std::locale::classic(), new Comma));
+  const ScopeExit restore([&] { std::locale::global(previous); });
   std::string payload;
 
   ASSERT_EQ(ParseVectorText("[+1.5,-2.5e0]", 2, &payload), Status::kSuccess);
@@ -707,7 +730,7 @@ TEST(RowTest, SplitVectorFileReaderRejectsCorruptRowCountBeforeResize) {
 TEST(RowTest, SplitVectorFileReaderRejectsCorruptNormAndErrBounds) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_bounds_" + RandomString());
-  const std::array<float, 2> vec = {1.0f, 0.1f};
+  const std::array<float, 2> vec = {1.0F, 0.1F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(
@@ -725,14 +748,14 @@ TEST(RowTest, SplitVectorFileReaderRejectsCorruptNormAndErrBounds) {
   // Layout after 32-byte header for 1 row:
   // keys (12) + nulls (1) + is_zero (1) = 14 -> doubles start at offset 46.
   constexpr size_t kDoublesOff = 32 + 12 + 1 + 1;
-  ASSERT_GE(valid_raw.size(), kDoublesOff + 3 * sizeof(double));
+  ASSERT_GE(valid_raw.size(), kDoublesOff + (3 * sizeof(double)));
 
   auto patch_and_open = [&](double n_lo, double n_hi, double eb) {
     std::string raw = valid_raw;
     std::memcpy(raw.data() + kDoublesOff, &n_lo, sizeof(double));
     std::memcpy(raw.data() + kDoublesOff + sizeof(double), &n_hi,
                 sizeof(double));
-    std::memcpy(raw.data() + kDoublesOff + 2 * sizeof(double), &eb,
+    std::memcpy(raw.data() + kDoublesOff + (2 * sizeof(double)), &eb,
                 sizeof(double));
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
@@ -779,22 +802,22 @@ TEST(RowTest, DeserializeBoundedRejectsDeeplyNestedStruct) {
   constexpr size_t kDepth = Value::kMaxArrayNestingDepth + 8;
   std::string raw;
   raw.push_back(0);  // no null bitmap
-  const uint8_t kStructTag = static_cast<uint8_t>(
+  const auto kStructTag = static_cast<uint8_t>(
       (static_cast<uint8_t>(ValueType::kStruct) & 0x07U) |
       ((static_cast<uint8_t>(ValueType::kStruct) & 0x08U) << 3U));
-  const uint8_t kInt64Tag = static_cast<uint8_t>(ValueType::kInt64);
+  const auto kInt64Tag = static_cast<uint8_t>(ValueType::kInt64);
   for (size_t i = 0; i < kDepth; ++i) {
-    char fc[4];
-    SerializeU32(fc, 1U);
-    raw.append(fc, 4);
-    char nl[2];
-    SerializeSlot(nl, 0U);
-    raw.append(nl, 2);
+    std::array<char, 4> fc{};
+    SerializeU32(fc.data(), 1U);
+    raw.append(fc.data(), 4);
+    std::array<char, 2> nl{};
+    SerializeSlot(nl.data(), 0U);
+    raw.append(nl.data(), 2);
     raw.push_back(1);  // present
     raw.push_back(static_cast<char>(i + 1 < kDepth ? kStructTag : kInt64Tag));
   }
-  char leaf[8]{};
-  raw.append(leaf, 8);
+  std::array<char, 8> leaf{};
+  raw.append(leaf.data(), 8);
 
   Row out;
   EXPECT_THROW((void)out.DeserializeBounded(raw.data(), raw.size(), sc),
@@ -804,7 +827,7 @@ TEST(RowTest, DeserializeBoundedRejectsDeeplyNestedStruct) {
 TEST(RowTest, SplitVectorOpenRejectsSpoofedLoAllZeroAndTruncatedLoStream) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_lo_size_" + RandomString());
-  const std::array<float, 2> vec = {1.0f, 0.1f};
+  const std::array<float, 2> vec = {1.0F, 0.1F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(
@@ -853,7 +876,7 @@ TEST(RowTest, SplitVectorOpenRejectsSpoofedLoAllZeroAndTruncatedLoStream) {
 TEST(RowTest, SplitVectorFileReaderMovedFromResetsBlockDimensions) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_move_" + RandomString());
-  const std::array<float, 2> vec = {1.0f, 0.1f};
+  const std::array<float, 2> vec = {1.0F, 0.1F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(
@@ -868,9 +891,12 @@ TEST(RowTest, SplitVectorFileReaderMovedFromResetsBlockDimensions) {
   EXPECT_EQ(moved.Dimension(), 2U);
   EXPECT_EQ(moved.RowCount(), 1U);
   EXPECT_EQ(moved.CheckpointLSN(), 7U);
+  // Moving a split-vector reader deliberately empties the source.
+  // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_EQ(reader.Dimension(), 0U);
   EXPECT_EQ(reader.RowCount(), 0U);
   EXPECT_EQ(reader.CheckpointLSN(), 0U);
+  // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
 
   std::error_code ec;
   std::filesystem::remove(path, ec);
@@ -880,13 +906,14 @@ TEST(RowTest, DateRowDecodeRejectsOutOfRangeDays) {
   Schema sc("t", {Column("d", ValueType::kDate)});
   std::string raw;
   raw.push_back(0);  // no null bitmap
-  char days_buf[8];
-  SerializeInteger(days_buf, std::numeric_limits<int64_t>::max());
-  raw.append(days_buf, 8);
+  std::array<char, 8> days_buf{};
+  SerializeInteger(days_buf.data(), std::numeric_limits<int64_t>::max());
+  raw.append(days_buf.data(), 8);
 
   Value v;
-  EXPECT_EQ(v.TryDeserialize(days_buf, ValueType::kDate).GetStatus().GetCode(),
-            StatusCode::kCorrupt);
+  EXPECT_EQ(
+      v.TryDeserialize(days_buf.data(), ValueType::kDate).GetStatus().GetCode(),
+      StatusCode::kCorrupt);
 
   Row row;
   EXPECT_EQ(row.TryDeserialize(raw.data(), sc).GetStatus().GetCode(),
@@ -909,30 +936,30 @@ TEST(RowTest, MixedArrayStructNestingSharesUnifiedDepthLimit) {
   // Manually encode the alternating ARRAY/STRUCT payload for row format and
   // verify TryDeserialize rejects it as kCorrupt.
   std::string raw;
-  const uint8_t kArrayTag = static_cast<uint8_t>(
+  const auto kArrayTag = static_cast<uint8_t>(
       (static_cast<uint8_t>(ValueType::kArray) & 0x07U) |
       ((static_cast<uint8_t>(ValueType::kArray) & 0x08U) << 3U));
-  const uint8_t kStructTag = static_cast<uint8_t>(
+  const auto kStructTag = static_cast<uint8_t>(
       (static_cast<uint8_t>(ValueType::kStruct) & 0x07U) |
       ((static_cast<uint8_t>(ValueType::kStruct) & 0x08U) << 3U));
-  const uint8_t kInt64Tag = static_cast<uint8_t>(ValueType::kInt64);
+  const auto kInt64Tag = static_cast<uint8_t>(ValueType::kInt64);
   for (int i = 0; i < 17; ++i) {
-    char c4[4];
-    SerializeU32(c4, 1U);
-    raw.append(c4, 4);
-    char sl[2];
-    SerializeSlot(sl, 0U);
-    raw.append(sl, 2);
+    std::array<char, 4> c4{};
+    SerializeU32(c4.data(), 1U);
+    raw.append(c4.data(), 4);
+    std::array<char, 2> sl{};
+    SerializeSlot(sl.data(), 0U);
+    raw.append(sl.data(), 2);
     raw.push_back(1);  // present
     raw.push_back(static_cast<char>(kStructTag));
 
-    raw.append(c4, 4);
-    raw.append(sl, 2);
+    raw.append(c4.data(), 4);
+    raw.append(sl.data(), 2);
     raw.push_back(1);  // present
     raw.push_back(static_cast<char>(i + 1 < 17 ? kArrayTag : kInt64Tag));
   }
-  char leaf[8]{};
-  raw.append(leaf, 8);
+  std::array<char, 8> leaf{};
+  raw.append(leaf.data(), 8);
 
   Value decoded;
   EXPECT_EQ(decoded.TryDeserialize(raw.data(), ValueType::kArray)

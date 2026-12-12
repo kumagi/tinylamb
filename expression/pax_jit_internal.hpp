@@ -28,7 +28,7 @@ constexpr uint64_t Q1DoubleKey(uint8_t rf_cw, uint8_t ls_cw, ColReadKind qty_k,
   append(ext_k, ext_w);
   append(disc_k, disc_w);
   append(tax_k, tax_w);
-  return (key << 1) | all_inside;
+  return (key << 1) | static_cast<uint64_t>(all_inside);
 }
 
 }  // namespace tinylamb::pax_jit_detail

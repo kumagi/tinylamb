@@ -8,13 +8,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
@@ -36,18 +36,17 @@ TEST(PolarAdaptiveRouterTest, ConvergesToOptimalOrderAndAdaptsToDrift) {
   PolarAdaptiveRouter router(3);
   ASSERT_EQ(router.NumArms(), 6U);
 
-  auto simulate_cost = [](const std::vector<size_t>& order,
-                          const std::array<double, 3>& costs,
-                          const std::array<double, 3>& sels,
-                          size_t batch_rows) {
-    double alive = static_cast<double>(batch_rows);
-    double total = 0.0;
-    for (size_t p : order) {
-      total += alive * costs[p];
-      alive *= sels[p];
-    }
-    return total;
-  };
+  auto simulate_cost =
+      [](const std::vector<size_t>& order, const std::array<double, 3>& costs,
+         const std::array<double, 3>& sels, size_t batch_rows) {
+        auto alive = static_cast<double>(batch_rows);
+        double total = 0.0;
+        for (size_t p : order) {
+          total += alive * costs[p];
+          alive *= sels[p];
+        }
+        return total;
+      };
 
   const std::array<double, 3> c1{30.0, 4.0, 1.0};
   const std::array<double, 3> s1{0.95, 0.50, 0.02};
@@ -93,6 +92,7 @@ TEST(PolarAdaptiveRouterTest, Microbenchmark500KRowsSkewedPredicatesVsStatic) {
   std::vector<int64_t> col_a(kRows);
   std::vector<int64_t> col_b(kRows);
 
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20240601);
   for (size_t i = 0; i < kRows; ++i) {
     // p0: expensive substring scan matching 95% of rows.
@@ -230,14 +230,13 @@ TEST(PolarAdaptiveRouterTest, EndToEndSqlSelectionParityAndActivation) {
       "AND id >= 100 "
       "ORDER BY id ASC";
 
-  ::unsetenv("TINYLAMB_DISABLE_POLAR_ROUTER");
+  ScopedEnvVar router("TINYLAMB_DISABLE_POLAR_ROUTER", nullptr);
   ResetPolarRouterActivationsForTest();
   const auto polar_rows = run_sql(q_mixed);
   const uint64_t activations = PolarRouterActivationsForTest();
 
-  ::setenv("TINYLAMB_DISABLE_POLAR_ROUTER", "1", 1);
+  router.Set("1");
   const auto base_rows = run_sql(q_mixed);
-  ::unsetenv("TINYLAMB_DISABLE_POLAR_ROUTER");
 
   ASSERT_FALSE(polar_rows.empty());
   EXPECT_EQ(polar_rows, base_rows);

@@ -7,6 +7,7 @@
 // (initialized / null count / value count / min / max) and the column
 // aggregates (BIT_AND/OR/XOR, LOGICAL_AND/OR) against a scalar fold.
 
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -285,11 +286,11 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
   check(agg_land.IsNull() == !any_non_null, "LOGICAL_AND nullness");
   check(agg_lor.IsNull() == !any_non_null, "LOGICAL_OR nullness");
   if (any_non_null) {
-    check(static_cast<uint64_t>(agg_and.value.int_value) == bit_and,
+    check(std::bit_cast<uint64_t>(agg_and.value.int_value) == bit_and,
           "BIT_AND value");
-    check(static_cast<uint64_t>(agg_or.value.int_value) == bit_or,
+    check(std::bit_cast<uint64_t>(agg_or.value.int_value) == bit_or,
           "BIT_OR value");
-    check(static_cast<uint64_t>(agg_xor.value.int_value) == bit_xor,
+    check(std::bit_cast<uint64_t>(agg_xor.value.int_value) == bit_xor,
           "BIT_XOR value");
     check(agg_land.Truthy() == bool_and, "LOGICAL_AND value");
     check(agg_lor.Truthy() == bool_or, "LOGICAL_OR value");

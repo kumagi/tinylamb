@@ -30,6 +30,7 @@ TEST(RptDynamicExecutionTest, ZeroFalseNegativesAndZeroRowShortCircuit) {
   // Star join: Fact (node 0, 20k rows) joined with D1 (unselective, 95% pass)
   // and D2 (selective, 5% pass).
   constexpr size_t kFactRows = 20000;
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(2026);
 
   RptRelationColumnar fact;
@@ -106,6 +107,7 @@ TEST(RptDynamicExecutionTest, MicrobenchmarkStaticRptVsDynamicRptPlus) {
   //   D4 is actually ultra-selective (~1% pass rate, 100/10,000 keys)!
   constexpr size_t kFactRows = 500000;
   constexpr uint64_t kDomain = 10000;
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20260901ULL);
 
   RptRelationColumnar fact;

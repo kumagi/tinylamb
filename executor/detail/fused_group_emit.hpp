@@ -1,5 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
+#include <span>
+
 #include "executor/detail/fused_group_key_layout.hpp"
 #include "executor/detail/fused_raw_aggregates.hpp"
 
@@ -49,6 +51,17 @@ struct FusedGroupEmitter {
   bool track_group_phases{false};
   bool use_group_ptrs{false};
 
+  // Dense split COUNT has already applied HAVING. Keep only the packed
+  // key, its build-side representative and count until a row is requested.
+  struct CountGroup {
+    uint64_t key;
+    uint32_t right;
+    uint32_t count;
+  };
+  std::span<const CountGroup> filtered_counts{};
+
+  template <class GroupAt>
+  [[nodiscard]] Status EmitGroups(GroupAt active_group_at) const;
   [[nodiscard]] Status Emit() const;
 };
 

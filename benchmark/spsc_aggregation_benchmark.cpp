@@ -174,6 +174,7 @@ class Ring {
 };
 
 struct Options {
+  bool help{false};
   size_t rows{1000000};
   size_t groups{65536};
   size_t threads{8};
@@ -537,13 +538,10 @@ Options Parse(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string key = argv[i];
     if (key == "--help" || key == "-h") {
-      std::cout << "usage: spsc_aggregation_benchmark [--self-test] [--skew] "
-                   "[--reverse] [--input PATH] [--cpus LIST] [--rows N] "
-                   "[--groups N] [--threads N] [--local-groups N] "
-                   "[--ring-batches N] [--batch-entries N] [--morsel-rows N] "
-                   "[--work N] [--repeats N]\n";
-      std::exit(0);
-    } else if (key == "--self-test") {
+      o.help = true;
+      return o;
+    }
+    if (key == "--self-test") {
       o.self_test = true;
     } else if (key == "--skew") {
       o.skew = true;
@@ -608,6 +606,14 @@ Options Parse(int argc, char** argv) {
 int main(int argc, char** argv) {
   try {
     const Options o = Parse(argc, argv);
+    if (o.help) {
+      std::cout << "usage: spsc_aggregation_benchmark [--self-test] [--skew] "
+                   "[--reverse] [--input PATH] [--cpus LIST] [--rows N] "
+                   "[--groups N] [--threads N] [--local-groups N] "
+                   "[--ring-batches N] [--batch-entries N] [--morsel-rows N] "
+                   "[--work N] [--repeats N]\n";
+      return 0;
+    }
     if (o.self_test) {
       SelfTest();
       return 0;

@@ -13,18 +13,19 @@ ParachuteBinSpec ParachuteBinSpec::EquiWidth(int64_t min_val, int64_t max_val,
                                              ParachuteBitWidth width) {
   ParachuteBinSpec spec;
   spec.width = width;
-  const size_t num_bins = static_cast<size_t>(width);
+  const auto num_bins = static_cast<size_t>(width);
   if (num_bins <= 1 || max_val <= min_val) {
     return spec;
   }
   spec.boundaries.reserve(num_bins - 1);
   // Compute boundaries using __int128 to avoid signed overflow.
-  const __int128 span =
-      static_cast<__int128>(max_val) - static_cast<__int128>(min_val);
+  const __int128_t span =
+      static_cast<__int128_t>(max_val) - static_cast<__int128_t>(min_val);
   for (size_t i = 1; i < num_bins; ++i) {
-    const int64_t bound = static_cast<int64_t>(
-        static_cast<__int128>(min_val) +
-        (span * static_cast<__int128>(i)) / static_cast<__int128>(num_bins));
+    const auto bound =
+        static_cast<int64_t>(static_cast<__int128_t>(min_val) +
+                             ((span * static_cast<__int128_t>(i)) /
+                              static_cast<__int128_t>(num_bins)));
     if (spec.boundaries.empty() || bound > spec.boundaries.back()) {
       spec.boundaries.push_back(bound);
     }
@@ -36,7 +37,7 @@ ParachuteBinSpec ParachuteBinSpec::EquiDepth(std::vector<int64_t> sample,
                                              ParachuteBitWidth width) {
   ParachuteBinSpec spec;
   spec.width = width;
-  const size_t num_bins = static_cast<size_t>(width);
+  const auto num_bins = static_cast<size_t>(width);
   if (num_bins <= 1 || sample.empty()) {
     return spec;
   }
@@ -111,32 +112,45 @@ uint16_t KeyBit(int64_t key, size_t byte) noexcept {
 }  // namespace
 
 void ParachuteKeyMask::Observe(int64_t pk) noexcept {
-  for (size_t i = 0; i < masks.size(); ++i) masks[i] |= KeyBit(pk, i);
+  for (size_t i = 0; i < masks.size(); ++i) {
+    masks[i] |= KeyBit(pk, i);
+  }
 }
 
 uint16_t ParachuteFingerprintColumn::PrepareKeys(
     std::span<const int64_t> keys, const ParachuteKeyMask& allowed) {
   constexpr size_t sample = 32;
-  if (keys.size() < sample || spec_.width != ParachuteBitWidth::kBits16)
+  if (keys.size() < sample || spec_.width != ParachuteBitWidth::kBits16) {
     return 0;
+  }
   size_t best = sample / 2;
   size_t chosen = 0;
   for (size_t i = 0; i < allowed.masks.size(); ++i) {
     const auto mask = allowed.masks[i];
-    if (mask == 0 || mask == 0xffff) continue;
+    if (mask == 0 || mask == 0xffff) {
+      continue;
+    }
     size_t hits = 0;
-    for (size_t j = 0; j < sample; ++j)
-      hits += (KeyBit(keys[j * (keys.size() / sample)], i) & mask) != 0;
+    for (size_t j = 0; j < sample; ++j) {
+      hits += static_cast<size_t>(
+          (KeyBit(keys[j * (keys.size() / sample)], i) & mask) != 0);
+    }
     if (hits < best) {
       best = hits;
       chosen = i;
-      if (best == 0) break;
+      if (best == 0) {
+        break;
+      }
     }
   }
-  if (best == sample / 2) return 0;
+  if (best == sample / 2) {
+    return 0;
+  }
   row_count_ = keys.size();
   bits16_.resize(row_count_);
-  for (size_t r = 0; r < row_count_; ++r) bits16_[r] = KeyBit(keys[r], chosen);
+  for (size_t r = 0; r < row_count_; ++r) {
+    bits16_[r] = KeyBit(keys[r], chosen);
+  }
   return allowed.masks[chosen];
 }
 

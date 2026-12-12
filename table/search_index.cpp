@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include "common/fulltext_analyzer.hpp"
@@ -189,8 +190,8 @@ Status AddSearchPostings(Transaction& txn, const Index& index, const Row& row,
        begin += LogRecord::kMaxLsmBatchKeys) {
     const size_t end =
         std::min(prefixes.size(), begin + LogRecord::kMaxLsmBatchKeys);
-    const std::vector<std::string> chunk(prefixes.begin() + begin,
-                                         prefixes.begin() + end);
+    const auto selected = std::span(prefixes).subspan(begin, end - begin);
+    const std::vector<std::string> chunk(selected.begin(), selected.end());
     RETURN_IF_FAIL(pm->LsmInsertBatch(txn, index.Root(), suffix, chunk));
   }
   return Status::kSuccess;

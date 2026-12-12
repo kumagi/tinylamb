@@ -21,9 +21,11 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "job_cache.hpp"
 #include "protocol.hpp"
 
@@ -82,6 +84,8 @@ struct ChildProcessGuard {
   }
   ChildProcessGuard(const ChildProcessGuard&) = delete;
   ChildProcessGuard& operator=(const ChildProcessGuard&) = delete;
+  ChildProcessGuard(ChildProcessGuard&&) = delete;
+  ChildProcessGuard& operator=(ChildProcessGuard&&) = delete;
   void MarkReaped() noexcept { pid = -1; }
 };
 
@@ -101,6 +105,8 @@ struct TempFileGuard {
   ~TempFileGuard() { Cleanup(); }
   TempFileGuard(const TempFileGuard&) = delete;
   TempFileGuard& operator=(const TempFileGuard&) = delete;
+  TempFileGuard(TempFileGuard&&) = delete;
+  TempFileGuard& operator=(TempFileGuard&&) = delete;
   TempFileGuard(std::string o, std::string d)
       : path_o(std::move(o)), path_d(std::move(d)) {}
 };
@@ -162,8 +168,8 @@ void WriteStderrCstr(const char* s) noexcept {
 }
 
 void WriteStderrErrno(int err) noexcept {
-  char buf[32];
-  size_t idx = sizeof(buf);
+  std::array<char, 32> buf{};
+  size_t idx = buf.size();
   unsigned int v = err < 0 ? static_cast<unsigned int>(-err)
                            : static_cast<unsigned int>(err);
   do {
@@ -173,7 +179,7 @@ void WriteStderrErrno(int err) noexcept {
   if (err < 0 && idx > 0) {
     buf[--idx] = '-';
   }
-  WriteAllStderr(buf + idx, sizeof(buf) - idx);
+  WriteAllStderr(buf.data() + idx, buf.size() - idx);
 }
 
 bool ReadFileToString(const std::string& path, size_t max_bytes,
@@ -193,18 +199,18 @@ bool ReadFileToString(const std::string& path, size_t max_bytes,
   if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     return false;
   }
-  if (st.st_size > 0 && static_cast<uint64_t>(st.st_size) > max_bytes) {
+  if (st.st_size > 0 && std::cmp_greater(st.st_size, max_bytes)) {
     *oversized = true;
     return false;
   }
-  char buf[65536];
+  std::array<char, 65536> buf{};
   for (;;) {
     if (std::chrono::steady_clock::now() >= deadline) {
       out.clear();
       *timed_out = true;
       return false;
     }
-    ssize_t n = ::read(fd.fd, buf, sizeof(buf));
+    ssize_t n = ::read(fd.fd, buf.data(), buf.size());
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -240,7 +246,7 @@ bool ReadFileToString(const std::string& path, size_t max_bytes,
       *oversized = true;
       return false;
     }
-    out.append(buf, count);
+    out.append(buf.data(), count);
   }
   return true;
 }
@@ -269,7 +275,7 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
   SetNonBlocking(out_guard.fd);
   SetNonBlocking(err_guard.fd);
 
-  struct pollfd fds[2];
+  std::array<pollfd, 2> fds{};
   fds[0].fd = out_guard.fd;
   fds[0].events = POLLIN;
   fds[0].revents = 0;
@@ -281,7 +287,7 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
   const std::array<std::string*, 2> targets = {out_str, err_str};
   std::array<bool, 2> truncated = {false, false};
   int open_count = 2;
-  char buf[16384];
+  std::array<char, 16384> buf{};
 
   while (open_count > 0) {
     const auto now = std::chrono::steady_clock::now();
@@ -295,7 +301,7 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
     const int poll_ms = static_cast<int>(
         std::min<int64_t>(std::max<int64_t>(remaining_ms, 1), 1000));
 
-    const int ready = ::poll(fds, 2, poll_ms);
+    const int ready = ::poll(fds.data(), fds.size(), poll_ms);
     if (ready < 0) {
       if (errno == EINTR) {
         continue;
@@ -312,17 +318,17 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
       if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
         continue;
       }
-      const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+      const ssize_t n = ::read(fds[i].fd, buf.data(), buf.size());
       if (n > 0) {
         const auto count = static_cast<size_t>(n);
         if (!truncated[i] && targets[i]->size() + count > kMaxCapturedBytes) {
           const size_t room = kMaxCapturedBytes - targets[i]->size();
           if (room != 0) {
-            targets[i]->append(buf, room);
+            targets[i]->append(buf.data(), room);
           }
           truncated[i] = true;
         } else if (!truncated[i]) {
-          targets[i]->append(buf, count);
+          targets[i]->append(buf.data(), count);
         }
       } else if (n < 0 &&
                  (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -418,14 +424,14 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
   }
   c_args.push_back(nullptr);
 
-  int out_pipe[2];
-  int err_pipe[2];
-  if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+  std::array<int, 2> out_pipe{};
+  std::array<int, 2> err_pipe{};
+  if (::pipe2(out_pipe.data(), O_CLOEXEC) != 0) {
     return std::nullopt;
   }
   ScopedFd out_read(out_pipe[0]);
   ScopedFd out_write(out_pipe[1]);
-  if (::pipe2(err_pipe, O_CLOEXEC) != 0) {
+  if (::pipe2(err_pipe.data(), O_CLOEXEC) != 0) {
     return std::nullopt;
   }
   ScopedFd err_read(err_pipe[0]);
@@ -457,7 +463,9 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
     // process group so a job timeout can kill the entire tree.
     ::setpgid(0, 0);
     // Restore default SIGPIPE so compiler children do not inherit SIG_IGN.
-    std::signal(SIGPIPE, SIG_DFL);
+    if (std::signal(SIGPIPE, SIG_DFL) == SIG_ERR) {
+      ::_exit(127);
+    }
     ::dup2(out_write.fd, STDOUT_FILENO);
     ::dup2(err_write.fd, STDERR_FILENO);
     if (::chdir(cwd.c_str()) != 0) {
@@ -597,8 +605,6 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
             "\n[distcomp: failed to read depfile artifact (missing or "
             "non-regular file)]\n");
       }
-    } else {
-      remaining_budget -= d_bytes.size();
     }
   }
   tmp_guard.Cleanup();
@@ -778,7 +784,10 @@ void HandleClient(int client_fd, const std::string& expected_token,
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::signal(SIGPIPE, SIG_IGN);
+  if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    std::perror("signal SIGPIPE");
+    return 1;
+  }
   uint16_t port = 19876;
   std::string bind_ip = "0.0.0.0";
   uint32_t job_timeout_sec = kDefaultJobTimeoutSec;
@@ -851,13 +860,10 @@ int main(int argc, char** argv) {
     return 1;
   }
   const std::string shm_root(shm_dir_c);
-  struct ShmDirGuard {
-    std::string path;
-    ~ShmDirGuard() {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-    }
-  } shm_guard{shm_root};
+  const tinylamb::ScopeExit shm_guard([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(shm_root, ec);
+  });
 
   int srv = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (srv < 0) {
@@ -893,8 +899,8 @@ int main(int argc, char** argv) {
   ::sigaction(SIGINT, &sa, nullptr);
   ::sigaction(SIGTERM, &sa, nullptr);
 
-  std::cout << "distcomp_worker listening on " << bind_ip << ":" << port
-            << std::endl;
+  std::cout << "distcomp_worker listening on " << bind_ip << ":" << port << '\n'
+            << std::flush;
   distcomp::JobDedupCache job_cache;
   struct ClientThread {
     std::shared_ptr<std::atomic<bool>> done;

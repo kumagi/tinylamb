@@ -130,6 +130,10 @@ uint64_t FingerprintValue(uint64_t h, const Value& v) noexcept {
       }
       return h;
     }
+    case ValueType::kBytes:
+    case ValueType::kStruct:
+    case ValueType::kNumeric:
+      break;
   }
   return h;
 }
@@ -378,7 +382,7 @@ void FuzzExternalSorter(Cursor& c, SpillStore& spill_store) {
     std::vector<uint8_t> seen_seq(row_count, 0);
     for (size_t i = 0; i < emitted_prefix.size(); ++i) {
       const EmittedSummary& got = emitted_prefix[i];
-      if (got.seq < 0 || static_cast<uint64_t>(got.seq) >= row_count) {
+      if (got.seq < 0 || std::cmp_greater_equal(got.seq, row_count)) {
         Fail("ExternalSorter", "emitted row seq out of input range");
       }
       const auto seq = static_cast<size_t>(got.seq);

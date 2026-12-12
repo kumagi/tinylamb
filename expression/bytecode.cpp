@@ -31,6 +31,7 @@
 #include "common/math_utils.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
+#include "common/scope_exit.hpp"
 #include "executor/data_chunk.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -3723,46 +3724,46 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
               }
             }
             return ovf == 0;
-          } else {
-            res.type = ValueType::kInt64;
-            res.owned_ints.resize(n);
-            int64_t* __restrict dst = res.owned_ints.data();
-            // IEEE 754 comparisons match AST NaN semantics (==, <, <=, >, >=
-            // return false on NaN; != returns true on NaN).
-            switch (bop) {
-              case BinaryOperation::kEquals:
-                for (size_t i = 0; i < n; ++i) {
-                  dst[i] = static_cast<int64_t>(get_l(i) == get_r(i));
-                }
-                break;
-              case BinaryOperation::kNotEquals:
-                for (size_t i = 0; i < n; ++i) {
-                  dst[i] = static_cast<int64_t>(get_l(i) != get_r(i));
-                }
-                break;
-              case BinaryOperation::kLessThan:
-                for (size_t i = 0; i < n; ++i) {
-                  dst[i] = static_cast<int64_t>(get_l(i) < get_r(i));
-                }
-                break;
-              case BinaryOperation::kLessThanEquals:
-                for (size_t i = 0; i < n; ++i) {
-                  dst[i] = static_cast<int64_t>(get_l(i) <= get_r(i));
-                }
-                break;
-              case BinaryOperation::kGreaterThan:
-                for (size_t i = 0; i < n; ++i) {
-                  dst[i] = static_cast<int64_t>(get_l(i) > get_r(i));
-                }
-                break;
-              default:
-                for (size_t i = 0; i < n; ++i) {
-                  dst[i] = static_cast<int64_t>(get_l(i) >= get_r(i));
-                }
-                break;
-            }
-            return true;
           }
+          res.type = ValueType::kInt64;
+          res.owned_ints.resize(n);
+          int64_t* __restrict dst = res.owned_ints.data();
+          // IEEE 754 comparisons match AST NaN semantics (==, <, <=, >, >=
+          // return false on NaN; != returns true on NaN).
+          switch (bop) {
+            case BinaryOperation::kEquals:
+              for (size_t i = 0; i < n; ++i) {
+                dst[i] = static_cast<int64_t>(get_l(i) == get_r(i));
+              }
+              break;
+            case BinaryOperation::kNotEquals:
+              for (size_t i = 0; i < n; ++i) {
+                dst[i] = static_cast<int64_t>(get_l(i) != get_r(i));
+              }
+              break;
+            case BinaryOperation::kLessThan:
+              for (size_t i = 0; i < n; ++i) {
+                dst[i] = static_cast<int64_t>(get_l(i) < get_r(i));
+              }
+              break;
+            case BinaryOperation::kLessThanEquals:
+              for (size_t i = 0; i < n; ++i) {
+                dst[i] = static_cast<int64_t>(get_l(i) <= get_r(i));
+              }
+              break;
+            case BinaryOperation::kGreaterThan:
+              for (size_t i = 0; i < n; ++i) {
+                dst[i] = static_cast<int64_t>(get_l(i) > get_r(i));
+              }
+              break;
+            default:
+              for (size_t i = 0; i < n; ++i) {
+                dst[i] = static_cast<int64_t>(get_l(i) >= get_r(i));
+              }
+              break;
+          }
+          return true;
+
         };
         bool ok = false;
         if (!left.is_scalar && !right.is_scalar) {
@@ -4784,12 +4785,8 @@ FastEvalStatus ExecuteFastProgram(
   if (g_fast_eval_in_use) {
     return FastEvalStatus::kUnsupported;
   }
-  struct FastEvalReentrancyGuard {
-    bool* flag;
-    ~FastEvalReentrancyGuard() { *flag = false; }
-  };
   g_fast_eval_in_use = true;
-  const FastEvalReentrancyGuard reentrancy_guard{&g_fast_eval_in_use};
+  const ScopeExit reentrancy_guard([] { g_fast_eval_in_use = false; });
   std::vector<FastSlot>& stack = g_fast_eval_stack;
   stack.clear();
   stack.reserve(instructions.size());

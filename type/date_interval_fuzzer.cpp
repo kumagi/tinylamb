@@ -137,8 +137,9 @@ void Try(const uint8_t* data, size_t size, bool verbose) {
     // cleanly.
     for (int k = -2; k <= 2; ++k) {
       const StatusOr<int64_t> w = TryAddDateIntervalDays(base, k, "week");
-      assert(w.HasValue() ? w.Value() == base + (k * 7)
-                          : !TryFormatDateDays(base + (k * 7)).HasValue());
+      const int64_t expected = base + (int64_t{k} * 7);
+      assert(w.HasValue() ? w.Value() == expected
+                          : !TryFormatDateDays(expected).HasValue());
       const StatusOr<int64_t> h = TryAddDateIntervalDays(base, k, "hour");
       assert(!h.HasValue());
     }

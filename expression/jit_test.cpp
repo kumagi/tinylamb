@@ -21,6 +21,7 @@
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
+#include "common/test_util.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
@@ -279,9 +280,15 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
   auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kGreaterThan);
   auto projection = JitInt64Kernels::CompileProjection();
   auto sum = JitInt64Kernels::CompileSum();
-  ASSERT_TRUE(filter.has_value());
-  ASSERT_TRUE(projection.has_value());
-  ASSERT_TRUE(sum.has_value());
+  if (!(filter.has_value())) {
+    FAIL() << "Expected a value for filter";
+  }
+  if (!(projection.has_value())) {
+    FAIL() << "Expected a value for projection";
+  }
+  if (!(sum.has_value())) {
+    FAIL() << "Expected a value for sum";
+  }
 
   for (size_t count : {0U, 1U, 7U, 8U, 15U, 16U, 31U, 32U, 63U, 65U, 1023U}) {
     std::vector<int64_t> input(count + 2, 0), output(count + 2, 12345);
@@ -315,8 +322,12 @@ TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
   }
   auto sum = JitInt64Kernels::CompileSumChecked();
   auto projection = JitInt64Kernels::CompileProjectionChecked();
-  ASSERT_TRUE(sum.has_value());
-  ASSERT_TRUE(projection.has_value());
+  if (!(sum.has_value())) {
+    FAIL() << "Expected a value for sum";
+  }
+  if (!(projection.has_value())) {
+    FAIL() << "Expected a value for projection";
+  }
   constexpr int64_t max = std::numeric_limits<int64_t>::max();
   constexpr int64_t min = std::numeric_limits<int64_t>::min();
 
@@ -1346,7 +1357,7 @@ TEST(JitTest, BranchlessJitDeclinesUnknownUnaryInt64Op) {
   program.AddInstruction(
       {.opcode = BytecodeOp::kLoadConstant, .operand = const_idx});
   program.AddInstruction({.opcode = BytecodeOp::kUnaryInt64,
-                          .unary = static_cast<UnaryOperation>(99)});
+                          .unary = std::bit_cast<UnaryOperation>(uint8_t{99})});
 
   auto compiled = JitBranchlessProgram::Compile(program, schema);
 
@@ -1418,8 +1429,14 @@ TEST(JitTest, BranchlessCompressedForBitPackAllWidthsAndConstant) {
     auto jit_proj = JitBranchlessProgram::TryCompile(proj_expr, schema, specs);
     auto jit_filt =
         JitBranchlessProgram::TryCompile(filter_expr, schema, specs);
-    ASSERT_TRUE(jit_proj.has_value()) << "bw=" << static_cast<int>(bw);
-    ASSERT_TRUE(jit_filt.has_value()) << "bw=" << static_cast<int>(bw);
+    if (!(jit_proj.has_value())) {
+      FAIL() << "Expected a value for jit_proj"
+             << "bw=" << static_cast<int>(bw);
+    }
+    if (!(jit_filt.has_value())) {
+      FAIL() << "Expected a value for jit_filt"
+             << "bw=" << static_cast<int>(bw);
+    }
 
     const std::array<JitColumnInput, 2> inputs{{
         {.has_nulls = false,
@@ -1487,7 +1504,9 @@ TEST(JitTest, BranchlessCompressedDictInt64AllWidthsAndBoundsCheck) {
          .has_nulls = true},
     }};
     auto jit = JitBranchlessProgram::TryCompile(expr, schema, specs);
-    ASSERT_TRUE(jit.has_value()) << "bw=" << static_cast<int>(bw);
+    if (!(jit.has_value())) {
+      FAIL() << "Expected a value for jit" << "bw=" << static_cast<int>(bw);
+    }
 
     const std::array<JitColumnInput, 1> inputs{{
         {.nulls = nulls.data(),
@@ -1572,7 +1591,9 @@ TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
        .has_nulls = true},
   }};
   auto jit = JitBranchlessProgram::TryCompile(pred, schema, specs);
-  ASSERT_TRUE(jit.has_value());
+  if (!(jit.has_value())) {
+    FAIL() << "Expected a value for jit";
+  }
 
   constexpr size_t kRows = 200;
   constexpr int64_t kForBase = -60;
@@ -1667,7 +1688,9 @@ TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
       {},
   }};
   auto jit_ovf = JitBranchlessProgram::TryCompile(add_expr, schema, ovf_specs);
-  ASSERT_TRUE(jit_ovf.has_value());
+  if (!(jit_ovf.has_value())) {
+    FAIL() << "Expected a value for jit_ovf";
+  }
   const std::array<uint8_t, 2> one_codes{0, 1};
   const std::array<JitColumnInput, 2> ovf_inputs{{
       {.has_nulls = false,
@@ -1714,7 +1737,9 @@ TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
       {},
   }};
   auto jit_mod = JitBranchlessProgram::TryCompile(mod_expr, schema, mod_specs);
-  ASSERT_TRUE(jit_mod.has_value());
+  if (!(jit_mod.has_value())) {
+    FAIL() << "Expected a value for jit_mod";
+  }
   const std::array<uint8_t, 2> mod_for_codes{10, 20};
   const std::array<uint8_t, 2> mod_dict_codes{2, 1};  // dict_vals[1] == 0
   const std::array<JitColumnInput, 2> mod_inputs{{
@@ -1775,7 +1800,10 @@ TEST(JitTest, BranchlessCompressedCacheKeyIsolation) {
   auto p_for8 = JitBranchlessProgram::TryCompile(expr, schema, for8_spec);
   auto p_for12 = JitBranchlessProgram::TryCompile(expr, schema, for12_spec);
   auto p_dict8 = JitBranchlessProgram::TryCompile(expr, schema, dict8_spec);
-  ASSERT_TRUE(p_flat && p_const && p_for8 && p_for12 && p_dict8);
+  if (!(p_flat && p_const && p_for8 && p_for12 && p_dict8)) {
+    FAIL() << "Expected a value for p_flat && p_const && p_for8 && p_for12 && "
+              "p_dict8";
+  }
 
   EXPECT_EQ(p_flat->ColumnEncodings()[0], flat_spec[0]);
   EXPECT_EQ(p_const->ColumnEncodings()[0], const_spec[0]);
@@ -1874,14 +1902,14 @@ TEST(JitTest, StageFilterProjectParityAndNullHandling) {
       cols, x_vals.size(), out_val_ptrs, out_null_ptrs, &out_count, any_nulls));
 
   std::vector<int64_t> exp0;
-  std::vector<int64_t> exp1;
+  std::vector<int64_t> expected_first;
   for (size_t i = 0; i < x_vals.size(); ++i) {
-    Row row({x_nulls[i] ? Value() : Value(x_vals[i]),
-             y_nulls[i] ? Value() : Value(y_vals[i])});
+    Row row({(x_nulls[i] != 0U) ? Value() : Value(x_vals[i]),
+             (y_nulls[i] != 0U) ? Value() : Value(y_vals[i])});
     Value pv = pred->Evaluate(row, schema);
     if (!pv.IsNull() && pv.Truthy()) {
       exp0.push_back(e0->Evaluate(row, schema).AsInt64());
-      exp1.push_back(e1->Evaluate(row, schema).AsInt64());
+      expected_first.push_back(e1->Evaluate(row, schema).AsInt64());
     }
   }
   ASSERT_EQ(out_count, exp0.size());
@@ -1889,14 +1917,16 @@ TEST(JitTest, StageFilterProjectParityAndNullHandling) {
   EXPECT_EQ(any_nulls[1], 0);
   for (size_t i = 0; i < out_count; ++i) {
     EXPECT_EQ(out0[i], exp0[i]);
-    EXPECT_EQ(out1[i], exp1[i]);
+    EXPECT_EQ(out1[i], expected_first[i]);
     EXPECT_EQ(null0[i], 0);
     EXPECT_EQ(null1[i], 0);
   }
 
   auto pure_proj =
       JitStageProgram::TryCompileFilterProject(nullptr, outputs, schema);
-  ASSERT_TRUE(pure_proj.has_value());
+  if (!(pure_proj.has_value())) {
+    FAIL() << "Expected a value for pure_proj";
+  }
   EXPECT_FALSE(pure_proj->HasPredicate());
   ASSERT_TRUE(pure_proj->ExecuteFilterProject(
       cols, x_vals.size(), out_val_ptrs, out_null_ptrs, &out_count, any_nulls));
@@ -2077,7 +2107,10 @@ TEST(JitTest, StageFilterAggregateAllOpsEmptyNullOverflowAndMultiChunk) {
   auto sum_bc = BytecodeCompiler::Compile(e_sum, schema);
   auto min_bc = BytecodeCompiler::Compile(e_min, schema);
   auto max_bc = BytecodeCompiler::Compile(e_max, schema);
-  ASSERT_TRUE(pred_bc && cnt_bc && sum_bc && min_bc && max_bc);
+  if (!(pred_bc && cnt_bc && sum_bc && min_bc && max_bc)) {
+    FAIL() << "Expected a value for pred_bc && cnt_bc && sum_bc && min_bc && "
+              "max_bc";
+  }
 
   const std::array<JitStageAggSpec, 5> agg_specs{{
       {.kind = JitStageAggKind::kCountStar, .expr = nullptr},
@@ -2110,14 +2143,14 @@ TEST(JitTest, StageFilterAggregateAllOpsEmptyNullOverflowAndMultiChunk) {
   const std::array<int64_t, 4> x1{2, 10, 8, 6};
   const std::array<uint8_t, 4> xn1{0, 0, 0, 1};
   const std::array<int64_t, 4> y1{1, 4, 99, 2};
-  const std::array<uint8_t, 4> yn1{0, 0, 1, 0};
+  const std::array<uint8_t, 4> y_null_one{0, 0, 1, 0};
   const std::array<int64_t, 3> x2{20, 7, 5};
   const std::array<int64_t, 3> y2{-5, 3, 100};
 
   std::array<JitStageAggState, 5> states{};
   const std::array<JitColumnInput, 2> c1{{
       {.values = x1.data(), .nulls = xn1.data(), .has_nulls = true},
-      {.values = y1.data(), .nulls = yn1.data(), .has_nulls = true},
+      {.values = y1.data(), .nulls = y_null_one.data(), .has_nulls = true},
   }};
   const std::array<JitColumnInput, 2> c2{{
       {.values = x2.data()},
@@ -2172,7 +2205,9 @@ TEST(JitTest, StageFilterAggregateMergeDetectsIntermediateSumOverflow) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const auto x_bc = BytecodeCompiler::Compile(
       ColumnValueExp("x"), schema, BytecodeCompiler::Context::kValue);
-  ASSERT_TRUE(x_bc.has_value());
+  if (!(x_bc.has_value())) {
+    FAIL() << "Expected a value for x_bc";
+  }
   const std::array<JitStageAggSpec, 1> specs{
       JitStageAggSpec{.kind = JitStageAggKind::kSumInt64, .expr = &*x_bc}};
   auto stage = JitStageProgram::CompileFilterAggregate(nullptr, specs, schema);
@@ -2192,7 +2227,7 @@ TEST(JitTest, StageFilterAggregateMergeDetectsIntermediateSumOverflow) {
       w1_state));
 
   EXPECT_FALSE(JitStageProgram::MergeAggState(JitStageAggKind::kSumInt64,
-                                              &w0_state[0], w1_state[0]));
+                                              w0_state.data(), w1_state[0]));
   EXPECT_EQ(w0_state[0].overflow, 1);
 
   const std::array<int64_t, 1> n0_vals{std::numeric_limits<int64_t>::min()};
@@ -2207,7 +2242,7 @@ TEST(JitTest, StageFilterAggregateMergeDetectsIntermediateSumOverflow) {
       n1_state));
 
   EXPECT_FALSE(JitStageProgram::MergeAggState(JitStageAggKind::kSumInt64,
-                                              &n0_state[0], n1_state[0]));
+                                              n0_state.data(), n1_state[0]));
   EXPECT_EQ(n0_state[0].overflow, 1);
 }
 
@@ -2251,14 +2286,20 @@ TEST(JitTest, CacheKeyDistinguishesJumpStrictBoolOperand) {
 
   const auto a_bc = BytecodeCompiler::Compile(
       ColumnValueExp("a"), schema, BytecodeCompiler::Context::kValue);
-  ASSERT_TRUE(a_bc.has_value());
+  if (!(a_bc.has_value())) {
+    FAIL() << "Expected a value for a_bc";
+  }
   const std::array<BytecodeProgram, 1> outs{*a_bc};
   auto stage_lax =
       JitStageProgram::CompileFilterProject(&lax_prog, outs, schema);
   auto stage_strict =
       JitStageProgram::CompileFilterProject(&strict_prog, outs, schema);
-  ASSERT_TRUE(stage_lax.has_value());
-  ASSERT_TRUE(stage_strict.has_value());
+  if (!(stage_lax.has_value())) {
+    FAIL() << "Expected a value for stage_lax";
+  }
+  if (!(stage_strict.has_value())) {
+    FAIL() << "Expected a value for stage_strict";
+  }
 
   std::array<int64_t*, 1> out_vals{&out_val};
   std::array<uint8_t*, 1> out_nulls{&out_null};
@@ -2273,7 +2314,9 @@ TEST(JitTest, BranchlessEvaluateRejectsAliasedOutputBuffers) {
   const Schema schema("t", {Column("a", ValueType::kInt64)});
   const auto bc = BytecodeCompiler::Compile(ColumnValueExp("a"), schema,
                                             BytecodeCompiler::Context::kValue);
-  ASSERT_TRUE(bc.has_value());
+  if (!(bc.has_value())) {
+    FAIL() << "Expected a value for bc";
+  }
   auto jit = JitBranchlessProgram::Compile(*bc, schema);
   if (!jit.has_value()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
@@ -2332,9 +2375,13 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
       BinaryOperation::kLessThan, ColumnValueExp("c"));
 
   auto prog = JitBranchlessProgram::TryCompile(expr, schema);
-  ASSERT_TRUE(prog.has_value());
+  if (!(prog.has_value())) {
+    FAIL() << "Expected a value for prog";
+  }
   auto fprog = JitBranchlessProgram::TryCompile(pred, schema);
-  ASSERT_TRUE(fprog.has_value());
+  if (!(fprog.has_value())) {
+    FAIL() << "Expected a value for fprog";
+  }
 
   const std::array<int64_t, 5> a{1, 10, -5, 100, 0};
   const std::array<int64_t, 5> b{2, 20, 10, 5, 7};
@@ -2398,20 +2445,22 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
 
   double tpde_total_ms = 0.0;
   double llvm_total_ms = 0.0;
-  setenv("TINYLAMB_DISABLE_FAST_COMPOSE", "1", 1);
+  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
   for (int k = 1; k <= 8; ++k) {
     auto p = JitBranchlessProgram::TryCompile(build_distinct_expr(k), schema);
-    ASSERT_TRUE(p.has_value());
+    if (!(p.has_value())) {
+      FAIL() << "Expected a value for p";
+    }
     tpde_total_ms += p->CompileMilliseconds();
   }
-  setenv("TINYLAMB_DISABLE_TPDE_JIT", "1", 1);
+  const ScopedEnvVar disable_tpde("TINYLAMB_DISABLE_TPDE_JIT", "1");
   for (int k = 9; k <= 16; ++k) {
     auto p = JitBranchlessProgram::TryCompile(build_distinct_expr(k), schema);
-    ASSERT_TRUE(p.has_value());
+    if (!(p.has_value())) {
+      FAIL() << "Expected a value for p";
+    }
     llvm_total_ms += p->CompileMilliseconds();
   }
-  unsetenv("TINYLAMB_DISABLE_TPDE_JIT");
-  unsetenv("TINYLAMB_DISABLE_FAST_COMPOSE");
 
   std::cout << "TPDE_JIT_BENCH tpde_8_cold_ms=" << tpde_total_ms
             << " llvm_8_cold_ms=" << llvm_total_ms

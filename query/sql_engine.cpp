@@ -149,7 +149,7 @@ std::optional<uint16_t> ExtractCastVectorDimension(
     return std::nullopt;
   }
   const int64_t dim = dim_val.value.int_value;
-  if (dim < 1 || dim > static_cast<int64_t>(kMaxVectorDimension)) {
+  if (dim < 1 || std::cmp_greater(dim, kMaxVectorDimension)) {
     return std::nullopt;
   }
   return static_cast<uint16_t>(dim);
@@ -2258,14 +2258,14 @@ class StatementClockFolder {
             } else if (args[0]) {
               *changed = true;
               folded_any_ = true;
-              Expression call = FunctionCallExp(
+              Expression extraction = FunctionCallExp(
                   extract_fn,
                   {ConstantValueExp(Value(std::string(pinned_utc_ts_))),
                    std::move(args[0])});
               if (is_safe) {
-                return FunctionCallExp("nulliferror", {std::move(call)});
+                return FunctionCallExp("nulliferror", {std::move(extraction)});
               }
-              return call;
+              return extraction;
             }
           }
         }
@@ -2806,12 +2806,13 @@ StatusOr<Executor> SqlEngine::PrepareImpl(TransactionContext& ctx,
           // P709: LastError() is printed verbatim by the CLI and the server
           // error path; a fixed "ANALYZE failed" string hid which table or
           // reason tripped the statement.
-          const std::string& reason = executed.GetStatus().GetMessage();
+          const Status failure = executed.GetStatus();
+          const std::string& reason = failure.GetMessage();
           if (!reason.empty()) {
             last_error_ = "ANALYZE failed: " + reason;
           } else {
             std::ostringstream oss;
-            oss << "ANALYZE failed: " << executed.GetStatus();
+            oss << "ANALYZE failed: " << failure;
             last_error_ = oss.str();
           }
         }
@@ -5646,12 +5647,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       }
       return false;
     }
-    for (const Expression& ch : ExpressionChildren(expr)) {
-      if (self_expr(self_expr, self_stmt, ch)) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(ExpressionChildren(expr),
+                               [&](const Expression& ch) {
+                                 return self_expr(self_expr, self_stmt, ch);
+                               });
   };
   auto stmt_contains_vector_search = [&expr_contains_vector_search](
                                          const auto& self_stmt,
@@ -5711,12 +5710,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         return true;
       }
     }
-    for (const auto& ord : stmt.OrderBy()) {
-      if (check_expr(ord.expression)) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(stmt.OrderBy(), [&](const auto& ord) {
+      return check_expr(ord.expression);
+    });
   };
   if (select->Sources().size() == 1 &&
       select->Sources().front().vector_search.has_value()) {
@@ -5871,12 +5867,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         return AsciiToLower(e->AsColumnValue().GetColumnName().name) ==
                "distance";
       }
-      for (const auto& ch : ExpressionChildren(e)) {
-        if (self(self, ch)) {
-          return true;
-        }
-      }
-      return false;
+      return std::ranges::any_of(ExpressionChildren(e), [&](const auto& ch) {
+        return self(self, ch);
+      });
     };
 
     Expression pushed_where;
@@ -6225,10 +6218,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
 
     if (select->HasLimit() || select->Offset() > 0) {
       const size_t lim = select->HasLimit()
-                             ? static_cast<size_t>(select->Limit())
+                             ? select->Limit()
                              : std::numeric_limits<size_t>::max();
-      exec = std::make_shared<LimitExecutor>(
-          std::move(exec), lim, static_cast<size_t>(select->Offset()));
+      exec = std::make_shared<LimitExecutor>(std::move(exec), lim,
+                                             select->Offset());
     }
 
     last_statement_type_ = StatementType::kSelect;
@@ -6958,7 +6951,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             }
           }
           result_column_names_.push_back(col_name);
-          result_column_select_index.push_back(std::nullopt);
+          result_column_select_index.emplace_back(std::nullopt);
           raw_column_name_expressions.emplace_back();
           // NOLINTNEXTLINE(modernize-use-emplace) explicit construction is
           // clear
@@ -6966,7 +6959,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       }
       if (result_column_names_.size() == before) {
         result_column_names_.push_back("*");  // NOLINT(modernize-use-emplace)
-        result_column_select_index.push_back(std::nullopt);
+        result_column_select_index.emplace_back(std::nullopt);
         raw_column_name_expressions.emplace_back();
       }
     } else {
@@ -6975,14 +6968,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
               ? item.name
               : (item.expression ? item.expression->ToString() : "?"));
       if (item.name.empty() && item.expression) {
-        result_column_select_index.push_back(select_idx);
+        result_column_select_index.emplace_back(select_idx);
         raw_column_name_expressions.push_back(
             (!plan_cache_fingerprint_.empty() &&
              !plan_cache_parameters_.empty())
                 ? CloneColumnValuesForDisplay(item.expression)
                 : Expression{});
       } else {
-        result_column_select_index.push_back(std::nullopt);
+        result_column_select_index.emplace_back(std::nullopt);
         raw_column_name_expressions.emplace_back();
       }
     }
@@ -7751,8 +7744,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         if (literal_slots.cursor < literal_slots.parameters->size() &&
             (*literal_slots.parameters)[literal_slots.cursor].type ==
                 ValueType::kInt64 &&
-            (*literal_slots.parameters)[literal_slots.cursor].value.int_value ==
-                static_cast<int64_t>(ord)) {
+            std::cmp_equal((*literal_slots.parameters)[literal_slots.cursor]
+                               .value.int_value,
+                           ord)) {
           ++literal_slots.cursor;
         } else {
           literal_slots.ok = false;
@@ -7772,8 +7766,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         if (literal_slots.cursor < literal_slots.parameters->size() &&
             (*literal_slots.parameters)[literal_slots.cursor].type ==
                 ValueType::kInt64 &&
-            (*literal_slots.parameters)[literal_slots.cursor].value.int_value ==
-                static_cast<int64_t>(term.resolved_ordinal) &&
+            std::cmp_equal((*literal_slots.parameters)[literal_slots.cursor]
+                               .value.int_value,
+                           term.resolved_ordinal) &&
             term.resolved_ordinal <= slotted_select.size()) {
           ++literal_slots.cursor;
           slotted_order.push_back(slotted_select[term.resolved_ordinal - 1]);
@@ -8099,9 +8094,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           const Expression& target =
               query.select_[static_cast<size_t>(collated->ordinal - 1)]
                   .expression;
-          if (target &&
-              !(target->Type() == TypeTag::kColumnValue &&
-                target->AsColumnValue().GetColumnName().name == "*")) {
+          if (target && (target->Type() != TypeTag::kColumnValue ||
+                         target->AsColumnValue().GetColumnName().name != "*")) {
             order.expression = ApplyCollationSpec(target, collated->spec);
             order.ordinal_resolved = true;
             resolved_ordinal_here[i] = true;

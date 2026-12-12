@@ -43,7 +43,9 @@ std::vector<std::string> RowsToSortedStrings(const std::vector<Row>& rows) {
   for (const auto& r : rows) {
     std::string s;
     for (size_t i = 0; i < r.Count(); ++i) {
-      if (i > 0) s += '|';
+      if (i > 0) {
+        s += '|';
+      }
       s += r[i].IsNull() ? "NULL" : r[i].AsString();
     }
     out.push_back(std::move(s));
@@ -90,7 +92,7 @@ class FlockCppTest : public ::testing::Test {
       auto ctx = db->BeginContext();
       auto t_reg = Take(db->GetTable(ctx, "region"));
       for (int64_t i = 0; i < 10; ++i) {
-        Take(t_reg.Insert(ctx.txn_, Row({Value(i), Value(i * 10 + 1)})));
+        Take(t_reg.Insert(ctx.txn_, Row({Value(i), Value((i * 10) + 1)})));
       }
       auto t_cust = Take(db->GetTable(ctx, "customer"));
       for (size_t i = 0; i < n_cust; ++i) {
@@ -187,8 +189,12 @@ TEST_F(FlockCppTest, TransferRejectsOverflowAndKeepsNullSums) {
 
 TEST_F(FlockCppTest, DomainFilterExactAndBloom) {
   FlockDomainFilter f1, f2;
-  for (int64_t i = 0; i < 100; ++i) f1.Add(i);
-  for (int64_t i = 50; i < 150; ++i) f2.Add(i);
+  for (int64_t i = 0; i < 100; ++i) {
+    f1.Add(i);
+  }
+  for (int64_t i = 50; i < 150; ++i) {
+    f2.Add(i);
+  }
   EXPECT_FALSE(f1.IsBloom());
   EXPECT_FALSE(f2.IsBloom());
 
@@ -197,13 +203,19 @@ TEST_F(FlockCppTest, DomainFilterExactAndBloom) {
   EXPECT_EQ(p2.encoding(), proto::DomainFilter::EXACT);
   f1.MergeFromProto(p2);
   EXPECT_FALSE(f1.IsBloom());
-  for (int64_t i = 0; i < 150; ++i) EXPECT_TRUE(f1.Contains(i));
+  for (int64_t i = 0; i < 150; ++i) {
+    EXPECT_TRUE(f1.Contains(i));
+  }
   EXPECT_FALSE(f1.Contains(150));
 
   // Promote to Bloom beyond 2048 keys.
   FlockDomainFilter big1, big2;
-  for (int64_t i = 0; i < 3000; ++i) big1.Add(i);
-  for (int64_t i = 3000; i < 6000; ++i) big2.Add(i);
+  for (int64_t i = 0; i < 3000; ++i) {
+    big1.Add(i);
+  }
+  for (int64_t i = 3000; i < 6000; ++i) {
+    big2.Add(i);
+  }
   EXPECT_TRUE(big1.IsBloom());
   EXPECT_TRUE(big2.IsBloom());
 
@@ -381,7 +393,7 @@ TEST_F(FlockCppTest, EndToEndShardedTransferModes) {
       "WHERE region.r_id < 3";
   auto expected = RunSingleNodeSql(*ref_db, sql);
 
-  for (const std::string& mode : {"off", "forward", "both"}) {
+  for (const std::string mode : {"off", "forward", "both"}) {
     PlannerOptions opt;
     opt.transfer_mode = mode;
     auto actual = coord.ExecuteTransferSql(sql, opt);
@@ -415,7 +427,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
   };
 
   // 1. GatherBlocks: partial-aggregate, filtered-scan, local-top-k.
-  for (const std::string& sql : {
+  for (const std::string sql : {
            "SELECT COUNT(*), SUM(price), MIN(price), MAX(price) FROM orders",
            "SELECT id, status FROM orders WHERE status = 'O'",
            "SELECT id, price FROM orders WHERE price > 500 "
@@ -461,7 +473,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
         "WHERE region.r_id < 3";
     auto expected = RunSingleNodeSql(*ref_db, sql);
 
-    for (const std::string& mode : {"off", "both"}) {
+    for (const std::string mode : {"off", "both"}) {
       PlannerOptions opt;
       opt.transfer_mode = mode;
       auto actual = coord.ExecuteTransferSql(sql, opt);

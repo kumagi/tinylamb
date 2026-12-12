@@ -1058,8 +1058,8 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
   }
 
  private:
-  bool AtOrAfterLimit(const Value& candidate,
-                      platform::ExtendedFloat limit) const {
+  [[nodiscard]] bool AtOrAfterLimit(const Value& candidate,
+                                    platform::ExtendedFloat limit) const {
     if (candidate.IsNull()) {
       return !nulls_first_;
     }
@@ -1070,8 +1070,8 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return ascending_ ? cand >= limit : cand <= limit;
   }
 
-  bool AtOrBeforeLimit(const Value& candidate,
-                       platform::ExtendedFloat limit) const {
+  [[nodiscard]] bool AtOrBeforeLimit(const Value& candidate,
+                                     platform::ExtendedFloat limit) const {
     if (candidate.IsNull()) {
       return nulls_first_;
     }
@@ -1082,7 +1082,8 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return ascending_ ? cand <= limit : cand >= limit;
   }
 
-  bool DateAtOrAfterLimit(const Value& candidate, int64_t boundary) const {
+  [[nodiscard]] bool DateAtOrAfterLimit(const Value& candidate,
+                                        int64_t boundary) const {
     if (candidate.IsNull()) {
       return !nulls_first_;
     }
@@ -1090,7 +1091,8 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
                       : candidate.value.int_value <= boundary;
   }
 
-  bool DateAtOrBeforeLimit(const Value& candidate, int64_t boundary) const {
+  [[nodiscard]] bool DateAtOrBeforeLimit(const Value& candidate,
+                                         int64_t boundary) const {
     if (candidate.IsNull()) {
       return nulls_first_;
     }
@@ -4454,7 +4456,9 @@ class SkewCallStream {
     int64_t seq = 0;
     while (true) {
       ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
-      if (!got) break;
+      if (!got) {
+        break;
+      }
       if (first) {
         *first_row = r;
         first = false;
@@ -4463,7 +4467,9 @@ class SkewCallStream {
         ASSIGN_OR_RETURN(
             Value, wf,
             EvalWindowExpr(call_.where_filter, r, input_schema_, txn_));
-        if (!relational_detail::Truthy(wf)) continue;
+        if (!relational_detail::Truthy(wf)) {
+          continue;
+        }
       }
       ASSIGN_OR_RETURN(Value, val,
                        EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
@@ -4475,14 +4481,20 @@ class SkewCallStream {
             Row({std::move(canon), Value(seq++), std::move(val)})));
       }
     }
-    if (!distinct) return Status::kSuccess;
+    if (!distinct) {
+      return Status::kSuccess;
+    }
     RETURN_IF_FAIL(distinct->Finish());
     std::optional<Value> previous;
     while (true) {
       ASSIGN_OR_RETURN(bool, got, distinct->NextRow(&r));
-      if (!got) break;
-      if (previous && relational_detail::DistinctValueEqual{}(*previous, r[0]))
+      if (!got) {
+        break;
+      }
+      if (previous &&
+          relational_detail::DistinctValueEqual{}(*previous, r[0])) {
         continue;
+      }
       previous = r[0];
       RETURN_IF_FAIL(emit(std::move(r[2])));
     }

@@ -309,12 +309,16 @@ int main(int argc, char** argv) {
           // A second stop signal during startup recovery or shutdown drain
           // restores default disposition so the process terminates promptly
           // instead of requiring SIGKILL.
-          std::signal(sig, SIG_DFL);
+          if (std::signal(sig, SIG_DFL) == SIG_ERR) {
+            std::_Exit(128 + sig);
+          }
           sigset_t unblock;
           sigemptyset(&unblock);
           sigaddset(&unblock, sig);
           pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
-          ::raise(sig);
+          if (::raise(sig) != 0) {
+            std::_Exit(128 + sig);
+          }
           break;
         }
         stop_signaled = true;

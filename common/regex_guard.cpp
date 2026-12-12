@@ -2304,13 +2304,13 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
       }
       if (program->single_capture.has_value()) {
         const absl::string_view sub = submatches[*program->single_capture];
-        return sub.empty() ? std::string_view("", 0)
+        return sub.empty() ? std::string_view("")
                            : std::string_view(sub.data(), sub.size());
       }
       std::array<std::string_view, 10> captures{};
       for (size_t i = 0; i < program->nsubmatch; ++i) {
         const absl::string_view sub = submatches[i];
-        captures[i] = sub.empty() ? std::string_view("", 0)
+        captures[i] = sub.empty() ? std::string_view("")
                                   : std::string_view(sub.data(), sub.size());
       }
       RETURN_IF_FAIL(

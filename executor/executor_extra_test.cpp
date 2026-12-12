@@ -23,6 +23,7 @@
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -2885,14 +2886,10 @@ TEST(ExecutorExtraTest, UnnestExecutorPreservesSpilledRelation) {
   const Schema out_schema("u", {Column("x", ValueType::kInt64)});
 
   // Tiny query budget forces UnnestValueToRelation's Relation to spill to disk.
-  struct ScopedBudgetReset {
-    size_t previous{QueryMemoryBudget::Global().Limit()};
-    explicit ScopedBudgetReset(size_t bytes) {
-      QueryMemoryBudget::Global().ResetForTest(bytes);
-    }
-    ~ScopedBudgetReset() { QueryMemoryBudget::Global().ResetForTest(previous); }
-  };
-  ScopedBudgetReset tiny_budget(8192);
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t previous = budget.Limit();
+  const ScopeExit restore([&] { budget.ResetForTest(previous); });
+  budget.ResetForTest(8192);
   UnnestExecutor unnest(tx, Schema(), child, array_expr, "u", "",
                         /*left_outer=*/false, out_schema);
 
@@ -2999,7 +2996,7 @@ TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
     auto left = std::make_shared<ConstantExecutor>(null_left);
     auto right = std::make_shared<ConstantExecutor>(std::vector<Row>{});
     ZigZagJoin zz(
-        std::move(left), {0}, std::move(right), {0}, BinaryOperation::kLessThan,
+        std::move(left), 0, std::move(right), 0, BinaryOperation::kLessThan,
         ConstantValueExp(Value(int64_t{1})), schema + schema, schema + schema);
     const Transaction::ScopedThreadStatementDeadline expired(1);
     DataChunk out;

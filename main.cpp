@@ -664,7 +664,8 @@ int main(int argc, char** argv) {
     abort_with_diagnostic(context, "unclosed transaction");
     pending_output.clear();
     return 1;
-  } else if (has_statements_in_txn) {
+  }
+  if (has_statements_in_txn) {
     if (!commit_current()) {
       return 1;
     }

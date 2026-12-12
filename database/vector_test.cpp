@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
@@ -94,8 +96,8 @@ class VectorSqlTest : public ::testing::Test {
 };
 
 TEST(VectorCodecTest, TextAndBinaryRoundTripAndValidation) {
-  std::vector<float> orig = {1.0f, -0.0f,
-                             std::numeric_limits<float>::denorm_min(), 3.25f};
+  std::vector<float> orig = {1.0F, -0.0F,
+                             std::numeric_limits<float>::denorm_min(), 3.25F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(orig, &payload), Status::kSuccess);
 
@@ -110,7 +112,7 @@ TEST(VectorCodecTest, TextAndBinaryRoundTripAndValidation) {
 
   std::string wire;
   ASSERT_EQ(EncodeVectorPgBinary(payload, &wire), Status::kSuccess);
-  EXPECT_EQ(wire.size(), 4 + 4 * sizeof(float));
+  EXPECT_EQ(wire.size(), 4 + (4 * sizeof(float)));
 
   std::string from_wire;
   ASSERT_EQ(DecodeVectorPgBinary(wire, 4, &from_wire), Status::kSuccess);
@@ -143,11 +145,11 @@ TEST(VectorCodecTest, TextAndBinaryRoundTripAndValidation) {
 }
 
 TEST(VectorCodecTest, CosineDistanceReferenceSemantics) {
-  std::string vx = MakePayload({1.0f, 0.0f});
-  std::string vy = MakePayload({0.0f, 1.0f});
-  std::string vneg = MakePayload({-1.0f, 0.0f});
-  std::string vzero = MakePayload({0.0f, 0.0f});
-  std::string v3 = MakePayload({1.0f, 0.0f, 0.0f});
+  std::string vx = MakePayload({1.0F, 0.0F});
+  std::string vy = MakePayload({0.0F, 1.0F});
+  std::string vneg = MakePayload({-1.0F, 0.0F});
+  std::string vzero = MakePayload({0.0F, 0.0F});
+  std::string v3 = MakePayload({1.0F, 0.0F, 0.0F});
 
   auto d_same = VectorCosineDistance(vx, vx);
   ASSERT_TRUE(d_same.HasValue());
@@ -171,21 +173,21 @@ TEST(VectorCodecTest, CosineDistanceReferenceSemantics) {
 
 TEST(SplitVectorBlockTest, LosslessReconstructionAndExactIntervalPruning) {
   constexpr uint16_t kDim = 32;
-  std::mt19937 rng(2026);
-  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto rng = SeededTestRng(2026);
+  std::normal_distribution<float> dist(0.0F, 1.0F);
 
   std::vector<std::string> storage;
   std::vector<std::optional<std::string_view>> rows;
   storage.reserve(64);
   rows.reserve(64);
 
-  std::vector<float> special(kDim, 0.0f);
-  special[0] = -0.0f;
+  std::vector<float> special(kDim, 0.0F);
+  special[0] = -0.0F;
   special[1] = std::numeric_limits<float>::denorm_min();
-  special[2] = 1.0f;
+  special[2] = 1.0F;
   storage.push_back(MakePayload(special));
 
-  storage.push_back(MakePayload(std::vector<float>(kDim, 0.0f)));
+  storage.push_back(MakePayload(std::vector<float>(kDim, 0.0F)));
 
   for (int r = 2; r < 60; ++r) {
     std::vector<float> v(kDim);
@@ -195,6 +197,7 @@ TEST(SplitVectorBlockTest, LosslessReconstructionAndExactIntervalPruning) {
     storage.push_back(MakePayload(v));
   }
 
+  rows.reserve(storage.size() + 1);
   for (const auto& s : storage) {
     rows.emplace_back(std::string_view(s));
   }
@@ -255,7 +258,7 @@ TEST(SplitVectorBlockTest, LosslessReconstructionAndExactIntervalPruning) {
   }
   EXPECT_TRUE(saw_pruning);
 
-  std::string bf16_exact = MakePayload({1.0f, 2.0f, -0.5f, 0.25f});
+  std::string bf16_exact = MakePayload({1.0F, 2.0F, -0.5F, 0.25F});
   std::vector<std::optional<std::string_view>> bf16_rows = {bf16_exact};
   auto bf16_block = SplitVectorBlock::Build(4, bf16_rows);
   ASSERT_TRUE(bf16_block.HasValue());
@@ -269,23 +272,24 @@ TEST(SplitVectorBlockTest, LosslessReconstructionAndExactIntervalPruning) {
 
 TEST(VectorStatisticsTest, BudgetedEMeansBuildSerializeAndSelectivity) {
   constexpr uint16_t kDim = 16;
-  std::mt19937 rng(7);
-  std::normal_distribution<float> noise(0.0f, 0.05f);
+  auto rng = SeededTestRng(7);
+  std::normal_distribution<float> noise(0.0F, 0.05F);
 
   std::vector<std::string> storage;
   std::vector<std::optional<std::string_view>> rows;
   for (int c = 0; c < 4; ++c) {
     for (int i = 0; i < 40; ++i) {
-      std::vector<float> v(kDim, 0.0f);
-      v[c] = 1.0f;
+      std::vector<float> v(kDim, 0.0F);
+      v[c] = 1.0F;
       for (uint16_t d = 0; d < kDim; ++d) {
         v[d] += noise(rng);
       }
       storage.push_back(MakePayload(v));
     }
   }
-  storage.push_back(MakePayload(std::vector<float>(kDim, 0.0f)));
+  storage.push_back(MakePayload(std::vector<float>(kDim, 0.0F)));
 
+  rows.reserve(storage.size() + 2);
   for (const auto& s : storage) {
     rows.emplace_back(std::string_view(s));
   }
@@ -315,8 +319,8 @@ TEST(VectorStatisticsTest, BudgetedEMeansBuildSerializeAndSelectivity) {
   EXPECT_EQ(roundtrip.Value().zero_count, stats.zero_count);
   EXPECT_EQ(roundtrip.Value().centroids.size(), stats.centroids.size());
 
-  std::vector<float> q(kDim, 0.0f);
-  q[0] = 1.0f;
+  std::vector<float> q(kDim, 0.0F);
+  q[0] = 1.0F;
   double sel_tight = roundtrip.Value().EstimateCosineRangeSelectivity(q, 0.05);
   double sel_wide = roundtrip.Value().EstimateCosineRangeSelectivity(q, 1.5);
   EXPECT_GT(sel_tight, 0.05);
@@ -362,11 +366,11 @@ TEST_F(VectorSqlTest, LargeDimensionOutOfLineStorageCheckpointAndReopen) {
   ASSERT_TRUE(
       Exec("CREATE TABLE big_vecs (id INT64, v VECTOR(16000))").HasValue());
 
-  std::vector<float> v1(16000, 0.0f);
-  v1[0] = 1.0f;
-  v1[15999] = 0.5f;
-  std::vector<float> v2(16000, 0.0f);
-  v2[1] = 1.0f;
+  std::vector<float> v1(16000, 0.0F);
+  v1[0] = 1.0F;
+  v1[15999] = 0.5F;
+  std::vector<float> v2(16000, 0.0F);
+  v2[1] = 1.0F;
 
   {
     auto ctx = db_->BeginContext();
@@ -410,8 +414,8 @@ TEST_F(VectorSqlTest, CreateVectorIndexHnswSearchAndMvccVisibility) {
   constexpr uint16_t kDim = 8;
   ASSERT_TRUE(Exec("CREATE TABLE docs (id INT64, v VECTOR(8))").HasValue());
 
-  std::mt19937 rng(12345);
-  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto rng = SeededTestRng(12345);
+  std::normal_distribution<float> dist(0.0F, 1.0F);
 
   std::vector<std::pair<int64_t, std::string>> inserted;
   std::vector<RowPosition> positions;
@@ -503,12 +507,12 @@ TEST_F(VectorSqlTest, CreateVectorIndexHnswSearchAndMvccVisibility) {
 }
 
 TEST(SplitVectorBlockTest, Fp32SquaredUnderflowAndExtremeValuesMatchReference) {
-  std::string tiny = MakePayload({1e-30f});
+  std::string tiny = MakePayload({1e-30F});
   std::vector<std::optional<std::string_view>> rows = {tiny};
   auto blk_or = SplitVectorBlock::Build(1, rows);
   ASSERT_TRUE(blk_or.HasValue()) << blk_or.GetStatus();
 
-  std::vector<float> q_tiny = {1e-30f};
+  std::vector<float> q_tiny = {1e-30F};
   auto exact_d = VectorCosineDistance(tiny, MakePayload(q_tiny));
   ASSERT_TRUE(exact_d.HasValue());
   EXPECT_TRUE(std::isnan(exact_d.Value()));
@@ -522,14 +526,15 @@ TEST(SplitVectorBlockTest, Fp32SquaredUnderflowAndExtremeValuesMatchReference) {
   EXPECT_EQ(stats.reconstructed_rows, 1);
 
   std::vector<std::string> mixed_storage = {
-      MakePayload({1e-30f}),
+      MakePayload({1e-30F}),
       MakePayload({std::numeric_limits<float>::denorm_min()}),
-      MakePayload({1e-20f}),
-      MakePayload({1.0f}),
-      MakePayload({-1.0f}),
-      MakePayload({1e20f}),
+      MakePayload({1e-20F}),
+      MakePayload({1.0F}),
+      MakePayload({-1.0F}),
+      MakePayload({1e20F}),
   };
   std::vector<std::optional<std::string_view>> mixed_rows;
+  mixed_rows.reserve(mixed_storage.size());
   for (const auto& s : mixed_storage) {
     mixed_rows.emplace_back(std::string_view(s));
   }
@@ -537,7 +542,7 @@ TEST(SplitVectorBlockTest, Fp32SquaredUnderflowAndExtremeValuesMatchReference) {
   ASSERT_TRUE(mixed_blk.HasValue());
 
   std::vector<std::vector<float>> queries = {
-      {1e-30f}, {1e-20f}, {1.0f}, {1e20f}};
+      {1e-30F}, {1e-20F}, {1.0F}, {1e20F}};
   for (const auto& q : queries) {
     std::string qp = MakePayload(q);
     std::vector<double> dists;
@@ -626,10 +631,10 @@ TEST_F(VectorSqlTest, PersistentSplitVectorScanMatchesReferenceAfterReopen) {
   constexpr uint16_t kDim = 32;
   ASSERT_TRUE(Exec("CREATE TABLE emb (id INT64, v VECTOR(32))").HasValue());
 
-  std::mt19937 rng(99);
-  std::normal_distribution<float> dist(0.0f, 1.0f);
-  std::vector<float> q(kDim, 0.0f);
-  q[0] = 1.0f;
+  auto rng = SeededTestRng(99);
+  std::normal_distribution<float> dist(0.0F, 1.0F);
+  std::vector<float> q(kDim, 0.0F);
+  q[0] = 1.0F;
 
   {
     auto ctx = db_->BeginContext();
@@ -641,13 +646,13 @@ TEST_F(VectorSqlTest, PersistentSplitVectorScanMatchesReferenceAfterReopen) {
         v[d] = dist(rng);
       }
       if (id == 1) {
-        std::fill(v.begin(), v.end(), 1e-30f);
+        std::fill(v.begin(), v.end(), 1e-30F);
       } else if (id == 2) {
-        std::fill(v.begin(), v.end(), 0.0f);
+        std::fill(v.begin(), v.end(), 0.0F);
       } else if (id == 3) {
-        std::fill(v.begin(), v.end(), 0.0f);
-        v[0] = 0.8f;
-        v[1] = 0.6f;
+        std::fill(v.begin(), v.end(), 0.0F);
+        v[0] = 0.8F;
+        v[1] = 0.6F;
       }
       Row row({Value(id), Value::VectorFromPayload(MakePayload(v))});
       ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
@@ -686,10 +691,10 @@ TEST_F(VectorSqlTest, PersistentSplitVectorScanMatchesReferenceAfterReopen) {
   auto split_cnt = Exec(sql_cnt);
   ASSERT_TRUE(split_cnt.HasValue()) << split_cnt.GetStatus();
 
-  ::setenv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", "1", 1);
-  auto ref_ids = Exec(sql_ids);
-  auto ref_cnt = Exec(sql_cnt);
-  ::unsetenv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN");
+  const auto [ref_ids, ref_cnt] = [&] {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", "1");
+    return std::pair{Exec(sql_ids), Exec(sql_cnt)};
+  }();
 
   ASSERT_TRUE(ref_ids.HasValue()) << ref_ids.GetStatus();
   ASSERT_TRUE(ref_cnt.HasValue()) << ref_cnt.GetStatus();
@@ -706,8 +711,8 @@ TEST_F(VectorSqlTest, AnalyzePersistsVectorStatsAndGuidesPlannerSelectivity) {
   constexpr uint16_t kDim = 8;
   ASSERT_TRUE(Exec("CREATE TABLE clus (id INT64, v VECTOR(8))").HasValue());
 
-  std::mt19937 rng(314);
-  std::normal_distribution<float> noise(0.0f, 0.03f);
+  auto rng = SeededTestRng(314);
+  std::normal_distribution<float> noise(0.0F, 0.03F);
   {
     auto ctx = db_->BeginContext();
     auto tbl_or = db_->GetTable(ctx, "clus");
@@ -715,8 +720,8 @@ TEST_F(VectorSqlTest, AnalyzePersistsVectorStatsAndGuidesPlannerSelectivity) {
     int64_t id = 1;
     for (int c = 0; c < 4; ++c) {
       for (int i = 0; i < 30; ++i) {
-        std::vector<float> v(kDim, 0.0f);
-        v[c] = 1.0f;
+        std::vector<float> v(kDim, 0.0F);
+        v[c] = 1.0F;
         for (uint16_t d = 0; d < kDim; ++d) {
           v[d] += noise(rng);
         }
@@ -742,12 +747,15 @@ TEST_F(VectorSqlTest, AnalyzePersistsVectorStatsAndGuidesPlannerSelectivity) {
   ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
 
   const auto& col_stats = stats_or.Value().Column(1);
-  ASSERT_TRUE(col_stats.VectorStats().has_value());
-  EXPECT_LE(col_stats.VectorStats()->SerializedBytes(),
-            VectorColumnStatistics::kDefaultByteBudget);
+  if (const auto& vector_stats = col_stats.VectorStats(); vector_stats) {
+    EXPECT_LE(vector_stats->SerializedBytes(),
+              VectorColumnStatistics::kDefaultByteBudget);
+  } else {
+    FAIL() << "Vector column statistics are missing after ANALYZE";
+  }
 
-  std::vector<float> q(kDim, 0.0f);
-  q[0] = 1.0f;
+  std::vector<float> q(kDim, 0.0F);
+  q[0] = 1.0F;
   Expression pred_tight = BinaryExpressionExp(
       FunctionCallExp(
           "cosine_distance",
@@ -783,8 +791,8 @@ TEST_F(VectorSqlTest, HnswDeltaSearchAvoidsFullScanOnSmallMutation) {
   constexpr uint16_t kDim = 8;
   ASSERT_TRUE(Exec("CREATE TABLE big_docs (id INT64, v VECTOR(8))").HasValue());
 
-  std::mt19937 rng(777);
-  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto rng = SeededTestRng(777);
+  std::normal_distribution<float> dist(0.0F, 1.0F);
   std::vector<RowPosition> positions;
   {
     auto ctx = db_->BeginContext();
@@ -806,8 +814,8 @@ TEST_F(VectorSqlTest, HnswDeltaSearchAvoidsFullScanOnSmallMutation) {
   ASSERT_TRUE(
       Exec("CREATE VECTOR INDEX big_docs_v_idx ON big_docs(v)").HasValue());
 
-  std::vector<float> q_vec(kDim, 0.0f);
-  q_vec[0] = 1.0f;
+  std::vector<float> q_vec(kDim, 0.0F);
+  q_vec[0] = 1.0F;
   std::string q_payload = MakePayload(q_vec);
 
   auto old_snap = db_->BeginContext();
@@ -858,7 +866,7 @@ TEST_F(VectorSqlTest, HnswVectorSearchPropagatesDistanceError) {
   auto ctx = db_->BeginContext();
   auto tbl_or = db_->GetTable(ctx, "err_docs");
   ASSERT_TRUE(tbl_or.HasValue());
-  std::string wrong_dim_query = MakePayload({1.0f, 0.0f});
+  std::string wrong_dim_query = MakePayload({1.0F, 0.0F});
   auto res = tbl_or.Value().VectorSearch(ctx.txn_, "err_docs_v_idx",
                                          wrong_dim_query, 3, 16);
   EXPECT_FALSE(res.HasValue());
@@ -872,7 +880,7 @@ TEST(HnswIndexRegressionTest, RejectsOverflowMAndMaliciousDeserializeHeader) {
   EXPECT_FALSE(build_or.HasValue());
   EXPECT_EQ(build_or.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 
-  std::string forged(54, '\0');
+  std::string forged;
   uint32_t magic = HnswIndex::kFormatMagic;
   uint32_t ver = HnswIndex::kFormatVersion;
   uint16_t dim = 2;
@@ -883,34 +891,29 @@ TEST(HnswIndexRegressionTest, RejectsOverflowMAndMaliciousDeserializeHeader) {
   uint32_t entry = 0;
   uint32_t max_lvl = 1;
   uint32_t huge_count = 100000000U;
-  char* p = forged.data();
-  std::memcpy(p, &magic, 4);
-  p += 4;
-  std::memcpy(p, &ver, 4);
-  p += 4;
-  std::memcpy(p, &dim, 2);
-  p += 2;
-  std::memcpy(p, &m, 2);
-  p += 2;
-  std::memcpy(p, &ef_c, 2);
-  p += 2;
-  std::memcpy(p, &ef_s, 2);
-  p += 2;
-  std::memcpy(p, &seed, 8);
-  p += 8;
-  std::memcpy(p, &entry, 4);
-  p += 4;
-  std::memcpy(p, &max_lvl, 4);
-  p += 4;
-  std::memcpy(p, &huge_count, 4);
+  const auto append_field = [&forged]<typename T>(T value) {
+    const auto bytes = std::bit_cast<std::array<char, sizeof(T)>>(value);
+    forged.append(bytes.data(), bytes.size());
+  };
+  append_field(magic);
+  append_field(ver);
+  append_field(dim);
+  append_field(m);
+  append_field(ef_c);
+  append_field(ef_s);
+  append_field(seed);
+  append_field(entry);
+  append_field(max_lvl);
+  append_field(huge_count);
+  forged.resize(54, '\0');
   auto deser = HnswIndex::Deserialize(forged);
   EXPECT_FALSE(deser.HasValue());
   EXPECT_EQ(deser.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
 TEST(VectorStatisticsTest, ZeroSampleCapAndFp32UnderflowZeroCount) {
-  std::string tiny = MakePayload({1e-30f, 0.0f});
-  std::string unit = MakePayload({1.0f, 0.0f});
+  std::string tiny = MakePayload({1e-30F, 0.0F});
+  std::string unit = MakePayload({1.0F, 0.0F});
   std::vector<std::optional<std::string_view>> rows = {tiny, unit};
 
   auto zero_cap = VectorColumnStatistics::Build(
@@ -924,7 +927,7 @@ TEST(VectorStatisticsTest, ZeroSampleCapAndFp32UnderflowZeroCount) {
       2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 16);
   ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
   EXPECT_EQ(stats.Value().zero_count, 1);
-  std::vector<float> opp = {-1.0f, 0.0f};
+  std::vector<float> opp = {-1.0F, 0.0F};
   EXPECT_DOUBLE_EQ(stats.Value().EstimateCosineRangeSelectivity(opp, 0.01),
                    0.0);
 }
@@ -1009,7 +1012,7 @@ TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
   constexpr int64_t kAddedRows = 20;
   std::atomic<bool> start{false};
   std::atomic<bool> writer_done{false};
-  std::string target_payload = MakePayload({1.0f, 0.0f});
+  std::string target_payload = MakePayload({1.0F, 0.0F});
 
   std::thread writer([&]() {
     while (!start.load(std::memory_order_acquire)) {
@@ -1354,7 +1357,7 @@ TEST_F(VectorSqlTest, CorruptOrMismatchedSplitVectorFileFallsBackToExactScan) {
   EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 0U);
 
   ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
-  const std::string payload_3d = MakePayload({1.0f, 0.0f, 0.0f});
+  const std::string payload_3d = MakePayload({1.0F, 0.0F, 0.0F});
   auto blk_or = SplitVectorBlock::Build(
       3, std::vector<std::optional<std::string_view>>{payload_3d});
   ASSERT_TRUE(blk_or.HasValue()) << blk_or.GetStatus();
@@ -1565,7 +1568,7 @@ TEST_F(VectorSqlTest,
                     .HasValue());
   }
 
-  const std::string payload = MakePayload({1.0f, 0.0f});
+  const std::string payload = MakePayload({1.0F, 0.0F});
   std::atomic<bool> writer_done{false};
   std::atomic<int> failures{0};
   std::thread writer([&]() {
@@ -1617,7 +1620,7 @@ TEST_F(VectorSqlTest,
   }
   ASSERT_TRUE(db_->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
 
-  const std::vector<float> query = {1.0f, 0.0f};
+  const std::vector<float> query = {1.0F, 0.0F};
   std::atomic<bool> done{false};
   std::atomic<int> bad_results{0};
   std::atomic<int> errors{0};
@@ -1763,8 +1766,8 @@ TEST_F(VectorSqlTest, SplitVectorSidecarSurvivesConcurrentOtherTableCommits) {
 
 TEST_F(VectorSqlTest, CreateVectorIndexPreCommitRejectsConcurrentCommit) {
   ASSERT_TRUE(Exec("CREATE TABLE vec_race (id INT64, v VECTOR(4))").HasValue());
-  const std::string base_payload = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
-  const std::string concurrent_payload = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+  const std::string base_payload = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
+  const std::string concurrent_payload = MakePayload({0.0F, 1.0F, 0.0F, 0.0F});
 
   {
     auto ctx = db_->BeginContext();
@@ -1818,7 +1821,7 @@ TEST_F(VectorSqlTest, CreateVectorIndexRejectsConcurrentDdlClobber) {
   ASSERT_TRUE(
       Exec("CREATE TABLE vec_ddl_clobber (id INT64, k INT64, v VECTOR(4))")
           .HasValue());
-  const std::string payload = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  const std::string payload = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
   {
     auto ctx = db_->BeginContext();
     auto tbl_or = db_->GetTable(ctx, "vec_ddl_clobber");
@@ -1857,8 +1860,8 @@ TEST_F(VectorSqlTest, CreateVectorIndexRejectsConcurrentDdlClobber) {
 TEST_F(VectorSqlTest, CreateVectorIndexRejectsStaleSnapshotAfterCommit) {
   ASSERT_TRUE(
       Exec("CREATE TABLE vec_stale_snap (id INT64, v VECTOR(4))").HasValue());
-  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
-  const std::string p2 = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+  const std::string p1 = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
+  const std::string p2 = MakePayload({0.0F, 1.0F, 0.0F, 0.0F});
   {
     auto ctx = db_->BeginContext();
     auto tbl_or = db_->GetTable(ctx, "vec_stale_snap");
@@ -1893,8 +1896,8 @@ TEST_F(VectorSqlTest,
        VectorSearchLazyRebuildDoesNotPoisonCacheFromStaleSnapshot) {
   ASSERT_TRUE(
       Exec("CREATE TABLE vec_lazy_poison (id INT64, v VECTOR(4))").HasValue());
-  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
-  const std::string p2 = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+  const std::string p1 = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
+  const std::string p2 = MakePayload({0.0F, 1.0F, 0.0F, 0.0F});
   {
     auto ctx = db_->BeginContext();
     auto tbl_or = db_->GetTable(ctx, "vec_lazy_poison");
@@ -1958,9 +1961,9 @@ TEST_F(VectorSqlTest,
 
 TEST_F(VectorSqlTest, TlcsCompactionSkipsVectorIndexedTableAndPreservesSearch) {
   ASSERT_TRUE(Exec("CREATE TABLE vec_tlcs (id INT64, v VECTOR(4))").HasValue());
-  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
-  const std::string p2 = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
-  const std::string p3 = MakePayload({0.0f, 0.0f, 1.0f, 0.0f});
+  const std::string p1 = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
+  const std::string p2 = MakePayload({0.0F, 1.0F, 0.0F, 0.0F});
+  const std::string p3 = MakePayload({0.0F, 0.0F, 1.0F, 0.0F});
   {
     auto ctx = db_->BeginContext();
     auto tbl_or = db_->GetTable(ctx, "vec_tlcs");
@@ -2019,7 +2022,7 @@ TEST_F(VectorSqlTest, TlcsCompactionSkipsVectorIndexedTableAndPreservesSearch) {
 TEST_F(VectorSqlTest, DropVectorIndexReleasesGraphAndStopsDeltaTracking) {
   ASSERT_TRUE(
       Exec("CREATE TABLE vec_drop_leak (id INT64, v VECTOR(4))").HasValue());
-  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  const std::string p1 = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
   {
     auto ctx = db_->BeginContext();
     auto tbl_or = db_->GetTable(ctx, "vec_drop_leak");

@@ -23,8 +23,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <locale>
+#include <random>
 #include <ranges>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include "common/decoder.hpp"
@@ -36,6 +39,40 @@
 
 namespace tinylamb {
 class Transaction;  // forward declaration for DumpLogTxn helper
+
+// Fixed seeds keep generated test cases reproducible across runs.
+template <typename Engine = std::mt19937>
+Engine SeededTestRng(typename Engine::result_type seed) {
+  return Engine(seed);
+}
+
+// CTest runs each case in its own process. Restore the locale even when an
+// assertion returns early from a case.
+class ScopedTestLocale {
+ public:
+  explicit ScopedTestLocale(const char* name) {
+    try {
+      std::locale::global(std::locale(name));
+      active_ = true;
+    } catch (const std::runtime_error&) {
+      active_ = false;
+    }
+  }
+  ScopedTestLocale(const ScopedTestLocale&) = delete;
+  ScopedTestLocale& operator=(const ScopedTestLocale&) = delete;
+  ScopedTestLocale(ScopedTestLocale&&) = delete;
+  ScopedTestLocale& operator=(ScopedTestLocale&&) = delete;
+  ~ScopedTestLocale() {
+    if (active_) {
+      std::locale::global(previous_);
+    }
+  }
+  [[nodiscard]] bool Active() const { return active_; }
+
+ private:
+  std::locale previous_;
+  bool active_{false};
+};
 
 // Removes the WAL file `log_path` plus every segment file the segmented
 // logger may have created next to it (`<log_path>.<20-digit index>`).

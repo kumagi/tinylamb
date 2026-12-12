@@ -621,14 +621,14 @@ StatusOr<Value> AddOrSubTimeIntervalNanos(std::string_view func_name,
   constexpr platform::Int128 kDayNanos =
       platform::Int128{86'400LL} * platform::Int128{kNanosPerSec};
   const platform::Int128 base_nanos =
-      (platform::Int128{ct.hour * 3600LL + ct.minute * 60LL + ct.second} *
+      (platform::Int128{(ct.hour * 3600LL) + (ct.minute * 60LL) + ct.second} *
        platform::Int128{kNanosPerSec}) +
       platform::Int128{ct.subsecond_nanos};
   platform::Int128 wrapped = (base_nanos + delta_nanos) % kDayNanos;
   if (wrapped < 0) {
     wrapped += kDayNanos;
   }
-  const int64_t ns = static_cast<int64_t>(wrapped);
+  const auto ns = static_cast<int64_t>(wrapped);
   const int64_t total_sec = ns / kNanosPerSec;
   CivilTime out;
   out.hour = static_cast<int>(total_sec / 3600);
@@ -2308,7 +2308,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       dim = static_cast<uint16_t>(udim);
     } else {
       const int64_t sdim = values[1].value.int_value;
-      if (sdim < 1 || sdim > static_cast<int64_t>(kMaxVectorDimension)) {
+      if (sdim < 1 || std::cmp_greater(sdim, kMaxVectorDimension)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "VECTOR dimension out of range");
       }
@@ -2363,7 +2363,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             return fail_or_null(StatusError(StatusCode::kInvalidArgument,
                                             "VECTOR elements must be finite"));
           }
-          const float f = static_cast<float>(d);
+          const auto f = static_cast<float>(d);
           if (!std::isfinite(f)) {
             return fail_or_null(StatusError(
                 StatusCode::kIsInfinity, "VECTOR element overflows float32"));
@@ -2976,9 +2976,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     parts.reserve(values.size());
     size_t total_bytes = 0;
     for (const auto& value : values) {
-      if (value.type == ValueType::kBytes) {
-        parts.push_back(value.value.varchar_value);
-      } else if (value.type == ValueType::kVarChar) {
+      if (value.type == ValueType::kBytes ||
+          value.type == ValueType::kVarChar) {
         parts.push_back(value.value.varchar_value);
       } else {
         // GoogleSQL implicitly casts scalar arguments to STRING. This mirrors
@@ -3139,7 +3138,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          name + " invalid normalization mode: " + mode);
     }
-    if (U_FAILURE(err) || normalizer == nullptr) {
+    if ((U_FAILURE(err) != 0) || normalizer == nullptr) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " failed to initialize ICU normalizer");
     }
@@ -3157,7 +3156,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             to_normalize.data(), static_cast<int32_t>(to_normalize.size())));
     icu::UnicodeString dst;
     normalizer->normalize(src, dst, err);
-    if (U_FAILURE(err)) {
+    if (U_FAILURE(err) != 0) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " ICU normalization failed");
     }
@@ -6899,7 +6898,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           while (*rp >= '0' && *rp <= '9') {
             ++rp;
           }
-          const size_t digits = static_cast<size_t>(rp - frac_start);
+          const auto digits = static_cast<size_t>(rp - frac_start);
           if (digits == 0 || digits > 9) {
             parse_ok = false;
             break;
@@ -8190,7 +8189,7 @@ std::string UnicodeUpper(std::string_view value) {
   icu::CaseMap::utf8ToUpper(
       "", 0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
       sink, nullptr, err);
-  if (U_FAILURE(err)) {
+  if (U_FAILURE(err) != 0) {
     return ConvertUnicodeCase(value, UnicodeCaseMode::kUpper, {}, false);
   }
   return out;
@@ -8210,7 +8209,7 @@ std::string UnicodeLower(std::string_view value) {
   icu::CaseMap::utf8ToLower(
       "", 0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
       sink, nullptr, err);
-  if (U_FAILURE(err)) {
+  if (U_FAILURE(err) != 0) {
     return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
   }
   return out;
@@ -8230,7 +8229,7 @@ std::string UnicodeCaseFold(std::string_view value) {
   icu::CaseMap::utf8Fold(
       0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
       sink, nullptr, err);
-  if (U_FAILURE(err)) {
+  if (U_FAILURE(err) != 0) {
     return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
   }
   return out;

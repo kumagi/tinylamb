@@ -1704,11 +1704,14 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
               std::array<uint16_t, 2> masks{};
               size_t used = 0;
               for (size_t d = 0; d < ndims && used < 2; ++d) {
-                if (dim_is_const[d] || !dimensions[d].dense_rows.empty())
+                if (dim_is_const[d] || !dimensions[d].dense_rows.empty()) {
                   continue;
+                }
                 masks[used] = fingerprints[used].PrepareKeys(
                     {ints_ptrs[d], fc.rows}, allowed[d]);
-                if (masks[used] != 0) ++used;
+                if (masks[used] != 0) {
+                  ++used;
+                }
               }
               if (used == 2) {
                 candidates.reserve(kColumnarChunkRows);

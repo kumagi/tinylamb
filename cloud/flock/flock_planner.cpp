@@ -74,7 +74,7 @@ std::string ReplaceTableInSql(const std::string& sql,
       }
       continue;
     }
-    if (std::isspace(static_cast<unsigned char>(c))) {
+    if (std::isspace(static_cast<unsigned char>(c)) != 0) {
       ++i;
       continue;
     }
@@ -85,7 +85,9 @@ std::string ReplaceTableInSql(const std::string& sql,
       continue;
     }
     if (c == ')') {
-      if (in_from_stack.size() > 1) in_from_stack.pop_back();
+      if (in_from_stack.size() > 1) {
+        in_from_stack.pop_back();
+      }
       expect_table = false;
       ++i;
       continue;
@@ -132,18 +134,16 @@ std::string ReplaceTableInSql(const std::string& sql,
         if (word == lower_target) {
           size_t look = token_end;
           while (look < lower_sql.size() &&
-                 std::isspace(static_cast<unsigned char>(lower_sql[look]))) {
+                 (std::isspace(static_cast<unsigned char>(lower_sql[look])) !=
+                  0)) {
             ++look;
           }
-          bool has_alias = false;
-          if (!alias.empty() && ToLower(alias) != lower_target) {
-            has_alias = true;
-          } else if (look + 2 <= lower_sql.size() &&
-                     lower_sql.compare(look, 2, "as") == 0 &&
-                     (look + 2 == lower_sql.size() ||
-                      !is_ident_char(lower_sql[look + 2]))) {
-            has_alias = true;
-          }
+          const bool has_alias =
+              (!alias.empty() && ToLower(alias) != lower_target) ||
+              (look + 2 <= lower_sql.size() &&
+               lower_sql.compare(look, 2, "as") == 0 &&
+               (look + 2 == lower_sql.size() ||
+                !is_ident_char(lower_sql[look + 2])));
           std::string repl = replacement_table;
           if (!has_alias) {
             repl += " AS " + QuoteIdent(alias.empty() ? target_table : alias);
@@ -164,7 +164,9 @@ void CollectSelectColumns(const SelectStatement& stmt,
 
 void CollectReferencedColumns(const Expression& expr,
                               std::set<std::string>& names, bool& has_star) {
-  if (!expr) return;
+  if (!expr) {
+    return;
+  }
   if (expr->Type() == TypeTag::kColumnValue) {
     const auto& cn = expr->AsColumnValue().GetColumnName();
     if (cn.name == "*") {
@@ -192,7 +194,9 @@ void CollectReferencedColumns(const Expression& expr,
   }
   if (expr->Type() == TypeTag::kQueryExp) {
     const auto& q = expr->AsQueryExpression();
-    if (q.Test()) CollectReferencedColumns(q.Test(), names, has_star);
+    if (q.Test()) {
+      CollectReferencedColumns(q.Test(), names, has_star);
+    }
     if (q.Query()) {
       CollectSelectColumns(*q.Query(), names, has_star);
     }
@@ -223,10 +227,14 @@ void CollectSelectColumns(const SelectStatement& stmt,
     CollectReferencedColumns(o.expression, names, has_star);
   }
   for (const auto& [_, cte] : stmt.WithQueries()) {
-    if (cte) CollectSelectColumns(*cte, names, has_star);
+    if (cte) {
+      CollectSelectColumns(*cte, names, has_star);
+    }
   }
   for (const auto& u : stmt.UnionAll()) {
-    if (u) CollectSelectColumns(*u, names, has_star);
+    if (u) {
+      CollectSelectColumns(*u, names, has_star);
+    }
   }
 }
 
@@ -245,12 +253,18 @@ std::string QuoteSqlString(std::string_view s) {
 }
 
 std::string FormatSqlExpr(const Expression& expr) {
-  if (!expr) return "";
+  if (!expr) {
+    return "";
+  }
   switch (expr->Type()) {
     case TypeTag::kConstantValue: {
       const Value& v = expr->AsConstantValue().GetValue();
-      if (v.IsNull()) return "NULL";
-      if (v.IsInterval()) return "INTERVAL " + v.AsString();
+      if (v.IsNull()) {
+        return "NULL";
+      }
+      if (v.IsInterval()) {
+        return "INTERVAL " + v.AsString();
+      }
       if (v.type == ValueType::kDate) {
         return "DATE " + QuoteSqlString(v.AsString());
       }
@@ -261,7 +275,9 @@ std::string FormatSqlExpr(const Expression& expr) {
     }
     case TypeTag::kColumnValue: {
       const auto& cn = expr->AsColumnValue().GetColumnName();
-      if (cn.name == "*") return "*";
+      if (cn.name == "*") {
+        return "*";
+      }
       if (!cn.schema.empty()) {
         return QuoteIdent(cn.schema) + "." + QuoteIdent(cn.name);
       }
@@ -308,7 +324,9 @@ std::string FormatSqlExpr(const Expression& expr) {
       std::ostringstream ss;
       ss << f.FuncName() << "(";
       for (size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) ss << ", ";
+        if (i > 0) {
+          ss << ", ";
+        }
         ss << FormatSqlExpr(args[i]);
       }
       ss << ")";
@@ -326,7 +344,9 @@ std::string FormatSqlExpr(const Expression& expr) {
       std::ostringstream ss;
       ss << "(" << FormatSqlExpr(in.child_) << " IN (";
       for (size_t i = 0; i < in.list_.size(); ++i) {
-        if (i > 0) ss << ", ";
+        if (i > 0) {
+          ss << ", ";
+        }
         ss << FormatSqlExpr(in.list_[i]);
       }
       ss << "))";
@@ -339,7 +359,9 @@ std::string FormatSqlExpr(const Expression& expr) {
 
 // Extract top-level AND conjuncts.
 void SplitConjuncts(const Expression& expr, std::vector<Expression>& out) {
-  if (!expr) return;
+  if (!expr) {
+    return;
+  }
   if (expr->Type() == TypeTag::kBinaryExp &&
       expr->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
     SplitConjuncts(expr->AsBinaryExpression().Left(), out);
@@ -350,38 +372,41 @@ void SplitConjuncts(const Expression& expr, std::vector<Expression>& out) {
 }
 
 bool HasSubquery(const Expression& expr) {
-  if (!expr) return false;
-  if (expr->Type() == TypeTag::kQueryExp) return true;
-  for (const auto& c : ExpressionChildren(expr)) {
-    if (HasSubquery(c)) return true;
+  if (!expr) {
+    return false;
   }
-  return false;
+  return expr->Type() == TypeTag::kQueryExp ||
+         std::ranges::any_of(ExpressionChildren(expr), HasSubquery);
 }
 
 bool IsShuffleKeyColumn(const proto::TableMeta& meta, const std::string& col) {
   const std::string lc = ToLower(col);
-  for (const auto& k : meta.shuffle_key_columns()) {
-    if (ToLower(k) == lc) return true;
-  }
-  return false;
+  return std::ranges::any_of(meta.shuffle_key_columns(), [&](const auto& key) {
+    return ToLower(key) == lc;
+  });
 }
 
 bool HasColumn(const proto::TableMeta& meta, const std::string& col,
                std::string* canonical = nullptr) {
   const std::string lc = ToLower(col);
-  for (const auto& c : meta.columns()) {
-    if (ToLower(c) == lc) {
-      if (canonical) *canonical = c;
-      return true;
-    }
+  const auto& columns = meta.columns();
+  const auto match = std::ranges::find_if(
+      columns, [&](const auto& c) { return ToLower(c) == lc; });
+  if (match == columns.end()) {
+    return false;
   }
-  return false;
+  if (canonical != nullptr) {
+    *canonical = *match;
+  }
+  return true;
 }
 
 std::string FindColumnType(const proto::TableMeta& meta,
                            const std::string& col) {
   std::string canon;
-  if (!HasColumn(meta, col, &canon)) return "I";
+  if (!HasColumn(meta, col, &canon)) {
+    return "I";
+  }
   auto it = meta.column_types().find(canon);
   return it != meta.column_types().end() ? it->second : "I";
 }
@@ -411,20 +436,27 @@ bool TryCompilePartialAggregate(const std::string& sql,
       return false;
     }
     auto it = tables.find(ToLower(src.table));
-    if (it == tables.end()) return false;
+    if (it == tables.end()) {
+      return false;
+    }
     std::string alias = src.alias.empty() ? src.table : src.alias;
     scope_tables[ToLower(alias)] = &it->second;
   }
 
-  auto resolve_col =
-      [&](const Expression& expr, std::string* out_table,
-          std::string* out_col) -> bool {
-    if (!expr || expr->Type() != TypeTag::kColumnValue) return false;
+  auto resolve_col = [&](const Expression& expr, std::string* out_table,
+                         std::string* out_col) -> bool {
+    if (!expr || expr->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
     const auto& cn = expr->AsColumnValue().GetColumnName();
-    if (cn.name == "*") return false;
+    if (cn.name == "*") {
+      return false;
+    }
     int matches = 0;
     for (const auto& [alias, meta] : scope_tables) {
-      if (!cn.schema.empty() && ToLower(cn.schema) != alias) continue;
+      if (!cn.schema.empty() && ToLower(cn.schema) != alias) {
+        continue;
+      }
       std::string canon;
       if (HasColumn(*meta, cn.name, &canon)) {
         *out_table = meta->name();
@@ -439,7 +471,9 @@ bool TryCompilePartialAggregate(const std::string& sql,
   std::set<std::string> group_keys;
   for (const auto& g : stmt.GroupBy()) {
     std::string t, c;
-    if (!resolve_col(g, &t, &c)) return false;
+    if (!resolve_col(g, &t, &c)) {
+      return false;
+    }
     group_keys.insert(ToLower(g->ToString()));
   }
 
@@ -460,7 +494,9 @@ bool TryCompilePartialAggregate(const std::string& sql,
   for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
     const auto& item = stmt.SelectList()[i];
     const auto& expr = item.expression;
-    if (!expr) return false;
+    if (!expr) {
+      return false;
+    }
     const std::string label = "tlc" + std::to_string(i);
     std::string t, c;
     if (resolve_col(expr, &t, &c) &&
@@ -482,10 +518,13 @@ bool TryCompilePartialAggregate(const std::string& sql,
             !agg.Child() ||
             (agg.Child()->Type() == TypeTag::kColumnValue &&
              agg.Child()->AsColumnValue().GetColumnName().name == "*");
-        if (!is_star && !resolve_col(agg.Child(), &t, &c)) return false;
-        std::string map_e =
-            is_star ? "COUNT(*) AS " + label
-                    : "COUNT(" + agg.Child()->ToString() + ") AS " + label;
+        if (!is_star && !resolve_col(agg.Child(), &t, &c)) {
+          return false;
+        }
+        std::string map_e = "COUNT(";
+        map_e += is_star ? "*" : agg.Child()->ToString();
+        map_e += ") AS ";
+        map_e += label;
         outputs.push_back({label, map_e, "SUM(" + label + ")", "-", "-", false,
                            is_star});
         ++n_aggs;
@@ -493,13 +532,21 @@ bool TryCompilePartialAggregate(const std::string& sql,
       }
       if (kind == AggregationType::kSum || kind == AggregationType::kMin ||
           kind == AggregationType::kMax) {
-        if (!resolve_col(agg.Child(), &t, &c)) return false;
+        if (!resolve_col(agg.Child(), &t, &c)) {
+          return false;
+        }
         std::string fn = (kind == AggregationType::kSum)
                              ? "SUM"
                              : (kind == AggregationType::kMin ? "MIN" : "MAX");
+        std::string mapped = fn;
+        mapped.append("(")
+            .append(agg.Child()->ToString())
+            .append(") AS ")
+            .append(label);
+        std::string reduced = fn;
+        reduced.append("(").append(label).append(")");
         outputs.push_back(
-            {label, fn + "(" + agg.Child()->ToString() + ") AS " + label,
-             fn + "(" + label + ")", t, c, false, false});
+            {label, std::move(mapped), std::move(reduced), t, c, false, false});
         ++n_aggs;
         continue;
       }
@@ -517,7 +564,9 @@ bool TryCompilePartialAggregate(const std::string& sql,
   std::ostringstream map_sql;
   map_sql << "SELECT ";
   for (size_t i = 0; i < outputs.size(); ++i) {
-    if (i > 0) map_sql << ", ";
+    if (i > 0) {
+      map_sql << ", ";
+    }
     map_sql << outputs[i].map_expr;
   }
   map_sql << " FROM ";
@@ -542,7 +591,9 @@ bool TryCompilePartialAggregate(const std::string& sql,
   if (!stmt.GroupBy().empty()) {
     map_sql << " GROUP BY ";
     for (size_t i = 0; i < stmt.GroupBy().size(); ++i) {
-      if (i > 0) map_sql << ", ";
+      if (i > 0) {
+        map_sql << ", ";
+      }
       map_sql << FormatSqlExpr(stmt.GroupBy()[i]);
     }
   }
@@ -551,21 +602,27 @@ bool TryCompilePartialAggregate(const std::string& sql,
   std::ostringstream reduce_sql;
   reduce_sql << "SELECT ";
   for (size_t i = 0; i < outputs.size(); ++i) {
-    if (i > 0) reduce_sql << ", ";
+    if (i > 0) {
+      reduce_sql << ", ";
+    }
     reduce_sql << outputs[i].reduce_expr;
   }
   reduce_sql << " FROM " << kExchangeTable;
   if (!reduce_group_labels.empty()) {
     reduce_sql << " GROUP BY ";
     for (size_t i = 0; i < reduce_group_labels.size(); ++i) {
-      if (i > 0) reduce_sql << ", ";
+      if (i > 0) {
+        reduce_sql << ", ";
+      }
       reduce_sql << reduce_group_labels[i];
     }
   }
   if (!stmt.OrderBy().empty()) {
     reduce_sql << " ORDER BY ";
     for (size_t i = 0; i < stmt.OrderBy().size(); ++i) {
-      if (i > 0) reduce_sql << ", ";
+      if (i > 0) {
+        reduce_sql << ", ";
+      }
       const auto& term = stmt.OrderBy()[i];
       size_t ordinal = term.resolved_ordinal;
       if (ordinal == 0 && term.expression) {
@@ -579,7 +636,9 @@ bool TryCompilePartialAggregate(const std::string& sql,
           }
         }
       }
-      if (ordinal == 0) return false;
+      if (ordinal == 0) {
+        return false;
+      }
       reduce_sql << ordinal << (term.ascending ? " ASC" : " DESC");
     }
   }
@@ -673,11 +732,17 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
   std::function<void(const SelectStatement&)> find_drive;
   std::function<void(const Expression&)> find_drive_expr =
       [&](const Expression& e) {
-        if (!e) return;
+        if (!e) {
+          return;
+        }
         if (e->Type() == TypeTag::kQueryExp) {
           const auto& q = e->AsQueryExpression();
-          if (q.Test()) find_drive_expr(q.Test());
-          if (q.Query()) find_drive(*q.Query());
+          if (q.Test()) {
+            find_drive_expr(q.Test());
+          }
+          if (q.Query()) {
+            find_drive(*q.Query());
+          }
           return;
         }
         for (const auto& c : ExpressionChildren(e)) {
@@ -695,8 +760,12 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
           }
         }
       }
-      if (src.query) find_drive(*src.query);
-      if (src.join_condition) find_drive_expr(src.join_condition);
+      if (src.query) {
+        find_drive(*src.query);
+      }
+      if (src.join_condition) {
+        find_drive_expr(src.join_condition);
+      }
     }
     for (const auto& item : s.SelectList()) {
       find_drive_expr(item.expression);
@@ -704,14 +773,18 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
     find_drive_expr(s.WhereClause());
     find_drive_expr(s.Having());
     for (const auto& [_, cte] : s.WithQueries()) {
-      if (cte) find_drive(*cte);
+      if (cte) {
+        find_drive(*cte);
+      }
     }
     for (const auto& u : s.UnionAll()) {
-      if (u) find_drive(*u);
+      if (u) {
+        find_drive(*u);
+      }
     }
   };
   find_drive(*stmt);
-  if (!drive_meta || !drive_src) {
+  if ((drive_meta == nullptr) || (drive_src == nullptr)) {
     throw std::runtime_error("no physical relation to partition in SQL");
   }
 
@@ -743,7 +816,9 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
   // Build base projection list for map query.
   std::ostringstream proj;
   for (size_t i = 0; i < used_cols.size(); ++i) {
-    if (i > 0) proj << ", ";
+    if (i > 0) {
+      proj << ", ";
+    }
     proj << QuoteIdent(used_cols[i]);
   }
 
@@ -803,14 +878,18 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
       if (!pushed.empty()) {
         map_sql << " WHERE ";
         for (size_t i = 0; i < pushed.size(); ++i) {
-          if (i > 0) map_sql << " AND ";
+          if (i > 0) {
+            map_sql << " AND ";
+          }
           map_sql << "(" << FormatSqlExpr(pushed[i]) << ")";
         }
       }
       if (can_local_top_k) {
         map_sql << " ORDER BY ";
         for (size_t i = 0; i < stmt->OrderBy().size(); ++i) {
-          if (i > 0) map_sql << ", ";
+          if (i > 0) {
+            map_sql << ", ";
+          }
           map_sql << FormatSqlExpr(stmt->OrderBy()[i].expression)
                   << (stmt->OrderBy()[i].ascending ? " ASC" : " DESC");
         }
@@ -876,8 +955,12 @@ proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
     bool in1 =
         (cn.schema.empty() || ToLower(cn.schema) == a1) &&
         HasColumn(m1, cn.name, &c1);
-    if (in0 && !in1) return {0, c0};
-    if (in1 && !in0) return {1, c1};
+    if (in0 && !in1) {
+      return {0, c0};
+    }
+    if (in1 && !in0) {
+      return {1, c1};
+    }
     throw std::runtime_error("ambiguous or unknown join key column: " +
                              cn.name);
   };
@@ -951,7 +1034,9 @@ proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
     std::ostringstream ss;
     ss << "SELECT ";
     for (size_t i = 0; i < cols.size(); ++i) {
-      if (i > 0) ss << ", ";
+      if (i > 0) {
+        ss << ", ";
+      }
       ss << QuoteIdent(cols[i]);
     }
     ss << " FROM " << QuoteIdent("tlflock_shard_" + table);
@@ -979,8 +1064,8 @@ proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
   jp->set_probe_types(make_types(probe_meta, probe_cols));
   jp->set_strategy(use_broadcast ? "broadcast" : "shuffle");
   jp->set_count_only(count_only);
-  jp->set_estimated_build_bytes(build_bytes + (96 + 32 * build_cols.size()) *
-                                                  build_meta.rows());
+  jp->set_estimated_build_bytes(
+      build_bytes + ((96 + 32 * build_cols.size()) * build_meta.rows()));
   jp->set_build_rows(build_meta.rows());
   jp->set_probe_rows(probe_meta.rows());
 
@@ -1029,7 +1114,9 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
     int matches = 0;
     for (const auto& alias : alias_order) {
       const auto* meta = alias_meta.at(ToLower(alias));
-      if (!cn.schema.empty() && ToLower(cn.schema) != ToLower(alias)) continue;
+      if (!cn.schema.empty() && ToLower(cn.schema) != ToLower(alias)) {
+        continue;
+      }
       std::string canon;
       if (HasColumn(*meta, cn.name, &canon)) {
         matched_alias = alias;
@@ -1077,7 +1164,7 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
     }
     auto [al, cl] = resolve_alias_col(l->AsColumnValue().GetColumnName());
     auto [ar, cr] = resolve_alias_col(r->AsColumnValue().GetColumnName());
-    const std::string child_alias = alias_order[i];
+    const std::string& child_alias = alias_order[i];
     if (ToLower(ar) == ToLower(child_alias)) {
       auto* edge = tp->add_edges();
       edge->set_parent_alias(al);
@@ -1148,7 +1235,9 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
     std::ostringstream scan;
     scan << "SELECT ";
     for (size_t i = 0; i < cols.size(); ++i) {
-      if (i > 0) scan << ", ";
+      if (i > 0) {
+        scan << ", ";
+      }
       scan << QuoteIdent(cols[i]);
       sl.add_items(cols[i]);
     }
@@ -1158,7 +1247,9 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
     if (pit != table_preds.end() && !pit->second.empty()) {
       scan << " WHERE ";
       for (size_t i = 0; i < pit->second.size(); ++i) {
-        if (i > 0) scan << " AND ";
+        if (i > 0) {
+          scan << " AND ";
+        }
         scan << "(" << pit->second[i] << ")";
       }
     }
@@ -1177,9 +1268,11 @@ void FlockPlanner::BuildShardedDatabase(
   const std::string src_stem = source_prefix.filename().string();
   const std::string dst_stem = target_prefix.filename().string();
   for (const auto& entry : fs::directory_iterator(source_prefix.parent_path())) {
-    if (!entry.is_regular_file()) continue;
+    if (!entry.is_regular_file()) {
+      continue;
+    }
     const std::string fname = entry.path().filename().string();
-    if (fname.rfind(src_stem + ".", 0) == 0) {
+    if (fname.starts_with(src_stem + ".")) {
       std::string suffix = fname.substr(src_stem.size());
       fs::copy_file(entry.path(),
                     target_prefix.parent_path() / (dst_stem + suffix),

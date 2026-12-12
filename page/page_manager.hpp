@@ -260,8 +260,9 @@ struct LsmTreeState {
 
   void ReplaceRunRangeLocked(size_t start_idx, size_t count,
                              std::optional<LsmSortedRun> replacement) {
-    CHECK_MSG(start_idx <= runs.size() && count <= runs.size() - start_idx,
-              "LSM replacement exceeds run range");
+    if (start_idx > runs.size() || count > runs.size() - start_idx) {
+      LOG(FATAL) << "LSM replacement exceeds run range";
+    }
     for (size_t i = start_idx; i < start_idx + count; ++i) {
       runs_bytes -= RunBytes(runs[i]);
     }

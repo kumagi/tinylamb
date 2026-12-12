@@ -528,7 +528,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           }
           bool has_batch = false;
           {
-            std::lock_guard<std::mutex> lock(source_mu);
+            std::scoped_lock lock(source_mu);
             if (stop.load(std::memory_order_acquire)) {
               break;
             }
@@ -678,6 +678,18 @@ Status PipelineExecutor::Initialize() {
   if (graph_.stages.empty()) {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline graph has no stages");
+  }
+
+  if (graph_.try_fused_root) {
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, source,
+                     graph_.try_fused_root(*ctx_));
+    graph_.try_fused_root = {};
+    if (source) {
+      stage_descriptions_ = {source->Describe()};
+      pipeline_summary_cache_ = stage_descriptions_.front();
+      graph_.stages.clear();
+      graph_.stages.emplace_back().source = std::move(source);
+    }
   }
 
   const auto ensure_init = [&]() {

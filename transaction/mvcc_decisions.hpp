@@ -70,17 +70,17 @@ struct SealedWriteTx {
 [[nodiscard]] inline uint64_t OwnerUndoPeakBytes(
     std::span<const int64_t> steps) noexcept {
 #ifdef __SIZEOF_INT128__
-  __int128 cur = 0;
-  __int128 peak = 0;
+  __int128_t cur = 0;
+  __int128_t peak = 0;
   for (const int64_t delta : steps) {
-    cur += static_cast<__int128>(delta);
+    cur += static_cast<__int128_t>(delta);
     peak = std::max(peak, cur);
   }
   if (peak <= 0) {
     return 0;
   }
   constexpr auto kMaxU64 =
-      static_cast<__int128>(std::numeric_limits<uint64_t>::max());
+      static_cast<__int128_t>(std::numeric_limits<uint64_t>::max());
   return peak >= kMaxU64 ? std::numeric_limits<uint64_t>::max()
                          : static_cast<uint64_t>(peak);
 #else

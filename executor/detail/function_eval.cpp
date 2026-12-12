@@ -1473,14 +1473,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       constexpr platform::Int128 kDayNanos =
           platform::Int128{86'400LL} * platform::Int128{kNanosPerSec};
       const platform::Int128 base_nanos =
-          (platform::Int128{ct.hour * 3600LL + ct.minute * 60LL + ct.second} *
+          (platform::Int128{(ct.hour * 3600LL) + (ct.minute * 60LL) +
+                            ct.second} *
            platform::Int128{kNanosPerSec}) +
           platform::Int128{ct.subsecond_nanos};
       platform::Int128 wrapped = (base_nanos + delta_nanos) % kDayNanos;
       if (wrapped < 0) {
         wrapped += kDayNanos;
       }
-      const int64_t ns = static_cast<int64_t>(wrapped);
+      const auto ns = static_cast<int64_t>(wrapped);
       const int64_t total_sec = ns / kNanosPerSec;
       const int h = static_cast<int>(total_sec / 3600);
       const int m = static_cast<int>((total_sec % 3600) / 60);
@@ -1866,6 +1867,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       } catch (const std::exception&) {
         // Static types are unavailable for subqueries/aggregates; the
         // runtime value types then stand on their own.
+        continue;
       }
     }
     return saw_numeric ? TypeTag::kNumeric : TypeTag::kInvalid;
@@ -4975,9 +4977,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     std::string result;
     result.reserve(arguments.size());
     for (const Value& value : arguments) {
-      if (value.type == ValueType::kBytes) {
-        result.append(value.value.varchar_value);
-      } else if (value.type == ValueType::kVarChar) {
+      if (value.type == ValueType::kBytes ||
+          value.type == ValueType::kVarChar) {
         result.append(value.value.varchar_value);
       } else {
         result.append(value.AsString());

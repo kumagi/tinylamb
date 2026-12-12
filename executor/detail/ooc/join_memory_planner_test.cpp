@@ -26,6 +26,8 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -73,6 +75,7 @@ TEST(JoinMemoryPlannerTest, DynamicAssignmentBeatsEqualAndFcfs) {
 }
 
 TEST(JoinMemoryPlannerTest, MicrobenchmarkConcurrentExternalHashJoinPipeline) {
+  using JoinStats = AdaptiveExternalHashJoin::Stats;
   // 3 concurrent joins in a pipeline:
   // J0: 200k build rows, J1: 80k build rows, J2: 20k build rows (total 300k).
   // Probe stream: 300k rows per join.
@@ -95,23 +98,35 @@ TEST(JoinMemoryPlannerTest, MicrobenchmarkConcurrentExternalHashJoinPipeline) {
   // Baseline: classic GRACE external hash join (spills all partitions) with
   // equal static budget split.
   auto t0 = std::chrono::steady_clock::now();
-  const auto g0 = AdaptiveExternalHashJoin::Execute(
-      b0, p0, total_budget / 3, 32, /*adaptive_packing=*/false);
-  const auto g1 = AdaptiveExternalHashJoin::Execute(
-      b1, p1, total_budget / 3, 32, /*adaptive_packing=*/false);
-  const auto g2 = AdaptiveExternalHashJoin::Execute(
-      b2, p2, total_budget / 3, 32, /*adaptive_packing=*/false);
+  ASSIGN_OR_ASSERT_FAIL(
+      JoinStats, g0,
+      AdaptiveExternalHashJoin::Execute(b0, p0, total_budget / 3, 32,
+                                        /*adaptive_packing=*/false));
+  ASSIGN_OR_ASSERT_FAIL(
+      JoinStats, g1,
+      AdaptiveExternalHashJoin::Execute(b1, p1, total_budget / 3, 32,
+                                        /*adaptive_packing=*/false));
+  ASSIGN_OR_ASSERT_FAIL(
+      JoinStats, g2,
+      AdaptiveExternalHashJoin::Execute(b2, p2, total_budget / 3, 32,
+                                        /*adaptive_packing=*/false));
   auto t1 = std::chrono::steady_clock::now();
 
   // Candidate: Saving Private Hash Join (dynamic memory assignment + adaptive
   // multi-partition in-memory packing + zero-spill initial probe).
   const auto alloc = AssignConcurrentJoinMemory(demands, total_budget);
-  const auto s0 = AdaptiveExternalHashJoin::Execute(
-      b0, p0, alloc.assigned_bytes[0], 32, /*adaptive_packing=*/true);
-  const auto s1 = AdaptiveExternalHashJoin::Execute(
-      b1, p1, alloc.assigned_bytes[1], 32, /*adaptive_packing=*/true);
-  const auto s2 = AdaptiveExternalHashJoin::Execute(
-      b2, p2, alloc.assigned_bytes[2], 32, /*adaptive_packing=*/true);
+  ASSIGN_OR_ASSERT_FAIL(
+      JoinStats, s0,
+      AdaptiveExternalHashJoin::Execute(b0, p0, alloc.assigned_bytes[0], 32,
+                                        /*adaptive_packing=*/true));
+  ASSIGN_OR_ASSERT_FAIL(
+      JoinStats, s1,
+      AdaptiveExternalHashJoin::Execute(b1, p1, alloc.assigned_bytes[1], 32,
+                                        /*adaptive_packing=*/true));
+  ASSIGN_OR_ASSERT_FAIL(
+      JoinStats, s2,
+      AdaptiveExternalHashJoin::Execute(b2, p2, alloc.assigned_bytes[2], 32,
+                                        /*adaptive_packing=*/true));
   auto t2 = std::chrono::steady_clock::now();
 
   // Exact join output parity across all 3 joins.
@@ -148,6 +163,20 @@ TEST(JoinMemoryPlannerTest, MicrobenchmarkConcurrentExternalHashJoinPipeline) {
   EXPECT_LT(sphj_ms, grace_ms);
 }
 
+TEST(JoinMemoryPlannerTest, ExternalJoinPropagatesSpillWriteFailure) {
+  const std::vector<AdaptiveExternalHashJoin::PairRow> rows{
+      {.key = 1, .payload = 2}};
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit clear_failure(
+      [&budget] { budget.SetTestSpillIoFailCountdown(0); });
+  budget.SetTestSpillIoFailCountdown(1);
+
+  const auto result = AdaptiveExternalHashJoin::Execute(
+      rows, rows, 64, /*num_partitions=*/2, /*adaptive_packing=*/false);
+
+  EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kIOError);
+}
+
 TEST(JoinMemoryPlannerTest, PipelineExecutorAssignsDynamicJoinMemoryEndToEnd) {
   // Build a real 2-join PipelineGraph (small build 128 KiB + large build 4 MiB)
   // under a tight 1 MiB QueryMemoryGrant and verify PipelineExecutor invokes
@@ -172,17 +201,23 @@ TEST(JoinMemoryPlannerTest, PipelineExecutorAssignsDynamicJoinMemoryEndToEnd) {
                                                std::move(name));
   };
 
+  constexpr int64_t kFactRows = 400;
+  constexpr int64_t kD1Rows = 20;
+  constexpr int64_t kD2Rows = 10;
   std::vector<Row> fact_rows;
-  for (int64_t i = 0; i < 400; ++i) {
+  fact_rows.reserve(kFactRows);
+  for (int64_t i = 0; i < kFactRows; ++i) {
     fact_rows.emplace_back(std::vector<Value>{Value(i % 50), Value(i % 20),
                                               Value(i)});
   }
   std::vector<Row> d1_rows;
-  for (int64_t k = 0; k < 20; ++k) {
+  d1_rows.reserve(kD1Rows);
+  for (int64_t k = 0; k < kD1Rows; ++k) {
     d1_rows.emplace_back(std::vector<Value>{Value(k)});
   }
   std::vector<Row> d2_rows;
-  for (int64_t k = 0; k < 10; ++k) {
+  d2_rows.reserve(kD2Rows);
+  for (int64_t k = 0; k < kD2Rows; ++k) {
     d2_rows.emplace_back(std::vector<Value>{Value(k)});
   }
 

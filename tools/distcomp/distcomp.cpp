@@ -2,6 +2,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +17,10 @@
 namespace {
 
 [[noreturn]] void ExecLocal(int argc, char** argv) {
-  std::signal(SIGPIPE, SIG_DFL);
+  if (std::signal(SIGPIPE, SIG_DFL) == SIG_ERR) {
+    std::perror("signal SIGPIPE");
+    ::_exit(127);
+  }
   std::vector<char*> args;
   args.reserve(static_cast<size_t>(argc));
   for (int i = 1; i < argc; ++i) {
@@ -25,13 +29,16 @@ namespace {
   args.push_back(nullptr);
   ::execvp(args[0], args.data());
   std::perror("execvp");
-  std::exit(127);
+  ::_exit(127);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::signal(SIGPIPE, SIG_IGN);
+  if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    std::perror("signal SIGPIPE");
+    return 1;
+  }
   if (argc < 2) {
     std::cerr << "Usage: distcomp <compiler> [args...]\n";
     return 1;
@@ -70,12 +77,12 @@ int main(int argc, char** argv) {
     ExecLocal(argc, argv);
   }
 
-  char cwd_buf[4096];
-  if (::getcwd(cwd_buf, sizeof(cwd_buf)) == nullptr) {
+  std::array<char, 4096> cwd_buf{};
+  if (::getcwd(cwd_buf.data(), cwd_buf.size()) == nullptr) {
     ::close(fd);
     ExecLocal(argc, argv);
   }
-  std::string cwd(cwd_buf);
+  std::string cwd(cwd_buf.data());
 
   std::string req;
   distcomp::AppendStr(req, cwd);
@@ -113,9 +120,8 @@ int main(int argc, char** argv) {
     // The remote already ran the compile and wrote its .o/.d atomically;
     // re-running locally would double the work and overwrite those files
     // with a different compiler instance than the trace recorded.
-    std::fprintf(stderr,
-                 "distcomp: malformed coordinator response; remote compile "
-                 "result is unknown, refusing to re-run locally\n");
+    std::cerr << "distcomp: malformed coordinator response; remote compile "
+                 "result is unknown, refusing to re-run locally\n";
     return 1;
   }
 

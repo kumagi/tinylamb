@@ -54,12 +54,12 @@ class Numeric128 {
   constexpr Numeric128() noexcept = default;
 
   [[nodiscard]] static constexpr Numeric128 Zero(uint8_t scale = 0) noexcept {
-    return Numeric128(0, 0, scale <= kMaxScale ? scale : kMaxScale);
+    return {0, 0, scale <= kMaxScale ? scale : kMaxScale};
   }
 
   [[nodiscard]] static constexpr Numeric128 FromRaw(int64_t hi, uint64_t lo,
                                                     uint8_t scale) noexcept {
-    return Numeric128(hi, lo, scale <= kMaxScale ? scale : kMaxScale);
+    return {hi, lo, scale <= kMaxScale ? scale : kMaxScale};
   }
 
   // Exact construction from 64-bit integers. For scale <= 18, all int64_t and

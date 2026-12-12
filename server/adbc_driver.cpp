@@ -37,8 +37,9 @@ namespace tinylamb {
 namespace {
 
 void ReleaseError(AdbcError* error) noexcept {
-  std::free(error->message);
-  error->message = nullptr;
+  // The ADBC C ABI takes ownership of a runtime-sized message until release.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  const std::unique_ptr<char[]> message(std::exchange(error->message, nullptr));
   error->release = nullptr;
 }
 
@@ -50,11 +51,16 @@ AdbcStatusCode Error(AdbcError* error, AdbcStatusCode code,
     }
     error->vendor_code = 0;
     std::memset(error->sqlstate, 0, sizeof(error->sqlstate));
-    error->message = static_cast<char*>(std::malloc(message.size() + 1));
-    if (error->message != nullptr) {
-      std::memcpy(error->message, message.data(), message.size());
-      error->message[message.size()] = '\0';
+    try {
+      // The ADBC C ABI takes ownership of this null-terminated buffer.
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      auto buffer = std::make_unique_for_overwrite<char[]>(message.size() + 1);
+      std::ranges::copy(message, buffer.get());
+      buffer[message.size()] = '\0';
+      error->message = buffer.release();
       error->release = ReleaseError;
+    } catch (const std::bad_alloc&) {
+      return code;
     }
   }
   return code;
@@ -175,10 +181,14 @@ struct StreamState {
 
 AdbcStatusCode SetResultSchema(StreamState& stream, const GoogleSqlAstNode& ast,
                                std::string_view source_sql, AdbcError* error) {
-  const QueryResult& result = *stream.query->result;
-  const auto& types = result.ColumnTypes();
-  const auto& columns = result.Columns();
-  const auto& result_names = result.ColumnNames();
+  auto& result = stream.query->result;
+  if (!result.has_value()) {
+    return Error(error, ADBC_STATUS_INVALID_STATE,
+                 "Missing TinyLamb query result");
+  }
+  const auto& types = result->ColumnTypes();
+  const auto& columns = result->Columns();
+  const auto& result_names = result->ColumnNames();
   if (result_names.empty() && columns.empty()) {
     return Error(error, ADBC_STATUS_NOT_IMPLEMENTED,
                  "TinyLamb query does not expose an output schema");
@@ -189,11 +199,11 @@ AdbcStatusCode SetResultSchema(StreamState& stream, const GoogleSqlAstNode& ast,
          return c.Name().name == "*";
        }))) {
     auto statement = GoogleSqlAstVisitor::Visit(ast, source_sql);
-    if (statement.HasValue() && statement.Value() != nullptr &&
-        statement.Value()->Type() == StatementType::kSelect) {
-      const auto& select =
-          static_cast<const SelectStatement&>(*statement.Value());
-      ExpandSelectListNamesFromAst(select, {}, &expanded);
+    if (statement.HasValue()) {
+      if (const auto* select =
+              dynamic_cast<const SelectStatement*>(statement.Value().get())) {
+        ExpandSelectListNamesFromAst(*select, {}, &expanded);
+      }
     }
   }
   const bool ast_names = !expanded.empty();
@@ -213,10 +223,10 @@ AdbcStatusCode SetResultSchema(StreamState& stream, const GoogleSqlAstNode& ast,
          (i >= columns.size() || columns[i].Type() == ValueType::kNull))) {
       // Some expressions have no declared type in the plan. Preserve their
       // first batch for GetNext while reading its physical column types.
-      stream.first_batch.emplace();
-      if (stream.query->result->NextBatch(&*stream.first_batch) == 0 &&
-          result.GetStatus() != Status::kSuccess) {
-        return Error(error, result.GetStatus());
+      auto& first_batch = stream.first_batch.emplace();
+      if (result->NextBatch(&first_batch) == 0 &&
+          result->GetStatus() != Status::kSuccess) {
+        return Error(error, result->GetStatus());
       }
       break;
     }
@@ -312,7 +322,11 @@ int GetNext(ArrowArrayStream* stream, ArrowArray* out) noexcept {
     const ScopedQueryParallelismBudget budget(
         query.threads == 0 ? nullptr : &query.active, query.threads);
     DataChunk chunk;
-    QueryResult& result = *state.query->result;
+    auto& query_result = state.query->result;
+    if (!query_result.has_value()) {
+      return state.Fail(EIO, "Missing TinyLamb query result");
+    }
+    QueryResult& result = *query_result;
     size_t count = 0;
     if (state.first_batch) {
       chunk = std::move(*state.first_batch);
@@ -387,13 +401,14 @@ const char* GetLastError(ArrowArrayStream* stream) noexcept {
 }
 
 void ReleaseStream(ArrowArrayStream* stream) noexcept {
-  delete static_cast<StreamState*>(stream->private_data);
+  const std::unique_ptr<StreamState> state(
+      static_cast<StreamState*>(stream->private_data));
   *stream = {};
 }
 
 AdbcStatusCode DatabaseNew(AdbcDatabase* database, AdbcError* error) noexcept {
   return Guard(error, [&] {
-    database->private_data = new DatabaseState;
+    database->private_data = std::make_unique<DatabaseState>().release();
     return ADBC_STATUS_OK;
   });
 }
@@ -454,16 +469,17 @@ AdbcStatusCode DatabaseInit(AdbcDatabase* database, AdbcError* error) noexcept {
   });
 }
 
-AdbcStatusCode DatabaseRelease(AdbcDatabase* database, AdbcError*) noexcept {
-  delete static_cast<DatabaseState*>(
-      std::exchange(database->private_data, nullptr));
+AdbcStatusCode DatabaseRelease(AdbcDatabase* database,
+                               AdbcError* /*unused*/) noexcept {
+  const std::unique_ptr<DatabaseState> state(static_cast<DatabaseState*>(
+      std::exchange(database->private_data, nullptr)));
   return ADBC_STATUS_OK;
 }
 
 AdbcStatusCode ConnectionNew(AdbcConnection* connection,
                              AdbcError* error) noexcept {
   return Guard(error, [&] {
-    connection->private_data = new ConnectionState;
+    connection->private_data = std::make_unique<ConnectionState>().release();
     return ADBC_STATUS_OK;
   });
 }
@@ -481,7 +497,7 @@ AdbcStatusCode ConnectionInit(AdbcConnection* connection,
   return ADBC_STATUS_OK;
 }
 
-AdbcStatusCode ConnectionSetOption(AdbcConnection*, const char* key,
+AdbcStatusCode ConnectionSetOption(AdbcConnection* /*unused*/, const char* key,
                                    const char* value,
                                    AdbcError* error) noexcept {
   if (std::string_view(key) == ADBC_CONNECTION_OPTION_AUTOCOMMIT &&
@@ -494,9 +510,9 @@ AdbcStatusCode ConnectionSetOption(AdbcConnection*, const char* key,
 }
 
 AdbcStatusCode ConnectionRelease(AdbcConnection* connection,
-                                 AdbcError*) noexcept {
-  delete static_cast<ConnectionState*>(
-      std::exchange(connection->private_data, nullptr));
+                                 AdbcError* /*unused*/) noexcept {
+  const std::unique_ptr<ConnectionState> state(static_cast<ConnectionState*>(
+      std::exchange(connection->private_data, nullptr)));
   return ADBC_STATUS_OK;
 }
 
@@ -509,7 +525,8 @@ AdbcStatusCode StatementNew(AdbcConnection* connection,
     if (!attached.database) {
       return Error(error, ADBC_STATUS_INVALID_STATE, "Connection is not open");
     }
-    statement->private_data = new StatementState{attached, {}};
+    statement->private_data =
+        std::make_unique<StatementState>(attached, std::string{}).release();
     return ADBC_STATUS_OK;
   });
 }
@@ -585,16 +602,17 @@ AdbcStatusCode StatementExecuteQuery(AdbcStatement* statement,
   });
 }
 
-AdbcStatusCode StatementRelease(AdbcStatement* statement, AdbcError*) noexcept {
-  delete static_cast<StatementState*>(
-      std::exchange(statement->private_data, nullptr));
+AdbcStatusCode StatementRelease(AdbcStatement* statement,
+                                AdbcError* /*unused*/) noexcept {
+  const std::unique_ptr<StatementState> state(static_cast<StatementState*>(
+      std::exchange(statement->private_data, nullptr)));
   return ADBC_STATUS_OK;
 }
 
 }  // namespace
 }  // namespace tinylamb
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #define TINYLAMB_ADBC_EXPORT __declspec(dllexport)
 #else
 #define TINYLAMB_ADBC_EXPORT __attribute__((visibility("default")))

@@ -777,7 +777,7 @@ int main(int argc, char** argv) {
 
   {
     SqlEngine engine(*db);
-    for (const std::string& t :
+    for (const std::string t :
          {"text_tbl",   "like_tbl",  "num_tbl",       "bk_tbl",
           "oob_l",      "oob_r",     "wdi_tbl",       "halo_tbl",
           "don_tbl",    "oft_l",     "oft_r",         "q_bench",

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "common/literal_like_pattern.hpp"
+#include "common/test_util.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb::fulltext {
@@ -85,7 +86,7 @@ TEST(FulltextAnalyzerTest, LikePatternsBecomeSupersetQueries) {
 
 // Any value LIKE accepts contains every term of the derived query.
 TEST(FulltextAnalyzerTest, RandomizedLikeQueriesAreSupersets) {
-  std::mt19937 rng(1206);
+  auto rng = SeededTestRng(1206);
   const std::vector<std::string> alphabet{"a",    "B",    "あ", "人", " ",
                                           "\xE3", "\x81", "%",  "_",  "\\"};
   const auto random_text = [&](size_t max_length) {
@@ -135,7 +136,7 @@ TEST(FulltextAnalyzerTest, TermBigramsKeepRepeats) {
 // Any matching body must contain every bigram of every term and, for a
 // one-unit term, some bigram starting with that unit: the index relies on it.
 TEST(FulltextAnalyzerTest, RandomizedAgreesWithReferenceAndIndexCovers) {
-  std::mt19937 rng(20261206);
+  auto rng = SeededTestRng(20261206);
   const std::vector<std::string> alphabet{
       "a",    "B",    "あ", "人", " ", "\xE3\x80\x80", "\xE3", "\x81",
       "\x82", "\xFF", "\t", "ア", "z", "\xC3",         "\xA4"};

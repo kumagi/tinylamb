@@ -11,8 +11,10 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value_type.hpp"
@@ -705,72 +707,71 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
     int cmp = 0;
     if (col.IsHeterogeneous() || col.Type() != rhs.type) {
       return false;
-    } else {
-      switch (col.Type()) {
-        case ValueType::kInt64: {
-          if (col.IsUnsigned() || rhs.IsUnsigned()) {
-            const bool mixed = col.IsUnsigned() != rhs.IsUnsigned();
-            const int64_t lv = col.IntegerData()[row_idx];
-            const int64_t rv = rhs.value.int_value;
-            const auto ulv = static_cast<uint64_t>(lv);
-            const auto urv = static_cast<uint64_t>(rv);
-            int c = 0;
-            if (mixed && !col.IsUnsigned() && lv < 0) {
-              c = -1;
-            } else if (mixed && !rhs.IsUnsigned() && rv < 0) {
-              c = 1;
-            } else {
-              c = ulv < urv ? -1 : (urv < ulv ? 1 : 0);
-            }
-            cmp = order.Ascending() ? c : -c;
+    }
+    switch (col.Type()) {
+      case ValueType::kInt64: {
+        if (col.IsUnsigned() || rhs.IsUnsigned()) {
+          const bool mixed = col.IsUnsigned() != rhs.IsUnsigned();
+          const int64_t lv = col.IntegerData()[row_idx];
+          const int64_t rv = rhs.value.int_value;
+          const auto ulv = static_cast<uint64_t>(lv);
+          const auto urv = static_cast<uint64_t>(rv);
+          int c = 0;
+          if (mixed && !col.IsUnsigned() && lv < 0) {
+            c = -1;
+          } else if (mixed && !rhs.IsUnsigned() && rv < 0) {
+            c = 1;
           } else {
-            const int64_t lv = col.IntegerData()[row_idx];
-            const int64_t rv = rhs.value.int_value;
-            const int c = lv < rv ? -1 : (rv < lv ? 1 : 0);
-            cmp = order.Ascending() ? c : -c;
+            c = ulv < urv ? -1 : (urv < ulv ? 1 : 0);
           }
-          break;
-        }
-        case ValueType::kDate: {
+          cmp = order.Ascending() ? c : -c;
+        } else {
           const int64_t lv = col.IntegerData()[row_idx];
           const int64_t rv = rhs.value.int_value;
           const int c = lv < rv ? -1 : (rv < lv ? 1 : 0);
           cmp = order.Ascending() ? c : -c;
-          break;
         }
-        case ValueType::kDouble: {
-          const double lv = col.DoubleData()[row_idx];
-          const double rv = rhs.value.double_value;
-          const bool nl = std::isnan(lv);
-          const bool nr = std::isnan(rv);
-          int c = 0;
-          if (nl || nr) {
-            c = (nl && nr) ? 0 : (nl ? -1 : 1);
-          } else {
-            c = lv < rv ? -1 : (rv < lv ? 1 : 0);
-          }
-          cmp = order.Ascending() ? c : -c;
-          break;
-        }
-        case ValueType::kVarChar: {
-          if (col.HasMixedCollation() || rhs.IsInterval()) {
-            return false;
-          } else {
-            const Collation resolved = ResolveCollation(
-                order.KeyCollation(),
-                ResolveCollation(col.ColumnCollation(), CollationOf(rhs)));
-            const std::string_view lv = col.StringData()[row_idx];
-            const std::string_view rv = rhs.value.varchar_value;
-            const int c = CompareVarCharForOrderBy(
-                lv, rv, resolved == Collation::kCaseInsensitive);
-            cmp = order.Ascending() ? c : -c;
-          }
-          break;
-        }
-        default:
-          return false;
+        break;
       }
+      case ValueType::kDate: {
+        const int64_t lv = col.IntegerData()[row_idx];
+        const int64_t rv = rhs.value.int_value;
+        const int c = lv < rv ? -1 : (rv < lv ? 1 : 0);
+        cmp = order.Ascending() ? c : -c;
+        break;
+      }
+      case ValueType::kDouble: {
+        const double lv = col.DoubleData()[row_idx];
+        const double rv = rhs.value.double_value;
+        const bool nl = std::isnan(lv);
+        const bool nr = std::isnan(rv);
+        int c = 0;
+        if (nl || nr) {
+          c = (nl && nr) ? 0 : (nl ? -1 : 1);
+        } else {
+          c = lv < rv ? -1 : (rv < lv ? 1 : 0);
+        }
+        cmp = order.Ascending() ? c : -c;
+        break;
+      }
+      case ValueType::kVarChar: {
+        if (col.HasMixedCollation() || rhs.IsInterval()) {
+          return false;
+        }
+        const Collation resolved = ResolveCollation(
+            order.KeyCollation(),
+            ResolveCollation(col.ColumnCollation(), CollationOf(rhs)));
+        const std::string_view lv = col.StringData()[row_idx];
+        const std::string_view rv = rhs.value.varchar_value;
+        const int c = CompareVarCharForOrderBy(
+            lv, rv, resolved == Collation::kCaseInsensitive);
+        cmp = order.Ascending() ? c : -c;
+        break;
+      }
+      default:
+        return false;
     }
+
     if (cmp != 0) {
       return cmp > 0;
     }
@@ -1140,18 +1141,15 @@ Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) try {
   const uint64_t saved_offset = stream->reader->Offset();
   const RowBlockStreamReader saved_row_stream = *stream->row_stream;
   bool committed = false;
-  struct RollbackGuard {
-    MergeStream* s;
-    uint64_t offset;
-    const RowBlockStreamReader* row_stream;
-    bool* committed;
-    ~RollbackGuard() {
-      if (!*committed) {
-        s->row_stream = *row_stream;
-        (void)s->reader->Seek(offset);
+  const ScopeExit rollback([&] {
+    if (!committed) {
+      stream->row_stream = saved_row_stream;
+      if (const Status status = stream->reader->Seek(saved_offset);
+          !status.ok()) {
+        LOG(WARN) << "Could not restore sort merge cursor: " << status;
       }
     }
-  } rollback_guard{stream, saved_offset, &saved_row_stream, &committed};
+  });
   Row next;
   ASSIGN_OR_RETURN(bool, has_more, stream->row_stream->NextRow(&next));
   committed = true;

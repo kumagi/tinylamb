@@ -51,7 +51,9 @@ void RequireColumns(const Row& row, size_t count) {
 }
 
 std::string ValueKeyString(const Value& v) {
-  if (v.IsNull()) return "N:";
+  if (v.IsNull()) {
+    return "N:";
+  }
   if (v.type == ValueType::kInt64) {
     return "I:" + std::to_string(v.AsInt64());
   }
@@ -68,7 +70,7 @@ grpc::Status FlockNodeService::LoadDatabase(
     const proto::LoadDatabaseRequest* request,
     proto::LoadDatabaseResponse* response) {
   try {
-    std::lock_guard<std::mutex> lk(state_mu_);
+    std::scoped_lock lk(state_mu_);
     db_.reset();
     rank_ = request->rank();
     world_size_ = std::max<uint32_t>(1, request->world_size());
@@ -103,7 +105,7 @@ grpc::Status FlockNodeService::SetTopology(
     grpc::ServerContext* /*context*/, const proto::SetTopologyRequest* request,
     proto::SetTopologyResponse* response) {
   try {
-    std::lock_guard<std::mutex> lk(state_mu_);
+    std::scoped_lock lk(state_mu_);
     if (!exchange_) {
       throw std::runtime_error("LoadDatabase must be called before SetTopology");
     }
@@ -317,12 +319,15 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
     max_kth = std::max(max_kth, r[0].AsInt64());
   }
   const int64_t cutoff = std::max<int64_t>(
-      1, max_kth / world_size_ + (max_kth % world_size_ != 0));
+      1, (max_kth / world_size_) +
+             static_cast<int64_t>(max_kth % world_size_ != 0));
 
   // Round 2: Broadcast candidate keys with local count >= cutoff.
   std::vector<Row> local_cands;
   for (const auto& e : local_entries) {
-    if (e.count < cutoff) break;
+    if (e.count < cutoff) {
+      break;
+    }
     local_cands.push_back(Row({e.key}));
   }
   std::vector<Row> all_cands = exchange_->BroadcastRows(
@@ -346,13 +351,15 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
     ExchangeCounters fb = exchange_->GatherBlocks(
         attempt, "threshold_fallback",
         [&](Row& out) -> bool {
-          if (idx >= local_entries.size()) return false;
+          if (idx >= local_entries.size()) {
+            return false;
+          }
           out = Row({local_entries[idx].key, Value(local_entries[idx].count)});
           ++idx;
           return true;
         },
-        [&](Row&& row) {
-          rel->AddRow(std::move(row));
+        [&](Row&& gathered_row) {
+          rel->AddRow(std::move(gathered_row));
           Check(rel->GetStatus());
         });
     counters.Add(fb);
@@ -422,7 +429,9 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
   std::unordered_map<std::string, std::vector<Row>> build_ht;
   auto ingest_build_row = [&](Row&& r) {
     RequireColumns(r, 1);
-    if (r[0].IsNull()) return;
+    if (r[0].IsNull()) {
+      return;
+    }
     build_ht[ValueKeyString(r[0])].push_back(std::move(r));
   };
 
@@ -448,9 +457,13 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
   std::vector<uint32_t> proj(jp.projection().begin(), jp.projection().end());
   auto probe_row = [&](const Row& probe) {
     RequireColumns(probe, 1);
-    if (probe[0].IsNull()) return;
+    if (probe[0].IsNull()) {
+      return;
+    }
     auto it = build_ht.find(ValueKeyString(probe[0]));
-    if (it == build_ht.end()) return;
+    if (it == build_ht.end()) {
+      return;
+    }
     if (jp.count_only()) {
       AddCountOrSum(match_count, static_cast<int64_t>(it->second.size()));
       return;
@@ -465,7 +478,7 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
         }
         vals.push_back(slot < p_cols ? probe[slot] : build[slot - p_cols]);
       }
-      out_rows->push_back(Row(std::move(vals)));
+      out_rows->emplace_back(std::move(vals));
     }
   };
 
@@ -523,20 +536,26 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     std::vector<ColKey> cols;
     std::vector<IntRow> rows;
 
-    size_t IndexOf(const std::string& alias, const std::string& col) const {
+    [[nodiscard]] size_t IndexOf(const std::string& alias,
+                                 const std::string& col) const {
       for (size_t i = 0; i < cols.size(); ++i) {
-        if (cols[i].alias == alias && cols[i].col == col) return i;
+        if (cols[i].alias == alias && cols[i].col == col) {
+          return i;
+        }
       }
       throw std::runtime_error("missing transfer column: " + alias + "." + col);
     }
   };
 
   auto read_row = [](const Row& r, size_t width) {
-    if (r.Count() != width)
+    if (r.Count() != width) {
       throw std::runtime_error("transfer row width mismatch");
+    }
     IntRow result(width);
     for (size_t j = 0; j < width; ++j) {
-      if (!r[j].IsNull()) result[j] = r[j].AsInt64();
+      if (!r[j].IsNull()) {
+        result[j] = r[j].AsInt64();
+      }
     }
     return result;
   };
@@ -577,7 +596,9 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     const size_t src_pos = src.IndexOf(src_alias, src_col);
     FlockDomainFilter local_dom;
     for (const auto& r : src.rows) {
-      if (r[src_pos]) local_dom.Add(*r[src_pos]);
+      if (r[src_pos]) {
+        local_dom.Add(*r[src_pos]);
+      }
     }
     const std::string chan =
         "xfer/" + dir + "/" + src_alias + "." + src_col + "->" + dst_alias +
@@ -612,8 +633,12 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
 
   auto next_keyed_row = [](const IntRelation& rel, size_t key, size_t& idx,
                            Row& out) {
-    while (idx < rel.rows.size() && !rel.rows[idx][key]) ++idx;
-    if (idx >= rel.rows.size()) return false;
+    while (idx < rel.rows.size() && !rel.rows[idx][key]) {
+      ++idx;
+    }
+    if (idx >= rel.rows.size()) {
+      return false;
+    }
     std::vector<Value> v;
     v.reserve(rel.cols.size());
     for (const auto& x : rel.rows[idx++]) {
@@ -642,7 +667,9 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
           },
           [&](Row&& r) {
             auto row_v = read_row(r, child.cols.size());
-            if (!row_v[c_key]) return;
+            if (!row_v[c_key]) {
+              return;
+            }
             const int64_t k = *row_v[c_key];
             build_ht[k].push_back(std::move(row_v));
           });
@@ -663,9 +690,13 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
           },
           [&](Row&& r) {
             auto p_vals = read_row(r, current.cols.size());
-            if (!p_vals[p_key]) return;
+            if (!p_vals[p_key]) {
+              return;
+            }
             auto it = build_ht.find(*p_vals[p_key]);
-            if (it == build_ht.end()) return;
+            if (it == build_ht.end()) {
+              return;
+            }
             for (const auto& b_vals : it->second) {
               IntRow combined = p_vals;
               combined.insert(combined.end(), b_vals.begin(), b_vals.end());
@@ -689,8 +720,8 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       int64_t sum = 0;
       bool any = false;
       for (const auto& r : current.rows) {
-        if (r[pos]) {
-          if (__builtin_add_overflow(sum, *r[pos], &sum)) {
+        if (const auto& value = r[pos]; value.has_value()) {
+          if (__builtin_add_overflow(sum, *value, &sum)) {
             pv.front() = Value(int64_t{-1});
             break;
           }
@@ -710,13 +741,15 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
         throw std::overflow_error("INT64 aggregate overflow");
       }
       for (size_t i = 0; i < final_vals.size(); ++i) {
-        if (r[i + 1].IsNull()) continue;
+        if (r[i + 1].IsNull()) {
+          continue;
+        }
         int64_t sum = final_vals[i].IsNull() ? 0 : final_vals[i].AsInt64();
         AddCountOrSum(sum, r[i + 1].AsInt64());
         final_vals[i] = Value(sum);
       }
     }
-    out_rows->push_back(Row(std::move(final_vals)));
+    out_rows->emplace_back(std::move(final_vals));
   }
 
   CopyCounters(counters, stats);

@@ -106,7 +106,7 @@ def mlb_fixture(path):
     cases.append(("MLB suffix CASE", f"SELECT league, {expr} AS tag, COUNT(*) FROM mlb "
                   f"GROUP BY league, {expr} ORDER BY league, tag",
                   [(*k, v) for k, v in sorted(counts.items())]))
-    cases.append(("MLB grouped suffix", f"SELECT league, {expr} AS tag, SUM(n) FROM "
+    cases.append(("MLB grouped suffix", f"SELECT league, {expr} AS tag, CAST(SUM(n) AS BIGINT) FROM "
                   "(SELECT league,pos,COUNT(*) AS n FROM mlb GROUP BY league,pos) g "
                   f"GROUP BY league, {expr} ORDER BY league, tag", cases[-1][2]))
     return [(schema, rows)], cases
@@ -133,7 +133,9 @@ def pbench_fixture(path):
             total += sum(v * (dims[k][1] if join else 1) for k, v in facts if k == bucket)
         groups = ["SELECT SUM(s) AS s FROM (" + " UNION ALL ".join(leaves[i:i+8]) + ") leaf"
                   for i in range(0, width, 8)]
-        sql = "SELECT SUM(s) FROM (" + " UNION ALL ".join(groups) + ") branches"
+        # Declare the result on the wire even when the UNION branches are
+        # evaluated through a plan that cannot infer the enclosing SUM type.
+        sql = "SELECT CAST(SUM(s) AS BIGINT) FROM (" + " UNION ALL ".join(groups) + ") branches"
         cases.append((f"{width} branches", sql, [(total,)]))
         if width == 256:
             def multiplicity(joined):
@@ -354,14 +356,20 @@ def native_session(engine):
 
 
 @contextlib.contextmanager
-def session(engine, *, writing=False):
+def session(engine, *, writing=False, require_adbc=False):
     with contextlib.ExitStack() as stack:
         open_adbc = getattr(engine, 'open_query_adbc', None)
         arrow = open_adbc() if open_adbc is not None else None
+        if require_adbc and arrow is None:
+            raise RuntimeError(f"{engine.name} CostBench requires an ADBC connection")
         if arrow is not None:
             stack.callback(arrow.close)
         native_query, write = None, None
-        if arrow is None or (writing and engine.name != 'duckdb'):
+        if require_adbc and writing:
+            # Execute updates through the SQL query API as well. ClickHouse's
+            # ADBC driver supports INSERT here, without preparing it.
+            write = arrow.drain
+        elif arrow is None or (writing and engine.name != 'duckdb'):
             native_query, write = stack.enter_context(native_session(engine))
         elif writing:
             write = arrow.command
@@ -384,14 +392,15 @@ def insert_values(name, rows):
         "(" + ",".join(str(int(v)) for v in row) + ")" for row in rows)
 
 
-def mixed(engine):
+def mixed(engine, *, require_adbc=False):
     engine.create_table(ints("quotes", "batch_id sym bid"))
     engine.create_table(ints("quote_rollup", "batch_id sym n total"))
     samples = {key: [] for key in ("dashboard", "drilldown", "refresh", "ingest")}
     wall = []
     with contextlib.ExitStack() as stack:
-        writer, write = stack.enter_context(session(engine, writing=True))
-        readers = [stack.enter_context(session(engine))[0] for _ in range(READERS)]
+        writer, write = stack.enter_context(session(engine, writing=True, require_adbc=require_adbc))
+        readers = [stack.enter_context(session(engine, require_adbc=require_adbc))[0]
+                   for _ in range(READERS)]
 
         def ingest(b):
             write(insert_values("quotes", quotes(b)))
@@ -435,10 +444,14 @@ def mixed(engine):
         _, rows = writer("SELECT batch_id,sym,n,total FROM quote_rollup ORDER BY batch_id,sym")
         validate(rows,
                  [(*key, *values) for key, values in sorted(expected.items())])
-    return [dict(engine=engine.name, suite="CostBench", case=k, mode="mixed", ms=vs)
+    records = [dict(engine=engine.name, suite="CostBench", case=k, mode="mixed", ms=vs)
             for k, vs in samples.items()] + [
         dict(engine=engine.name, suite="CostBench", case="mixed round", mode="mixed",
              ms=wall, rows_per_round=BATCH_SIZE, readers=READERS)]
+    if require_adbc:
+        for record in records:
+            record["transport"] = engine.transport
+    return records
 
 
 def plot(report, out):

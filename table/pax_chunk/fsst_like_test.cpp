@@ -16,6 +16,7 @@
 
 #include "table/pax_chunk/fsst_like.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
@@ -24,6 +25,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/test_util.hpp"
 #include "gtest/gtest.h"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 
@@ -31,21 +33,20 @@ namespace tinylamb {
 namespace {
 
 std::vector<std::string> BuildLogPathDataset(size_t n) {
-  static constexpr const char* kServices[] = {
-      "api-gateway",  "cdn-edge",    "shop-frontend", "metrics-ingest",
-      "auth-service", "static-cdn",  "search-index",  "billing-core",
+  static constexpr std::array kServices{
+      "api-gateway",  "cdn-edge",   "shop-frontend", "metrics-ingest",
+      "auth-service", "static-cdn", "search-index",  "billing-core",
   };
-  static constexpr const char* kPaths[] = {
-      "/v1/users/",       "/v2/orders/",    "/v2/checkout/",
-      "/v1/items/",       "/v3/events/",    "/v2/sessions/",
-      "/v1/healthcheck/", "/v2/invoices/",
+  static constexpr std::array kPaths{
+      "/v1/users/",  "/v2/orders/",   "/v2/checkout/",    "/v1/items/",
+      "/v3/events/", "/v2/sessions/", "/v1/healthcheck/", "/v2/invoices/",
   };
-  static constexpr const char* kExts[] = {
+  static constexpr std::array kExts{
       ".json", ".html", ".csv", ".parquet", ".pb", ".txt",
   };
   std::vector<std::string> rows;
   rows.reserve(n);
-  std::mt19937_64 rng(42);
+  auto rng = SeededTestRng<std::mt19937_64>(42);
   for (size_t i = 0; i < n; ++i) {
     const char* svc = kServices[rng() % 8];
     const char* path = kPaths[rng() % 8];
@@ -114,7 +115,7 @@ TEST(FsstLikeTest, ExactParityAcrossPatternsAndEdgeCases) {
       "%shop-frontend%checkout%.json",
       "%_999999%",
       "POST ___-edge/%",
-      "\\%%\\_%\\\\literal",
+      R"(\%%\_%\\literal)",
       "aaaaabbbbbccccc",
       "%nonexistent_needle_xyz%",
       "%v2/orders/id_1%",
@@ -162,7 +163,7 @@ TEST(FsstLikeTest, MicrobenchmarkCompressedVsDecompress) {
     std::vector<std::string_view> views;
     views.reserve(kRowsPerGroup);
     for (uint32_t i = 0; i < kRowsPerGroup; ++i) {
-      const auto& s = all_rows[g * kRowsPerGroup + i];
+      const auto& s = all_rows[(g * kRowsPerGroup) + i];
       raw_bytes += s.size();
       views.emplace_back(s);
     }

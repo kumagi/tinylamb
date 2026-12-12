@@ -56,6 +56,10 @@ struct ScopedTempDir {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
   }
+  ScopedTempDir(const ScopedTempDir&) = delete;
+  ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+  ScopedTempDir(ScopedTempDir&&) = delete;
+  ScopedTempDir& operator=(ScopedTempDir&&) = delete;
   ~ScopedTempDir() {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -263,11 +267,11 @@ void FuzzTlcsRoundTrip(FuzzedDataProvider& fdp) {
     }
   }
   if (ec || !tlcs || tlcs->BlockCount() == 0) {
-    std::fprintf(stderr,
-                 "tlcs_file_fuzzer: expected non-empty .tlcs. file after "
-                 "successful compaction (ec=%s, found=%d, blocks=%u)\n",
-                 ec.message().c_str(), static_cast<int>(tlcs != nullptr),
-                 tlcs ? tlcs->BlockCount() : 0U);
+    (void)std::fprintf(stderr,
+                       "tlcs_file_fuzzer: expected non-empty .tlcs. file after "
+                       "successful compaction (ec=%s, found=%d, blocks=%u)\n",
+                       ec.message().c_str(), static_cast<int>(tlcs != nullptr),
+                       tlcs ? tlcs->BlockCount() : 0U);
     std::abort();
   }
 

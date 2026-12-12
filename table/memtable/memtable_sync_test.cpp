@@ -350,10 +350,10 @@ TEST_F(MemTableSyncTest,
        DurabilityCallbackReconfiguresAndRejectsReentrantSyncWithoutDeadlock) {
   MemTable mt(MakeSyncSchema());
   struct ReentrantCtx {
-    MemTable* mt;
+    MemTable* mt{nullptr};
     Status nested_status{Status::kSuccess};
     int calls{0};
-  } ctx{&mt};
+  } ctx{.mt = &mt};
 
   auto hook = [](const char*, size_t, void* raw) {
     auto* c = static_cast<ReentrantCtx*>(raw);

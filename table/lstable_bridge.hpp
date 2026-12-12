@@ -751,12 +751,15 @@ struct LSTableStore {
   struct LazyBlockScratch {
     LSTablePageBlock block;
     std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+    // A failed reservation can be retried by a streaming reader. A failed
+    // decode must still propagate as an error, even under memory pressure.
+    bool memory_limited{false};
   };
 
   [[nodiscard]] const LSTableColumnBlock* ResolveBlockColumn(
       size_t bi, slot_t col,
-      std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out)
-      const;
+      std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out,
+      bool* memory_limited = nullptr) const;
 
   [[nodiscard]] const LSTablePageBlock* MaterializeBlockView(
       size_t bi, LazyBlockScratch* scratch,

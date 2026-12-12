@@ -173,12 +173,6 @@ std::string Frame(char type, std::string_view body) {
   return out;
 }
 
-std::string CString(std::string_view value) {
-  std::string out(value);
-  out.push_back('\0');
-  return out;
-}
-
 std::string QueryMessage(std::string_view sql) {
   std::string body(sql);
   body.push_back('\0');  // the payload is a NUL-terminated string
@@ -1005,9 +999,10 @@ bool TryPostgresSession(const uint8_t* data, size_t size, bool verbose) {
       }
       std::vector<std::pair<char, std::string>> exchange;
       (void)conn.ReadMessages(2000, false, &exchange);
-      bool error_seen = false;
+      bool malformed_error_seen = false;
       size_t malformed_ready_count = 0;
-      (void)CheckExchange(exchange, &error_seen, &malformed_ready_count);
+      (void)CheckExchange(exchange, &malformed_error_seen,
+                          &malformed_ready_count);
       bool saw_protocol_error = false;
       for (const auto& [type, body] : exchange) {
         if (type != 'E') {
@@ -1029,14 +1024,15 @@ bool TryPostgresSession(const uint8_t* data, size_t size, bool verbose) {
           pos = end + 1;
         }
       }
-      if (!error_seen || !saw_protocol_error || malformed_ready_count != 0 ||
-          !conn.IsPeerClosed()) {
-        (void)fprintf(
-            stderr,
-            "malformed frame contract failed (error=%d, 08P01=%d, "
-            "ready=%zu, closed=%d)\n",
-            static_cast<int>(error_seen), static_cast<int>(saw_protocol_error),
-            malformed_ready_count, static_cast<int>(conn.IsPeerClosed()));
+      if (!malformed_error_seen || !saw_protocol_error ||
+          malformed_ready_count != 0 || !conn.IsPeerClosed()) {
+        (void)fprintf(stderr,
+                      "malformed frame contract failed (error=%d, 08P01=%d, "
+                      "ready=%zu, closed=%d)\n",
+                      static_cast<int>(malformed_error_seen),
+                      static_cast<int>(saw_protocol_error),
+                      malformed_ready_count,
+                      static_cast<int>(conn.IsPeerClosed()));
         return false;
       }
       conn.Close();

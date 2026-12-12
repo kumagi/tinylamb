@@ -538,7 +538,9 @@ TEST_F(SqlEngineCoverageTest, AnalyzeTableCanNameTheTableItself) {
   const auto list = ParseAnalyze("ANALYZE table , other;");
   const auto keyword = ParseAnalyze("ANALYZE TABLE other;");
 
-  ASSERT_TRUE(single && list && keyword);
+  if (!single || !list || !keyword) {
+    FAIL() << "ANALYZE target parsing failed";
+  }
   EXPECT_EQ(single->tables, std::vector<std::string>{"table"});
   EXPECT_EQ(list->tables, (std::vector<std::string>{"table", "other"}));
   EXPECT_EQ(keyword->tables, std::vector<std::string>{"other"});

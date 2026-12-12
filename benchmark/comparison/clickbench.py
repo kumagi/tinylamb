@@ -138,7 +138,7 @@ def prepare(args):
 
 
 class ClickHouse:
-    def __init__(self, url, database, threads, timeout, *, use_adbc=True):
+    def __init__(self, url, database, threads, timeout, *, use_adbc=True, adbc_settings=None):
         self.url = url.rstrip('/') + '/?'
         self.settings = {'database': database, 'max_threads': threads,
                          'output_format_json_quote_64bit_integers': 0,
@@ -146,9 +146,11 @@ class ClickHouse:
         self.timeout = timeout
         self.arrow = None
         if use_adbc:
-            self.arrow = adbc_support.clickhouse(
-                url, database, timeout, max_threads=threads, use_query_cache=0,
-                date_time_input_format='best_effort', output_format_arrow_string_as_string=1)
+            options = dict(max_threads=threads, use_query_cache=0,
+                           date_time_input_format='best_effort',
+                           output_format_arrow_string_as_string=1)
+            self.arrow = adbc_support.clickhouse(url, database, timeout,
+                                                 **(options | (adbc_settings or {})))
         self.transport = self.arrow.transport if self.arrow is not None else 'clickhouse-http-json'
         self.column_metadata = {}
 

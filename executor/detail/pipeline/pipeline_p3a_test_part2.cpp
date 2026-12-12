@@ -20,6 +20,7 @@
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -684,10 +685,7 @@ TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
 
 TEST(PipelineP3aTest, NonCombinableGroupAggFinalizeChargesFinishedOutput) {
   auto& mb = ProcessMemoryBudget::Global();
-  struct ResetGuard {
-    ProcessMemoryBudget* budget;
-    ~ResetGuard() { budget->ResetForTest(0); }
-  } guard{&mb};
+  const ScopeExit guard([&mb] { mb.ResetForTest(0); });
   mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
   QueryMemoryCoordinator coord(&mb);
   auto grant_or = coord.AcquireGrant(2ULL << 20, 2ULL << 20);
@@ -744,7 +742,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
       Row({Value(), Value(int64_t{999})}),
   };
 
-  auto normalize = [](std::vector<Row> rows) {
+  auto normalize = [](const std::vector<Row>& rows) {
     std::vector<std::string> out;
     out.reserve(rows.size());
     for (const Row& r : rows) {
@@ -947,7 +945,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggParallelDop4Parity) {
   }
   right_rows.push_back(Row({Value(), Value(int64_t{777})}));
 
-  auto normalize = [](std::vector<Row> rows) {
+  auto normalize = [](const std::vector<Row>& rows) {
     std::vector<std::string> out;
     out.reserve(rows.size());
     for (const Row& r : rows) {
@@ -1001,10 +999,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
   auto txn = db->BeginContext();
 
   auto& mb = ProcessMemoryBudget::Global();
-  struct ResetSpillGuard {
-    ProcessMemoryBudget* budget;
-    ~ResetSpillGuard() { budget->SetTestAlwaysSpill(false); }
-  } guard{&mb};
+  const ScopeExit guard([&mb] { mb.SetTestAlwaysSpill(false); });
   mb.SetTestAlwaysSpill(true);
   OpBudgetOverrideGuard op_guard(64ULL << 10);
 
@@ -1030,7 +1025,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
   }
   right_rows.push_back(Row({Value(), Value(int64_t{42})}));
 
-  auto normalize = [](std::vector<Row> rows) {
+  auto normalize = [](const std::vector<Row>& rows) {
     std::vector<std::string> out;
     out.reserve(rows.size());
     for (const Row& r : rows) {
@@ -1142,10 +1137,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggC4LeftJoinNullVarcharDop32AndSpill) {
   auto run_case = [&](size_t requested_dop, size_t budget_override,
                       size_t grant_limit_bytes) {
     ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
-    struct ResetMb {
-      ProcessMemoryBudget* b;
-      ~ResetMb() { b->ResetForTest(0); }
-    } mb_guard{&mb};
+    const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
     std::optional<OpBudgetOverrideGuard> op_guard;
     if (budget_override > 0) {
       op_guard.emplace(budget_override);
@@ -1297,7 +1289,9 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
     for (const Row& r : rows) {
       std::ostringstream oss;
       for (size_t i = 0; i + 1 < r.Count(); ++i) {
-        if (i > 0) oss << '|';
+        if (i > 0) {
+          oss << '|';
+        }
         oss << r[i];
       }
       oss << '|'
@@ -1314,10 +1308,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
   // dop=32 AND OocFusedHashProbeAggSink Grace probe alongside OocGroupAggSink
   // spill.
   ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
-  struct ResetMb {
-    ProcessMemoryBudget* b;
-    ~ResetMb() { b->ResetForTest(0); }
-  } mb_guard{&mb};
+  const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
   const size_t grant_bytes = 2ULL << 20;
   mb.ResetForTest(grant_bytes * 2, grant_bytes * 2, grant_bytes * 2, false);
 
@@ -1340,10 +1331,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
 TEST(PipelineP3aTest,
      HashBuildSink32WorkersTightGrantSpillDoesNotExhaustGrant) {
   ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
-  struct ResetMb {
-    ProcessMemoryBudget* b;
-    ~ResetMb() { b->ResetForTest(0); }
-  } mb_guard{&mb};
+  const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
   const size_t grant_bytes = 2ULL << 20;
   mb.ResetForTest(grant_bytes * 2, grant_bytes * 2, grant_bytes * 2, false);
 

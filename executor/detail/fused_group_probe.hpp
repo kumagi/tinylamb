@@ -184,6 +184,7 @@ struct FusedProbeSource {
   bool compact_raw_left_key{false};
   bool compact_counts{false};
   bool compact_log_allowed{false};
+  bool dense_split_counts{false};
 };
 
 struct FusedProbeKeys {

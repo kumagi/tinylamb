@@ -14,8 +14,11 @@ size_t ParseDictPartitionMinDomain(std::string_view text) {
   size_t value = 0;
   if (!text.empty()) {
     const auto* end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
-    if (ec == std::errc{} && ptr == end && value >= 16) return value;
+    const auto [ptr, ec] =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec == std::errc{} && ptr == end && value >= 16) {
+      return value;
+    }
   }
   return 65536;
 }
@@ -1200,7 +1203,7 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
       const char* env =
           ::tinylamb::platform::GetEnv("TINYLAMB_DICT_PARTITION_MIN_DOMAIN");
       const size_t partition_min_domain =
-          ParseDictPartitionMinDomain(env ? env : "");
+          ParseDictPartitionMinDomain((env != nullptr) ? env : "");
       const uint8_t code_bytes =
           is_narrow ? uint8_t{1} : static_cast<uint8_t>(dictionary.wide_code_bytes);
       const bool packed = !is_narrow && (dictionary.packed_code_bits != 0);
@@ -1358,9 +1361,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
                   if (cnt == 0U) {
                     continue;
                   }
-                  std::memset(local_table.data(), 0,
-                              local_table.size() *
-                                  sizeof(PaxCompressedJit::DictGroupAggSlot));
+                  std::ranges::fill(local_table,
+                                    PaxCompressedJit::DictGroupAggSlot{});
                   if (!PaxCompressedJit::DictGroupAggPartitionChunk(
                           cnt, spec,
                           scattered_codes.data() +
@@ -4314,7 +4316,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
     if (br.empty()) {
       return std::optional<Relation>{};
     }
-    std::optional<slot_t> br_proj_col;
+    const slot_t br_proj_col = br.front().left;
     for (const TypedFilterCompare& cmp : br) {
       if (!cmp.constant_payload || !cmp.string_payload ||
           cmp.left >= schema.ColumnCount() ||
@@ -4327,14 +4329,12 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
           cmp.op != BinaryOperation::kNotLike) {
         return std::optional<Relation>{};
       }
-      if (!br_proj_col.has_value()) {
-        br_proj_col = cmp.left;
-      } else if (*br_proj_col != cmp.left) {
+      if (br_proj_col != cmp.left) {
         return std::optional<Relation>{};
       }
     }
     const slot_t full_col =
-        projection.empty() ? *br_proj_col : projection[*br_proj_col];
+        projection.empty() ? br_proj_col : projection[br_proj_col];
     if (full_col >= store.dictionaries.size()) {
       return std::optional<Relation>{};
     }
@@ -4399,7 +4399,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
   const auto started = std::chrono::steady_clock::now();
   uint64_t total_cnt = 0;
   uint64_t total_vcnt = 0;
-  __int128 total_sum = 0;
+  __int128_t total_sum = 0;
 
   if (store.total_rows > 0) {
     constexpr size_t kTileRows = 16384;
@@ -4409,7 +4409,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
         std::max<size_t>(1, (store.total_rows + kTileRows - 1) / kTileRows));
     std::vector<uint64_t> w_cnt(workers, 0);
     std::vector<uint64_t> w_vcnt(workers, 0);
-    std::vector<__int128> w_sum(workers, 0);
+    std::vector<__int128_t> w_sum(workers, 0);
     std::atomic<bool> failed{false};
 
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
@@ -4428,7 +4428,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
       }
       uint64_t lc = 0;
       uint64_t lvc = 0;
-      __int128 ls = 0;
+      __int128_t ls = 0;
       for (size_t pos = begin; pos < end && !failed.load(std::memory_order_relaxed);
            pos += kTileRows) {
         const uint32_t tile_n =

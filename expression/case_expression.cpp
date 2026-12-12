@@ -120,7 +120,7 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
     return first;
   }
   if (all_date_or_varchar && has_date) {
-    return Type(TypeTag::kDate);
+    return {TypeTag::kDate};
   }
   const bool all_numeric =
       std::ranges::all_of(branch_types, [](const Type& type) {

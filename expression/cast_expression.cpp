@@ -1175,7 +1175,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
     if (upper == "STRING FORMAT BASE64") {
       return Value(json_text::EncodeBase64(raw));
     }
-    static constexpr char kHexDigits[] = "0123456789abcdef";
+    constexpr std::string_view kHexDigits = "0123456789abcdef";
     std::string out;
     out.reserve(raw.size() * 2);
     for (const char ch : raw) {
@@ -1336,8 +1336,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
     const auto [ptr, ec] =
         std::from_chars(inner.data(), inner.data() + inner.size(), parsed_dim);
     if (ec != std::errc() || ptr != inner.data() + inner.size() ||
-        parsed_dim < 1 ||
-        parsed_dim > static_cast<int64_t>(kMaxVectorDimension)) {
+        parsed_dim < 1 || std::cmp_greater(parsed_dim, kMaxVectorDimension)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "VECTOR dimension out of range");
     }
@@ -1384,7 +1383,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             return StatusError(StatusCode::kInvalidArgument,
                                "VECTOR elements must be finite");
           }
-          const float f = static_cast<float>(d);
+          const auto f = static_cast<float>(d);
           if (!std::isfinite(f)) {
             return StatusError(StatusCode::kIsInfinity,
                                "VECTOR element overflows float32");
@@ -2055,9 +2054,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                   ? Numeric128::kDefaultPrecision
                   : num_params.precision;
           s = num_params.scale;
-          if (s > p) {
-            s = p;
-          }
+          s = std::min(s, p);
         }
         if (val.type == ValueType::kNumeric) {
           ASSIGN_OR_RETURN(Numeric128, res, val.AsNumeric().Rescale(p, s));

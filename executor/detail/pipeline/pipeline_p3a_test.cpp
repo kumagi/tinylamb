@@ -22,6 +22,7 @@
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -803,9 +804,8 @@ TEST(PipelineP3aTest,
       AggregateExpressionExp(AggregationType::kCount, Expression()),
   };
   ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
-  struct ResetSpill {
-    ~ResetSpill() { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); }
-  } reset_spill;
+  const ScopeExit reset_spill(
+      [] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
 
   ASSIGN_OR_ASSERT_FAIL(
       QueryMemoryGrant, grant,
@@ -905,8 +905,8 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
     std::vector<Row> rows;
     rows.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-      const int64_t k = static_cast<int64_t>((i * 37 + 13) % 97);
-      const int64_t v = static_cast<int64_t>(i % 500);
+      const auto k = static_cast<int64_t>((i * 37 + 13) % 97);
+      const auto v = static_cast<int64_t>(i % 500);
       rows.emplace_back(std::vector<Value>{
           Value(k), Value(v), Value("s_" + std::to_string(k % 19))});
     }
@@ -925,7 +925,7 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
     }
     return chunks;
   };
-  auto canonical_rows = [](std::vector<Row> rows) {
+  auto canonical_rows = [](const std::vector<Row>& rows) {
     std::vector<std::string> out;
     out.reserve(rows.size());
     for (const Row& r : rows) {
@@ -939,11 +939,8 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
             Column("s", ValueType::kVarChar)});
 
-  struct ResetSpillGuard {
-    ~ResetSpillGuard() {
-      ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
-    }
-  } reset_spill;
+  const ScopeExit reset_spill(
+      [] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
 
   for (const bool force_spill : {false, true}) {
     ProcessMemoryBudget::Global().SetTestAlwaysSpill(force_spill);

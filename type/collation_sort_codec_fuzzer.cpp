@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -168,6 +169,10 @@ bool ValuesBitEqual(const Value& a, const Value& b) {
       }
       return true;
     }
+    case ValueType::kBytes:
+    case ValueType::kStruct:
+    case ValueType::kNumeric:
+      break;
   }
   return false;
 }
@@ -218,9 +223,12 @@ void FuzzCollationAndSortOrder(Cursor& c) {
   const Value b = c.NextValue(1);
   const Value d = c.NextValue(1);
 
-  (void)order.Observe(a);
-  (void)order.Observe(b);
-  (void)order.Observe(d);
+  for (const Value* value : {&a, &b, &d}) {
+    const Status status = order.Observe(*value);
+    if (!status.ok() && status.GetCode() != StatusCode::kInvalidArgument) {
+      Fail("SortKeyOrder", "unexpected error while resolving a collation");
+    }
+  }
 
   // Reflexivity
   if (order.Compare(a, a) != 0 || order.Compare(b, b) != 0 ||
@@ -341,7 +349,7 @@ void FuzzCorruptRowBlockDecode(const uint8_t* data, size_t size) {
   (void)DecodeSpillRow(&sv2);
   std::string_view sv3(reinterpret_cast<const char*>(data), size);
   std::vector<Row> rows;
-  (void)DecodeRowBlock(&sv3, &rows);
+  std::ignore = DecodeRowBlock(&sv3, &rows);
 }
 
 }  // namespace

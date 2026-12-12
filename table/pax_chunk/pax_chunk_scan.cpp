@@ -7533,8 +7533,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
                   trace(98, pos);
                   return w;
                 }
-                const auto byte =
-                    static_cast<uint8_t>(b.data()[base_off + pos++]);
+                const auto byte = static_cast<uint8_t>(b[base_off + pos++]);
                 z |= static_cast<uint64_t>(byte & 0x7FU) << (bi * 7);
                 if ((byte & 0x80U) == 0) {
                   done = true;
@@ -9918,9 +9917,9 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
           } else {
             // All-null group: writer stores [0, 0], [INT64_MAX, INT64_MIN], or
             // unbounded [INT64_MIN, INT64_MAX].
-            if (!(stored_mn == 0 && stored_mx == 0) &&
-                !(stored_mn == INT64_MAX && stored_mx == INT64_MIN) &&
-                !(stored_mn == INT64_MIN && stored_mx == INT64_MAX)) {
+            if ((stored_mn != 0 || stored_mx != 0) &&
+                (stored_mn != INT64_MAX || stored_mx != INT64_MIN) &&
+                (stored_mn != INT64_MIN || stored_mx != INT64_MAX)) {
               return false;
             }
           }

@@ -1530,9 +1530,9 @@ bool SameIndexKey(const Index& index, const Row& left, const Row& right) {
       continue;
     }
     if (a.type == ValueType::kDouble) {
-      if (!(a.value.double_value == b.value.double_value ||
-            (std::isnan(a.value.double_value) &&
-             std::isnan(b.value.double_value)))) {
+      if (a.value.double_value != b.value.double_value &&
+          (!std::isnan(a.value.double_value) ||
+           !std::isnan(b.value.double_value))) {
         return false;
       }
       continue;

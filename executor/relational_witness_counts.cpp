@@ -32,6 +32,7 @@
 #include "executor/detail/relational_fast_paths.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/relational_order_domain.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -2083,10 +2084,11 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
   }
   const size_t ob = o_use_tlcs ? o_tlcs->BlockCount() : o_store->blocks.size();
   const size_t ow = std::max<size_t>(1, ParallelWorkerCount(ob));
-  std::vector<std::vector<int64_t>> w_okeys(ow);
+  // Retaining every qualifying key can dwarf the bitmap. First measure
+  // the domain, then replay the same clean snapshot into the charged index.
+  std::vector<OrderKeyDomain> ranges(ow);
   std::atomic<bool> o_decode_failed{false};
-  auto scan_o = [&](size_t w) {
-    auto& out = w_okeys[w];
+  auto scan_o = [&](size_t w, auto&& emit) {
     if (o_use_tlcs) {
       const std::array<slot_t, 2> o_cols{*o_pk_slot, *o_stat_slot};
       std::vector<uint8_t> io_scratch;
@@ -2119,7 +2121,7 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
           if (c_st.VarcharAt(r) != o_stat_val) {
             continue;
           }
-          out.push_back(c_pk.int_cells[r]);
+          emit(c_pk.int_cells[r]);
         }
       }
       return;
@@ -2140,55 +2142,33 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         if (c_st.VarcharAt(r) != o_stat_val) {
           continue;
         }
-        out.push_back(c_pk.IntAt(r));
+        emit(c_pk.IntAt(r));
       }
     }
   };
-  if (RunParallelTasks(ow, scan_o) != Status::kSuccess ||
+  if (RunParallelTasks(ow,
+                       [&](size_t w) {
+                         OrderKeyDomain local;
+                         scan_o(w, [&](int64_t key) { local.Observe(key); });
+                         ranges[w] = local;
+                       }) != Status::kSuccess ||
       o_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
-  size_t tot_o = 0;
-  int64_t o_min = std::numeric_limits<int64_t>::max();
-  int64_t o_max = std::numeric_limits<int64_t>::min();
-  for (const auto& v : w_okeys) {
-    tot_o += v.size();
-    for (int64_t k : v) {
-      o_min = std::min(o_min, k);
-      o_max = std::max(o_max, k);
-    }
+  OrderKeyDomain domain;
+  for (const auto& range : ranges) {
+    domain.Merge(range);
   }
-  if (tot_o == 0) {
+  if (domain.count == 0) {
     return std::optional<Relation>(make_empty());
   }
-  const uint64_t o_diff =
-      static_cast<uint64_t>(o_max) - static_cast<uint64_t>(o_min);
-  const bool o_span_overflow = (o_diff == std::numeric_limits<uint64_t>::max());
-  uint64_t o_stride = 0;
-  for (const auto& v : w_okeys) {
-    for (int64_t k : v) {
-      const uint64_t d =
-          static_cast<uint64_t>(k) - static_cast<uint64_t>(o_min);
-      if (d != 0) {
-        o_stride = o_stride == 0 ? d : std::gcd(o_stride, d);
-        if (o_stride == 1) {
-          break;
-        }
-      }
-    }
-    if (o_stride == 1) {
-      break;
-    }
-  }
-  if (o_stride == 0) {
-    o_stride = 1;
-  }
+  const int64_t o_min = domain.low;
+  const int64_t o_max = domain.high;
+  const uint64_t o_stride = std::max<uint64_t>(1, domain.stride);
   const bool o_stride_pow2 = (o_stride & (o_stride - 1)) == 0;
   const unsigned o_stride_shift =
       o_stride_pow2 ? static_cast<unsigned>(std::countr_zero(o_stride)) : 0U;
   const uint64_t o_stride_mask = o_stride - 1ULL;
-  const uint64_t o_scaled_span =
-      o_span_overflow ? 0 : ((o_diff / o_stride) + 1ULL);
   auto ord_key_to_slot = [&](int64_t ok, size_t* out_slot) noexcept -> bool {
     const uint64_t d = static_cast<uint64_t>(ok) - static_cast<uint64_t>(o_min);
     if (o_stride == 1) {
@@ -2208,43 +2188,71 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
     *out_slot = static_cast<size_t>(d / o_stride);
     return true;
   };
-  const bool use_bitset =
-      (o_scaled_span != 0 && o_scaled_span <= 1024000000ULL);
-  std::vector<uint64_t> o_bits;
-  FlatIntKeyMap<uint8_t> o_map;
-  if (use_bitset) {
-    o_bits.assign(static_cast<size_t>((o_scaled_span + 63) >> 6), 0);
-    for (const auto& v : w_okeys) {
-      for (int64_t k : v) {
-        size_t off = 0;
-        ord_key_to_slot(k, &off);
-        const uint64_t mask = uint64_t{1} << (off & 63);
-        if ((o_bits[off >> 6] & mask) != 0) {
-          return std::optional<Relation>{};  // Duplicate o_orderkey ->
-                                             // fallback.
-        }
-        o_bits[off >> 6] |= mask;
-      }
-    }
-  } else if (tot_o <= 16000000ULL) {
-    o_map.Reserve(tot_o);
-    for (const auto& v : w_okeys) {
-      for (int64_t k : v) {
-        bool emp = false;
-        uint8_t* sl = o_map.TryEmplace(k, &emp);
-        if (!emp) {
-          return std::optional<Relation>{};  // Duplicate o_orderkey ->
-                                             // fallback.
-        }
-        *sl = 1;
-      }
-    }
-  } else {
+  const uint64_t words = domain.Words();
+  // A sorted vector is cheaper on sparse domains. Both choices cost
+  // eight bytes per slot and must fit the current query grant.
+  const bool use_bitset = words <= domain.count;
+  const size_t slots = use_bitset ? static_cast<size_t>(words) : domain.count;
+  if (slots > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
     return std::optional<Relation>{};
   }
-  w_okeys.clear();
-  w_okeys.shrink_to_fit();
-
+  auto index_charge = TryReserveQueryMemory(slots * sizeof(uint64_t));
+  if (!index_charge) {
+    return std::optional<Relation>{};
+  }
+  std::vector<uint64_t> o_bits;
+  std::vector<int64_t> sparse;
+  if (use_bitset) {
+    o_bits.resize(slots);
+  } else {
+    sparse.resize(slots);
+  }
+  std::vector<size_t> offsets(ow + 1);
+  for (size_t w = 0; w < ow; ++w) {
+    offsets[w + 1] = offsets[w] + ranges[w].count;
+  }
+  if (RunParallelTasks(
+          ow,
+          [&](size_t w) {
+            size_t cursor = offsets[w];
+            scan_o(w, [&](int64_t key) {
+              const size_t position = cursor;
+              if (position >= offsets[w + 1] || key < o_min || key > o_max) {
+                o_decode_failed.store(true, std::memory_order_relaxed);
+                return;
+              }
+              cursor = position + 1;
+              if (!use_bitset) {
+                sparse[position] = key;
+                return;
+              }
+              size_t off = 0;
+              if (!ord_key_to_slot(key, &off)) {
+                o_decode_failed.store(true, std::memory_order_relaxed);
+                return;
+              }
+              const uint64_t mask = uint64_t{1} << (off & 63);
+              // Blocks can share a word, and duplicates across workers must
+              // decline the optimization just like duplicates within a block.
+              if ((std::atomic_ref<uint64_t>(o_bits[off >> 6])
+                       .fetch_or(mask, std::memory_order_relaxed) &
+                   mask) != 0) {
+                o_decode_failed.store(true, std::memory_order_relaxed);
+              }
+            });
+            if (cursor != offsets[w + 1]) {
+              o_decode_failed.store(true, std::memory_order_relaxed);
+            }
+          }) != Status::kSuccess ||
+      o_decode_failed.load(std::memory_order_relaxed)) {
+    return std::optional<Relation>{};
+  }
+  if (!use_bitset) {
+    std::ranges::sort(sparse);
+    if (std::ranges::adjacent_find(sparse) != sparse.end()) {
+      return std::optional<Relation>{};
+    }
+  }
   auto lookup_ord = [&](int64_t ok) noexcept -> bool {
     if (ok < o_min || ok > o_max) {
       return false;
@@ -2256,7 +2264,7 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       }
       return (o_bits[off >> 6] & (uint64_t{1} << (off & 63))) != 0;
     }
-    return o_map.Find(ok) != nullptr;
+    return std::ranges::binary_search(sparse, ok);
   };
 
   // Step 3: Single-pass parallel scan of F (`lineitem`) in contiguous worker
@@ -2289,7 +2297,7 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
     int64_t all_max{std::numeric_limits<int64_t>::min()};
     int64_t late_min{std::numeric_limits<int64_t>::max()};
     int64_t late_max{std::numeric_limits<int64_t>::min()};
-    uint32_t qual_late_cnt{0};
+    int64_t qual_late_cnt{0};
     bool has_all{false};
     bool has_late{false};
   };
@@ -2341,6 +2349,9 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
   };
   std::vector<WorkerState> w_states(fw);
   std::atomic<bool> any_non_mono{false};
+  std::atomic<bool> scan_failed{false};
+  std::vector<size_t> rank;
+  std::vector<OrderWitness> unordered;
 
   auto scan_f = [&](size_t w) {
     const size_t b_begin = (fb * w) / fw;
@@ -2354,6 +2365,30 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
     int64_t prev_seen_ok = std::numeric_limits<int64_t>::min();
 
     auto flush_cur = [&]() noexcept {
+      if (!unordered.empty()) {
+        have_cur = false;
+        if (!cur.has_all) {
+          return;
+        }
+        size_t off = 0;
+        if (!ord_key_to_slot(cur.key, &off)) {
+          scan_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const uint64_t below = (uint64_t{1} << (off & 63)) - 1;
+        const size_t slot =
+            rank[off >> 6] +
+            static_cast<size_t>(std::popcount(o_bits[off >> 6] & below));
+        if (slot >= unordered.size() ||
+            !unordered[slot].MergeRun(
+                cur.has_late ? cur.late_min : cur.all_min,
+                static_cast<uint64_t>(cur.qual_late_cnt),
+                cur.all_min != cur.all_max,
+                cur.has_late && cur.late_min != cur.late_max)) {
+          scan_failed.store(true, std::memory_order_relaxed);
+        }
+        return;
+      }
       if (!ws.has_first) {
         ws.first_state = cur;
         ws.has_first = true;
@@ -2374,7 +2409,7 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         if (!ws.saw_any_key) {
           ws.saw_any_key = true;
           ws.first_seen_ok = ok;
-        } else if (ok < prev_seen_ok) {
+        } else if (unordered.empty() && ok < prev_seen_ok) {
           ws.monotonic = false;
           any_non_mono.store(true, std::memory_order_relaxed);
           return false;
@@ -2436,7 +2471,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         return col.int_cells[r];
       };
       for (size_t b = b_begin; b < b_end; ++b) {
-        if (any_non_mono.load(std::memory_order_relaxed)) {
+        if (any_non_mono.load(std::memory_order_relaxed) ||
+            scan_failed.load(std::memory_order_relaxed)) {
           return;
         }
         if (!f_tlcs
@@ -2446,8 +2482,7 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
                                       &io_scratch,
                                       /*allow_zero_copy_cache=*/true)
                  .ok()) {
-          ws.monotonic = false;
-          any_non_mono.store(true, std::memory_order_relaxed);
+          scan_failed.store(true, std::memory_order_relaxed);
           return;
         }
         if (blk.row_count == 0) {
@@ -2464,7 +2499,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         return col.IntAt(r);
       };
       for (size_t b = b_begin; b < b_end; ++b) {
-        if (any_non_mono.load(std::memory_order_relaxed)) {
+        if (any_non_mono.load(std::memory_order_relaxed) ||
+            scan_failed.load(std::memory_order_relaxed)) {
           return;
         }
         const LSTablePageBlock& blk = f_store->blocks[b];
@@ -2478,6 +2514,12 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         }
       }
     }
+    if (!unordered.empty()) {
+      if (have_cur) {
+        flush_cur();
+      }
+      return;
+    }
     ws.last_seen_ok = prev_seen_ok;
     if (have_cur) {
       if (!ws.has_first) {
@@ -2489,59 +2531,94 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       }
     }
   };
-  if (RunParallelTasks(fw, scan_f) != Status::kSuccess ||
-      any_non_mono.load(std::memory_order_relaxed)) {
+  if (RunParallelTasks(fw, scan_f) != Status::kSuccess || scan_failed.load()) {
     return std::optional<Relation>{};
   }
-
-  // Verify inter-worker monotonicity so boundary keys are strictly contiguous.
-  bool have_prev_w = false;
+  bool sorted = !any_non_mono.load();
   int64_t prev_w_last = std::numeric_limits<int64_t>::min();
-  for (size_t w = 0; w < fw; ++w) {
-    if (!w_states[w].monotonic) {
-      return std::optional<Relation>{};
-    }
-    if (!w_states[w].saw_any_key) {
+  for (const auto& ws : w_states) {
+    if (!ws.saw_any_key) {
       continue;
     }
-    if (have_prev_w && w_states[w].first_seen_ok < prev_w_last) {
+    if (!ws.monotonic || ws.first_seen_ok < prev_w_last) {
+      sorted = false;
+    }
+    prev_w_last = ws.last_seen_ok;
+  }
+
+  std::vector<int64_t> total_counts(num_grps, 0);
+  if (!sorted) {
+    // A bulk import may interleave sorted runs. Rank the set bits of
+    // qualifying orders so the replay costs one word per qualifying order,
+    // not per possible key. Discard all speculative ordered counts.
+    if (!use_bitset || domain.count > (std::numeric_limits<size_t>::max() -
+                                       o_bits.size() * sizeof(size_t)) /
+                                          sizeof(OrderWitness)) {
       return std::optional<Relation>{};
     }
-    have_prev_w = true;
-    prev_w_last = w_states[w].last_seen_ok;
-  }
+    auto replay_charge =
+        TryReserveQueryMemory((o_bits.size() * sizeof(size_t)) +
+                              (domain.count * sizeof(OrderWitness)));
+    if (!replay_charge) {
+      return std::optional<Relation>{};
+    }
+    rank.resize(o_bits.size());
+    size_t keys = 0;
+    for (size_t i = 0; i < o_bits.size(); ++i) {
+      rank[i] = keys;
+      keys += static_cast<size_t>(std::popcount(o_bits[i]));
+    }
+    if (keys != domain.count) {
+      return std::optional<Relation>{};
+    }
+    unordered.resize(keys);
+    any_non_mono.store(false);
+    if (RunParallelTasks(fw, scan_f) != Status::kSuccess ||
+        scan_failed.load()) {
+      return std::optional<Relation>{};
+    }
+    for (const auto& item : unordered) {
+      if (!item.Qualifies()) {
+        continue;
+      }
+      if (const auto* gid = supp_to_grp.Find(item.Supplier())) {
+        total_counts[*gid] += static_cast<int64_t>(item.LateCount());
+      }
+    }
+    decltype(unordered){}.swap(unordered);
+    decltype(rank){}.swap(rank);
+  } else {
+    // Merge interior worker counts and boundary runs across workers.
 
-  // Merge interior worker counts and boundary runs across workers.
-  std::vector<int64_t> total_counts(num_grps, 0);
-  bool have_boundary = false;
-  KeyState boundary;
-  auto push_boundary = [&](const KeyState& st) noexcept {
-    if (!have_boundary) {
-      boundary = st;
-      have_boundary = true;
-    } else if (st.key == boundary.key) {
-      merge_state(boundary, st);
-    } else {
+    bool have_boundary = false;
+    KeyState boundary;
+    auto push_boundary = [&](const KeyState& st) noexcept {
+      if (!have_boundary) {
+        boundary = st;
+        have_boundary = true;
+      } else if (st.key == boundary.key) {
+        merge_state(boundary, st);
+      } else {
+        eval_state(boundary, total_counts);
+        boundary = st;
+      }
+    };
+    for (size_t w = 0; w < fw; ++w) {
+      const WorkerState& ws = w_states[w];
+      for (size_t g = 0; g < num_grps; ++g) {
+        total_counts[g] += ws.counts[g];
+      }
+      if (ws.has_first) {
+        push_boundary(ws.first_state);
+      }
+      if (ws.has_last) {
+        push_boundary(ws.last_state);
+      }
+    }
+    if (have_boundary) {
       eval_state(boundary, total_counts);
-      boundary = st;
-    }
-  };
-  for (size_t w = 0; w < fw; ++w) {
-    const WorkerState& ws = w_states[w];
-    for (size_t g = 0; g < num_grps; ++g) {
-      total_counts[g] += ws.counts[g];
-    }
-    if (ws.has_first) {
-      push_boundary(ws.first_state);
-    }
-    if (ws.has_last) {
-      push_boundary(ws.last_state);
     }
   }
-  if (have_boundary) {
-    eval_state(boundary, total_counts);
-  }
-
   // Step 4: Build output rows, apply ORDER BY + OFFSET/LIMIT.
   struct OutRow {
     size_t grp{0};

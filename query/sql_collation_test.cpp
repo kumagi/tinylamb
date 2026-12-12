@@ -497,7 +497,7 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     EXPECT_EQ(ci_plan.find("Sort"), std::string::npos) << ci_plan;
     const std::vector<std::string> ci_names =
         Order("SELECT name FROM users ORDER BY name");
-    ASSERT_EQ(ci_names.size(), 5u);
+    ASSERT_EQ(ci_names.size(), 5U);
     EXPECT_EQ(ci_names[2], "alpha");
     EXPECT_EQ(ci_names[3], "bob");
     EXPECT_EQ(ci_names[4], "Charlie");

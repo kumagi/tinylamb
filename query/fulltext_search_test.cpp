@@ -16,6 +16,7 @@
 
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -120,8 +121,12 @@ class FulltextSearchTest : public ::testing::Test {
 
   std::vector<int64_t> Ids(const std::string& table, const std::string& query) {
     std::vector<int64_t> ids;
-    for (const Row& row : Sql("SELECT id FROM " + table +
-                              " WHERE SEARCH_SUBSTRING(body, " + query + ")")) {
+    std::string sql = "SELECT id FROM ";
+    sql.append(table)
+        .append(" WHERE SEARCH_SUBSTRING(body, ")
+        .append(query)
+        .append(")");
+    for (const Row& row : Sql(sql)) {
       ids.push_back(row[0].value.int_value);
     }
     std::ranges::sort(ids);
@@ -276,7 +281,7 @@ TEST_F(FulltextSearchTest, LikeShapesAgreeWithThePlainTable) {
     for (const char* table : {"docs", "plain"}) {
       std::string text;
       std::string sql = query;
-      for (size_t pos; (pos = sql.find("$t")) != std::string::npos;) {
+      for (size_t pos = 0; (pos = sql.find("$t")) != std::string::npos;) {
         sql.replace(pos, 2, table);
       }
       for (const Row& row : Sql(sql)) {
@@ -308,8 +313,9 @@ TEST_F(FulltextSearchTest, LikeErrorsMatchThePlainTable) {
 namespace {
 
 // Ids in the order the statement returns them (heap order, no ORDER BY).
-std::vector<int64_t> UnsortedIds(std::vector<Row> rows) {
+std::vector<int64_t> UnsortedIds(const std::vector<Row>& rows) {
   std::vector<int64_t> ids;
+  ids.reserve(rows.size());
   for (const Row& row : rows) {
     ids.push_back(row[0].value.int_value);
   }
@@ -587,7 +593,7 @@ TEST_F(FulltextSearchTest, LongBodySpansSeveralBatchRecords) {
   // more than one kLsmPutBatch record (4096 keys) holds.
   constexpr int kAlphabet = 65;
   std::vector<int> sequence;
-  std::vector<int> a(2 * kAlphabet + 1, 0);
+  std::vector<int> a((2 * kAlphabet) + 1, 0);
   const auto db = [&](const auto& self, int t, int p) -> void {
     if (t > 2) {
       if (2 % p == 0) {
@@ -625,7 +631,7 @@ TEST_F(FulltextSearchTest, LongBodySpansSeveralBatchRecords) {
 TEST_F(FulltextSearchTest, RandomizedDmlMatchesFullScan) {
   Index();
   Commit();
-  std::mt19937 rng(1206);
+  auto rng = SeededTestRng<std::mt19937>(1206);
   const std::vector<std::string> alphabet{"人", "猫", "全", "文", "a",
                                           "B",  " ",  "　", "b"};
   const auto random_text = [&](size_t max_length) {

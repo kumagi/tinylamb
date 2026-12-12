@@ -17,6 +17,7 @@
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/spill/spill_store.hpp"
+#include "common/test_util.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
@@ -1846,6 +1847,7 @@ TEST(OocPrimitivesSorterTest,
       .spill_store = &store,
       .memory_budget_bytes = 24ULL << 10,
       .keys = {OocSortKey{.column_index = 0, .ascending = true}},
+      .limit = std::nullopt,
       .force_spill = true,
   });
   constexpr int64_t kRows = 160;
@@ -1893,6 +1895,7 @@ TEST(OocPrimitivesTest,
       .spill_store = &store,
       .memory_budget_bytes = 24ULL << 10,
       .keys = {OocSortKey{.column_index = 0, .ascending = true}},
+      .limit = std::nullopt,
       .force_spill = true,
   });
   constexpr int64_t kRows = 160;
@@ -2008,7 +2011,7 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
   std::string base_buf;
   double base_ms = 0.0;
   {
-    setenv("TINYLAMB_DISABLE_OOC_FOR_BP", "1", 1);
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "1");
     const auto t0 = std::chrono::steady_clock::now();
     ASSERT_EQ(EncodeDataChunk(chunk, &base_buf), Status::kSuccess);
     DataChunk decoded;
@@ -2016,7 +2019,6 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
     ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
     const auto t1 = std::chrono::steady_clock::now();
     base_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    unsetenv("TINYLAMB_DISABLE_OOC_FOR_BP");
   }
 
   // With FOR+BitPack (default).

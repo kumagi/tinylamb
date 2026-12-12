@@ -2492,6 +2492,20 @@ bool DecodeCompressedVarCharPayload(
 bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
                                     std::span<const uint8_t> raw, uint32_t n,
                                     int64_t* dst) {
+  if (n != 0 && dst == nullptr) {
+    return false;
+  }
+  const auto decode_fast_lanes = [n, dst](std::span<const uint8_t> encoded) {
+    std::vector<int64_t> values;
+    std::vector<uint8_t> nulls;
+    if (!DecodeFastLanesForInt64(encoded, n, &values, &nulls)) {
+      return false;
+    }
+    if (n != 0) {
+      std::memcpy(dst, values.data(), static_cast<size_t>(n) * sizeof(int64_t));
+    }
+    return true;
+  };
   if (meta.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
     return DecodePaxNativeNumericBytes(raw, n, dst);
   }
@@ -2499,13 +2513,7 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
     return tlcs_compression::DecodeBitPackedFor(raw, n, meta.for_base, dst);
   }
   if (meta.encoding == TlcsColumnEncoding::kFastLanesFor) {
-    std::vector<int64_t> tmp_vals;
-    std::vector<uint8_t> tmp_nulls;
-    if (!DecodeFastLanesForInt64(raw, n, &tmp_vals, &tmp_nulls)) {
-      return false;
-    }
-    std::memcpy(dst, tmp_vals.data(), static_cast<size_t>(n) * sizeof(int64_t));
-    return true;
+    return decode_fast_lanes(raw);
   }
   if (meta.encoding == TlcsColumnEncoding::kXorDouble) {
     return tlcs_compression::DecodeXorDouble(raw, n, dst);
@@ -2528,14 +2536,7 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
       return tlcs_compression::DecodeBitPackedFor(inner, n, meta.for_base, dst);
     }
     if (inner_enc == TlcsColumnEncoding::kFastLanesFor) {
-      std::vector<int64_t> tmp_vals;
-      std::vector<uint8_t> tmp_nulls;
-      if (!DecodeFastLanesForInt64(inner, n, &tmp_vals, &tmp_nulls)) {
-        return false;
-      }
-      std::memcpy(dst, tmp_vals.data(),
-                  static_cast<size_t>(n) * sizeof(int64_t));
-      return true;
+      return decode_fast_lanes(inner);
     }
     if (inner_enc == TlcsColumnEncoding::kXorDouble) {
       return tlcs_compression::DecodeXorDouble(inner, n, dst);
@@ -2595,6 +2596,22 @@ void BuildEncounterCodesFromFirstRow(LSTableColumnDictionary* dict) {
   }
 }
 
+// Unsigned subtraction also handles a signed key range crossing zero.
+bool MarkUniqueInt(std::span<uint64_t> seen, uint64_t base, uint64_t span,
+                   int64_t key) {
+  const uint64_t offset = static_cast<uint64_t>(key) - base;
+  if (offset > span) {
+    return false;
+  }
+  auto& word = seen[offset / 64];
+  const uint64_t mask = uint64_t{1} << (offset % 64);
+  if ((word & mask) != 0) {
+    return false;
+  }
+  word |= mask;
+  return true;
+}
+
 void ComputeColumnBitsetUniqueness(uint64_t total_rows,
                                    std::span<const LSTableColumnBlock> blocks,
                                    std::span<const uint32_t> row_counts,
@@ -2614,16 +2631,9 @@ void ComputeColumnBitsetUniqueness(uint64_t total_rows,
     const uint32_t n = row_counts[bi];
     const int64_t* __restrict cells = blocks[bi].int_cells.data();
     for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t off = static_cast<uint64_t>(cells[r]) - base_u;
-      if (off > span) {
+      if (!MarkUniqueInt(seen_bits, base_u, span, cells[r])) {
         return;
       }
-      const uint64_t mask = uint64_t{1} << (off & 63U);
-      uint64_t& word = seen_bits[static_cast<size_t>(off >> 6U)];
-      if ((word & mask) != 0) {
-        return;
-      }
-      word |= mask;
     }
   }
   syn->is_unique_nonnull = true;
@@ -4386,6 +4396,96 @@ Status TlcsFile::CollectPageIds(std::vector<page_id_t>* out) const {
     }
   }
   return Status::kSuccess;
+}
+
+// A non-monotone key can lack a uniqueness synopsis even when it is a
+// permutation of a dense integer range. Bounds only select candidates.
+// Certify every row against a bitmap before using the key in a rewrite.
+bool TlcsFile::VerifyDenseIntKey(slot_t col, const Schema& schema,
+                                 const Transaction& txn) const try {
+  if (col >= col_synopses_.size() || col >= schema.ColumnCount() ||
+      col_types_[col] != ValueType::kInt64 || col_unsigned_[col] != 0 ||
+      total_rows_ == 0) {
+    return false;
+  }
+  const auto& syn = col_synopses_[col];
+  const auto base = static_cast<uint64_t>(syn.min_int);
+  if (syn.has_null || syn.min_int > syn.max_int ||
+      static_cast<uint64_t>(syn.max_int) - base != total_rows_ - 1) {
+    return false;
+  }
+  {
+    std::scoped_lock lock(cache_mu_);
+    if (verified_dense_keys_.contains(col)) {
+      return true;
+    }
+  }
+  // Bound planning work as well as memory. Only the proof bit survives the
+  // scan. Do not fill the stream cache with a one-time read of the key.
+  constexpr size_t kMaxBitmapBytes = 8U << 20;
+  if (total_rows_ > kMaxBitmapBytes * 8) {
+    return false;
+  }
+  const size_t words = (static_cast<size_t>(total_rows_) + 63) / 64;
+  ProcessMemoryCharge charge{MemoryPoolKind::kQuery};
+  constexpr size_t kDecodeScratchBytes =
+      size_t{RowPage::kMaxColumnarRows} * 2 * sizeof(int64_t);
+  if (!charge.TryAdd((words * sizeof(uint64_t)) + kDecodeScratchBytes)) {
+    return false;
+  }
+  std::vector<uint64_t> seen(words);
+  DecodedBlock block;
+  std::vector<uint8_t> scratch;
+  const std::array<slot_t, 1> columns{col};
+  uint64_t rows = 0;
+  for (uint32_t b = 0; b < block_count_; ++b) {
+    if (!txn.CheckStatementTimeout().ok() ||
+        !DecodeBlockColumnsWithOptions(b, columns, schema, &block,
+                                       /*materialize_dict_ints=*/false,
+                                       &scratch, {},
+                                       /*read_projected_streams_directly=*/true)
+             .ok()) {
+      return false;
+    }
+    if (block.row_count == 0) {
+      continue;
+    }
+    const auto& chunk = block.columns.front();
+    if (chunk.has_null || chunk.type != ValueType::kInt64 ||
+        chunk.is_unsigned) {
+      return false;
+    }
+    if (chunk.dict_encoded) {
+      if (chunk.dict == nullptr || chunk.dict_codes.size() != block.row_count) {
+        return false;
+      }
+      const auto entries = chunk.dict->IntEntries();
+      for (const auto code : chunk.dict_codes) {
+        if (code >= entries.size() ||
+            !MarkUniqueInt(seen, base, total_rows_ - 1, entries[code])) {
+          return false;
+        }
+      }
+    } else {
+      if (chunk.int_cells.size() != block.row_count) {
+        return false;
+      }
+      for (const int64_t key : chunk.int_cells) {
+        if (!MarkUniqueInt(seen, base, total_rows_ - 1, key)) {
+          return false;
+        }
+      }
+    }
+    rows += block.row_count;
+  }
+  if (rows != total_rows_) {
+    return false;
+  }
+  std::scoped_lock lock(cache_mu_);
+  verified_dense_keys_.insert(col);
+  return true;
+} catch (const std::bad_alloc&) {
+  return false;
 }
 
 StatusOr<std::shared_ptr<const TlcsFile::IntFrequencies>>

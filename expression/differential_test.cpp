@@ -1833,12 +1833,12 @@ TEST(DifferentialTest, VectorCosineDistanceAndCastParity) {
                                   Column("v2", ValueType::kBytes),
                                   Column("s", ValueType::kVarChar)});
 
-  const Value v_x = make_vec({1.0f, 0.0f, 0.0f, 0.0f});
-  const Value v_y = make_vec({0.0f, 1.0f, 0.0f, 0.0f});
-  const Value v_neg_x = make_vec({-1.0f, 0.0f, 0.0f, 0.0f});
-  const Value v_diag = make_vec({1.0f, 2.0f, 3.0f, 4.0f});
-  const Value v_zero = make_vec({0.0f, 0.0f, 0.0f, 0.0f});
-  const Value v_dim2 = make_vec({1.0f, 2.0f});
+  const Value v_x = make_vec({1.0F, 0.0F, 0.0F, 0.0F});
+  const Value v_y = make_vec({0.0F, 1.0F, 0.0F, 0.0F});
+  const Value v_neg_x = make_vec({-1.0F, 0.0F, 0.0F, 0.0F});
+  const Value v_diag = make_vec({1.0F, 2.0F, 3.0F, 4.0F});
+  const Value v_zero = make_vec({0.0F, 0.0F, 0.0F, 0.0F});
+  const Value v_dim2 = make_vec({1.0F, 2.0F});
 
   const std::vector<Row> rows{
       Row({v_x, v_x, TextValue("[1,0,0,0]")}),
@@ -1874,7 +1874,8 @@ TEST(DifferentialTest, VectorCosineDistanceAndCastParity) {
       {"vector/cast_vector_to_string",
        CastExpressionExp(ColumnValueExp("v1"), "STRING")},
       {"vector/safe_cast_vector_to_string",
-       CastExpressionExp(ColumnValueExp("v1"), "STRING", /*safe=*/true)},
+       CastExpressionExp(ColumnValueExp("v1"), "STRING",
+                         /*return_null_on_error=*/true)},
       {"vector/to_json_string",
        FunctionCallExp("to_json_string", {ColumnValueExp("v1")})},
       {"vector/eq",

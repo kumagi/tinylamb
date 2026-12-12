@@ -15,35 +15,11 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/test_util.hpp"
 #include "table/tlcs_compression.hpp"
 
 namespace tinylamb {
 namespace {
-
-class ScopedDisableFastLanes {
- public:
-  ScopedDisableFastLanes() {
-    const char* prev =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FASTLANES");
-    if (prev != nullptr) {
-      had_prev_ = true;
-      prev_ = prev;
-    }
-    ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_FASTLANES", "1", 1);
-  }
-  ~ScopedDisableFastLanes() {
-    if (had_prev_) {
-      ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_FASTLANES", prev_.c_str(),
-                                   1);
-    } else {
-      ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_FASTLANES");
-    }
-  }
-
- private:
-  bool had_prev_{false};
-  std::string prev_;
-};
 
 TEST(FastLanesBitpackTest, InvalidGatherDoesNotReadTile) {
   EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 0, 0), 0U);
@@ -53,7 +29,7 @@ TEST(FastLanesBitpackTest, InvalidGatherDoesNotReadTile) {
 }
 
 TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
-  std::mt19937_64 rng(0xFA571A4E5ULL);
+  auto rng = SeededTestRng<std::mt19937_64>(0xFA571A4E5ULL);
   std::array<uint64_t, fastlanes::kTileSize> deltas{};
   std::array<int64_t, fastlanes::kTileSize> neon_out{};
   std::array<int64_t, fastlanes::kTileSize> scalar_out{};
@@ -69,14 +45,14 @@ TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
 
     // Test both unit stride and non-unit stride with negative signed base.
     for (const uint64_t stride : {uint64_t{1}, uint64_t{7}}) {
-      const uint64_t base_u = static_cast<uint64_t>(int64_t{-1000000});
+      const auto base_u = static_cast<uint64_t>(int64_t{-1000000});
       fastlanes::UnpackTile1024ForI64(packed.data(), bw, base_u, stride,
                                       neon_out.data());
       fastlanes::UnpackTile1024ForI64Scalar(packed.data(), bw, base_u, stride,
                                             scalar_out.data());
       for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
         const auto expected =
-            static_cast<int64_t>(base_u + deltas[i] * stride);
+            static_cast<int64_t>(base_u + (deltas[i] * stride));
         ASSERT_EQ(neon_out[i], expected) << "bw=" << bw << " stride=" << stride
                                          << " i=" << i;
         ASSERT_EQ(scalar_out[i], expected)
@@ -90,7 +66,7 @@ TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
 }
 
 TEST(FastLanesBitpackTest, TlcsRoundTripPartialAndMultiTileBlocks) {
-  std::mt19937_64 rng(42);
+  auto rng = SeededTestRng<std::mt19937_64>(42);
   for (uint32_t n : {16U, 63U, 1023U, 1024U, 1025U, 2048U, 3077U}) {
     std::vector<int64_t> vals(n);
     const int64_t base = -50000;
@@ -133,7 +109,7 @@ TEST(FastLanesBitpackTest, TlcsRoundTripPartialAndMultiTileBlocks) {
 }
 
 TEST(FastLanesBitpackTest, SimdRangeFilterMatchesScalar) {
-  std::mt19937_64 rng(777);
+  auto rng = SeededTestRng<std::mt19937_64>(777);
   std::array<uint64_t, fastlanes::kTileSize> deltas{};
   for (unsigned bw : {1U, 5U, 11U, 13U, 16U, 21U, 32U}) {
     const uint64_t mask = (bw == 32U) ? 0xFFFFFFFFULL : ((1ULL << bw) - 1ULL);
@@ -178,7 +154,7 @@ TEST(FastLanesBitpackTest, DecodeThroughputMicrobenchmark) {
 
   std::vector<uint8_t> legacy_enc;
   {
-    ScopedDisableFastLanes disable;
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_FASTLANES", "1");
     ASSERT_TRUE(tlcs_compression::TryEncodeBitPackedFor(
         src, nullptr, kRows, mn, mx, static_cast<uint64_t>(kRows) * 8U,
         &legacy_enc));

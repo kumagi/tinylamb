@@ -110,7 +110,7 @@ TEST(PaxJitTest, FsstLikeFiltersWithoutExpandingRows) {
   std::vector<uint32_t> ends;
   for (uint32_t i = 0; i < n; ++i) {
     const auto text =
-        "item_" + std::to_string(i) + (i % 2 ? "_blue" : "_green");
+        "item_" + std::to_string(i) + (((i % 2) != 0U) ? "_blue" : "_green");
     bytes.insert(bytes.end(), text.begin(), text.end());
     ends.push_back(static_cast<uint32_t>(bytes.size()));
   }
@@ -132,7 +132,9 @@ TEST(PaxJitTest, FsstLikeFiltersWithoutExpandingRows) {
       nullptr, &mask, &pattern));
 
   ASSERT_EQ(mask.size(), n);
-  for (uint32_t i = 0; i < n; ++i) EXPECT_EQ(mask[i], i % 2);
+  for (uint32_t i = 0; i < n; ++i) {
+    EXPECT_EQ(mask[i], i % 2);
+  }
 }
 
 TEST(PaxCompressedJitTest, Q1CacheDistinguishesDiscountAndTaxEncodings) {
@@ -182,7 +184,7 @@ TEST(PaxCompressedJitTest, SingleColumnFilterCountSumMatchesScalar) {
 
   for (const auto& pred : preds) {
     uint64_t expected_cnt = 0;
-    __int128 expected_sum = 0;
+    __int128_t expected_sum = 0;
     for (const Row& r : rows) {
       const int64_t v = r[pred.col].value.int_value;
       const bool lo_ok =
@@ -256,8 +258,8 @@ TEST(PaxCompressedJitTest, FusedFilterAggregateQ6AndQ14MatchScalar) {
   };
 
   uint64_t exp_q6_cnt = 0;
-  __int128 exp_q6_sum = 0;
-  __int128 exp_q14_sum = 0;
+  __int128_t exp_q6_sum = 0;
+  __int128_t exp_q14_sum = 0;
   for (const Row& r : rows) {
     const int64_t sd = r[5].value.int_value;
     const int64_t disc = r[3].value.int_value;
@@ -265,8 +267,8 @@ TEST(PaxCompressedJitTest, FusedFilterAggregateQ6AndQ14MatchScalar) {
     const int64_t ext = r[2].value.int_value;
     if (sd >= 8766 && sd < 9131 && disc >= 5 && disc <= 7 && qty < 2400) {
       ++exp_q6_cnt;
-      exp_q6_sum += static_cast<__int128>(ext) * disc;
-      exp_q14_sum += static_cast<__int128>(ext) * (100 - disc);
+      exp_q6_sum += static_cast<__int128_t>(ext) * disc;
+      exp_q14_sum += static_cast<__int128_t>(ext) * (100 - disc);
     }
   }
 
@@ -303,10 +305,10 @@ TEST(PaxCompressedJitTest, FusedTpchQ1MatchesScalar) {
     auto& g = expected[{rf, ls}];
     g.returnflag = rf;
     g.linestatus = ls;
-    const __int128 qty = r[1].value.int_value;
-    const __int128 ext = r[2].value.int_value;
-    const __int128 disc = r[3].value.int_value;
-    const __int128 tax = r[4].value.int_value;
+    const __int128_t qty = r[1].value.int_value;
+    const __int128_t ext = r[2].value.int_value;
+    const __int128_t disc = r[3].value.int_value;
+    const __int128_t tax = r[4].value.int_value;
     g.sum_qty += qty;
     g.sum_base_price += ext;
     g.sum_disc_price += ext * (100 - disc);
@@ -566,12 +568,12 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
     covered_ids[static_cast<size_t>(blk.subs[0].scheme)] = true;
 
     uint64_t exp_cnt = 0;
-    __int128 exp_sum = 0;
+    __int128_t exp_sum = 0;
     for (uint32_t i = 0; i < vals.size(); ++i) {
       const int64_t v = (!nulls.empty() && nulls[i] != 0) ? 0 : vals[i];
       if (v >= lo && v <= hi) {
         ++exp_cnt;
-        exp_sum += static_cast<__int128>(v);
+        exp_sum += static_cast<__int128_t>(v);
       }
     }
 
@@ -1043,7 +1045,8 @@ TEST(PaxCompressedJitTest, FusedStar4Dim4AggMatchesScalar) {
 
   std::vector<uint8_t> seen(kGroups, 0);
   std::array<std::vector<uint64_t>, 4> cnt;
-  std::vector<__int128> sum_i(kGroups, 0), pos_i(kGroups, 0), neg_i(kGroups, 0);
+  std::vector<__int128_t> sum_i(kGroups, 0), pos_i(kGroups, 0),
+      neg_i(kGroups, 0);
   std::array<std::vector<double>, 4> sum_d;
   PaxCompressedJit::Star2DimAggState st;
   st.seen = seen.data();
@@ -1132,7 +1135,9 @@ TEST(PaxCompressedJitTest, GroupedVarCharContainsCountDStreamAndDict) {
   std::vector<uint8_t> raw;
   ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
   auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1");
-  ASSERT_TRUE(dfa.has_value());
+  if (!(dfa.has_value())) {
+    FAIL() << "Expected a value for dfa";
+  }
   if (!dfa.has_value()) {
     return;
   }
@@ -1149,7 +1154,9 @@ TEST(PaxCompressedJitTest, GroupedVarCharContainsCountDStreamAndDict) {
   EXPECT_GT(got.size(), 0U);
 
   auto dfa_wc = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1", true);
-  ASSERT_TRUE(dfa_wc.has_value());
+  if (!(dfa_wc.has_value())) {
+    FAIL() << "Expected a value for dfa_wc";
+  }
   if (!dfa_wc.has_value()) {
     return;
   }
@@ -1500,7 +1507,7 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForEmptyRangeMatchesZeroRows) {
 
   std::vector<uint8_t> seen(kGroups, 0);
   std::vector<uint64_t> cnt0(kGroups, 0);
-  std::vector<__int128> sum0(kGroups, 0), pos0(kGroups, 0), neg0(kGroups, 0);
+  std::vector<__int128_t> sum0(kGroups, 0), pos0(kGroups, 0), neg0(kGroups, 0);
   PaxCompressedJit::Star2DimAggState st;
   st.seen = seen.data();
   st.cnt[0] = cnt0.data();
@@ -1558,7 +1565,7 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForRejectsMalformedFkBuffers) {
 
   std::vector<uint8_t> seen(kGroups, 0);
   std::vector<uint64_t> cnt0(kGroups, 0);
-  std::vector<__int128> sum0(kGroups, 0), pos0(kGroups, 0), neg0(kGroups, 0);
+  std::vector<__int128_t> sum0(kGroups, 0), pos0(kGroups, 0), neg0(kGroups, 0);
   PaxCompressedJit::Star2DimAggState st;
   st.seen = seen.data();
   st.cnt[0] = cnt0.data();
@@ -1599,7 +1606,9 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForRejectsMalformedFkBuffers) {
 TEST(PaxCompressedJitTest,
      GroupedVarCharContainsCountDStreamHandlesExceptionsAndRejectsTruncated) {
   auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("needle");
-  ASSERT_TRUE(dfa.has_value());
+  if (!(dfa.has_value())) {
+    FAIL() << "Expected a value for dfa";
+  }
   if (!dfa.has_value()) {
     return;
   }
@@ -2652,11 +2661,11 @@ TEST(PaxCompressedJitTest, ForBpWideByteWidths5To7DirectJit) {
     const int64_t lo = 1000 + (span / 6);
     const int64_t hi = 1000 + (4 * (span / 6));
     uint64_t exp_cnt = 0;
-    __int128 exp_sum = 0;
+    __int128_t exp_sum = 0;
     for (int64_t v : vals) {
       if (v >= lo && v <= hi) {
         ++exp_cnt;
-        exp_sum += static_cast<__int128>(v);
+        exp_sum += static_cast<__int128_t>(v);
       }
     }
     const PaxIntRangePred pred{
@@ -2746,11 +2755,11 @@ TEST(PaxCompressedJitTest,
     ASSERT_EQ(blk.subs[0].scheme, expected) << "scheme=" << name;
 
     uint64_t exp_cnt = 0;
-    __int128 exp_sum = 0;
+    __int128_t exp_sum = 0;
     for (int64_t v : vals) {
       if (v >= lo && v <= hi) {
         ++exp_cnt;
-        exp_sum += static_cast<__int128>(v);
+        exp_sum += static_cast<__int128_t>(v);
       }
     }
     const PaxIntRangePred pred{
@@ -2993,12 +3002,12 @@ TEST(PaxCompressedJitTest, NullableColumnsMatchScalarEvaluation) {
   const PaxIntRangePred int_pred{
       .col = 1, .has_lo = true, .lo = -25, .has_hi = true, .hi = 25};
   uint64_t exp_int_cnt = 0;
-  __int128 exp_int_sum = 0;
+  __int128_t exp_int_sum = 0;
   for (const Row& r : rows) {
     const Value& v = r[1];
     if (!v.IsNull() && v.value.int_value >= -25 && v.value.int_value <= 25) {
       ++exp_int_cnt;
-      exp_int_sum += static_cast<__int128>(v.value.int_value);
+      exp_int_sum += static_cast<__int128_t>(v.value.int_value);
     }
   }
 
@@ -3187,7 +3196,7 @@ TEST(PaxCompressedJitTest, VectorizedPlainAndForBpTailLengthsMatchScalar) {
                                  .has_hi = true,
                                  .hi = 7000000};
       uint64_t expected_cnt = 0;
-      __int128 expected_sum = 0;
+      __int128_t expected_sum = 0;
       for (const Row& r : rows) {
         const int64_t v = r[2].value.int_value;
         if (v >= pred.lo && v <= pred.hi) {
@@ -3209,7 +3218,7 @@ TEST(PaxCompressedJitTest, VectorizedPlainAndForBpTailLengthsMatchScalar) {
 TEST(PaxCompressedJitTest, Dict64AndEliasFanoFilterCountSumExactInt128) {
   constexpr uint32_t kN = 1024;
   std::vector<int64_t> dict_vals(kN);
-  __int128 expected_dict_sum = 0;
+  __int128_t expected_dict_sum = 0;
   for (uint32_t i = 0; i < kN; ++i) {
     dict_vals[i] = (i % 2 == 0) ? std::numeric_limits<int64_t>::max()
                                 : (std::numeric_limits<int64_t>::max() - 1);
@@ -3231,7 +3240,7 @@ TEST(PaxCompressedJitTest, Dict64AndEliasFanoFilterCountSumExactInt128) {
 
   // Offsets whose sum exceeds UINT64_MAX (BitWeave / ForBp / EliasFano).
   std::vector<int64_t> big_off_vals(kN);
-  __int128 expected_big_sum = 0;
+  __int128_t expected_big_sum = 0;
   for (uint32_t i = 0; i < kN; ++i) {
     big_off_vals[i] =
         (i == 0) ? int64_t{0} : ((int64_t{1} << 55) + static_cast<int64_t>(i));
@@ -3326,7 +3335,9 @@ TEST(PaxCompressedJitTest, GroupedVarCharContainsUtf8UnderscoreWildcard) {
   std::vector<uint8_t> raw;
   ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
   auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("__", true);
-  ASSERT_TRUE(dfa.has_value());
+  if (!(dfa.has_value())) {
+    FAIL() << "Expected a value for dfa";
+  }
 
   std::unordered_map<std::string, uint64_t> got;
   auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
@@ -3356,7 +3367,7 @@ TEST(PaxCompressedJitTest,
   sub0.row_count = 2;
   const std::string s0 = "xxabcxx";
   sub0.bytes.resize(4 + s0.size());
-  const uint32_t s0_len = static_cast<uint32_t>(s0.size());
+  const auto s0_len = static_cast<uint32_t>(s0.size());
   sub0.bytes[0] = static_cast<char>((s0_len >> 24U) & 0xFFU);
   sub0.bytes[1] = static_cast<char>((s0_len >> 16U) & 0xFFU);
   sub0.bytes[2] = static_cast<char>((s0_len >> 8U) & 0xFFU);
@@ -3374,7 +3385,9 @@ TEST(PaxCompressedJitTest,
   std::vector<uint8_t> raw;
   ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
   auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("abc", false);
-  ASSERT_TRUE(dfa.has_value());
+  if (!(dfa.has_value())) {
+    FAIL() << "Expected a value for dfa";
+  }
 
   size_t emit_calls = 0;
   auto emit_cb = [](void* ctx, std::string_view /*key*/, uint64_t /*cnt*/) {
@@ -3515,10 +3528,10 @@ TEST(PaxCompressedJitTest, FusedDictDisjScalarAggB4ShapeAllValEncodings) {
   constexpr int64_t kForBase = -500;
 
   uint64_t exp_cnt = 0;
-  __int128 exp_flat_sum = 0;
-  __int128 exp_for8_sum = 0;
-  __int128 exp_for16_sum = 0;
-  __int128 exp_for32_sum = 0;
+  __int128_t exp_flat_sum = 0;
+  __int128_t exp_for8_sum = 0;
+  __int128_t exp_for16_sum = 0;
+  __int128_t exp_for32_sum = 0;
   for (uint32_t i = 0; i < kN; ++i) {
     cc_codes[i] = static_cast<uint8_t>(i % 5);
     sw_codes[i] = static_cast<uint16_t>((i * 37U) % kSwDictSize);
@@ -3606,7 +3619,7 @@ TEST(PaxCompressedJitTest, FusedDictDisjScalarAggB4ShapeAllValEncodings) {
   ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
   EXPECT_EQ(res.matched_rows, exp_cnt);
   EXPECT_EQ(res.non_null_values, exp_cnt);
-  EXPECT_EQ(res.sum, static_cast<__int128>(exp_cnt) * 42);
+  EXPECT_EQ(res.sum, static_cast<__int128_t>(exp_cnt) * 42);
 }
 
 TEST(PaxCompressedJitTest, FusedDictDisjScalarAggNullsAndInt128Overflow) {
@@ -3626,7 +3639,7 @@ TEST(PaxCompressedJitTest, FusedDictDisjScalarAggNullsAndInt128Overflow) {
 
   uint64_t exp_cnt = 0;
   uint64_t exp_vcnt = 0;
-  __int128 exp_sum = 0;
+  __int128_t exp_sum = 0;
   constexpr int64_t kHuge =
       1000000000000000000LL;  // 1e18 (1024 * 1e18 > INT64_MAX)
   for (uint32_t i = 0; i < kN; ++i) {
@@ -3639,7 +3652,7 @@ TEST(PaxCompressedJitTest, FusedDictDisjScalarAggNullsAndInt128Overflow) {
     val_nulls[i] = (i % 11 == 0) ? 1 : 0;
 
     const bool hit0 = (b0_nulls[i] == 0) && (b0_codes[i] == 1);
-    const bool hit1 = (b1_codes[i] != kNullCode) && (b1_codes[i] < kDictSize) &&
+    const bool hit1 = (b1_codes[i] < kDictSize) &&
                       (((b1_bits[0] >> b1_codes[i]) & 1ULL) != 0ULL);
     if (hit0 || hit1) {
       ++exp_cnt;
@@ -3713,7 +3726,7 @@ TEST(PaxCompressedJitTest,
       "eta_storage_node",  "theta_cache_line",
   };
   uint64_t exp_cnt = 0;
-  __int128 exp_sum = 0;
+  __int128_t exp_sum = 0;
   for (uint32_t i = 0; i < kN; ++i) {
     const std::string s =
         std::string(kWords[i % kWords.size()]) + "_" + std::to_string(i % 23);
@@ -3740,7 +3753,9 @@ TEST(PaxCompressedJitTest,
   };
   const auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile(
       "data", /*allow_underscore_wildcard=*/false);
-  ASSERT_TRUE(dfa.has_value());
+  if (!(dfa.has_value())) {
+    FAIL() << "Expected a value for dfa";
+  }
   std::vector<uint8_t> mask;
   ASSERT_TRUE(PaxCompressedJit::MatchPaxNativeVarCharBlock(
       serialized, kN, nullptr, contains_data, &*dfa, &mask));
@@ -3805,7 +3820,7 @@ TEST(PaxCompressedJitTest,
 
     // 1) u8 codes + kForU8 (pure NEON-vectorizable, zero gathers)
     uint64_t exp_cnt = 0;
-    __int128 exp_for8 = 0;
+    __int128_t exp_for8 = 0;
     constexpr int64_t kBase = -100;
     for (uint32_t i = 0; i < kN; ++i) {
       const uint32_t c = sw_codes_u8[i];
@@ -3842,7 +3857,7 @@ TEST(PaxCompressedJitTest,
 
     // 2) u16 codes + kFlatI64
     uint64_t exp_cnt16 = 0;
-    __int128 exp_flat16 = 0;
+    __int128_t exp_flat16 = 0;
     for (uint32_t i = 0; i < kN; ++i) {
       const uint32_t c = sw_codes_u16[i];
       const bool sw_hit =
@@ -3916,15 +3931,21 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggB3ShapeFactRangeGkeyAnd3Dims) {
 
   for (uint32_t i = 0; i < kN; ++i) {
     cust_for[i] = static_cast<uint16_t>((i * 13 + 5) % (kCustSpan + 30));
-    if (i % 37 == 0) cust_nulls[i] = 1;
+    if (i % 37 == 0) {
+      cust_nulls[i] = 1;
+    }
     store_for[i] = static_cast<uint8_t>((i * 5 + 1) % (kStoreSpan + 5));
     item_flat[i] =
         kItemMin + static_cast<int64_t>((i * 17 + 2) % (kItemSpan + 15)) - 5;
     yr_for[i] = static_cast<uint8_t>((i * 3 + 1) % 10);  // 2010..2019
-    if (i % 41 == 0) yr_nulls[i] = 1;
+    if (i % 41 == 0) {
+      yr_nulls[i] = 1;
+    }
     rev_codes[i] = static_cast<uint8_t>(i % rev_dict.size());
     rev_flat[i] = rev_dict[rev_codes[i]];
-    if (i % 29 == 0) rev_nulls[i] = 1;
+    if (i % 29 == 0) {
+      rev_nulls[i] = 1;
+    }
   }
 
   // Scalar reference.
@@ -3935,19 +3956,31 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggB3ShapeFactRangeGkeyAnd3Dims) {
   std::vector<PaxCompressedJit::Star2DimAggState::Int128> exp_neg(kGroups, 0);
   uint64_t exp_matched = 0;
   for (uint32_t i = 0; i < kN; ++i) {
-    if (yr_nulls[i] != 0) continue;
-    const int64_t yr = 2010 + yr_for[i];
-    if (yr < 2011 || yr > 2016) continue;
-    if (cust_nulls[i] != 0) continue;
-    const int64_t cid = kCustMin + cust_for[i];
-    const uint64_t coff = static_cast<uint64_t>(cid - kCustMin);
-    if (coff >= kCustSpan || ((cust_bits[coff >> 6] >> (coff & 63)) & 1U) == 0)
+    if (yr_nulls[i] != 0) {
       continue;
+    }
+    const int64_t yr = 2010 + yr_for[i];
+    if (yr < 2011 || yr > 2016) {
+      continue;
+    }
+    if (cust_nulls[i] != 0) {
+      continue;
+    }
+    const int64_t cid = kCustMin + cust_for[i];
+    const auto coff = static_cast<uint64_t>(cid - kCustMin);
+    if (coff >= kCustSpan ||
+        ((cust_bits[coff >> 6] >> (coff & 63)) & 1U) == 0) {
+      continue;
+    }
     const int64_t sid = kStoreMin + store_for[i];
-    const uint64_t soff = static_cast<uint64_t>(sid - kStoreMin);
-    if (soff >= kStoreSpan || store_lut[soff] == kAbsent) continue;
-    const uint64_t ioff = static_cast<uint64_t>(item_flat[i] - kItemMin);
-    if (ioff >= kItemSpan || item_lut[ioff] == kAbsent) continue;
+    const auto soff = static_cast<uint64_t>(sid - kStoreMin);
+    if (soff >= kStoreSpan || store_lut[soff] == kAbsent) {
+      continue;
+    }
+    const auto ioff = static_cast<uint64_t>(item_flat[i] - kItemMin);
+    if (ioff >= kItemSpan || item_lut[ioff] == kAbsent) {
+      continue;
+    }
     const uint32_t gid =
         store_lut[soff] + item_lut[ioff] + static_cast<uint32_t>(yr - 2011);
     ASSERT_LT(gid, kGroups);
@@ -4126,12 +4159,18 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggB5Shape1DimBitsetAndFactGkey) {
   for (uint32_t i = 0; i < kN; ++i) {
     item_flat[i] =
         kItemMin + static_cast<int64_t>((i * 11 + 4) % (kItemSpan + 20)) - 10;
-    if (i % 53 == 0) item_nulls[i] = 1;
+    if (i % 53 == 0) {
+      item_nulls[i] = 1;
+    }
     // Include out-of-range years (2009 and 2020) to verify bounds check.
     yr_flat[i] = kYrMin - 1 + static_cast<int64_t>((i * 7 + 2) % (kYrSpan + 2));
-    if (i % 43 == 0) yr_nulls[i] = 1;
+    if (i % 43 == 0) {
+      yr_nulls[i] = 1;
+    }
     rev_flat[i] = static_cast<int64_t>((i * 31) % 10000) - 500;
-    if (i % 31 == 0) rev_nulls[i] = 1;
+    if (i % 31 == 0) {
+      rev_nulls[i] = 1;
+    }
   }
 
   std::vector<uint8_t> exp_seen(kYrSpan, 0);
@@ -4140,13 +4179,21 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggB5Shape1DimBitsetAndFactGkey) {
   std::vector<PaxCompressedJit::Star2DimAggState::Int128> exp_sum(kYrSpan, 0);
   uint64_t exp_matched = 0;
   for (uint32_t i = 0; i < kN; ++i) {
-    if (item_nulls[i] != 0) continue;
-    const uint64_t ioff = static_cast<uint64_t>(item_flat[i] - kItemMin);
-    if (ioff >= kItemSpan || ((item_bits[ioff >> 6] >> (ioff & 63)) & 1U) == 0)
+    if (item_nulls[i] != 0) {
       continue;
-    if (yr_nulls[i] != 0) continue;
-    const uint64_t yoff = static_cast<uint64_t>(yr_flat[i] - kYrMin);
-    if (yoff >= kYrSpan) continue;
+    }
+    const auto ioff = static_cast<uint64_t>(item_flat[i] - kItemMin);
+    if (ioff >= kItemSpan ||
+        ((item_bits[ioff >> 6] >> (ioff & 63)) & 1U) == 0) {
+      continue;
+    }
+    if (yr_nulls[i] != 0) {
+      continue;
+    }
+    const auto yoff = static_cast<uint64_t>(yr_flat[i] - kYrMin);
+    if (yoff >= kYrSpan) {
+      continue;
+    }
     ++exp_matched;
     exp_seen[yoff] = 1;
     ++exp_cnt_star[yoff];
@@ -4308,6 +4355,7 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggNarrowDictLutAndNoAlias) {
   constexpr uint32_t kYears = 6;
   constexpr uint32_t kGroups = kRegions * kYears;
   std::vector<int64_t> dim1_dict;
+  dim1_dict.reserve(25);
   for (int64_t v = 0; v < 25; ++v) {
     dim1_dict.push_back(v);
   }
@@ -4345,9 +4393,13 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggNarrowDictLutAndNoAlias) {
     }
     rev[i] = static_cast<int64_t>((i % 200U) - 50);
 
-    if (yr_nulls[i] != 0) continue;
+    if (yr_nulls[i] != 0) {
+      continue;
+    }
     const int64_t y = yr_dict[yr_codes[i]];
-    if (y < 2011 || y > 2016) continue;
+    if (y < 2011 || y > 2016) {
+      continue;
+    }
     const int64_t c_id = dim0_dict[d0_codes[i]];
     const uint64_t o0 =
         static_cast<uint64_t>(c_id) - static_cast<uint64_t>(kDim0Min);
@@ -4357,7 +4409,9 @@ TEST(PaxCompressedJitTest, FusedStarJoinAggNarrowDictLutAndNoAlias) {
     const int64_t s_id = dim1_dict[d1_codes[i]];
     const uint64_t o1 =
         static_cast<uint64_t>(s_id) - static_cast<uint64_t>(kDim1Min);
-    if (o1 >= kDim1Span || dim1_lut[o1] == kAbsent) continue;
+    if (o1 >= kDim1Span || dim1_lut[o1] == kAbsent) {
+      continue;
+    }
     const uint32_t gid = dim1_lut[o1] + static_cast<uint32_t>(y - 2011);
     ++exp_matched;
     exp_seen[gid] = 1;
@@ -4694,7 +4748,7 @@ TEST(PaxJitTest, DictRadixPartitionedGroupAggEndToEnd) {
           const uint32_t base = part_begin[p];
           ASSERT_TRUE(PaxCompressedJit::DictGroupAggPartitionChunk(
               cnt, spec,
-              scattered_codes.data() + static_cast<size_t>(base) * local_cb,
+              scattered_codes.data() + (static_cast<size_t>(base) * local_cb),
               has_val ? (scattered_vals.data() + base) : nullptr,
               local_table.data()));
           for (uint32_t lc = 0; lc < kLocalDomain; ++lc) {
@@ -4792,28 +4846,28 @@ TEST(PaxCompressedJitTest, CollapsedProbeAggB2ShapeAndEncodings) {
     std::vector<uint32_t> val_dict_u32(kN);
     std::vector<int64_t> val_dict_ints(kValDictN);
     for (uint32_t d = 0; d < kValDictN; ++d) {
-      val_dict_ints[d] = (d % 2 == 0) ? static_cast<int64_t>(d * 100 + 7)
-                                      : -static_cast<int64_t>(d * 50 + 3);
+      val_dict_ints[d] = (d % 2 == 0) ? static_cast<int64_t>((d * 100) + 7)
+                                      : -static_cast<int64_t>((d * 50) + 3);
     }
 
     constexpr int64_t kForBase = -1000;
     constexpr int64_t kConstVal = 42;
     for (size_t i = 0; i < kN; ++i) {
-      const uint32_t jc = static_cast<uint32_t>((i * 19U + 7U) % kJoinDictN);
+      const auto jc = static_cast<uint32_t>((i * 19U + 7U) % kJoinDictN);
       join_u8[i] = static_cast<uint8_t>(jc);
       join_u32[i] = jc;
-      const uint32_t gc = static_cast<uint32_t>((i * 5U + 1U) % kGroupDictN);
+      const auto gc = static_cast<uint32_t>((i * 5U + 1U) % kGroupDictN);
       group_u8[i] = static_cast<uint8_t>(gc);
       group_u32[i] = gc;
 
-      val_flat[i] = (i % 4 == 0) ? -static_cast<int64_t>(i * 13 + 5)
-                                 : static_cast<int64_t>(i * 17 + 1);
+      val_flat[i] = (i % 4 == 0) ? -static_cast<int64_t>((i * 13) + 5)
+                                 : static_cast<int64_t>((i * 17) + 1);
       val_for1[i] = static_cast<uint8_t>((i * 11U) & 0xFFU);
       val_for2[i] = static_cast<uint16_t>((i * 313U) & 0xFFFFU);
       val_for4[i] = static_cast<uint32_t>(i * 70001U);
       val_for8[i] = (i % 2 == 0) ? static_cast<int64_t>(i * 9999991LL)
                                  : -static_cast<int64_t>(i * 8888887LL);
-      const uint32_t vc = static_cast<uint32_t>((i * 3U + 2U) % kValDictN);
+      const auto vc = static_cast<uint32_t>((i * 3U + 2U) % kValDictN);
       val_dict_u8[i] = static_cast<uint8_t>(vc);
       val_dict_u32[i] = vc;
     }
@@ -4886,10 +4940,18 @@ TEST(PaxCompressedJitTest, CollapsedProbeAggB2ShapeAndEncodings) {
                 break;
               case ValEnc::kForI64:
                 args.val_for_base_or_const = kForBase;
-                if (vc.for_width == 1) args.val_data = val_for1.data();
-                if (vc.for_width == 2) args.val_data = val_for2.data();
-                if (vc.for_width == 4) args.val_data = val_for4.data();
-                if (vc.for_width == 8) args.val_data = val_for8.data();
+                if (vc.for_width == 1) {
+                  args.val_data = val_for1.data();
+                }
+                if (vc.for_width == 2) {
+                  args.val_data = val_for2.data();
+                }
+                if (vc.for_width == 4) {
+                  args.val_data = val_for4.data();
+                }
+                if (vc.for_width == 8) {
+                  args.val_data = val_for8.data();
+                }
                 break;
               case ValEnc::kDictI64U8:
                 args.val_data = val_dict_u8.data();
@@ -4926,12 +4988,21 @@ TEST(PaxCompressedJitTest, CollapsedProbeAggB2ShapeAndEncodings) {
                     v = val_flat[i];
                     break;
                   case ValEnc::kForI64:
-                    if (vc.for_width == 0) v = kForBase;
-                    if (vc.for_width == 1) v = kForBase + val_for1[i];
-                    if (vc.for_width == 2) v = kForBase + val_for2[i];
-                    if (vc.for_width == 4)
+                    if (vc.for_width == 0) {
+                      v = kForBase;
+                    }
+                    if (vc.for_width == 1) {
+                      v = kForBase + val_for1[i];
+                    }
+                    if (vc.for_width == 2) {
+                      v = kForBase + val_for2[i];
+                    }
+                    if (vc.for_width == 4) {
                       v = kForBase + static_cast<int64_t>(val_for4[i]);
-                    if (vc.for_width == 8) v = val_for8[i];
+                    }
+                    if (vc.for_width == 8) {
+                      v = val_for8[i];
+                    }
                     break;
                   case ValEnc::kDictI64U8:
                   case ValEnc::kDictI64U32:
@@ -5165,9 +5236,13 @@ TEST(PaxCompressedJitTest, CollapsedProbeAggNullsAndOverflowSoundness) {
 
     std::vector<Slot> ref(kNullGid + 1);
     for (size_t i = 0; i < kN; ++i) {
-      if (join_u32[i] >= kJoinDictN) continue;
+      if (join_u32[i] >= kJoinDictN) {
+        continue;
+      }
       const uint64_t w = dict_weights[join_u32[i]];
-      if (w == 0) continue;
+      if (w == 0) {
+        continue;
+      }
       const uint32_t gid =
           (group_u32[i] < kGroupDictN) ? group_remap[group_u32[i]] : kNullGid;
       ref[gid].count_star += w;
@@ -5177,8 +5252,12 @@ TEST(PaxCompressedJitTest, CollapsedProbeAggNullsAndOverflowSoundness) {
         const I128 prod =
             static_cast<I128>(val_dict[val_u32[i]]) * static_cast<I128>(w);
         ref[gid].sum_i128 += prod;
-        if (prod > 0) ref[gid].pos_i128 += prod;
-        if (prod < 0) ref[gid].neg_i128 += prod;
+        if (prod > 0) {
+          ref[gid].pos_i128 += prod;
+        }
+        if (prod < 0) {
+          ref[gid].neg_i128 += prod;
+        }
       }
     }
 
@@ -5206,11 +5285,11 @@ TEST(PaxCompressedJitTest, ProjectRangeToOffsetOverflowNearInt64Max) {
   pred.has_hi = true;
   pred.hi_inclusive = true;
   pred.hi = kMax;
-  uint64_t mask[1] = {0};
+  std::array<uint64_t, 1> mask{};
   PaxJitStats stats{};
 
   const uint32_t alive = PaxCompressedJit::FilterMaskSubRegion(
-      blk.subs[0], pred, /*and_mode=*/false, mask, &stats);
+      blk.subs[0], pred, /*and_mode=*/false, mask.data(), &stats);
 
   EXPECT_EQ(alive, 4U);
   EXPECT_EQ(mask[0], 0xFULL);
@@ -5266,11 +5345,11 @@ TEST(PaxCompressedJitTest, UniversalIntMaskClearsStaleMaskOnDecodeFailure) {
   pred.has_hi = true;
   pred.hi_inclusive = true;
   pred.hi = 100;
-  uint64_t mask[1] = {0xDEADBEEFCAFEF00DULL};
+  std::array<uint64_t, 1> mask{0xDEADBEEFCAFEF00DULL};
   PaxJitStats stats{};
 
   const uint32_t alive = PaxCompressedJit::FilterMaskSubRegion(
-      sub, pred, /*and_mode=*/false, mask, &stats);
+      sub, pred, /*and_mode=*/false, mask.data(), &stats);
 
   EXPECT_EQ(alive, 0U);
   EXPECT_EQ(mask[0], 0ULL);
@@ -5305,7 +5384,7 @@ TEST(PaxCompressedJitTest, FilterCountSumBlockBitmapOver1024Rows) {
       PaxCompressedJit::FilterCountSumBlock(blk, pred);
 
   EXPECT_EQ(res.count, kN);
-  EXPECT_EQ(res.sum, static_cast<__int128>(kN) * 10);
+  EXPECT_EQ(res.sum, static_cast<__int128_t>(kN) * 10);
 }
 
 TEST(PaxCompressedJitTest, CollapsedProbeAgg64FastPathAndInBounds) {
@@ -5348,14 +5427,14 @@ TEST(PaxCompressedJitTest, CollapsedProbeAgg64FastPathAndInBounds) {
   constexpr int64_t kConstVal = 77;
 
   for (size_t i = 0; i < kN; ++i) {
-    const uint32_t jc = static_cast<uint32_t>((i * 11U + 3U) % kJoinDictN);
+    const auto jc = static_cast<uint32_t>((i * 11U + 3U) % kJoinDictN);
     join_u8[i] = static_cast<uint8_t>(jc);
     join_u32[i] = jc;
-    const uint32_t gc = static_cast<uint32_t>((i * 7U + 1U) % kGroupDictN);
+    const auto gc = static_cast<uint32_t>((i * 7U + 1U) % kGroupDictN);
     group_u8[i] = static_cast<uint8_t>(gc);
     group_u32[i] = gc;
-    val_flat[i] = (i % 3 == 0) ? -static_cast<int64_t>(i * 9 + 1)
-                               : static_cast<int64_t>(i * 13 + 2);
+    val_flat[i] = (i % 3 == 0) ? -static_cast<int64_t>((i * 9) + 1)
+                               : static_cast<int64_t>((i * 13) + 2);
     val_for1[i] = static_cast<uint8_t>(i * 3U);
     val_for2[i] = static_cast<uint16_t>(i * 257U);
     val_for4[i] = static_cast<uint32_t>(i * 10007U);
@@ -5438,10 +5517,18 @@ TEST(PaxCompressedJitTest, CollapsedProbeAgg64FastPathAndInBounds) {
               break;
             case ValEnc::kForI64:
               args.val_for_base_or_const = kForBase;
-              if (vc.for_width == 1) args.val_data = val_for1.data();
-              if (vc.for_width == 2) args.val_data = val_for2.data();
-              if (vc.for_width == 4) args.val_data = val_for4.data();
-              if (vc.for_width == 8) args.val_data = val_for8.data();
+              if (vc.for_width == 1) {
+                args.val_data = val_for1.data();
+              }
+              if (vc.for_width == 2) {
+                args.val_data = val_for2.data();
+              }
+              if (vc.for_width == 4) {
+                args.val_data = val_for4.data();
+              }
+              if (vc.for_width == 8) {
+                args.val_data = val_for8.data();
+              }
               break;
             case ValEnc::kDictI64U32:
               args.val_data = val_dict_u32.data();
@@ -5475,12 +5562,21 @@ TEST(PaxCompressedJitTest, CollapsedProbeAgg64FastPathAndInBounds) {
                 v = val_flat[i];
                 break;
               case ValEnc::kForI64:
-                if (vc.for_width == 0) v = kForBase;
-                if (vc.for_width == 1) v = kForBase + val_for1[i];
-                if (vc.for_width == 2) v = kForBase + val_for2[i];
-                if (vc.for_width == 4)
+                if (vc.for_width == 0) {
+                  v = kForBase;
+                }
+                if (vc.for_width == 1) {
+                  v = kForBase + val_for1[i];
+                }
+                if (vc.for_width == 2) {
+                  v = kForBase + val_for2[i];
+                }
+                if (vc.for_width == 4) {
                   v = kForBase + static_cast<int64_t>(val_for4[i]);
-                if (vc.for_width == 8) v = val_for8[i];
+                }
+                if (vc.for_width == 8) {
+                  v = val_for8[i];
+                }
                 break;
               case ValEnc::kDictI64U32:
                 v = val_dict_ints[val_dict_u32[i]];
@@ -5671,8 +5767,8 @@ TEST(PaxCompressedJitTest, FusedQ1AndMonoAggI128OverflowFallbackMatchesScalar) {
   const Schema sc = MakeLineitemLikeSchema();
   auto rows = GenerateRows(2100);
   constexpr int64_t kHugeBase = 2'000'000'000'000'000LL;
-  for (size_t i = 0; i < rows.size(); ++i) {
-    rows[i][2].value.int_value += kHugeBase;
+  for (auto& row : rows) {
+    row[2].value.int_value += kHugeBase;
   }
   auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
   ASSERT_TRUE(chunk_or.HasValue());
@@ -5688,10 +5784,10 @@ TEST(PaxCompressedJitTest, FusedQ1AndMonoAggI128OverflowFallbackMatchesScalar) {
     const std::string rf(r[6].value.varchar_value);
     const std::string ls(r[7].value.varchar_value);
     auto& g = exp_q1[{rf, ls}];
-    const __int128 qty = r[1].value.int_value;
-    const __int128 ext = r[2].value.int_value;
-    const __int128 disc = r[3].value.int_value;
-    const __int128 tax = r[4].value.int_value;
+    const __int128_t qty = r[1].value.int_value;
+    const __int128_t ext = r[2].value.int_value;
+    const __int128_t disc = r[3].value.int_value;
+    const __int128_t tax = r[4].value.int_value;
     g.sum_qty += qty;
     g.sum_base_price += ext;
     g.sum_disc_price += ext * (100 - disc);
@@ -5723,14 +5819,14 @@ TEST(PaxCompressedJitTest, FusedQ1AndMonoAggI128OverflowFallbackMatchesScalar) {
   };
   const std::vector<AggTerm> q6_terms = {{.coeff = 1, .cols = {2, 3}}};
   uint64_t exp_q6_cnt = 0;
-  __int128 exp_q6 = 0;
+  __int128_t exp_q6 = 0;
   for (const Row& r : rows) {
     const int64_t sd = r[5].value.int_value;
     const int64_t disc = r[3].value.int_value;
     if (sd >= 10000 && sd <= 10200 && disc >= 5 && disc <= 7) {
       ++exp_q6_cnt;
-      exp_q6 += static_cast<__int128>(r[2].value.int_value) *
-                static_cast<__int128>(disc);
+      exp_q6 += static_cast<__int128_t>(r[2].value.int_value) *
+                static_cast<__int128_t>(disc);
     }
   }
   const auto got_q6 =

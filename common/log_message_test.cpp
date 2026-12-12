@@ -18,7 +18,6 @@
 
 #include <gtest/gtest.h>
 
-#include <clocale>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -27,6 +26,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "common/test_util.hpp"
 
 namespace {
 // TINYLAMB_LOG_LEVEL may raise the process threshold above TRACE and filter
@@ -133,8 +134,11 @@ TEST(LogMessageTest, DestructorSwallowsStreamExceptionsDuringStackUnwinding) {
   const ScopedTraceLogLevel trace_level;
   class FailingStreambuf final : public std::streambuf {
    protected:
-    int_type overflow(int_type) override { return traits_type::eof(); }
-    std::streamsize xsputn(const char*, std::streamsize) override { return 0; }
+    int_type overflow(int_type /*__c*/) override { return traits_type::eof(); }
+    std::streamsize xsputn(const char* /*__s*/,
+                           std::streamsize /*__n*/) override {
+      return 0;
+    }
   };
   FailingStreambuf failing_buf;
   std::streambuf* const prev_buf = std::cerr.rdbuf(&failing_buf);
@@ -143,6 +147,11 @@ TEST(LogMessageTest, DestructorSwallowsStreamExceptionsDuringStackUnwinding) {
   std::cerr.exceptions(std::ios::badbit | std::ios::failbit);
 
   struct LogOnUnwind {
+    LogOnUnwind() = default;
+    LogOnUnwind(const LogOnUnwind&) = delete;
+    LogOnUnwind& operator=(const LogOnUnwind&) = delete;
+    LogOnUnwind(LogOnUnwind&&) = delete;
+    LogOnUnwind& operator=(LogOnUnwind&&) = delete;
     ~LogOnUnwind() { LOG(INFO) << "logged-during-unwind"; }
   };
 
@@ -188,11 +197,8 @@ TEST(LogMessageTest, ParseLogLevelIsAsciiCaseInsensitiveAcrossLocales) {
 
   check_all();
 
-  const char* prev_locale_raw = std::setlocale(LC_ALL, nullptr);
-  const std::string prev_locale =
-      prev_locale_raw != nullptr ? std::string(prev_locale_raw) : "C";
-  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+  if (const tinylamb::ScopedTestLocale turkish("tr_TR.UTF-8");
+      turkish.Active()) {
     check_all();
-    std::setlocale(LC_ALL, prev_locale.c_str());
   }
 }

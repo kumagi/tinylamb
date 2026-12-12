@@ -1676,7 +1676,7 @@ TEST(PostgresProtocolTest, Float4TextFormatUsesFloat32ShortestRepresentation) {
                         .pg_type_oid = 700,
                         .pg_type_length = 4},
   };
-  const double widened = static_cast<double>(0.1F);
+  const auto widened = static_cast<double>(0.1F);
   const Row row({Value(widened)});
 
   const auto wire = TryDataRow(row, {0}, cols);

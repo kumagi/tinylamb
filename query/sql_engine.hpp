@@ -416,6 +416,8 @@ class SqlEngine {
     ScopedEagerExecutionTimer(const ScopedEagerExecutionTimer&) = delete;
     ScopedEagerExecutionTimer& operator=(const ScopedEagerExecutionTimer&) =
         delete;
+    ScopedEagerExecutionTimer(ScopedEagerExecutionTimer&&) = delete;
+    ScopedEagerExecutionTimer& operator=(ScopedEagerExecutionTimer&&) = delete;
 
    private:
     SqlEngine& engine_;

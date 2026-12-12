@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "protocol.hpp"
 
 namespace fs = std::filesystem;
@@ -67,8 +69,11 @@ void WaitClientClose(int fd) {
     if (ready == 0) {
       continue;
     }
-    const ssize_t n = ::read(fd, &dummy, 1);
-    if (n > 0 || (n < 0 && errno == EINTR)) {
+    // This socket check cannot block, even if readiness changes after poll.
+    // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
+    const ssize_t n = ::recv(fd, &dummy, 1, MSG_DONTWAIT);
+    if (n > 0 || (n < 0 && (errno == EINTR || errno == EAGAIN ||
+                            errno == EWOULDBLOCK))) {
       continue;
     }
     return;
@@ -80,7 +85,7 @@ void WaitClientClose(int fd) {
 // ---------------------------------------------------------------------------
 
 std::mutex g_trace_mu;
-FILE* g_trace = nullptr;
+std::optional<std::ofstream> g_trace;
 
 void OnShutdownSignal(int /*sig*/) {
   g_stop_requested.store(true, std::memory_order_release);
@@ -114,9 +119,11 @@ std::string JsonEsc(const std::string& s) {
         break;
       default:
         if (static_cast<unsigned char>(c) < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          out += buf;
+          constexpr std::string_view hex = "0123456789abcdef";
+          const auto byte = static_cast<unsigned char>(c);
+          out += "\\u00";
+          out += hex[byte >> 4];
+          out += hex[byte & 0x0F];
         } else {
           out += c;
         }
@@ -127,21 +134,17 @@ std::string JsonEsc(const std::string& s) {
 
 void TraceEvent(const std::string& json) {
   std::scoped_lock lk(g_trace_mu);
-  if (g_trace == nullptr) {
-    return;
+  if (g_trace.has_value() && g_trace->is_open()) {
+    *g_trace << json << '\n' << std::flush;
   }
-  std::fwrite(json.data(), 1, json.size(), g_trace);
-  std::fputc('\n', g_trace);
-  std::fflush(g_trace);
 }
 
 // Flush and close the trace stream under the same lock TraceEvent uses, so a
 // still-running detached worker cannot write to a closed FILE* at shutdown.
 void CloseTrace() {
   std::scoped_lock lk(g_trace_mu);
-  if (g_trace != nullptr) {
-    std::fclose(g_trace);
-    g_trace = nullptr;
+  if (g_trace.has_value() && g_trace->is_open()) {
+    g_trace->close();
   }
 }
 
@@ -393,7 +396,7 @@ class Coordinator {
         (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
     const uint64_t t = static_cast<uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
-    const uint64_t pid = static_cast<uint64_t>(::getpid());
+    const auto pid = static_cast<uint64_t>(::getpid());
     r ^= (t * 0x9E3779B97F4A7C15ULL) ^ (pid << 16);
     return r == 0 ? 1 : r;
   }
@@ -429,6 +432,8 @@ bool IsClientAlive(int ufd) {
   }
   if ((pfd.revents & POLLIN) != 0) {
     char peek = 0;
+    // MSG_DONTWAIT keeps this probe nonblocking inside the slot mutex.
+    // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
     const ssize_t n = ::recv(ufd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
     if (n == 0) {
       return false;
@@ -625,7 +630,14 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     Coordinator* coord = nullptr;
     Coordinator::SlotAssign slot{};
     int remote_fd = -1;
-    bool active = false;
+    bool active = true;
+
+    SlotGuard(Coordinator& owner, Coordinator::SlotAssign assigned, int fd)
+        : coord(&owner), slot(assigned), remote_fd(fd) {}
+    SlotGuard(const SlotGuard&) = delete;
+    SlotGuard& operator=(const SlotGuard&) = delete;
+    SlotGuard(SlotGuard&&) = delete;
+    SlotGuard& operator=(SlotGuard&&) = delete;
 
     void Release(int new_remote_fd = -1) noexcept {
       if (!active) {
@@ -649,8 +661,8 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
       }
     }
   };
-  SlotGuard slot_guard{&coord, slot,
-                       slot.local ? -1 : coord.GetRemoteFd(slot.idx), true};
+  SlotGuard slot_guard(coord, slot,
+                       slot.local ? -1 : coord.GetRemoteFd(slot.idx));
   const int64_t t_acq_us = NowUs();
   if (slot.local) {
     if (!IsClientAlive(ufd)) {
@@ -702,16 +714,13 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     ++entry.active;
     my_publish_mu = entry.publish_mu;
   }
-  struct OutGenGuard {
-    std::string key;
-    ~OutGenGuard() {
-      std::scoped_lock lk(out_gen_mu);
-      auto it = out_gen_map.find(key);
-      if (it != out_gen_map.end() && --it->second.active == 0) {
-        out_gen_map.erase(it);
-      }
+  const tinylamb::ScopeExit out_gen_guard([&] {
+    std::scoped_lock lk(out_gen_mu);
+    auto it = out_gen_map.find(out_key);
+    if (it != out_gen_map.end() && --it->second.active == 0) {
+      out_gen_map.erase(it);
     }
-  } out_gen_guard{out_key};
+  });
 
   // Remote execution on EVO-X2.
   // Prepend the shared secret (first field, checked before any payload
@@ -891,7 +900,10 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::signal(SIGPIPE, SIG_IGN);
+  if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    std::perror("signal SIGPIPE");
+    return 1;
+  }
   std::string sock_path = "/tmp/distcomp_coord.sock";
   std::string remote_ip = "100.64.206.43";
   uint16_t remote_port = 19876;
@@ -911,7 +923,7 @@ int main(int argc, char** argv) {
     } else if (a == "--remote-port" && i + 1 < argc) {
       int parsed = 0;
       if (!ParseIntArg(argv[++i], &parsed) || parsed < 0 || parsed > 65535) {
-        std::fprintf(stderr, "distcomp_coord: invalid --remote-port\n");
+        (void)std::fprintf(stderr, "distcomp_coord: invalid --remote-port\n");
         return 2;
       }
       remote_port = static_cast<uint16_t>(parsed);
@@ -919,46 +931,47 @@ int main(int argc, char** argv) {
       constexpr int kMaxJobs = 4096;
       if (!ParseIntArg(argv[++i], &local_cap) || local_cap < 0 ||
           local_cap > kMaxJobs) {
-        std::fprintf(stderr, "distcomp_coord: invalid --local-jobs (0..%d)\n",
-                     kMaxJobs);
+        (void)std::fprintf(
+            stderr, "distcomp_coord: invalid --local-jobs (0..%d)\n", kMaxJobs);
         return 2;
       }
     } else if (a == "--remote-jobs" && i + 1 < argc) {
       constexpr int kMaxJobs = 4096;
       if (!ParseIntArg(argv[++i], &remote_cap) || remote_cap < 0 ||
           remote_cap > kMaxJobs) {
-        std::fprintf(stderr, "distcomp_coord: invalid --remote-jobs (0..%d)\n",
-                     kMaxJobs);
+        (void)std::fprintf(stderr,
+                           "distcomp_coord: invalid --remote-jobs (0..%d)\n",
+                           kMaxJobs);
         return 2;
       }
     } else if (a == "--trace" && i + 1 < argc) {
       trace_path = argv[++i];
     } else {
-      std::fprintf(stderr,
-                   "distcomp_coord: unknown option or missing value: %s\n",
-                   a.c_str());
+      (void)std::fprintf(
+          stderr, "distcomp_coord: unknown option or missing value: %s\n",
+          a.c_str());
       return 2;
     }
   }
 
   if (local_cap == 0 && remote_cap == 0) {
-    std::fprintf(stderr,
-                 "distcomp_coord: --local-jobs and --remote-jobs cannot both "
-                 "be 0 (AcquireSlot would wait forever)\n");
+    (void)std::fprintf(
+        stderr,
+        "distcomp_coord: --local-jobs and --remote-jobs cannot both "
+        "be 0 (AcquireSlot would wait forever)\n");
     return 2;
   }
 
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (sock_path.size() >= sizeof(addr.sun_path)) {
-    std::fprintf(stderr, "distcomp_coord: --sock path too long\n");
+    (void)std::fprintf(stderr, "distcomp_coord: --sock path too long\n");
     return 1;
   }
   std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
 
   if (!trace_path.empty()) {
-    g_trace = std::fopen(trace_path.c_str(), "w");
-    if (g_trace == nullptr) {
+    if (!g_trace.emplace(trace_path).is_open()) {
       std::perror("fopen --trace");
       return 1;
     }
@@ -1000,14 +1013,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  struct SockUnlinkGuard {
-    std::string path;
-    ~SockUnlinkGuard() {
-      if (!path.empty()) {
-        ::unlink(path.c_str());
-      }
-    }
-  } sock_guard{sock_path};
+  const tinylamb::ScopeExit sock_guard([&] { ::unlink(sock_path.c_str()); });
 
   struct sigaction sa{};
   sa.sa_handler = OnShutdownSignal;
@@ -1018,7 +1024,8 @@ int main(int argc, char** argv) {
 
   std::cout << "distcomp_coord ready on " << sock_path
             << " (local=" << local_cap << ", remote=" << remote_cap << "@"
-            << remote_ip << ":" << remote_port << ")" << std::endl;
+            << remote_ip << ":" << remote_port << ")" << '\n'
+            << std::flush;
 
   struct ClientThread {
     std::shared_ptr<std::atomic<bool>> done;

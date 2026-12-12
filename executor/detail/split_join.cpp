@@ -2,6 +2,7 @@
 #include "executor/detail/split_join.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -67,7 +68,8 @@ class IntKeyCsrIndex {
 
   void Build(const ColumnarTable& tbl, slot_t key_col, slot_t other_col) {
     // Pass 1: count distinct keys and per-key degree.
-    const size_t est_cap = std::max<size_t>(64, NextPow2(tbl.total_rows * 2 + 16));
+    const size_t est_cap =
+        std::max<size_t>(64, NextPow2((tbl.total_rows * 2) + 16));
     keys_.assign(est_cap, 0);
     offsets_.assign(est_cap, kEmptySlot);
     counts_.assign(est_cap, 0);
@@ -125,7 +127,8 @@ class IntKeyCsrIndex {
     if (mask_ == 0) {
       return {};
     }
-    uint32_t slot = static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
+    auto slot =
+        static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (keys_[slot] == key) {
         return Range{.data = entries_.data() + offsets_[slot],
@@ -146,7 +149,8 @@ class IntKeyCsrIndex {
   }
 
   uint32_t FindOrInsertSlot(int64_t key, std::vector<uint32_t>* occupied) {
-    uint32_t slot = static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
+    auto slot =
+        static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (keys_[slot] == key) {
         return slot;
@@ -159,8 +163,9 @@ class IntKeyCsrIndex {
     return slot;
   }
 
-  uint32_t FindSlot(int64_t key) const noexcept {
-    uint32_t slot = static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
+  [[nodiscard]] uint32_t FindSlot(int64_t key) const noexcept {
+    auto slot =
+        static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (keys_[slot] == key) {
         return slot;
@@ -186,7 +191,8 @@ class PairKeyCsrIndex {
   };
 
   void Build(const ColumnarTable& tbl, slot_t col0, slot_t col1) {
-    const size_t est_cap = std::max<size_t>(64, NextPow2(tbl.total_rows * 2 + 16));
+    const size_t est_cap =
+        std::max<size_t>(64, NextPow2((tbl.total_rows * 2) + 16));
     k0_.assign(est_cap, 0);
     k1_.assign(est_cap, 0);
     offsets_.assign(est_cap, kEmptySlot);
@@ -240,7 +246,7 @@ class PairKeyCsrIndex {
     if (mask_ == 0) {
       return {};
     }
-    uint32_t slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
+    auto slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (k0_[slot] == a && k1_[slot] == b) {
         return Range{.data = row_ids_.data() + offsets_[slot],
@@ -262,7 +268,7 @@ class PairKeyCsrIndex {
 
   uint32_t FindOrInsertSlot(int64_t a, int64_t b,
                             std::vector<uint32_t>* occupied) {
-    uint32_t slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
+    auto slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (k0_[slot] == a && k1_[slot] == b) {
         return slot;
@@ -276,8 +282,8 @@ class PairKeyCsrIndex {
     return slot;
   }
 
-  uint32_t FindSlot(int64_t a, int64_t b) const noexcept {
-    uint32_t slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
+  [[nodiscard]] uint32_t FindSlot(int64_t a, int64_t b) const noexcept {
+    auto slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (k0_[slot] == a && k1_[slot] == b) {
         return slot;
@@ -304,7 +310,8 @@ class SingleKeyCsrIndex {
   };
 
   void Build(const ColumnarTable& tbl, slot_t key_col) {
-    const size_t est_cap = std::max<size_t>(64, NextPow2(tbl.total_rows * 2 + 16));
+    const size_t est_cap =
+        std::max<size_t>(64, NextPow2((tbl.total_rows * 2) + 16));
     keys_.assign(est_cap, 0);
     offsets_.assign(est_cap, kEmptySlot);
     counts_.assign(est_cap, 0);
@@ -354,7 +361,7 @@ class SingleKeyCsrIndex {
     if (mask_ == 0) {
       return {};
     }
-    uint32_t slot =
+    auto slot =
         static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (keys_[slot] == key) {
@@ -376,7 +383,7 @@ class SingleKeyCsrIndex {
   }
 
   uint32_t FindOrInsertSlot(int64_t key, std::vector<uint32_t>* occupied) {
-    uint32_t slot =
+    auto slot =
         static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (keys_[slot] == key) {
@@ -390,8 +397,8 @@ class SingleKeyCsrIndex {
     return slot;
   }
 
-  uint32_t FindSlot(int64_t key) const noexcept {
-    uint32_t slot =
+  [[nodiscard]] uint32_t FindSlot(int64_t key) const noexcept {
+    auto slot =
         static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
     while (offsets_[slot] != kEmptySlot) {
       if (keys_[slot] == key) {
@@ -432,7 +439,7 @@ std::vector<RowRef> BuildRowRefTable(const ColumnarTable& tbl) {
   std::vector<RowRef> refs;
   refs.reserve(tbl.total_rows);
   for (uint32_t ci = 0; ci < tbl.chunks.size(); ++ci) {
-    const uint32_t nrows = static_cast<uint32_t>(tbl.chunks[ci].rows);
+    const auto nrows = static_cast<uint32_t>(tbl.chunks[ci].rows);
     for (uint32_t ri = 0; ri < nrows; ++ri) {
       refs.push_back(RowRef{.chunk_idx = ci, .row_idx = ri});
     }
@@ -482,7 +489,9 @@ void AppendMaterializedCols(const ColumnarTable& src_tbl,
       const ColumnarColumn& src = src_tbl.chunks[ref.chunk_idx].columns[c];
       if (src.IsNull(ref.row_idx)) {
         dst.AppendNull(out_r);
-      } else if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+        continue;
+      }
+      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
         dst.AppendInt(src.IntAt(ref.row_idx));
       } else if (vt == ValueType::kDouble) {
         dst.AppendDouble(src.DoubleAt(ref.row_idx));
@@ -619,7 +628,7 @@ bool HasThreeWayChainInStatement(const SelectStatement& statement) {
     }
     alias_to_idx.emplace(key, i);
   }
-  uint8_t adj[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+  std::array<std::array<uint8_t, 3>, 3> adj{};
   auto collect_expr = [&](auto&& self, const Expression& expr) -> void {
     if (!expr) {
       return;
@@ -716,8 +725,8 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     }
     const size_t u = std::min(sa, sb);
     const size_t v = std::max(sa, sb);
-    const slot_t cu = static_cast<slot_t>(sa < sb ? *la : *rb);
-    const slot_t cv = static_cast<slot_t>(sa < sb ? *rb : *la);
+    const auto cu = static_cast<slot_t>(sa < sb ? *la : *rb);
+    const auto cv = static_cast<slot_t>(sa < sb ? *rb : *la);
     edge_map[{u, v}].push_back(EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
   }
 
@@ -804,15 +813,24 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
   consumed_preds.push_back(edges_st[0].pred_idx);
   consumed_preds.push_back(edges_tr[0].pred_idx);
   for (size_t i = 1; i < edges_rs.size(); ++i) {
-    extra_checks.push_back(ExtraEqCheck{0, edges_rs[i].col_u, 1, edges_rs[i].col_v});
+    extra_checks.push_back(ExtraEqCheck{.left_rel = 0,
+                                        .left_col = edges_rs[i].col_u,
+                                        .right_rel = 1,
+                                        .right_col = edges_rs[i].col_v});
     consumed_preds.push_back(edges_rs[i].pred_idx);
   }
   for (size_t i = 1; i < edges_st.size(); ++i) {
-    extra_checks.push_back(ExtraEqCheck{1, edges_st[i].col_u, 2, edges_st[i].col_v});
+    extra_checks.push_back(ExtraEqCheck{.left_rel = 1,
+                                        .left_col = edges_st[i].col_u,
+                                        .right_rel = 2,
+                                        .right_col = edges_st[i].col_v});
     consumed_preds.push_back(edges_st[i].pred_idx);
   }
   for (size_t i = 1; i < edges_tr.size(); ++i) {
-    extra_checks.push_back(ExtraEqCheck{2, edges_tr[i].col_u, 0, edges_tr[i].col_v});
+    extra_checks.push_back(ExtraEqCheck{.left_rel = 2,
+                                        .left_col = edges_tr[i].col_u,
+                                        .right_rel = 0,
+                                        .right_col = edges_tr[i].col_v});
     consumed_preds.push_back(edges_tr[i].pred_idx);
   }
 
@@ -1322,8 +1340,8 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
     }
     const size_t u = std::min(sa, sb);
     const size_t v = std::max(sa, sb);
-    const slot_t cu = static_cast<slot_t>(sa < sb ? *la : *rb);
-    const slot_t cv = static_cast<slot_t>(sa < sb ? *rb : *la);
+    const auto cu = static_cast<slot_t>(sa < sb ? *la : *rb);
+    const auto cv = static_cast<slot_t>(sa < sb ? *rb : *la);
     edge_map[{u, v}].push_back(EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
   }
 
@@ -1385,13 +1403,17 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
   consumed_preds.push_back(edges_rs[0].pred_idx);
   consumed_preds.push_back(edges_st[0].pred_idx);
   for (size_t i = 1; i < edges_rs.size(); ++i) {
-    extra_checks.push_back(
-        ExtraEqCheck{0, edges_rs[i].col_u, 1, edges_rs[i].col_v});
+    extra_checks.push_back(ExtraEqCheck{.left_rel = 0,
+                                        .left_col = edges_rs[i].col_u,
+                                        .right_rel = 1,
+                                        .right_col = edges_rs[i].col_v});
     consumed_preds.push_back(edges_rs[i].pred_idx);
   }
   for (size_t i = 1; i < edges_st.size(); ++i) {
-    extra_checks.push_back(
-        ExtraEqCheck{1, edges_st[i].col_u, 2, edges_st[i].col_v});
+    extra_checks.push_back(ExtraEqCheck{.left_rel = 1,
+                                        .left_col = edges_st[i].col_u,
+                                        .right_rel = 2,
+                                        .right_col = edges_st[i].col_v});
     consumed_preds.push_back(edges_st[i].pred_idx);
   }
 
@@ -1449,8 +1471,8 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
     };
     std::vector<ChainSplitEntry> split_left_first;
     std::vector<ChainSplitEntry> split_right_first;
-    split_left_first.reserve(s_tbl->total_rows / 2 + 1);
-    split_right_first.reserve(s_tbl->total_rows / 2 + 1);
+    split_left_first.reserve((s_tbl->total_rows / 2) + 1);
+    split_right_first.reserve((s_tbl->total_rows / 2) + 1);
 
     // Phase 1: Partition bridge relation S into disjoint skew splits and
     // discard non-matching tuples before any intermediate materialization.

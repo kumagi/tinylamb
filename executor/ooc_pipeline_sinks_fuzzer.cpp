@@ -106,9 +106,10 @@ std::string CanonicalRow(const Row& row) {
       }
     } else {
       if (static_cast<int>(v.type) > static_cast<int>(ValueType::kBytes)) {
-        std::fprintf(stderr, "BAD VALUE TYPE col=%zu/%zu type=%d int=%lld\n", i,
-                     row.values_.size(), static_cast<int>(v.type),
-                     static_cast<long long>(v.value.int_value));
+        (void)std::fprintf(stderr,
+                           "BAD VALUE TYPE col=%zu/%zu type=%d int=%lld\n", i,
+                           row.values_.size(), static_cast<int>(v.type),
+                           static_cast<long long>(v.value.int_value));
         assert(false);
       }
       oss << static_cast<int>(v.type) << ':' << v.AsString();
@@ -215,13 +216,13 @@ void AssertRowsEqual(const char* label, const std::vector<std::string>& got,
   if (got == want) {
     return;
   }
-  std::fprintf(stderr, "[%s] size got=%zu want=%zu\n", label, got.size(),
-               want.size());
+  (void)std::fprintf(stderr, "[%s] size got=%zu want=%zu\n", label, got.size(),
+                     want.size());
   const size_t n = std::min<size_t>(std::max(got.size(), want.size()), 5);
   for (size_t i = 0; i < n; ++i) {
-    std::fprintf(stderr, "  [%zu] got=%s\n       want=%s\n", i,
-                 i < got.size() ? got[i].c_str() : "<none>",
-                 i < want.size() ? want[i].c_str() : "<none>");
+    (void)std::fprintf(stderr, "  [%zu] got=%s\n       want=%s\n", i,
+                       i < got.size() ? got[i].c_str() : "<none>",
+                       i < want.size() ? want[i].c_str() : "<none>");
   }
   assert(got == want);
 }
@@ -393,9 +394,8 @@ std::vector<std::string> ModelHashJoin(const std::vector<Row>& left_rows,
         }
       }
     }
-    if (kind == JoinKind::kSemi && l_matched) {
-      out.push_back(CanonicalRow(l));
-    } else if (kind == JoinKind::kAnti && !l_matched) {
+    if ((kind == JoinKind::kSemi && l_matched) ||
+        (kind == JoinKind::kAnti && !l_matched)) {
       out.push_back(CanonicalRow(l));
     } else if ((kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter) &&
                !l_matched) {

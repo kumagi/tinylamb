@@ -281,7 +281,7 @@ void FuzzChunkCodecRoundTrip(FuzzedDataProvider& fdp) {
     assert(got.values_.size() == rows[r].values_.size());
     for (size_t c = 0; c < rows[r].values_.size(); ++c) {
       if (!SameValue(got[c], rows[r][c])) {
-        std::fprintf(
+        (void)std::fprintf(
             stderr,
             "CHUNK_CODEC MISMATCH r=%zu c=%zu got(type=%d,null=%d,int=%lld) "
             "want(type=%d,null=%d,int=%lld)\n",

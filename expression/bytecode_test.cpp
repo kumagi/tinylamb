@@ -2184,7 +2184,9 @@ TEST(BytecodeTest,
                              BytecodeProgram::FastEval* status, Value* out,
                              Status* err) {
     auto prog = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(prog.has_value()) << expr->ToString();
+    if (!(prog.has_value())) {
+      FAIL() << "Expected a value for prog" << expr->ToString();
+    }
     *status = prog->TryEvaluateRowFast(r, out, err);
   };
 
@@ -2553,7 +2555,9 @@ TEST(BytecodeTest, VectorizedTryEvaluateBatchParity) {
 
   const auto check_expr = [&](const Expression& expr) {
     const auto prog = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(prog.has_value());
+    if (!(prog.has_value())) {
+      FAIL() << "Expected a value for prog";
+    }
     const auto batch = prog->TryEvaluateBatch(chunk);
     bool expected_err = false;
     std::vector<Value> expected;
@@ -2801,7 +2805,9 @@ TEST(BytecodeTest, BytesLengthAndCharLengthMatchAst) {
        {"length", "char_length", "octet_length", "byte_length"}) {
     const Expression expr = FunctionCallExp(fn, {ColumnValueExp("b")});
     auto prog = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(prog.has_value()) << fn;
+    if (!(prog.has_value())) {
+      FAIL() << "Expected a value for prog" << fn;
+    }
 
     const auto batch_or = prog->TryEvaluateBatch(chunk);
     ASSERT_TRUE(batch_or.HasValue()) << fn;
@@ -2834,7 +2840,9 @@ TEST(BytecodeTest, LogicalBinaryOpsRejectNonBoolInBytecodeAndBatch) {
     const Expression expr = BinaryExpressionExp(ColumnValueExp("a"), op,
                                                 ConstantValueExp(Value(true)));
     const auto prog = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(prog.has_value());
+    if (!(prog.has_value())) {
+      FAIL() << "Expected a value for prog";
+    }
 
     const auto ast_bad = expr->TryEvaluate(Row({Value(int64_t{2})}), schema);
     const auto vm_bad = prog->TryEvaluateRow(Row({Value(int64_t{2})}));
@@ -2856,7 +2864,9 @@ TEST(BytecodeTest, DoubleArithmeticFiniteOverflowMatchesAstInBytecode) {
   const Expression add_expr = BinaryExpressionExp(
       ColumnValueExp("x"), BinaryOperation::kAdd, ColumnValueExp("y"));
   const auto prog = BytecodeCompiler::Compile(add_expr, schema);
-  ASSERT_TRUE(prog.has_value());
+  if (!(prog.has_value())) {
+    FAIL() << "Expected a value for prog";
+  }
 
   const auto ast_ovf =
       add_expr->TryEvaluate(Row({Value(1e308), Value(1e308)}), schema);
@@ -2890,11 +2900,13 @@ TEST(BytecodeTest, LengthOnOutOfRangeDatePropagatesErrorLikeAst) {
   DataChunk chunk(schema, 1);
   chunk.Append(row, RowPosition());
 
-  for (const std::string& fn : {"length", "char_length", "byte_length"}) {
+  for (const std::string fn : {"length", "char_length", "byte_length"}) {
     const Expression expr = FunctionCallExp(fn, {ColumnValueExp("d")});
     const auto ast_res = expr->TryEvaluate(row, schema);
     const auto prog = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(prog.has_value()) << fn;
+    if (!(prog.has_value())) {
+      FAIL() << "Expected a value for prog" << fn;
+    }
 
     const auto vm_row = prog->TryEvaluateRow(row);
     const auto vm_batch = prog->TryEvaluateBatch(chunk);
@@ -2923,7 +2935,9 @@ TEST(BytecodeTest, StringSetInAllNullListMatchesAstForIntervalOperand) {
 
   const auto ast_varchar = expr->TryEvaluate(row, varchar_schema);
   const auto prog_varchar = BytecodeCompiler::Compile(expr, varchar_schema);
-  ASSERT_TRUE(prog_varchar.has_value());
+  if (!(prog_varchar.has_value())) {
+    FAIL() << "Expected a value for prog_varchar";
+  }
   ASSERT_TRUE(std::ranges::any_of(
       prog_varchar->Instructions(),
       [](const auto& op) { return op.opcode == BytecodeOp::kInStringSet; }));
@@ -2957,7 +2971,9 @@ TEST(BytecodeTest, PreparedValuesParameterSlotLoadsBoundValueInBytecode) {
 
   const auto ast_res = expr->TryEvaluate(row, schema);
   const auto prog = BytecodeCompiler::Compile(expr, schema);
-  ASSERT_TRUE(prog.has_value());
+  if (!(prog.has_value())) {
+    FAIL() << "Expected a value for prog";
+  }
   const auto vm_res = prog->TryEvaluateRow(row);
   const Expression frozen = FreezeScalarBindings(expr);
   const auto frozen_res = frozen->TryEvaluate(row, schema);
@@ -2979,7 +2995,9 @@ TEST(BytecodeTest, SubstrHandlesRuntimeBytesCellUnderStaticVarcharSchema) {
 
   const auto ast_res = expr->TryEvaluate(row, schema);
   const auto prog = BytecodeCompiler::Compile(expr, schema);
-  ASSERT_TRUE(prog.has_value());
+  if (!(prog.has_value())) {
+    FAIL() << "Expected a value for prog";
+  }
   const auto vm_res = prog->TryEvaluateRow(row);
 
   ASSERT_TRUE(ast_res.HasValue());

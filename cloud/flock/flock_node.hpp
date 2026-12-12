@@ -86,6 +86,10 @@ class FlockNodeService final : public proto::FlockNode::Service {
 class FlockNodeServer {
  public:
   FlockNodeServer() = default;
+  FlockNodeServer(const FlockNodeServer&) = delete;
+  FlockNodeServer& operator=(const FlockNodeServer&) = delete;
+  FlockNodeServer(FlockNodeServer&&) = delete;
+  FlockNodeServer& operator=(FlockNodeServer&&) = delete;
   ~FlockNodeServer();
 
   // Starts listening on `listen_addr` (e.g. "127.0.0.1:0" for ephemeral port)

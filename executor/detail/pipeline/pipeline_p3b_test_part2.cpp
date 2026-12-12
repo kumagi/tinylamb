@@ -6672,21 +6672,18 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
   }
 
   auto run_query = [&](const char* sql, bool legacy) -> std::vector<Row> {
-    if (legacy) {
-      ::setenv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
-    } else {
-      ::unsetenv("TINYLAMB_EXEC_ENGINE");
-    }
+    const ScopedEnvVar engine("TINYLAMB_EXEC_ENGINE",
+                              legacy ? "legacy" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
     if (!res.HasValue()) {
-      (void)ctx.Abort();
+      EXPECT_EQ(ctx.Abort(), Status::kSuccess);
       return {};
     }
     auto rows = res.Value().Collect();
     EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
-    (void)ctx.Abort();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
     return rows;
   };
 
@@ -6695,7 +6692,6 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
       "ORDER BY 1, 2;";
   const std::vector<Row> pipe_rows = run_query(kMainSql, /*legacy=*/false);
   const std::vector<Row> legacy_rows = run_query(kMainSql, /*legacy=*/true);
-  ::unsetenv("TINYLAMB_EXEC_ENGINE");
 
   ASSERT_EQ(pipe_rows.size(), 3U);
   EXPECT_EQ(pipe_rows, legacy_rows);
@@ -6704,14 +6700,12 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
       "SELECT 10 / a, a + 1 FROM sfp_t WHERE a != 0 ORDER BY 2;";
   const std::vector<Row> pipe_div = run_query(kSafeDivSql, /*legacy=*/false);
   const std::vector<Row> legacy_div = run_query(kSafeDivSql, /*legacy=*/true);
-  ::unsetenv("TINYLAMB_EXEC_ENGINE");
   EXPECT_EQ(pipe_div, legacy_div);
 
   const char* kSafeModSql =
       "SELECT MOD(10, a), a * 3 FROM sfp_t WHERE a != 0 ORDER BY 2;";
   const std::vector<Row> pipe_mod = run_query(kSafeModSql, /*legacy=*/false);
   const std::vector<Row> legacy_mod = run_query(kSafeModSql, /*legacy=*/true);
-  ::unsetenv("TINYLAMB_EXEC_ENGINE");
   EXPECT_EQ(pipe_mod, legacy_mod);
 
   db->DeleteAll();
@@ -6776,21 +6770,18 @@ TEST(PipelineP3bTest,
   }
 
   auto run_query = [&](const char* sql, bool legacy) -> std::vector<Row> {
-    if (legacy) {
-      ::setenv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
-    } else {
-      ::unsetenv("TINYLAMB_EXEC_ENGINE");
-    }
+    const ScopedEnvVar engine("TINYLAMB_EXEC_ENGINE",
+                              legacy ? "legacy" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
     if (!res.HasValue()) {
-      (void)ctx.Abort();
+      EXPECT_EQ(ctx.Abort(), Status::kSuccess);
       return {};
     }
     auto rows = res.Value().Collect();
     EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
-    (void)ctx.Abort();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
     return rows;
   };
 
@@ -6799,7 +6790,6 @@ TEST(PipelineP3bTest,
       "FROM sfa_t WHERE x > 5;";
   const std::vector<Row> pipe_rows = run_query(kAggSql, /*legacy=*/false);
   const std::vector<Row> legacy_rows = run_query(kAggSql, /*legacy=*/true);
-  ::unsetenv("TINYLAMB_EXEC_ENGINE");
 
   ASSERT_EQ(pipe_rows.size(), 1U);
   EXPECT_EQ(pipe_rows, legacy_rows);
@@ -6824,7 +6814,7 @@ TEST(PipelineP3bTest,
     } else {
       EXPECT_EQ(ovf_res.GetStatus(), Status::kIsInfinity);
     }
-    (void)ctx.Abort();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   }
 
   // Multi-worker parallel execution test on OocFusedFilterAggSink directly.
@@ -6837,7 +6827,9 @@ TEST(PipelineP3bTest,
                                      ColumnValueExp("y"));
   auto pred_bc = BytecodeCompiler::Compile(pred_expr, schema);
   auto sum_bc = BytecodeCompiler::Compile(sum_arg, schema);
-  ASSERT_TRUE(pred_bc && sum_bc);
+  if (!pred_bc.has_value() || !sum_bc.has_value()) {
+    FAIL() << "Could not compile the filter or aggregate";
+  }
   const std::array<JitStageAggSpec, 4> agg_specs{{
       {.kind = JitStageAggKind::kCountStar, .expr = nullptr},
       {.kind = JitStageAggKind::kSumInt64, .expr = &*sum_bc},
@@ -6876,7 +6868,7 @@ TEST(PipelineP3bTest,
       DataChunk chunk(schema, 32);
       for (int64_t i = 0; i < 32; ++i) {
         const int64_t x = static_cast<int64_t>(w * 10) + i;
-        const int64_t y = i * 2 - 5;
+        const int64_t y = (i * 2) - 5;
         chunk.Append(Row({Value(x), Value(y)}));
         if (x > 5) {
           ++exp_cnt;
@@ -6925,13 +6917,13 @@ TEST(PipelineP3bTest, AdaptiveHashProbeOpenRetryResetsProbeSource) {
     explicit FailOnceResettableSource(std::vector<Row> rows, Schema schema)
         : rows_(std::move(rows)), schema_(std::move(schema)) {}
 
-    Status Open(PipelineContext*) override { return Status::kSuccess; }
-    bool CanReset() const noexcept override { return true; }
-    Status Reset(PipelineContext*) override {
+    Status Open(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+    [[nodiscard]] bool CanReset() const noexcept override { return true; }
+    Status Reset(PipelineContext* /*ctx*/) override {
       pos_ = 0;
       return Status::kSuccess;
     }
-    StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+    StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
                              size_t max_rows) override {
       out->Reset(schema_);
       if (pos_ >= rows_.size()) {
@@ -6941,15 +6933,17 @@ TEST(PipelineP3bTest, AdaptiveHashProbeOpenRetryResetsProbeSource) {
         failed_once_ = true;
         return StatusError(StatusCode::kIOError, "injected probe failure");
       }
-      const size_t n =
+      const auto n =
           std::min<size_t>({max_rows, size_t{10}, rows_.size() - pos_});
       for (size_t i = 0; i < n; ++i) {
         out->Append(rows_[pos_++]);
       }
       return true;
     }
-    std::string Describe() const override { return "FailOnce"; }
-    void Explain(std::ostream& o, int) const override { o << "FailOnce"; }
+    [[nodiscard]] std::string Describe() const override { return "FailOnce"; }
+    void Explain(std::ostream& o, int /*indent*/) const override {
+      o << "FailOnce";
+    }
 
    private:
     std::vector<Row> rows_;
@@ -7062,7 +7056,7 @@ TEST(PipelineP3bTest, OocWindowRangeRespectsNullsFirstAndPrecision) {
       const std::string o_str = (i % 10 == 0) ? "NULL" : std::to_string(i % 5);
       const std::string uf_str =
           (i % 10 == 0) ? "CAST('NaN' AS DOUBLE)" : std::to_string(i % 5);
-      sql += "(1," + o_str + "," + uf_str + ",10)";
+      sql.append("(1,").append(o_str).append(",").append(uf_str).append(",10)");
     }
     auto ins1 = eng.Execute(setup, sql);
     ASSERT_TRUE(ins1.HasValue()) << eng.LastError();

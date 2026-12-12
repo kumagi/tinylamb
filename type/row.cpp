@@ -41,6 +41,7 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/exc_shim.hpp"
+#include "common/log_message.hpp"
 #include "common/serdes.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
@@ -534,7 +535,8 @@ bool Row::HasOutOfLineRefs(std::string_view image) noexcept {
     return false;
   }
   slot_t encoded_count = 0;
-  DeserializeSlot(image.data(), &encoded_count);
+  const char* encoded = image.data();
+  DeserializeSlot(encoded, &encoded_count);
   return encoded_count == kRowExtHeaderSentinel;
 }
 
@@ -545,7 +547,8 @@ StatusOr<std::vector<OutOfLineRef>> Row::ExtractOutOfLineRefs(
   }
   if (!HasOutOfLineRefs(image)) {
     slot_t encoded_count = 0;
-    DeserializeSlot(image.data(), &encoded_count);
+    const char* encoded = image.data();
+    DeserializeSlot(encoded, &encoded_count);
     const auto count = static_cast<slot_t>(encoded_count & kRowColumnCountMask);
     if (count != sc.ColumnCount()) {
       return StatusError(StatusCode::kCorrupt,
@@ -597,8 +600,9 @@ size_t Row::SerializeWithOutOfLine(const std::vector<OutOfLineRef>& refs,
   const char* const original_offset = dst;
   const bool has_null = std::ranges::any_of(
       values_, [](const Value& value) { return value.IsNull(); });
-  CHECK_MSG(!values_.empty() && values_.size() <= kRowColumnCountMask,
-            "invalid column count to serialize an extended row");
+  if (values_.empty() || values_.size() > kRowColumnCountMask) {
+    LOG(FATAL) << "invalid column count to serialize an extended row";
+  }
   const auto count = static_cast<slot_t>(values_.size());
   dst += SerializeSlot(dst, kRowExtHeaderSentinel);
   *dst++ = static_cast<char>(kRowOutOfLineFormatVersion);
@@ -637,10 +641,13 @@ size_t Row::SerializeWithOutOfLine(const std::vector<OutOfLineRef>& refs,
 StatusOr<size_t> Row::TryDeserializeWithResolver(
     std::string_view src_view, const Schema& sc,
     const OutOfLineResolver* resolver) {
-  if (!HasOutOfLineRefs(src_view)) {
-    return TryDeserialize(src_view.data(), sc);
-  }
   const char* const base = src_view.data();
+  if (src_view.size() < sizeof(slot_t)) {
+    return StatusError(StatusCode::kCorrupt, "truncated row header");
+  }
+  if (!HasOutOfLineRefs(src_view)) {
+    return TryDeserialize(base, sc);
+  }
   slot_t count = 0;
   const char* bitmap = nullptr;
   std::vector<OutOfLineRef> refs;
@@ -704,8 +711,12 @@ StatusOr<size_t> Row::TryDeserializeWithResolver(
 StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
     std::string_view src_view, const Schema& sc,
     const std::vector<slot_t>& columns, const OutOfLineResolver* resolver) {
+  const char* const base = src_view.data();
+  if (src_view.size() < sizeof(slot_t)) {
+    return StatusError(StatusCode::kCorrupt, "truncated row header");
+  }
   if (!HasOutOfLineRefs(src_view)) {
-    return TryDeserializeProjected(src_view.data(), sc, columns);
+    return TryDeserializeProjected(base, sc, columns);
   }
   const size_t kept_count = columns.size();
   for (size_t k = 0; k < kept_count; ++k) {
@@ -718,7 +729,6 @@ StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
                          "row projection columns must be strictly ascending");
     }
   }
-  const char* const base = src_view.data();
   slot_t count = 0;
   const char* bitmap = nullptr;
   std::vector<OutOfLineRef> refs;
@@ -798,8 +808,12 @@ StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
 StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
     std::string_view src_view, const Schema& sc,
     const std::vector<slot_t>& columns, const OutOfLineResolver* resolver) {
+  const char* const base = src_view.data();
+  if (src_view.size() < sizeof(slot_t)) {
+    return StatusError(StatusCode::kCorrupt, "truncated row header");
+  }
   if (!HasOutOfLineRefs(src_view)) {
-    return TryDeserializeSparse(src_view.data(), sc, columns);
+    return TryDeserializeSparse(base, sc, columns);
   }
   const size_t kept_count = columns.size();
   for (size_t k = 0; k < kept_count; ++k) {
@@ -812,7 +826,6 @@ StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
                          "row projection columns must be strictly ascending");
     }
   }
-  const char* const base = src_view.data();
   slot_t count = 0;
   const char* bitmap = nullptr;
   std::vector<OutOfLineRef> refs;
@@ -887,8 +900,12 @@ StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
 StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
     std::string_view src_view, const RowDecodePlan& plan,
     const OutOfLineResolver* resolver) {
+  const char* const base = src_view.data();
+  if (src_view.size() < sizeof(slot_t)) {
+    return StatusError(StatusCode::kCorrupt, "truncated row header");
+  }
   if (!HasOutOfLineRefs(src_view)) {
-    return TryDeserializePlanned(src_view.data(), plan);
+    return TryDeserializePlanned(base, plan);
   }
   if (plan.stored_types.size() < plan.stored_count ||
       plan.stored_slot.size() < plan.stored_count) {
@@ -909,7 +926,6 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
                          "row decode plan slot index out of range");
     }
   }
-  const char* const base = src_view.data();
   slot_t count = 0;
   const char* bitmap = nullptr;
   std::vector<OutOfLineRef> refs;

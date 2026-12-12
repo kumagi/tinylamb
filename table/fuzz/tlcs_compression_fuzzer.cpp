@@ -106,6 +106,7 @@ void FuzzCompactNulls(Cursor& c) {
   // Sparse sorted gather parity
   std::vector<uint32_t> rows;
   const uint32_t k = 1U + (c.NextU8() % n);
+  rows.reserve(k);
   for (uint32_t i = 0; i < k; ++i) {
     rows.push_back(c.NextU8() % n);
   }
@@ -356,6 +357,7 @@ void FuzzBitPackedForAndXorDouble(Cursor& c) {
       }
       std::vector<uint32_t> rows;
       const uint32_t k = 1U + (c.NextU8() % n);
+      rows.reserve(k);
       for (uint32_t i = 0; i < k; ++i) {
         rows.push_back(c.NextU8() % n);
       }

@@ -27,6 +27,14 @@ class TlcsFile;
 
 namespace tinylamb::relational_detail {
 
+StatusOr<std::optional<Relation>> TryGroupedProductHaving(
+    TransactionContext& context, const Table& table,
+    const std::shared_ptr<const TlcsFile>& tlcs, const SelectStatement& stmt,
+    const AggregateExpression& having_sum, double lower_bound);
+
+// Keep the load-order heuristic and the direct star kernel in sync.
+inline constexpr size_t kMaxSmallDimRows = 1U << 19;
+
 // Lean proof:
 // lean/TinylambOpt/ResearchProofs/CompressedStringPrefixHashEquiv.lean (sound)
 // Lossless bijection packing binary-collation strings of byte length <= 7

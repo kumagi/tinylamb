@@ -136,3 +136,6 @@ For a new Arrow-based run, install the [comparison ADBC dependencies](../../READ
 and set `TINYLAMB_BENCH_QUERY_DRIVER=adbc`. Point `LAKESERVE_BIN` at Lakeserve
 0.2.1 or later. The runner uses the PostgreSQL endpoint for measured reads
 and HTTP for fixture creation. Pass a fresh `--out-dir` to each runner.
+
+To measure all four engines, including ClickHouse, use the
+[12-suite ADBC runner](../../README.md#12スイート4-db-の-adbc-一括計測).

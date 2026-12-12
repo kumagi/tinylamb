@@ -2178,8 +2178,6 @@ struct ValidatedProgram {
           case BinaryOperation::kSubtract:
           case BinaryOperation::kMultiply:
           case BinaryOperation::kModulo:
-            out.has_fallible_ops = true;
-            break;
           case BinaryOperation::kEquals:
           case BinaryOperation::kNotEquals:
           case BinaryOperation::kLessThan:
@@ -2616,8 +2614,8 @@ llvm::Value* EmitBitUnpackCode(llvm::Module* module, llvm::IRBuilder<>& builder,
     if (b == 0) {
       lo64 = bv;
     } else {
-      lo64 = builder.CreateOr(lo64,
-                              builder.CreateShl(bv, builder.getInt64(b * 8U)));
+      lo64 = builder.CreateOr(
+          lo64, builder.CreateShl(bv, builder.getInt64(uint64_t{b} * 8)));
     }
   }
 
@@ -2692,10 +2690,9 @@ SsaLane EmitLoadCompressedColumn(llvm::Module* module,
 // `loaded_cols` (indexed by `spec.inst_dense_col[pc]`), returning
 // `{final_lane, expr_err}`.
 std::optional<std::pair<SsaLane, llvm::Value*>> EmitValidatedBytecodeExpr(
-    llvm::Module* module, llvm::IRBuilder<>& builder,
-    const ValidatedProgram& spec, std::span<const SsaLane> loaded_cols,
-    bool checked_arith, llvm::Function* sadd, llvm::Function* ssub,
-    llvm::Function* smul) {
+    llvm::IRBuilder<>& builder, const ValidatedProgram& spec,
+    std::span<const SsaLane> loaded_cols, bool checked_arith,
+    llvm::Function* sadd, llvm::Function* ssub, llvm::Function* smul) {
   llvm::Type* i64 = builder.getInt64Ty();
   llvm::Value* row_err = builder.getFalse();
   const size_t num_insts = spec.instructions.size();
@@ -6348,7 +6345,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
     inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
   }
 
-  auto arg_it = inner_fn->arg_begin();
+  auto* arg_it = inner_fn->arg_begin();
   StageInputArgs in_args = ExtractStageInputArgs(stage, nullable_cols, &arg_it);
   llvm::Value* count = arg_it++;
   std::vector<llvm::Value*> out_val_ptrs(m);
@@ -6419,7 +6416,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   if (has_pred) {
     auto pred_lanes = GatherExprLanes(loaded_cols, stage.pred_col_map);
     auto pred_res =
-        EmitValidatedBytecodeExpr(module, builder, *stage.predicate, pred_lanes,
+        EmitValidatedBytecodeExpr(builder, *stage.predicate, pred_lanes,
                                   /*checked_arith=*/true, sadd, ssub, smul);
     if (!pred_res) {
       return false;
@@ -6452,7 +6449,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   for (size_t j = 0; j < m; ++j) {
     auto expr_lanes = GatherExprLanes(loaded_cols, stage.expr_col_maps[j]);
     auto res =
-        EmitValidatedBytecodeExpr(module, builder, stage.exprs[j], expr_lanes,
+        EmitValidatedBytecodeExpr(builder, stage.exprs[j], expr_lanes,
                                   /*checked_arith=*/true, sadd, ssub, smul);
     if (!res) {
       return false;
@@ -6528,7 +6525,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
       i8, {ptr_ty, i64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty}, false);
   auto* outer_fn = llvm::Function::Create(
       outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
-  auto oarg = outer_fn->arg_begin();
+  auto* oarg = outer_fn->arg_begin();
   llvm::Value* arr_cols = oarg++;
   llvm::Value* o_count = oarg++;
   llvm::Value* arr_out_vals = oarg++;
@@ -6602,7 +6599,7 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
     inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
   }
 
-  auto arg_it = inner_fn->arg_begin();
+  auto* arg_it = inner_fn->arg_begin();
   StageInputArgs in_args = ExtractStageInputArgs(stage, nullable_cols, &arg_it);
   llvm::Value* count = arg_it++;
   llvm::Value* states_ptr = arg_it++;
@@ -6692,7 +6689,7 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
   if (has_pred) {
     auto pred_lanes = GatherExprLanes(loaded_cols, stage.pred_col_map);
     auto pred_res =
-        EmitValidatedBytecodeExpr(module, builder, *stage.predicate, pred_lanes,
+        EmitValidatedBytecodeExpr(builder, *stage.predicate, pred_lanes,
                                   /*checked_arith=*/true, sadd, ssub, smul);
     if (!pred_res) {
       return false;
@@ -6739,7 +6736,7 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
     }
     auto expr_lanes = GatherExprLanes(loaded_cols, stage.expr_col_maps[a]);
     auto res =
-        EmitValidatedBytecodeExpr(module, builder, stage.exprs[a], expr_lanes,
+        EmitValidatedBytecodeExpr(builder, stage.exprs[a], expr_lanes,
                                   /*checked_arith=*/true, sadd, ssub, smul);
     if (!res) {
       return false;
@@ -6896,7 +6893,7 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
       llvm::FunctionType::get(i8, {ptr_ty, i64, ptr_ty, ptr_ty}, false);
   auto* outer_fn = llvm::Function::Create(
       outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
-  auto oarg = outer_fn->arg_begin();
+  auto* oarg = outer_fn->arg_begin();
   llvm::Value* arr_cols = oarg++;
   llvm::Value* o_count = oarg++;
   llvm::Value* o_states = oarg++;

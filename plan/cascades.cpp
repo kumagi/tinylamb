@@ -752,13 +752,17 @@ namespace {
 void PushSingleRelationConjuncts(Memo& memo, GroupId input,
                                  const Expression& predicate) {
   for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (!conjunct) continue;
+    if (!conjunct) {
+      continue;
+    }
     const auto columns = conjunct->TouchedColumns();
     const bool has_unqualified = std::ranges::any_of(
         columns, [](const ColumnName& col) { return col.schema.empty(); });
     const Expression candidate =
         has_unqualified ? QualifyScanConjunct(memo, input, conjunct) : conjunct;
-    if (!candidate) continue;
+    if (!candidate) {
+      continue;
+    }
     std::unordered_set<std::string> touched;
     for (const auto& column :
          has_unqualified ? candidate->TouchedColumns() : columns) {
@@ -1384,7 +1388,9 @@ void InferJoinPredicates(Memo& memo, const Expression& join_predicate) {
         }
         // Share the original constant (including parameter slots) on both
         // sides. A conflicting second equality cannot add useful selectivity.
-        if (op == BinaryOperation::kEquals && inferred_constant) continue;
+        if (op == BinaryOperation::kEquals && inferred_constant) {
+          continue;
+        }
         if (op != BinaryOperation::kEquals &&
             op != BinaryOperation::kNotEquals &&
             op != BinaryOperation::kLessThan &&
@@ -6200,8 +6206,9 @@ const RuleSet& RuleSet::Default() {
               expression.operation == LogicalOperator::kIntersect;
           if ((!intersect &&
                expression.operation != LogicalOperator::kExcept) ||
-              expression.children.size() != 2)
+              expression.children.size() != 2) {
             return;
+          }
           const GroupId left = expression.children[0];
           const GroupId right = expression.children[1];
           const Group& left_group = memo.Get(left);

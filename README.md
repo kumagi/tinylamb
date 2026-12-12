@@ -157,10 +157,13 @@ objects stay on the event-loop path. The pool is configured with the
 historical `--read-workers` flag (also called `read_worker_threads`): the
 default is the detected hardware concurrency capped at 16. The flag accepts
 0..1024 (0 runs inline on the event loop); values above the server cap of 16
-are clamped to 16 with a warning at startup. Idle clients are disconnected after
-`--idle-timeout` seconds (default `3600`, `0` disables the idle timeout;
-unauthenticated connections still time out after the fixed 60-second
-`authentication_timeout`). TLS/GSS encryption
+are clamped to 16 with a warning at startup. Statements have no time limit by
+default. Set `TINYLAMB_STATEMENT_TIMEOUT_MS` to a positive value to impose one.
+The server disconnects idle clients and peers that stop reading results after
+`--idle-timeout` seconds (default `3600`, `0` disables the idle timeout).
+Time spent executing a statement or waiting for durability does not count as
+idle time. Unauthenticated connections still time out after the fixed 60-second
+`authentication_timeout`. TLS/GSS encryption
 requests are declined and
 clients continue over plain TCP. The default bind address is
 `127.0.0.1`; listening on a non-loopback address requires

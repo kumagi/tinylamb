@@ -1,0 +1,267 @@
+suite	case	flock_seconds	single_seconds	strategy	output_rows	map_rows	peer_bytes_sent	flock_status	single_check	reference_check
+TPC-H	Q1	0.383068	0.12707	tpch	4	8	529	ok	match	match
+TPC-H	Q2	0.442547	0.10021	tpch	100	200	20254	ok	match	match
+TPC-H	Q3	0.275985	0.113473	tpch	10	20	485	ok	match	match
+TPC-H	Q4	0.329256	0.036318	tpch	5	10	227	ok	match	match
+TPC-H	Q5	0.627468	0.070633	tpch	5	10	274	ok	match	match
+TPC-H	Q6	0.205094	0.020779	tpch	1	2	118	ok	match	match
+TPC-H	Q7	0.43268	0.051413	tpch	4	8	346	ok	match	match
+TPC-H	Q8	0.680647	0.03675	tpch	5	10	341	ok	match	match
+TPC-H	Q9	0.39357	0.099289	tpch	175	350	6069	ok	match	match
+TPC-H	Q10	0.539149	0.081166	tpch	20	40	4788	ok	match	match
+TPC-H	Q11	1.5571	0.020699	tpch	2793	92454	993572	ok	match	match
+TPC-H	Q12	0.290957	0.048189	tpch	2	4	177	ok	match	match
+TPC-H	Q13	0.691478	0.068756	tpch	43	84	529	ok	match	match
+TPC-H	Q14	0.517862	0.019936	tpch	1	2	142	ok	match	match
+TPC-H	Q15	0.869209	0.043166	tpch	1	60000	2694044	ok	match	match
+TPC-H	Q16	1.145454	0.047953	tpch	26639	50481	1058714	ok	match	match
+TPC-H	Q17	0.463278	0.035935	tpch	1	2	124	ok	match	match
+TPC-H	Q18	0.690854	0.060681	tpch	100	179	5475	ok	match	match
+TPC-H	Q19	0.703994	0.038527	tpch	1	2	123	ok	match	match
+TPC-H	Q20	0.382953	0.041364	tpch	549	549	13308	ok	match	match
+TPC-H	Q21	0.947225	0.032515	tpch	100	2396	30403	ok	match	match
+TPC-H	Q22	0.865309	0.071774	tpch	7	14	344	ok	match	match
+TPC-DS	Q1	3.403078	0.086036	partitioned-scan	100	862834	22382609	ok	match	match
+TPC-DS	Q2	14.636228	0.101257	partitioned-scan	2513	4319367	63165545	ok	match	match
+TPC-DS	Q3	0.424683	0.049695	replica-semijoin	100	2640	56339	ok	match	match
+TPC-DS	Q4	41.662737	0.392099	partitioned-scan	68	8639377	321752002	ok	match	match
+TPC-DS	Q5	36.017831	0.115948	partitioned-scan	100	8639377	222186631	ok	match	match
+TPC-DS	Q6	36.182334	0.049405	partitioned-scan	50	8639377	174478563	ok	match	match
+TPC-DS	Q7	45.528484	0.032964	partitioned-scan	100	8639377	423415770	ok	match	match
+TPC-DS	Q8	35.187741	0.038106	partitioned-scan	8	8639377	172405471	ok	match	match
+TPC-DS	Q9	32.645057	0.059407	partitioned-scan	1	8639377	172415187	ok	match	match
+TPC-DS	Q10	90.503286	0.028554	partitioned-scan	37	8639377	1172255312	ok	match	match
+TPC-DS	Q11	35.488292	0.188539	partitioned-scan	100	8639377	222186547	ok	match	match
+TPC-DS	Q12	8.039582	0.027725	partitioned-scan	100	2160165	44659224	ok	match	match
+TPC-DS	Q13	54.644241	0.062811	partitioned-scan	1	8639377	520904311	ok	match	match
+TPC-DS	Q14	27.110761	0.1932	partitioned-scan	100	8639377	224265379	ok	match	match
+TPC-DS	Q15	12.01025	0.077981	partitioned-scan	100	4319367	88970530	ok	match	match
+TPC-DS	Q16	38.126734	0.021114	partitioned-scan	1	4319367	889748131	ok	match	match
+TPC-DS	Q17	32.031153	0.048147	partitioned-scan	2	8639377	325907442	ok	match	match
+TPC-DS	Q18	17.960154	0.032242	partitioned-scan	100	4319367	244076403	ok	match	match
+TPC-DS	Q19	27.820829	0.018894	partitioned-scan	100	8639377	274046492	ok	match	match
+TPC-DS	Q20	11.916022	0.022444	partitioned-scan	100	4319367	89084162	ok	match	match
+TPC-DS	Q21	81.745889	0.027862	partitioned-scan	100	28188000	744494798	ok	match	match
+TPC-DS	Q22	78.32492	0.071626	partitioned-scan	100	28188000	575305202	ok	match	match
+TPC-DS	Q23	61.540041	0.168821	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q24	32.104565	0.02018	partitioned-scan	2	8639377	276128620	ok	match	match
+TPC-DS	Q25	0.715514	0.033787	replica-semijoin	0	78237	2994217	ok	match	match
+TPC-DS	Q26	16.795672	0.02657	partitioned-scan	100	4319367	218149548	ok	match	match
+TPC-DS	Q27	33.880457	0.026512	partitioned-scan	100	8639377	423411314	ok	match	match
+TPC-DS	Q28	68.703374	0.027904	partitioned-scan	1	8639377	1172255312	ok	match	match
+TPC-DS	Q29	29.180383	0.066176	partitioned-scan	3	8639377	325907442	ok	match	match
+TPC-DS	Q30	1.210822	0.025201	partitioned-scan	100	215477	5542743	ok	match	match
+TPC-DS	Q31	23.526623	0.055548	partitioned-scan	190	8639377	172407181	ok	match	match
+TPC-DS	Q32	12.044614	0.02412	partitioned-scan	1	4319367	89081662	ok	match	match
+TPC-DS	Q33	66.238637	0.061263	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q34	27.086614	0.050362	partitioned-scan	1324	8639377	274047280	ok	match	match
+TPC-DS	Q35	68.344456	0.141085	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q36	29.268425	0.032169	partitioned-scan	100	8639377	274046704	ok	match	match
+TPC-DS	Q37	81.251629	0.016306	partitioned-scan	1	28188000	575305202	ok	match	match
+TPC-DS	Q38	22.087363	0.029689	partitioned-scan	1	8639377	122638244	ok	match	match
+TPC-DS	Q39	90.992767	0.044768	partitioned-scan	511	28188000	744494798	ok	match	match
+TPC-DS	Q40	14.738406	0.020594	partitioned-scan	100	4319367	140822994	ok	match	match
+TPC-DS	Q41	0.74704	0.015736	partitioned-scan	5	36000	2224025	ok	match	match
+TPC-DS	Q42	0.39558	0.014461	replica-semijoin	10	4819	98110	ok	match	match
+TPC-DS	Q43	4.104815	0.045207	replica-semijoin	16	1524334	31423700	ok	match	match
+TPC-DS	Q44	68.699257	0.051085	partitioned-scan	10	8639377	1172255312	ok	match	match
+TPC-DS	Q45	6.95225	0.020371	partitioned-scan	47	2160165	57623950	ok	match	match
+TPC-DS	Q46	38.181178	0.042226	partitioned-scan	100	8639377	423399650	ok	match	match
+TPC-DS	Q47	61.648274	0.084114	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q48	37.647056	0.067753	partitioned-scan	1	8639377	371551784	ok	match	match
+TPC-DS	Q49	31.172148	0.022466	partitioned-scan	35	8639377	325908622	ok	match	match
+TPC-DS	Q50	27.488972	0.014243	partitioned-scan	17	8639377	276120232	ok	match	match
+TPC-DS	Q51	67.440706	0.049359	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q52	0.552367	0.012766	replica-semijoin	100	4819	98110	ok	match	match
+TPC-DS	Q53	67.764555	0.03935	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q54	24.414448	0.014965	partitioned-scan	0	8639377	172406069	ok	match	match
+TPC-DS	Q55	0.61431	0.013423	replica-semijoin	100	4929	100574	ok	match	match
+TPC-DS	Q56	65.817654	0.02615	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q57	37.418242	0.090307	partitioned-scan	100	4319367	889748131	ok	match	match
+TPC-DS	Q58	24.424439	0.050821	partitioned-scan	16	8639377	174481009	ok	match	match
+TPC-DS	Q59	30.097096	0.091371	partitioned-scan	100	8639377	172412717	ok	match	match
+TPC-DS	Q60	61.993057	0.041667	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q61	36.532639	0.020842	partitioned-scan	1	8639377	323839010	ok	match	match
+TPC-DS	Q62	19.468316	0.056363	partitioned-scan	100	2160165	446537352	ok	match	match
+TPC-DS	Q63	62.190209	0.018774	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q64	41.184196	0.036469	partitioned-scan	23	8639377	624625099	ok	match	match
+TPC-DS	Q65	32.593955	0.071747	partitioned-scan	100	8639377	224267839	ok	match	match
+TPC-DS	Q66	17.066524	0.080556	partitioned-scan	6	4319367	192221759	ok	match	match
+TPC-DS	Q67	67.180295	0.050257	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q68	37.799585	0.037707	partitioned-scan	100	8639377	473180858	ok	match	match
+TPC-DS	Q69	71.134138	0.039624	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q70	25.509412	0.047391	partitioned-scan	4	8639377	172406413	ok	match	match
+TPC-DS	Q71	32.99395	0.031862	partitioned-scan	3188	8639377	224258607	ok	match	match
+TPC-DS	Q72	91.557719	0.044024	partitioned-scan	100	28188000	744494798	ok	match	match
+TPC-DS	Q73	28.849071	0.029845	partitioned-scan	13	8639377	274047280	ok	match	match
+TPC-DS	Q74	31.550852	0.140575	partitioned-scan	100	8639377	172407345	ok	match	match
+TPC-DS	Q75	29.195557	0.090837	partitioned-scan	100	8639377	276123352	ok	match	match
+TPC-DS	Q76	33.290928	0.021561	partitioned-scan	100	8639377	224262871	ok	match	match
+TPC-DS	Q77	28.299106	0.035648	partitioned-scan	73	8639377	222187887	ok	match	match
+TPC-DS	Q78	34.326563	0.124636	partitioned-scan	100	8639377	375697696	ok	match	match
+TPC-DS	Q79	37.730216	0.058723	partitioned-scan	100	8639377	423399650	ok	match	match
+TPC-DS	Q80	34.499879	0.058393	partitioned-scan	100	8639377	375697692	ok	match	match
+TPC-DS	Q81	2.15778	0.028081	partitioned-scan	100	432000	11387109	ok	match	match
+TPC-DS	Q82	84.422421	0.019913	partitioned-scan	2	28188000	575305202	ok	match	match
+TPC-DS	Q83	5.532189	0.028343	partitioned-scan	100	862834	17523621	ok	match	match
+TPC-DS	Q84	5.498638	0.016148	partitioned-scan	100	1920800	16663345	ok	match	match
+TPC-DS	Q85	8.478397	0.023745	partitioned-scan	9	2160165	96517833	ok	match	match
+TPC-DS	Q86	6.469229	0.024645	partitioned-scan	100	2160165	44659164	ok	match	match
+TPC-DS	Q87	22.606571	0.023084	partitioned-scan	1	8639377	122638244	ok	match	match
+TPC-DS	Q88	71.701466	0.032954	partitioned-scan	1	8639377	1172255312	ok	match	match
+TPC-DS	Q89	67.173462	0.023535	partitioned-scan	100	8639377	1172255312	ok	match	match
+TPC-DS	Q90	6.456881	0.028846	partitioned-scan	1	2160165	44656700	ok	match	match
+TPC-DS	Q91	6.133023	0.01336	partitioned-scan	6	1920800	43036141	ok	match	match
+TPC-DS	Q92	6.640307	0.008878	partitioned-scan	1	2160165	44659136	ok	match	match
+TPC-DS	Q93	29.138514	0.016453	partitioned-scan	100	8639377	276133804	ok	match	match
+TPC-DS	Q94	19.01246	0.06254	partitioned-scan	1	2160165	446537352	ok	match	match
+TPC-DS	Q95	9.832653	0.047254	partitioned-scan	1	2160165	96515141	ok	match	match
+TPC-DS	Q96	0.630327	0.022346	replica-semijoin	1	1690	35212	ok	match	match
+TPC-DS	Q97	24.425713	0.110735	partitioned-scan	1	8639377	174479505	ok	match	match
+TPC-DS	Q98	26.019792	0.046734	partitioned-scan	5309	8639377	174481009	ok	match	match
+TPC-DS	Q99	41.008887	0.039138	partitioned-scan	100	4319367	889748131	ok	match	match
+ClickBench	Q1	0.38875	0.011354	partial-aggregate	1	2	130	ok	match	match
+ClickBench	Q2	0.818781	0.009334	partial-aggregate	1	2	130	ok	match	match
+ClickBench	Q3	16.862132	0.010337	partitioned-scan	1	3000000	44027079	ok	match	match
+ClickBench	Q4	13.996863	0.009249	partitioned-scan	1	3000000	26025462	ok	match	match
+ClickBench	Q5	14.14827	0.018227	partitioned-scan	1	3000000	26025462	ok	match	match
+ClickBench	Q6	18.124026	0.041604	partitioned-scan	1	3000000	40406352	ok	match	match
+ClickBench	Q7	0.54628	0.010465	partial-aggregate	1	2	142	ok	match	match
+ClickBench	Q8	0.263221	0.010607	partial-aggregate	7	12	262	ok	match	match
+ClickBench	Q9	15.516914	0.02057	partitioned-scan	10	3000000	44027079	ok	match	match
+ClickBench	Q10	17.715483	0.02449	partitioned-scan	10	3000000	80039580	ok	match	match
+ClickBench	Q11	14.608867	0.013453	partitioned-scan	10	3000000	36289606	ok	match	match
+ClickBench	Q12	15.972955	0.012523	partitioned-scan	10	3000000	54291295	ok	match	match
+ClickBench	Q13	4.746233	0.05713	partial-aggregate	10	430809	23206993	ok	match	match
+ClickBench	Q14	19.040738	0.181431	partitioned-scan	10	3000000	58409867	ok	match	match
+ClickBench	Q15	5.580547	0.053806	partial-aggregate	10	442682	26339744	ok	match	match
+ClickBench	Q16	3.995887	0.018903	partial-aggregate	10	970910	14254557	ok	match	match
+ClickBench	Q17	8.341543	0.06251	partial-aggregate	10	1137956	40476519	ok	match	match
+ClickBench	Q18	8.014864	0.01612	partial-aggregate	10	1137956	40476578	ok	legal limit subset	match
+ClickBench	Q19	23.131661	0.097626	partitioned-scan	10	3000000	112440494	ok	match	match
+ClickBench	Q20	13.735888	0.276072	partitioned-scan	0	3000000	26025614	ok	match	match
+ClickBench	Q21	0.619556	0.012877	partial-aggregate	1	2	136	ok	match	match
+ClickBench	Q22	0.371017	0.097111	partial-aggregate	10	38	4156	ok	legal limit subset	match
+ClickBench	Q23	61.71649	0.017104	partitioned-scan	10	3000000	496138550	ok	match	match
+ClickBench	Q24	120.384638	0.275172	partitioned-scan	10	3000000	2526817832	ok	match	match
+ClickBench	Q25	19.099783	0.050796	partitioned-scan	10	3000000	94432516	ok	legal limit subset	match
+ClickBench	Q26	15.967617	0.045118	partitioned-scan	10	3000000	40406578	ok	match	match
+ClickBench	Q27	19.275863	0.027468	partitioned-scan	10	3000000	94432516	ok	match	match
+ClickBench	Q28	23.697167	0.059957	partitioned-scan	7	3000000	202001611	ok	match	match
+ClickBench	Q29	24.676649	0.19234	partitioned-scan	4	3000000	190980197	ok	match	match
+ClickBench	Q30	11.976824	0.01115	partitioned-scan	1	3000000	26025614	ok	match	match
+ClickBench	Q31	17.906448	0.051343	partitioned-scan	10	3000000	112429645	ok	match	match
+ClickBench	Q32	18.276509	0.035945	partitioned-scan	10	3000000	112429645	ok	legal limit subset	match
+ClickBench	Q33	14.382099	0.030344	partitioned-scan	10	3000000	80039580	ok	legal limit subset	match
+ClickBench	Q34	16.724792	0.087122	partial-aggregate	10	1489183	119476946	ok	match	match
+ClickBench	Q35	24.484222	0.086977	partitioned-scan	10	3000000	183993474	ok	match	match
+ClickBench	Q36	13.856682	0.02568	partitioned-scan	10	3000000	26025614	ok	match	match
+ClickBench	Q37	1.736984	0.05918	partial-aggregate	10	272945	25991330	ok	match	match
+ClickBench	Q38	0.616156	0.052464	partial-aggregate	10	51702	3235524	ok	match	match
+ClickBench	Q39	0.424143	0.033332	partial-aggregate	10	12389	1203733	ok	legal limit subset	match
+ClickBench	Q40	36.629585	0.079249	partitioned-scan	10	3000000	475014735	ok	legal limit subset	match
+ClickBench	Q41	0.248371	0.021074	partial-aggregate	10	42042	871315	ok	legal limit subset	match
+ClickBench	Q42	0.21238	0.011263	partial-aggregate	0	13967	290706	ok	match	match
+ClickBench	Q43	16.698406	0.017843	partitioned-scan	10	3000000	134072144	ok	match	match
+JOB	J1	0.615883	0.019235	replica-semijoin	1	12753	344349	ok	match	match
+JOB	J2	0.525841	0.013551	partial-join-aggregate	29	58	966	ok	match	match
+JOB	J3	3.104518	0.016696	partitioned-scan	1	600000	16007898	ok	match	match
+JOB	J4	0.305	0.015722	partial-join-aggregate	8	16	378	ok	match	match
+JOB	J5	0.449952	0.011437	partial-join-aggregate	1	2	130	ok	match	match
+STATS-CEB	C1	0.877319	0.02189	partial-join-aggregate	2	4	198	ok	match	match
+STATS-CEB	C2	0.661523	0.015509	partial-join-aggregate	10623	18764	274404	ok	match	match
+STATS-CEB	C3	0.880515	0.014211	partitioned-scan	2	120000	2481223	ok	match	match
+STATS-CEB	C4	1.558934	0.011812	partitioned-scan	1	120000	2464807	ok	match	match
+STATS-CEB	C5	0.829967	0.011106	partial-join-aggregate	36	72	1602	ok	match	match
+H2O	H1	0.476902	0.022763	partial-aggregate	400	800	11846	ok	match	match
+H2O	H2	0.595532	0.018786	partial-aggregate	39990	78639	1626277	ok	match	match
+H2O	H3	0.926179	0.010769	partial-aggregate	400	800	21446	ok	match	match
+H2O	H4	2.980569	0.027026	partitioned-scan	38587	600000	16007898	ok	match	match
+H2O	H5	9.006822	0.02353	partial-join-aggregate	400	800	16646	ok	match	match
+H2O	H6	2.940115	0.009027	partitioned-scan	1	600000	12405748	ok	match	match
+LDBC SNB	L1	0.241858	0.020212	partial-join-aggregate	10	20	382	ok	match	match
+LDBC SNB	L2	2.114632	0.053849	partial-join-aggregate	78274	102051	2717533	ok	match	match
+LDBC SNB	L3	0.873129	0.025852	replica-semijoin	5	69898	1732939	ok	match	match
+LDBC SNB	L4	1.01695	0.014448	partitioned-scan	4146	180000	5562809	ok	match	match
+LDBC SNB	L5	0.824099	0.00887	replica-semijoin	10	105917	1552162	ok	match	match
+BigBench	B1	1.238465	0.042647	partial-aggregate	58967	107033	1982829	ok	match	match
+BigBench	B2	0.690243	0.02277	partial-join-aggregate	5	10	306	ok	match	match
+BigBench	B3	0.203622	0.031866	partial-join-aggregate	120	240	7042	ok	match	match
+BigBench	B4	2.291008	0.012745	partitioned-scan	1	450000	9844412	ok	match	match
+BigBench	B5	2.118131	0.009089	partitioned-scan	10	540000	14407123	ok	match	match
+Public BI / MLB	MLB Q1	0.966844	0.011706	partitioned-scan	16	186593	1488330	ok	match	match
+Public BI / MLB	MLB Q2	0.99674	0.008577	partitioned-scan	9	186593	2559337	ok	match	match
+Public BI / MLB	MLB Q56	0.701514	0.006693	partitioned-scan	5	186593	1618802	ok	match	match
+Public BI / MLB	MLB Q108	0.453105	0.009674	partial-aggregate	1	2	262	ok	match	match
+Public BI / MLB	MLB suffix CASE	1.026336	0.007429	partitioned-scan	32	186593	3549585	ok	match	match
+Public BI / MLB	MLB grouped suffix	0.977867	0.008316	partitioned-scan	32	186593	3549585	ok	match	match
+PBench	32 branches	0.200592	0.008965	partitioned-scan	1	256	3870	ok	match	match
+PBench	128 branches	0.340515	0.01128	partitioned-scan	1	256	3870	ok	match	match
+PBench	256 branches	0.09644	0.02304	partitioned-scan	1	256	3870	ok	match	match
+PBench	256 factored	0.531141	0.006577	partitioned-scan	1	256	3870	ok	match	match
+Iceberg	base	0.395672	0.008111	partial-join-aggregate	1	2	142	ok	match	match
+Iceberg	position	0.287874	0.009197	partitioned-scan	1	4608	95376	ok	match	match
+Iceberg	equality	0.625502	0.007873	partitioned-scan	1	4608	93332	ok	match	match
+Iceberg	both / part 0	0.252789	0.009903	partitioned-scan	1	4608	120984	ok	match	match
+CostBench	refresh read 0	0.390607	0.007102	partial-aggregate	16	16	446	ok	match	match
+CostBench	refresh read 1	0.283052	0.000198	partial-aggregate	16	16	446	ok	match	match
+CostBench	reader 1/0	0.831013	0.008443	partial-aggregate	1	2	142	ok	match	match
+CostBench	reader 1/1	0.529859	0.008624	partial-aggregate	1	2	134	ok	match	match
+CostBench	reader 1/2	0.436302	0.000218	partial-aggregate	1	2	142	ok	match	match
+CostBench	reader 1/3	0.457545	0.000188	partial-aggregate	1	2	134	ok	match	match
+CostBench	refresh read 2	0.417459	0.000411	partial-aggregate	16	16	446	ok	match	match
+CostBench	reader 2/0	0.383278	0.000252	partial-aggregate	1	2	122	ok	match	match
+CostBench	reader 2/1	0.722875	0.000276	partial-aggregate	1	2	142	ok	match	match
+CostBench	reader 2/2	0.786492	0.000134	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 2/3	0.690555	7.8e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	refresh read 3	0.558238	0.00011	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 3/0	0.236148	7.8e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 3/1	1.092243	6.6e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	reader 3/2	0.468939	6.4e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 3/3	0.243222	6.2e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	refresh read 4	0.548231	7.9e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 4/0	0.61838	6.7e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 4/1	0.472074	5.9e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 4/2	0.336828	6e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 4/3	0.653138	5.7e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	refresh read 5	0.753903	7e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 5/0	0.563689	6.4e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 5/1	0.230374	5.9e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	reader 5/2	0.187309	5.7e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 5/3	0.256267	5.7e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	refresh read 6	0.660735	6.9e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 6/0	0.286387	6.7e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 6/1	0.595369	6.5e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 6/2	0.55061	6e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 6/3	0.453437	5.5e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	refresh read 7	0.777369	7.1e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 7/0	0.762273	6.2e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 7/1	0.381996	5.7e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	reader 7/2	0.511548	5.7e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 7/3	0.420321	5.6e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	refresh read 8	0.387479	6.8e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 8/0	0.405124	6.2e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 8/1	0.600237	5.7e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 8/2	0.33031	6.1e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 8/3	0.289774	5.7e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	refresh read 9	0.523656	7e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 9/0	0.51693	6.6e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 9/1	0.526835	5.7e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	reader 9/2	0.42202	6.3e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 9/3	0.612297	5.5e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	refresh read 10	0.549793	6.6e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 10/0	0.433033	6.2e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 10/1	0.41901	5.8e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 10/2	0.180803	6e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 10/3	0.611059	5.5e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	refresh read 11	0.751159	7.5e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 11/0	0.393109	6.3e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 11/1	0.455418	6.1e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	reader 11/2	0.698793	5.6e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 11/3	0.469808	5.7e-05	partial-aggregate	1	2	140	ok	match	match
+CostBench	refresh read 12	0.423295	6.8e-05	partial-aggregate	16	16	452	ok	match	match
+CostBench	reader 12/0	0.620868	6.1e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 12/1	0.63164	5.5e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	reader 12/2	0.186962	6.1e-05	partial-aggregate	1	2	128	ok	match	match
+CostBench	reader 12/3	0.348314	5.7e-05	partial-aggregate	1	2	148	ok	match	match
+CostBench	final	0.292636	0.008348	partitioned-scan	208	208	5668	ok	match	match

@@ -4547,8 +4547,9 @@ struct RuntimeUniqueColCacheKeyHash {
 };
 
 // Runtime-verifies on the current transaction snapshot that
-// `table_name.col_name` (on a bounded dimension table <= 250,000 rows) contains
-// zero NULLs and zero duplicate values.
+// `table_name.col_name` contains zero NULLs and zero duplicate values.
+// A clean file's uniqueness synopsis is independent of table size. Only
+// actual scans are limited to kMaxRuntimeUniqueRows.
 RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     TransactionContext& ctx, const std::string& table_name,
     std::string_view col_name) {
@@ -4564,9 +4565,6 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   uint64_t est = tbl->BackingColumnarRowCount();
   if (auto st = ctx.GetStats(table_name); st.HasValue()) {
     est = std::max<uint64_t>(est, st.Value()->Rows());
-  }
-  if (est > 250000) {
-    return info;
   }
   const Schema& schema = tbl->GetSchema();
   const int off = schema.Offset(ColumnName("", col_name));
@@ -4593,7 +4591,8 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   const bool clean_snapshot =
       tbl->LayoutGeneration() != 0 && !tbl->RowsRewrittenInPlace() &&
       !ctx.txn_.HasAnyPageVersionChains() &&
-      (ctx.txn_.IsReadOnly() || ctx.txn_.WriteSetEmpty());
+      (ctx.txn_.IsReadOnly() ||
+       (ctx.txn_.WriteSetEmpty() && !ctx.txn_.RequiresHistoricalRead()));
   const RuntimeUniqueColCacheKey ckey{
       .incarnation_ptr = tbl->IncarnationState().get(),
       .first_pid = tbl->FirstPageId(),
@@ -4618,17 +4617,11 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   };
 
   if (clean_snapshot) {
-    if (tbl->BackingColumnarRowCount() > 250000) {
-      return remember_and_return(info);
-    }
     if (const auto tlcs = tbl->GetBackingTlcsStore();
         tlcs != nullptr &&
         tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
         tlcs->FirstPageId() == tbl->FirstPageId() &&
         tlcs->HasColumnSynopses() && slot < tlcs->ColumnSynopses().size()) {
-      if (tlcs->TotalRows() > 250000) {
-        return remember_and_return(info);
-      }
       info.row_count = static_cast<size_t>(tlcs->TotalRows());
       if (info.row_count == 0) {
         info.unique_non_null = true;
@@ -4646,6 +4639,22 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
       if (syn.has_null) {
         return remember_and_return(info);
       }
+      // Bulk loads can interleave sorted runs. Verify just the dense key
+      // bitmap of this snapshot without materializing the relation.
+      if (info.row_count > kMaxRuntimeUniqueRows &&
+          col_meta.Type() == ValueType::kInt64 &&
+          tlcs->VerifyDenseIntKey(slot, schema, ctx.txn_) &&
+          !tbl->RowsRewrittenInPlace() && tbl->GetBackingTlcsStore() == tlcs &&
+          tbl->LayoutGeneration() == ckey.layout_gen &&
+          !ctx.txn_.HasAnyPageVersionChains()) {
+        info.min_int = syn.min_int;
+        info.max_int = syn.max_int;
+        info.unique_non_null = true;
+        return remember_and_return(info);
+      }
+    }
+    if (est > kMaxRuntimeUniqueRows || info.row_count > kMaxRuntimeUniqueRows) {
+      return info;
     }
     const std::vector<slot_t> proj_slot{slot};
     std::shared_ptr<const LSTableStore> lst = GetOrBuildLSTableStore(
@@ -4654,7 +4663,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     if (lst != nullptr && lst->uncommitted_owner_txn == 0 &&
         lst->layout_generation == tbl->LayoutGeneration() &&
         lst->first_pid == tbl->FirstPageId() && lst->HasColumn(slot)) {
-      if (lst->total_rows > 250000) {
+      if (lst->total_rows > kMaxRuntimeUniqueRows) {
         return remember_and_return(info);
       }
       info.row_count = static_cast<size_t>(lst->total_rows);
@@ -4680,6 +4689,9 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     }
   }
 
+  if (est > kMaxRuntimeUniqueRows) {
+    return info;
+  }
   SelectStatement probe;
   SelectSource psrc;
   psrc.table = table_name;
@@ -4693,7 +4705,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   }
   const relational_detail::Relation& rel = rel_or.Value();
   const size_t total = rel.TotalRows();
-  if (total > 250000) {
+  if (total > kMaxRuntimeUniqueRows) {
     return remember_and_return(info);
   }
   info.row_count = total;

@@ -175,7 +175,7 @@ bool TryExtractCosineRangeFilter(const Expression& expr, const Schema& schema,
       continue;
     }
     const int offset = schema.Offset(col_val->GetColumnName());
-    if (offset < 0 || static_cast<size_t>(offset) >= schema.ColumnCount()) {
+    if (offset < 0 || std::cmp_greater_equal(offset, schema.ColumnCount())) {
       continue;
     }
     const auto schema_col = static_cast<slot_t>(offset);
@@ -390,7 +390,7 @@ bool FullScan::AttachCompositeRuntimeFilter(
     ci_flags.push_back(ci ? 1 : 0);
   }
   UseRowIterator();
-  iter_.AddCompositeRuntimeFilter(group.get(), table_cols, std::move(ci_flags));
+  iter_.AddCompositeRuntimeFilter(group.get(), table_cols, ci_flags);
   composite_runtime_filters_.push_back(CompositeRuntimeFilterEntry{
       .group = group,
       .output_cols = columns,
@@ -543,9 +543,9 @@ size_t FullScan::NextTypedBatch(DataChunk* destination, size_t max_rows) {
   if (count == 0) {
     return 0;
   }
-  std::array<int64_t, kDefaultVectorSize> ints;
-  std::array<double, kDefaultVectorSize> doubles;
-  std::array<uint8_t, kDefaultVectorSize> nulls;
+  std::array<int64_t, kDefaultVectorSize> ints{};
+  std::array<double, kDefaultVectorSize> doubles{};
+  std::array<uint8_t, kDefaultVectorSize> nulls{};
   std::array<std::string_view, kDefaultVectorSize> strings;
   size_t variable_slot = 0;
   for (size_t col = 0; col < batch.stride; ++col) {
@@ -564,7 +564,8 @@ size_t FullScan::NextTypedBatch(DataChunk* destination, size_t max_rows) {
         values.AppendStringViewBatch(strings.data(), nulls.data(), count, zone);
       } else {
         for (size_t row = 0; row < count; ++row) {
-          Value value = nulls[row] ? Value() : Value::Bytes(strings[row]);
+          Value value =
+              (nulls[row] != 0U) ? Value() : Value::Bytes(strings[row]);
           zone->Add(value);
           values.Append(std::move(value));
         }
@@ -573,13 +574,13 @@ size_t FullScan::NextTypedBatch(DataChunk* destination, size_t max_rows) {
       for (size_t row = 0, cell = col; row < count;
            ++row, cell += batch.stride) {
         doubles[row] =
-            nulls[row] ? 0.0 : std::bit_cast<double>(batch.cells[cell]);
+            (nulls[row] != 0U) ? 0.0 : std::bit_cast<double>(batch.cells[cell]);
       }
       values.AppendDoubleBatch(doubles.data(), nulls.data(), count, zone);
     } else {
       for (size_t row = 0, cell = col; row < count;
            ++row, cell += batch.stride) {
-        ints[row] = nulls[row] ? 0 : batch.cells[cell];
+        ints[row] = (nulls[row] != 0U) ? 0 : batch.cells[cell];
       }
       values.AppendIntBatch(type, batch.slot_unsigned[col], ints.data(),
                             nulls.data(), count, zone);

@@ -50,23 +50,23 @@ void PackTile1024U32(const uint64_t* src, unsigned bw, uint8_t* dst) noexcept {
     const uint32_t bit_pos = step * bw;
     const uint32_t w = bit_pos >> 5U;
     const unsigned off = bit_pos & 31U;
-    uint8_t* w0_ptr = dst + static_cast<size_t>(w) * 128U;
-    const uint64_t* srow = src + static_cast<size_t>(step) * 32U;
+    uint8_t* w0_ptr = dst + (static_cast<size_t>(w) * 128U);
+    const uint64_t* srow = src + (static_cast<size_t>(step) * 32U);
     if (off + bw <= 32U) {
       for (uint32_t lane = 0; lane < 32U; ++lane) {
         const uint32_t v = static_cast<uint32_t>(srow[lane]) & mask;
-        const uint32_t cur = LoadU32Le(w0_ptr + lane * 4U);
-        StoreU32Le(w0_ptr + lane * 4U, cur | (v << off));
+        const uint32_t cur = LoadU32Le(w0_ptr + (size_t{lane} * 4U));
+        StoreU32Le(w0_ptr + (size_t{lane} * 4U), cur | (v << off));
       }
     } else {
       uint8_t* w1_ptr = w0_ptr + 128U;
       const unsigned lo_bits = 32U - off;
       for (uint32_t lane = 0; lane < 32U; ++lane) {
         const uint32_t v = static_cast<uint32_t>(srow[lane]) & mask;
-        const uint32_t cur0 = LoadU32Le(w0_ptr + lane * 4U);
-        const uint32_t cur1 = LoadU32Le(w1_ptr + lane * 4U);
-        StoreU32Le(w0_ptr + lane * 4U, cur0 | (v << off));
-        StoreU32Le(w1_ptr + lane * 4U, cur1 | (v >> lo_bits));
+        const uint32_t cur0 = LoadU32Le(w0_ptr + (size_t{lane} * 4U));
+        const uint32_t cur1 = LoadU32Le(w1_ptr + (size_t{lane} * 4U));
+        StoreU32Le(w0_ptr + (size_t{lane} * 4U), cur0 | (v << off));
+        StoreU32Le(w1_ptr + (size_t{lane} * 4U), cur1 | (v >> lo_bits));
       }
     }
   }
@@ -81,23 +81,23 @@ void PackTile1024U64Wide(const uint64_t* src, unsigned bw,
     const uint32_t bit_pos = step * bw;
     const uint32_t w = bit_pos >> 6U;
     const unsigned off = bit_pos & 63U;
-    uint8_t* w0_ptr = dst + static_cast<size_t>(w) * 128U;
-    const uint64_t* srow = src + static_cast<size_t>(step) * 16U;
+    uint8_t* w0_ptr = dst + (static_cast<size_t>(w) * 128U);
+    const uint64_t* srow = src + (static_cast<size_t>(step) * 16U);
     if (off + bw <= 64U) {
       for (uint32_t lane = 0; lane < 16U; ++lane) {
         const uint64_t v = srow[lane] & mask;
-        const uint64_t cur = LoadU64Le(w0_ptr + lane * 8U);
-        StoreU64Le(w0_ptr + lane * 8U, cur | (v << off));
+        const uint64_t cur = LoadU64Le(w0_ptr + (size_t{lane} * 8U));
+        StoreU64Le(w0_ptr + (size_t{lane} * 8U), cur | (v << off));
       }
     } else {
       uint8_t* w1_ptr = w0_ptr + 128U;
       const unsigned lo_bits = 64U - off;
       for (uint32_t lane = 0; lane < 16U; ++lane) {
         const uint64_t v = srow[lane] & mask;
-        const uint64_t cur0 = LoadU64Le(w0_ptr + lane * 8U);
-        const uint64_t cur1 = LoadU64Le(w1_ptr + lane * 8U);
-        StoreU64Le(w0_ptr + lane * 8U, cur0 | (v << off));
-        StoreU64Le(w1_ptr + lane * 8U, cur1 | (v >> lo_bits));
+        const uint64_t cur0 = LoadU64Le(w0_ptr + (size_t{lane} * 8U));
+        const uint64_t cur1 = LoadU64Le(w1_ptr + (size_t{lane} * 8U));
+        StoreU64Le(w0_ptr + (size_t{lane} * 8U), cur0 | (v << off));
+        StoreU64Le(w1_ptr + (size_t{lane} * 8U), cur1 | (v >> lo_bits));
       }
     }
   }
@@ -322,23 +322,24 @@ void UnpackTile1024ForI64Scalar(const uint8_t* src, unsigned bw,
       const uint32_t bit_pos = step * bw;
       const uint32_t w = bit_pos >> 5U;
       const unsigned off = bit_pos & 31U;
-      const uint8_t* w0 = src + static_cast<size_t>(w) * 128U;
-      int64_t* out_row = dst + static_cast<size_t>(step) * 32U;
+      const uint8_t* w0 = src + (static_cast<size_t>(w) * 128U);
+      int64_t* out_row = dst + (static_cast<size_t>(step) * 32U);
       if (off + bw <= 32U) {
         for (uint32_t lane = 0; lane < 32U; ++lane) {
-          const uint32_t q = (LoadU32Le(w0 + lane * 4U) >> off) & mask;
-          out_row[lane] =
-              static_cast<int64_t>(base_u + static_cast<uint64_t>(q) * stride);
+          const uint32_t q =
+              (LoadU32Le(w0 + (size_t{lane} * 4U)) >> off) & mask;
+          out_row[lane] = static_cast<int64_t>(
+              base_u + (static_cast<uint64_t>(q) * stride));
         }
       } else {
         const uint8_t* w1 = w0 + 128U;
         const unsigned lo_bits = 32U - off;
         for (uint32_t lane = 0; lane < 32U; ++lane) {
-          const uint32_t lo = LoadU32Le(w0 + lane * 4U) >> off;
-          const uint32_t hi = LoadU32Le(w1 + lane * 4U) << lo_bits;
+          const uint32_t lo = LoadU32Le(w0 + (size_t{lane} * 4U)) >> off;
+          const uint32_t hi = LoadU32Le(w1 + (size_t{lane} * 4U)) << lo_bits;
           const uint32_t q = (lo | hi) & mask;
-          out_row[lane] =
-              static_cast<int64_t>(base_u + static_cast<uint64_t>(q) * stride);
+          out_row[lane] = static_cast<int64_t>(
+              base_u + (static_cast<uint64_t>(q) * stride));
         }
       }
     }
@@ -350,21 +351,21 @@ void UnpackTile1024ForI64Scalar(const uint8_t* src, unsigned bw,
     const uint32_t bit_pos = step * bw;
     const uint32_t w = bit_pos >> 6U;
     const unsigned off = bit_pos & 63U;
-    const uint8_t* w0 = src + static_cast<size_t>(w) * 128U;
-    int64_t* out_row = dst + static_cast<size_t>(step) * 16U;
+    const uint8_t* w0 = src + (static_cast<size_t>(w) * 128U);
+    int64_t* out_row = dst + (static_cast<size_t>(step) * 16U);
     if (off + bw <= 64U) {
       for (uint32_t lane = 0; lane < 16U; ++lane) {
-        const uint64_t q = (LoadU64Le(w0 + lane * 8U) >> off) & mask;
-        out_row[lane] = static_cast<int64_t>(base_u + q * stride);
+        const uint64_t q = (LoadU64Le(w0 + (size_t{lane} * 8U)) >> off) & mask;
+        out_row[lane] = static_cast<int64_t>(base_u + (q * stride));
       }
     } else {
       const uint8_t* w1 = w0 + 128U;
       const unsigned lo_bits = 64U - off;
       for (uint32_t lane = 0; lane < 16U; ++lane) {
-        const uint64_t lo = LoadU64Le(w0 + lane * 8U) >> off;
-        const uint64_t hi = LoadU64Le(w1 + lane * 8U) << lo_bits;
+        const uint64_t lo = LoadU64Le(w0 + (size_t{lane} * 8U)) >> off;
+        const uint64_t hi = LoadU64Le(w1 + (size_t{lane} * 8U)) << lo_bits;
         const uint64_t q = (lo | hi) & mask;
-        out_row[lane] = static_cast<int64_t>(base_u + q * stride);
+        out_row[lane] = static_cast<int64_t>(base_u + (q * stride));
       }
     }
   }
@@ -402,7 +403,8 @@ uint64_t UnpackOneFromTile1024(const uint8_t* tile_src, unsigned bw,
     const uint32_t bit_pos = step * bw;
     const uint32_t w = bit_pos >> 5U;
     const unsigned off = bit_pos & 31U;
-    const uint8_t* w0 = tile_src + static_cast<size_t>(w) * 128U + lane * 4U;
+    const uint8_t* w0 =
+        tile_src + (static_cast<size_t>(w) * 128U) + (size_t{lane} * 4U);
     if (off + bw <= 32U) {
       return (LoadU32Le(w0) >> off) & mask;
     }
@@ -416,7 +418,8 @@ uint64_t UnpackOneFromTile1024(const uint8_t* tile_src, unsigned bw,
   const uint32_t bit_pos = step * bw;
   const uint32_t w = bit_pos >> 6U;
   const unsigned off = bit_pos & 63U;
-  const uint8_t* w0 = tile_src + static_cast<size_t>(w) * 128U + lane * 8U;
+  const uint8_t* w0 =
+      tile_src + (static_cast<size_t>(w) * 128U) + (size_t{lane} * 8U);
   if (off + bw <= 64U) {
     return (LoadU64Le(w0) >> off) & mask;
   }
@@ -473,15 +476,16 @@ size_t FilterRangeTile1024U32(const uint8_t* tile_src, unsigned bw,
     const uint32_t bit_pos = step * bw;
     const uint32_t w = bit_pos >> 5U;
     const unsigned off = bit_pos & 31U;
-    const uint8_t* w0 = tile_src + static_cast<size_t>(w) * 128U;
-    const uint32_t row_base = base_row + step * 32U;
+    const uint8_t* w0 = tile_src + (static_cast<size_t>(w) * 128U);
+    const uint32_t row_base = base_row + (step * 32U);
     for (uint32_t lane = 0; lane < 32U; ++lane) {
       uint32_t q = 0;
       if (off + bw <= 32U) {
-        q = (LoadU32Le(w0 + lane * 4U) >> off) & mask_s;
+        q = (LoadU32Le(w0 + (size_t{lane} * 4U)) >> off) & mask_s;
       } else {
-        const uint32_t lo = LoadU32Le(w0 + lane * 4U) >> off;
-        const uint32_t hi = LoadU32Le(w0 + 128U + lane * 4U) << (32U - off);
+        const uint32_t lo = LoadU32Le(w0 + (size_t{lane} * 4U)) >> off;
+        const uint32_t hi = LoadU32Le(w0 + 128U + (size_t{lane} * 4U))
+                            << (32U - off);
         q = (lo | hi) & mask_s;
       }
       if (q >= ulo && q <= uhi) {

@@ -20,6 +20,7 @@
 #include "benchmark/tpcc_workload.hpp"
 #include "common/platform/socket.hpp"
 #include "common/platform/synced_stream.hpp"
+#include "common/scope_exit.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 #ifdef TINYLAMB_TPCC_MYSQL
@@ -377,15 +378,14 @@ int main(int argc, char** argv) {
     return 2;
   }
 #ifdef TINYLAMB_TPCC_MYSQL
-  if (use_mysql && mysql_library_init(0, nullptr, nullptr) != 0) return 1;
-  struct MysqlLibraryCleanup {
-    bool active;
-    ~MysqlLibraryCleanup() {
-      if (active) {
-        mysql_library_end();
-      }
+  if (use_mysql && mysql_library_init(0, nullptr, nullptr) != 0) {
+    return 1;
+  }
+  const tinylamb::ScopeExit mysql_library_cleanup([&] {
+    if (use_mysql) {
+      mysql_library_end();
     }
-  } mysql_library_cleanup{use_mysql};
+  });
 #else
   if (use_mysql) {
     std::cerr << "build with TINYLAMB_TPCC_MYSQL=ON for MySQL\n";

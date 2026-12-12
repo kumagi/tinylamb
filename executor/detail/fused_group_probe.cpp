@@ -3421,9 +3421,12 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
             }
             ++local.comparisons;
             if (deferred.def_compact_split_probe) {
-              if (source.compact_log_allowed &&
-                  (local.compact_count_inputs == 1024 ||
-                   local.compact_count_inputs == 16384)) [[unlikely]] {
+              if (source.dense_split_counts) {
+                RETURN_IF_FAIL(
+                    callbacks.record_compact_split(local, packed_u64));
+              } else if (source.compact_log_allowed &&
+                         (local.compact_count_inputs == 1024 ||
+                          local.compact_count_inputs == 16384)) [[unlikely]] {
                 RETURN_IF_FAIL(
                     callbacks.record_compact_split(local, packed_u64));
               } else if (local.compact_count_log) {
@@ -4511,10 +4514,9 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
       return Status::kSuccess;
     };
     Status evaluation = Status::kSuccess;
-    RETURN_IF_FAIL(source.left.ForEachRow([&](const Row& row) {
-      if (evaluation.ok()) {
-        evaluation = probe_row(row);
-      }
+    RETURN_IF_FAIL(source.left.ForEachRowBounded(SIZE_MAX, [&](const Row& row) {
+      evaluation = probe_row(row);
+      return evaluation.ok();
     }));
     return evaluation;
   }

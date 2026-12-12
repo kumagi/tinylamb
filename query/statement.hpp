@@ -862,6 +862,14 @@ class SelectStatement : public Statement {
   [[nodiscard]] const std::vector<std::string>& WithQueryOrder() const {
     return with_query_order_;
   }
+  // An optional, independently executable prefix of an ordered LIMIT.
+  // The unrestricted plan remains authoritative if the prefix is too short.
+  void SetOrderedPrefixTrial(std::shared_ptr<const SelectStatement> trial) {
+    ordered_prefix_trial_ = std::move(trial);
+  }
+  const std::shared_ptr<const SelectStatement>& OrderedPrefixTrial() const {
+    return ordered_prefix_trial_;
+  }
   const Expression& Qualify() const { return qualify_; }
   void SetQualify(Expression qualify) {
     qualify_ = std::move(qualify);
@@ -1355,6 +1363,7 @@ class SelectStatement : public Statement {
       return next.fetch_add(1, std::memory_order_relaxed);
     }
   };
+  std::shared_ptr<const SelectStatement> ordered_prefix_trial_;
   RuntimeInstanceId runtime_id_;
 };
 

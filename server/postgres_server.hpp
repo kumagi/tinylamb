@@ -43,8 +43,9 @@ struct PostgresServerOptions {
   // Truncate a torn/unparsable WAL tail to its intact prefix at boot instead
   // of treating the corruption as fatal (see RecoveryManager).
   bool force_recovery{false};
-  // Clients sending nothing for this long are disconnected. Zero disables
-  // the sweep.
+  // Disconnect idle clients and peers that stop reading queued results.
+  // Time spent executing a statement or waiting for durability is excluded.
+  // Zero disables the idle sweep.
   std::chrono::seconds idle_timeout{3600};
   // Absolute deadline for completing pre-auth startup and password exchange
   // (PostgreSQL authentication_timeout). Enforced even when idle_timeout is 0

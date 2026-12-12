@@ -64,6 +64,8 @@ bool ResolveGroupingColumn(const std::vector<GroupingRelation>& relations,
 bool ColumnIsPrimaryKey(const GroupingRelation& relation,
                         std::string_view name);
 
+inline constexpr size_t kMaxRuntimeUniqueRows = 1U << 19;
+
 struct RuntimeUniqueColInfo {
   bool unique_non_null{false};
   int64_t min_int{0};

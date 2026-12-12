@@ -2545,8 +2545,8 @@ Status HashJoin::SetupInMemoryJoin() {
   } else {
     RETURN_IF_FAIL(BuildShards());
   }
-  actual_build_rows_ = s.build_rows == nullptr ? 0 : s.build_rows->size();
-  actual_probe_rows_ = s.probe_rows == nullptr ? 0 : s.probe_rows->size();
+  actual_build_rows_ = build_count;
+  actual_probe_rows_ = s.probe_rows->size();
   // Keep s.left.charge and s.right.charge live while s.left.rows /
   // s.right.rows remain resident for EmitNextMatch(); QueryMemoryCharge
   // releases them automatically when state_ is destroyed.

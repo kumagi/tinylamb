@@ -1250,7 +1250,7 @@ TEST(ResidentSetOperationTest, MultiUnionDeduplicatesFullRowsAcrossSlices) {
   using relational_detail::Relation;
   Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
-  Relation inputs[3];
+  std::array inputs{Relation{}, Relation{}, Relation{}};
   std::vector<Relation*> batch;
   for (int i = 0; i < 3; ++i) {
     std::vector<Row> rows(4096, Row({Value(1), Value()}));

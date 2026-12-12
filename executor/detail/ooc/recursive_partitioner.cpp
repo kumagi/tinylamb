@@ -169,7 +169,7 @@ Status RecursivePartitioner::FlushBucket(BucketWriter* bucket) {
   if (bucket->batch.empty()) {
     return Status::kSuccess;
   }
-  const Status status =
+  Status status =
       WriteRowBlock(bucket->writer.get(), bucket->batch, &bucket->scratch);
   if (status != Status::kSuccess) {
     // SpillSegmentWriter::Write may leave a partial frame inside its internal

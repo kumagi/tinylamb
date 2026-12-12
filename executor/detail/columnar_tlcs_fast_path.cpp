@@ -769,7 +769,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
   const bool single_like =
       plan.filter_disjunctions.empty() && plan.filter_compares.size() == 1 &&
       plan.filter_compares.front().op == BinaryOperation::kLike;
-  if (!PaxCompressedJit::IsAvailable() ||
+  if ((!single_like && !PaxCompressedJit::IsAvailable()) ||
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
       !plan.key_offsets.empty() || !stmt.GroupBy().empty() ||
       !plan.dependent_key_programs.empty() || !plan.filter_programs.empty() ||
@@ -814,8 +814,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
       return std::optional<Relation>{};
     }
     const Column& col_def = table_schema.GetColumn(full_col);
+    // The value kernel binds an int64_t lane even for COUNT(column).
+    if (col_def.Type() != ValueType::kInt64) {
+      return std::optional<Relation>{};
+    }
     if (agg_type == AggregationType::kSum) {
-      if (col_def.Type() != ValueType::kInt64 || col_def.IsUnsigned()) {
+      if (col_def.IsUnsigned()) {
         return std::optional<Relation>{};
       }
       has_sum = true;
@@ -824,6 +828,15 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
       return std::optional<Relation>{};
     }
     val_full_col = full_col;
+  }
+
+  if (single_like) {
+    const auto& cmp = plan.filter_compares.front();
+    if (!cmp.string_payload || cmp.left >= qualified_schema.ColumnCount() ||
+        (!projection.empty() && cmp.left >= projection.size()) ||
+        (val_full_col && !PaxCompressedJit::IsAvailable())) {
+      return std::optional<Relation>{};
+    }
   }
 
   // Preload DirGroups once to inspect per-block metadata and prove INT64 SUM
@@ -836,6 +849,22 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
     ASSIGN_OR_RETURN(std::shared_ptr<const TlcsFile::DirGroup>, grp,
                      tlcs.GetDirGroup(g));
     dir_groups[g] = std::move(grp);
+  }
+
+  if (single_like) {
+    // Gate on directory metadata, without reading a block twice on paged
+    // files. Mixed encodings are handled individually by the worker.
+    const auto left = plan.filter_compares.front().left;
+    const auto col = projection.empty() ? left : projection[left];
+    if (col >= table_schema.ColumnCount() ||
+        std::ranges::none_of(dir_groups, [&](const auto& group) {
+          return std::ranges::any_of(group->blocks, [&](const auto& b) {
+            return b.columns[col].encoding ==
+                   TlcsColumnEncoding::kPaxNativeVarChar;
+          });
+        })) {
+      return std::optional<Relation>{};
+    }
   }
 
   bool sum_needs_i128 = false;
@@ -891,12 +920,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
   auto eval_branch_sv = [](const void* ctx, std::string_view sv) -> bool {
     const auto* cmps =
         static_cast<const std::vector<TypedFilterCompare>*>(ctx);
-    for (const TypedFilterCompare& cmp : *cmps) {
-      if (!MatchTypedStringCompare(sv, cmp)) {
-        return false;
-      }
-    }
-    return true;
+    return std::ranges::all_of(*cmps, [&](const TypedFilterCompare& cmp) {
+      return MatchTypedStringCompare(sv, cmp);
+    });
   };
 
   std::vector<PreparedTlcsBranch> branches;
@@ -905,7 +931,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
     if (br.empty()) {
       return std::optional<Relation>{};
     }
-    std::optional<slot_t> br_proj_col;
+    const slot_t br_proj_col = br.front().left;
     for (const TypedFilterCompare& cmp : br) {
       if (!cmp.constant_payload || !cmp.string_payload ||
           cmp.left >= qualified_schema.ColumnCount() ||
@@ -918,14 +944,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
           cmp.op != BinaryOperation::kNotLike) {
         return std::optional<Relation>{};
       }
-      if (!br_proj_col.has_value()) {
-        br_proj_col = cmp.left;
-      } else if (*br_proj_col != cmp.left) {
+      if (br_proj_col != cmp.left) {
         return std::optional<Relation>{};
       }
     }
     const slot_t full_col =
-        projection.empty() ? *br_proj_col : projection[*br_proj_col];
+        projection.empty() ? br_proj_col : projection[br_proj_col];
     if (full_col >= table_schema.ColumnCount()) {
       return std::optional<Relation>{};
     }
@@ -951,7 +975,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
       auto escape = [](std::string_view literal) {
         std::string result;
         for (char c : literal) {
-          if (c == '%' || c == '_' || c == '\\') result += '\\';
+          if (c == '%' || c == '_' || c == '\\') {
+            result += '\\';
+          }
           result += c;
         }
         return result;
@@ -967,15 +993,15 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
           pb.fsst_like.emplace("%" + escape(cmp.string_constant) + "%" +
                                escape(cmp.string_constant2) + "%");
           break;
-        case Kind::kLikePattern:
-          if (cmp.string_constant.find_first_of("_\\") == std::string::npos)
-            pb.fsst_like.emplace(cmp.string_constant);
-          break;
         default:
           break;
       }
     }
 
+    if (single_like && !pb.contains_dfa &&
+        (!pb.fsst_like || !pb.fsst_like->IsCompiled())) {
+      return std::optional<Relation>{};
+    }
     // Pre-evaluate against file-wide narrow dictionary once if present.
     if (full_col < tlcs.Dicts().size()) {
       const auto& dict = tlcs.Dicts()[full_col];
@@ -1019,16 +1045,14 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
       std::max<size_t>(1, static_cast<size_t>(block_count)));
   std::vector<uint64_t> w_cnt(workers, 0);
   std::vector<uint64_t> w_vcnt(workers, 0);
-  std::vector<__int128> w_sum(workers, 0);
+  std::vector<__int128_t> w_sum(workers, 0);
   std::atomic<bool> failed{false};
 
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-    const uint32_t b_begin =
-        static_cast<uint32_t>((static_cast<uint64_t>(block_count) * w) /
-                              workers);
-    const uint32_t b_end =
-        static_cast<uint32_t>((static_cast<uint64_t>(block_count) * (w + 1)) /
-                              workers);
+    const auto b_begin = static_cast<uint32_t>(
+        (static_cast<uint64_t>(block_count) * w) / workers);
+    const auto b_end = static_cast<uint32_t>(
+        (static_cast<uint64_t>(block_count) * (w + 1)) / workers);
     if (b_begin >= b_end) {
       return;
     }
@@ -1054,7 +1078,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
 
     uint64_t lc = 0;
     uint64_t lvc = 0;
-    __int128 ls = 0;
+    __int128_t ls = 0;
 
     for (uint32_t bidx = b_begin;
          bidx < b_end && !failed.load(std::memory_order_relaxed); ++bidx) {
@@ -1134,7 +1158,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
             dst.nulls = br_nulls_bufs[bi].data();
           }
         } else {
-          const slot_t col_arr[1] = {pb.full_col};
+          const std::array col_arr{pb.full_col};
           if (tlcs.DecodeBlockColumns(bidx, col_arr, table_schema, &dec_blk,
                                       /*materialize_dict_ints=*/false,
                                       &io_scratch) != Status::kSuccess) {
@@ -1160,6 +1184,22 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
       }
 
       if (!block_all_match && spec.num_branches == 0) {
+        continue;
+      }
+
+      // A single LIKE has already produced a byte mask. Count it directly
+      // to avoid compiling a disjunction kernel on the first execution.
+      if (single_like && !val_full_col && !block_all_match &&
+          spec.branches[0].codes == br_mask_bufs[0].data()) {
+        const auto* nulls = spec.branches[0].nulls;
+        const auto* mask = spec.branches[0].codes;
+        if (nulls == nullptr) {
+          lc += static_cast<uint64_t>(std::count(mask, mask + n, uint8_t{1}));
+        } else {
+          for (uint32_t r = 0; r < n; ++r) {
+            lc += mask[r] && !nulls[r];
+          }
+        }
         continue;
       }
 
@@ -1247,7 +1287,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
             }
           }
           if (!val_prepared) {
-            const slot_t vcol_arr[1] = {*val_full_col};
+            const std::array vcol_arr{*val_full_col};
             if (tlcs.DecodeBlockColumns(bidx, vcol_arr, table_schema,
                                         &val_dec_blk,
                                         /*materialize_dict_ints=*/true,
@@ -1298,15 +1338,17 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
 
   uint64_t total_cnt = 0;
   uint64_t total_vcnt = 0;
-  __int128 total_sum = 0;
+  __int128_t total_sum = 0;
   for (size_t w = 0; w < workers; ++w) {
     total_cnt += w_cnt[w];
     total_vcnt += w_vcnt[w];
     total_sum += w_sum[w];
   }
   if (has_sum && total_vcnt > 0 &&
-      (total_sum < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
-       total_sum > static_cast<__int128>(std::numeric_limits<int64_t>::max()))) {
+      (total_sum <
+           static_cast<__int128_t>(std::numeric_limits<int64_t>::min()) ||
+       total_sum >
+           static_cast<__int128_t>(std::numeric_limits<int64_t>::max()))) {
     return std::optional<Relation>{};
   }
 
@@ -1426,7 +1468,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       stmt.WithTies() || stmt.ForUpdate() || stmt.SelectList().empty() ||
       (stmt.HasLimit() &&
        stmt.Offset() > std::numeric_limits<size_t>::max() - stmt.Limit()) ||
-      ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+      (stmt.GroupBy().empty() &&
+       ProcessMemoryBudget::Global().AlwaysSpillEnabled())) {
     return dbg_bail("stmt flags/spill gate");
   }
   if (having_expr &&
@@ -2936,7 +2979,6 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
   struct HavingBucketCertificate {
     std::vector<uint8_t> tracked;
     uint32_t minimum_count;
-    bool observe_only;
     std::optional<std::vector<uint32_t>>* observed_buckets;
 
     [[nodiscard]] size_t Bucket(uint64_t hash) const noexcept {
@@ -4220,6 +4262,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         .dir_ms = dir_ms,
         .any_scalar_distinct = plan_any_distinct,
     };
+    // Forced spill still needs the projected TLCS scan. Falling through to
+    // the row engine builds an unpartitioned group table on every worker.
+    if (!is_group_all && certificate == nullptr &&
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+      return TryRunPartitionedColumnarTlcsAggregate(part_req);
+    }
     if (!is_group_all && !plan_any_distinct && key_specs.size() == 2 &&
         key_specs[0].kind == ColKeyKind::kColVarChar &&
         key_specs[1].kind == ColKeyKind::kColVarChar) {
@@ -5218,8 +5266,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           if (certificate != nullptr) {
             const size_t bucket = certificate->Bucket(khash);
             ++bucket_counts[tid][bucket];
-            if (!certificate->observe_only &&
-                certificate->tracked[bucket] == 0) {
+            if (certificate->tracked[bucket] == 0) {
               continue;
             }
           }
@@ -5281,7 +5328,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     }
     if (certificate != nullptr) {
       // Lean: QuotientFusion.untracked_group_fails_count_having.
-      // An earlier execution proposes buckets; these full-scan bounds decide.
+      // A previous pass proposes buckets. The full scan verifies them.
       auto& observed = certificate->observed_buckets->emplace();
       bool complete = true;
       for (size_t bucket = 0; bucket < certificate->tracked.size(); ++bucket) {
@@ -5294,7 +5341,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           complete &= certificate->tracked[bucket] != 0;
         }
       }
-      if (!certificate->observe_only && !complete) {
+      if (!complete) {
         return std::nullopt;
       }
     }
@@ -6322,14 +6369,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                cval >= 1) {
       min_req = cval;
     }
-    if (min_req >= 1 &&
-        tlcs->TotalRows() / static_cast<uint64_t>(min_req) <= 1024ULL) {
-      min_having_count = static_cast<uint64_t>(min_req);
-      break;
-    }
+    min_having_count =
+        std::max(min_having_count, static_cast<uint64_t>(min_req));
   }
 
-  const bool markov_having_bounded = min_having_count != 0;
+  const bool markov_having_bounded =
+      min_having_count != 0 && tlcs->TotalRows() / min_having_count <= 1024;
   const size_t outer_topk_cap =
       stmt.HasLimit()
           ? (stmt.Offset() <= std::numeric_limits<size_t>::max() - stmt.Limit()
@@ -6339,10 +6384,15 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
   const bool topk_two_stage_eligible =
       stmt.HasLimit() && !order_bindings.empty() && outer_topk_cap > 0 &&
       outer_topk_cap <= 256;
+  // The capture pass keeps only bucket counters until the qualifying
+  // buckets are known. Limit candidates to 1/64 of the bucket space.
+  constexpr size_t kHavingBuckets = 1U << 18;
   const bool try_certified_capture =
-      markov_having_bounded && key_specs.size() == 1 &&
-      key_specs[0].regex_capture_jit && tlcs->TotalRows() <= UINT32_MAX &&
-      min_having_count <= UINT32_MAX && candidate_blocks.size() >= 8 &&
+      min_having_count != 0 &&
+      tlcs->TotalRows() / min_having_count <= kHavingBuckets / 64 &&
+      key_specs.size() == 1 && key_specs[0].regex_capture_jit &&
+      tlcs->TotalRows() <= UINT32_MAX && min_having_count <= UINT32_MAX &&
+      candidate_blocks.size() >= 8 &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_CAPTURE_HAVING") ==
           nullptr &&
       std::ranges::all_of(agg_specs, [&](const ColAggSpec& agg) {
@@ -6371,12 +6421,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     observed_buckets.reset();
   };
   QueryMemoryCharge capture_mask_charge;
-  constexpr size_t kHavingBuckets = 1U << 18;
   if (try_certified_capture && capture_mask_charge.TryAdd(kHavingBuckets)) {
     capture_certificate.emplace(HavingBucketCertificate{
         .tracked = std::vector<uint8_t>(kHavingBuckets),
         .minimum_count = static_cast<uint32_t>(min_having_count),
-        .observe_only = true,
         .observed_buckets = &observed_buckets});
     const auto& capture_key = key_specs[0];
     profile_key =
@@ -6391,16 +6439,25 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         for (uint32_t bucket : entry->second) {
           capture_certificate->tracked[bucket] = 1;
         }
-        capture_certificate->observe_only = false;
       }
     }
-    if (!capture_certificate->observe_only) {
+    // A cold profile starts with no tracked buckets. Count their rows first,
+    // then aggregate only candidates that could reach HAVING. Recheck every
+    // bucket on the second pass too: profiles are hints, never evidence.
+    for (int pass = 0; pass < 2; ++pass) {
       ASSIGN_OR_RETURN(
           std::optional<Relation>, fused,
           run_classified_plan(stmt, agg_specs, positional_having, emit_bindings,
                               order_bindings, stmt.SelectList(), runtime,
                               publish_lstable_marker, nullptr,
                               &*capture_certificate));
+      if (!fused && observed_buckets && pass == 0) {
+        for (uint32_t bucket : *observed_buckets) {
+          capture_certificate->tracked[bucket] = 1;
+        }
+        observed_buckets.reset();
+        continue;
+      }
       publish_capture_profile();
       if (fused) {
         if (dbg) {
@@ -6409,6 +6466,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         }
         return fused;
       }
+      break;
     }
   }
   // When the filter already reads the length stream, deferring AVG
@@ -6591,17 +6649,14 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         if (!s1_res) {
           ASSIGN_OR_RETURN(
               std::optional<Relation>, scanned,
-              run_classified_plan(
-                  *s1_stmt_ptr, early_aggs, s1_having, s1_emit, s1_order, {},
-                  /*plan_runtime=*/nullptr,
-                  /*plan_publish_marker=*/false, &s1_memo,
-                  capture_certificate && capture_certificate->observe_only
-                      ? &*capture_certificate
-                      : nullptr));
-          publish_capture_profile();
+              run_classified_plan(*s1_stmt_ptr, early_aggs, s1_having, s1_emit,
+                                  s1_order, {},
+                                  /*plan_runtime=*/nullptr,
+                                  /*plan_publish_marker=*/false, &s1_memo));
           s1_res = std::move(scanned);
         }
-        if (s1_res.has_value() && s1_res->rows.size() <= 1024) {
+        if (s1_res.has_value() && !s1_res->HasSpill() &&
+            !s1_res->HasColumnarOnly() && s1_res->rows.size() <= 1024) {
           Relation& s1_rel = *s1_res;
           const size_t n_win = s1_rel.rows.size();
           if (n_win == 0) {

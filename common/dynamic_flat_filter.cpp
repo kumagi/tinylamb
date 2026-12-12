@@ -18,7 +18,7 @@
 
 #include <algorithm>
 
-#if defined(__ARM_NEON)
+#ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
 
@@ -45,7 +45,7 @@ void DynamicFlatFilter::DoubleDirectory() {
   const size_t old_n = buckets_.size();
   std::vector<Bucket> next_buckets(old_n * 2);
 
-  const uint8_t next_doublings = static_cast<uint8_t>(doublings_ + 1);
+  const auto next_doublings = static_cast<uint8_t>(doublings_ + 1);
   const auto next_mask = static_cast<uint16_t>(
       (static_cast<uint16_t>(0xFFFEU) << next_doublings) | 1U);
 
@@ -69,7 +69,7 @@ void DynamicFlatFilter::DoubleDirectory() {
       if (fp == 0) {
         continue;
       }
-      const size_t child_bit = static_cast<size_t>(fp >> 15U);
+      const auto child_bit = static_cast<size_t>(fp >> 15U);
       const auto shifted_fp =
           static_cast<uint16_t>(((fp << 1U) & next_mask) | 1U);
       insert_into_bucket((b << 1U) | child_bit, shifted_fp);
@@ -81,7 +81,7 @@ void DynamicFlatFilter::DoubleDirectory() {
     std::vector<std::pair<uint32_t, uint16_t>> old_ov;
     old_ov.swap(overflow_);
     for (const auto& [old_b, fp] : old_ov) {
-      const size_t child_bit = static_cast<size_t>(fp >> 15U);
+      const auto child_bit = static_cast<size_t>(fp >> 15U);
       const auto shifted_fp =
           static_cast<uint16_t>(((fp << 1U) & next_mask) | 1U);
       insert_into_bucket((static_cast<size_t>(old_b) << 1U) | child_bit,
@@ -135,7 +135,7 @@ bool DynamicFlatFilter::Contains(uint64_t key) const noexcept {
   const uint16_t fp = Fingerprint(h);
   const auto& slots = buckets_[b].slots;
 
-#if defined(__ARM_NEON)
+#ifdef __ARM_NEON
   // Single 128-bit NEON parallel compare across all 8 uint16_t slots.
   const uint16x8_t v_slots = vld1q_u16(slots.data());
   const uint16x8_t v_fp = vdupq_n_u16(fp);
@@ -151,7 +151,7 @@ bool DynamicFlatFilter::Contains(uint64_t key) const noexcept {
   }
 #endif
 
-  if (__builtin_expect(!overflow_.empty(), 0)) {
+  if (!overflow_.empty()) [[unlikely]] {
     const auto b32 = static_cast<uint32_t>(b);
     for (const auto& [ob, ofp] : overflow_) {
       if (ob == b32 && ofp == fp) {

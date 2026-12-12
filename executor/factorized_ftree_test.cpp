@@ -22,13 +22,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
@@ -78,6 +78,7 @@ FactorizedThreeWayAggResult RunFlatThreeWayJoinAgg(
 }
 
 TEST(FactorizedFTreeTest, ExactParityWithFlatThreeWayJoin) {
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20260902ULL);
   constexpr size_t kA = 2000;
   constexpr size_t kB = 800;
@@ -127,6 +128,7 @@ TEST(FactorizedFTreeTest, MicrobenchmarkThreeWayJoinFlatVsFactorized) {
   constexpr size_t kC = 50000;
   constexpr uint64_t kDom = 1000;
 
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20261111ULL);
   std::vector<uint64_t> a_keys(kA), b_k1(kB), b_k2(kB), c_keys(kC);
   std::vector<int64_t> a_vals(kA), b_vals(kB), c_vals(kC);
@@ -244,18 +246,17 @@ TEST(FactorizedFTreeTest, SqlThreeWayMNKCrossBranchAggParityAndActivation) {
 
   for (size_t qi = 0; qi < queries.size(); ++qi) {
     const auto& sql = queries[qi];
-    ::unsetenv("TINYLAMB_DISABLE_FACTORIZED_FTREE");
+    ScopedEnvVar ftree("TINYLAMB_DISABLE_FACTORIZED_FTREE", nullptr);
     relational_detail::ResetFactorizedFTreeHitsForTest();
     const auto ftree_rows = run_query(sql);
     const uint64_t hits_enabled =
         relational_detail::FactorizedFTreeHitsForTest();
 
-    ::setenv("TINYLAMB_DISABLE_FACTORIZED_FTREE", "1", 1);
+    ftree.Set("1");
     relational_detail::ResetFactorizedFTreeHitsForTest();
     const auto flat_rows = run_query(sql);
     const uint64_t hits_disabled =
         relational_detail::FactorizedFTreeHitsForTest();
-    ::unsetenv("TINYLAMB_DISABLE_FACTORIZED_FTREE");
 
     if (qi == 0) {
       EXPECT_GT(hits_enabled, 0U) << sql;

@@ -48,6 +48,7 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/aggregation.hpp"
+#include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -195,6 +196,29 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   const bool folded_having = same_query_reuse && stmt.Having() &&
                              ContainsQuery(stmt.Having()) && having_expr &&
                              !ContainsQuery(having_expr);
+  // A scalar CTE can leave a grouped SUM(product) with a constant
+  // HAVING bound. Evaluate it in the block scan, before building a cache
+  // of the entire projection or spilling every group for the final filter.
+  if (!direct_lstable_store && !cached_relation && !fill_cache &&
+      stream_runtime_filter == nullptr &&
+      stream_prebuilt_membership == nullptr && plan.key_offsets.size() == 1 &&
+      having_expr && table.BackingColumnarRowCount() > 16384) {
+    const auto bound = TryCompilePositionalHaving(having_expr, plan.aggregates);
+    if (bound && bound->op == BinaryOperation::kGreaterThan &&
+        bound->has_constant && bound->constant.type == ValueType::kDouble &&
+        bound->agg_index < plan.aggregates.size() &&
+        plan.aggregates[bound->agg_index].aggregate != nullptr) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, grouped,
+          TryGroupedProductHaving(context, table,
+                                  ResolveCleanBackingTlcs(table, context), stmt,
+                                  *plan.aggregates[bound->agg_index].aggregate,
+                                  bound->constant.value.double_value));
+      if (grouped) {
+        return std::move(*grouped);
+      }
+    }
+  }
   bool tried_columnar_tlcs = false;
   if (direct_lstable_store == nullptr && cached_relation == nullptr &&
       !fill_cache && (!same_query_reuse || folded_having) &&
@@ -297,7 +321,20 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
     if (dict_disj_scalar_result) {
       return std::move(*dict_disj_scalar_result);
     }
-    if (!tried_columnar_tlcs && !plan.filter_disjunctions.empty() &&
+    // Already decoded strings are cheaper to compare in place. For a lazy
+    // column let TLCS evaluate LIKE before materializing the first block.
+    const auto lazy_like = [&]() {
+      if (!plan.key_offsets.empty() || plan.filter_compares.size() != 1) {
+        return false;
+      }
+      const auto& cmp = plan.filter_compares.front();
+      return cmp.op == BinaryOperation::kLike && cmp.string_payload &&
+             (projection.empty() || cmp.left < projection.size()) &&
+             direct_lstable_store->ColumnIsLazy(
+                 projection.empty() ? cmp.left : projection[cmp.left]);
+    };
+    if (!tried_columnar_tlcs &&
+        (!plan.filter_disjunctions.empty() || lazy_like()) &&
         cached_relation == nullptr && !fill_cache &&
         stream_runtime_filter == nullptr &&
         stream_prebuilt_membership == nullptr) {
@@ -366,7 +403,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       if (direct_lstable_store->total_rows == 0) {
         return true;
       }
-      const unsigned __int128 nrows = direct_lstable_store->total_rows;
+      const __uint128_t nrows = direct_lstable_store->total_rows;
       for (size_t i = 0; i < plan.slim_kinds.size(); ++i) {
         if (plan.slim_kinds[i] != SlimAggKind::kSumInt64) {
           continue;
@@ -395,9 +432,9 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
           return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
                        : static_cast<uint64_t>(v);
         };
-        const unsigned __int128 max_abs = std::max(abs_u64(lo), abs_u64(hi));
-        if (nrows * max_abs > static_cast<unsigned __int128>(
-                                  std::numeric_limits<int64_t>::max())) {
+        const __uint128_t max_abs = std::max(abs_u64(lo), abs_u64(hi));
+        if (nrows * max_abs >
+            static_cast<__uint128_t>(std::numeric_limits<int64_t>::max())) {
           return false;
         }
       }

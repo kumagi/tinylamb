@@ -84,9 +84,10 @@ TEST(LogRecordBatchTest, RejectsMalformedBatches) {
   })));
   std::vector<std::string> too_many;
   for (size_t i = 0; i <= LogRecord::kMaxLsmBatchKeys; ++i) {
-    char name[16];
-    std::snprintf(name, sizeof(name), "%08zu", i);
-    too_many.emplace_back(name);
+    const std::string digits = std::to_string(i);
+    std::string name(8 - digits.size(), '0');
+    name += digits;
+    too_many.emplace_back(std::move(name));
   }
   EXPECT_TRUE(rejected(Batch(too_many).Serialize()));
   too_many.pop_back();

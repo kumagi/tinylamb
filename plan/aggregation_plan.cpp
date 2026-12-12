@@ -319,14 +319,16 @@ Schema AggregationPlan::GenerateSchema() const {
     // AggregateExpression::ResultType and the pipeline lowering.
     // AVG(NUMERIC) returns NUMERIC rather than DOUBLE.
     if (expression.GetType() == AggregationType::kAvg && expression.Child()) {
+      TypeTag input_type = TypeTag::kInvalid;
       try {
-        if (expression.Child()->ResultType(child_->GetSchema()).GetType() ==
-            TypeTag::kNumeric) {
-          columns.emplace_back(agg.name, ValueType::kNumeric);
-          continue;
-        }
+        input_type =
+            expression.Child()->ResultType(child_->GetSchema()).GetType();
       } catch (const std::exception&) {
-        // Fall through to canonical DOUBLE default.
+        input_type = TypeTag::kInvalid;
+      }
+      if (input_type == TypeTag::kNumeric) {
+        columns.emplace_back(agg.name, ValueType::kNumeric);
+        continue;
       }
     }
     if (const auto kind = CanonicalAggregateResultKind(expression.GetType());

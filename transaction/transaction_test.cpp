@@ -41,6 +41,7 @@
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
@@ -1961,9 +1962,7 @@ TEST_F(TransactionTest,
   std::condition_variable hook_cv;
   bool sync_entered = false;
   bool allow_sync = false;
-  struct SyncHookGuard {
-    ~SyncHookGuard() { Logger::SetBeforeSyncHookForTest({}); }
-  } hook_guard;
+  const ScopeExit hook_guard([] { Logger::SetBeforeSyncHookForTest({}); });
   Logger::SetBeforeSyncHookForTest([&](int /*fd*/) {
     std::unique_lock lk(hook_mu);
     sync_entered = true;
@@ -2001,7 +2000,7 @@ TEST_F(TransactionTest,
   EXPECT_EQ(dml_txn.PreCommit(), Status::kSuccess);
 
   {
-    std::lock_guard lk(hook_mu);
+    std::scoped_lock lk(hook_mu);
     allow_sync = true;
   }
   hook_cv.notify_all();
@@ -2011,21 +2010,7 @@ TEST_F(TransactionTest,
 }
 
 TEST_F(TransactionTest, BisectMode5KeepsDiscountOnAndDisablesDrainRetry) {
-  const char* prev =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION");
-  const std::optional<std::string> saved =
-      prev != nullptr ? std::optional<std::string>(prev) : std::nullopt;
-  struct EnvGuard {
-    std::optional<std::string> prev_val;
-    ~EnvGuard() {
-      if (prev_val.has_value()) {
-        ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
-                                     prev_val->c_str(), true);
-      } else {
-        ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION");
-      }
-    }
-  } guard{saved};
+  const ScopedEnvVar mode("TINYLAMB_DISABLE_INDEX_RESERVATION", "5");
   ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
                                          "5", true),
             0);

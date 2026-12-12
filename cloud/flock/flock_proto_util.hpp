@@ -9,10 +9,11 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
-#include "cloud/flock/proto/flock.pb.h"
 #include "cloud/flock/catalog_worker.hpp"
+#include "cloud/flock/proto/flock.pb.h"
 #include "database/database.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -53,7 +54,7 @@ inline Value ProtoToValue(const proto::Value& cell) {
     case proto::Value::kIsNull:
     case proto::Value::KIND_NOT_SET:
     default:
-      return Value();
+      return {};
   }
 }
 
@@ -111,7 +112,7 @@ class FlockDomainFilter {
     auto [h1, h2] = HashPair(key);
     const uint64_t step = h2 | 1ULL;
     for (uint64_t i = 0; i < 5; ++i) {
-      const size_t bit = static_cast<size_t>((h1 + i * step) % kBloomBits);
+      const auto bit = static_cast<size_t>((h1 + i * step) % kBloomBits);
       if ((bloom_[bit >> 3] & (1U << (bit & 7))) == 0) {
         return false;
       }
@@ -138,7 +139,7 @@ class FlockDomainFilter {
 
   void MergeFromProto(const proto::DomainFilter& part) {
     if (part.encoding() == proto::DomainFilter::EXACT) {
-      if (static_cast<size_t>(part.exact_keys_size()) > kExactLimit) {
+      if (std::cmp_greater(part.exact_keys_size(), kExactLimit)) {
         throw std::runtime_error("invalid exact transfer domain size");
       }
       for (int64_t k : part.exact_keys()) {
@@ -160,7 +161,7 @@ class FlockDomainFilter {
 
  private:
   static std::pair<uint64_t, uint64_t> HashPair(int64_t key) {
-    uint64_t x = static_cast<uint64_t>(key);
+    auto x = static_cast<uint64_t>(key);
     // SplitMix64 two independent rounds.
     uint64_t z1 = x + 0x9e3779b97f4a7c15ULL;
     z1 = (z1 ^ (z1 >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -178,7 +179,7 @@ class FlockDomainFilter {
     auto [h1, h2] = HashPair(key);
     const uint64_t step = h2 | 1ULL;
     for (uint64_t i = 0; i < 5; ++i) {
-      const size_t bit = static_cast<size_t>((h1 + i * step) % kBloomBits);
+      const auto bit = static_cast<size_t>((h1 + i * step) % kBloomBits);
       bloom_[bit >> 3] |= static_cast<uint8_t>(1U << (bit & 7));
     }
   }
@@ -192,7 +193,7 @@ inline std::vector<proto::TableMeta> InspectDatabaseMeta(Database& db) {
   std::vector<proto::TableMeta> out;
   auto ctx = db.BeginReadOnlyContext();
   for (const auto& name : Take(db.TryListTables(ctx))) {
-    if (name.rfind("tlflock_", 0) == 0) {
+    if (name.starts_with("tlflock_")) {
       continue;
     }
     const auto table = Take(db.GetTable(ctx, name));
@@ -257,7 +258,7 @@ inline Schema BuildExchangeSchema(
     cols.push_back(std::move(c));
   }
   Check(ctx.PreCommit());
-  return Schema("tlflock_exchange", std::move(cols));
+  return {"tlflock_exchange", std::move(cols)};
 }
 
 }  // namespace tinylamb::flock

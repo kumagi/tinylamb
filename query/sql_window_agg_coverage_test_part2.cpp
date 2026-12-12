@@ -19,6 +19,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -557,13 +558,8 @@ TEST_F(AggBigCov, GroupedDistinctStatisticsEvaluatePerGroup) {
 }
 
 TEST_F(AggBigCov, GroupedFilteredAggregatesApplyRowFilters) {
-  struct ScopedRelationalFallback {
-    SqlEngine* engine;
-    explicit ScopedRelationalFallback(SqlEngine* e) : engine(e) {
-      engine->SetForceRelationalFallback(true);
-    }
-    ~ScopedRelationalFallback() { engine->SetForceRelationalFallback(false); }
-  } force_relational(engine_.get());
+  engine_->SetForceRelationalFallback(true);
+  const ScopeExit restore([&] { engine_->SetForceRelationalFallback(false); });
   int64_t big_count = 0;
   int64_t big_sum = 0;
   for (int64_t v = 1; v <= kRows; v += 3) {

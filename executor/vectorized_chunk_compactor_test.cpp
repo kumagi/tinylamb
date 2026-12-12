@@ -21,12 +21,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "common/test_util.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 
 namespace tinylamb {
@@ -65,7 +65,7 @@ class MiniJoinHashTable {
 
  private:
   static constexpr int64_t kEmpty = -1;
-  static inline uint64_t Mix(uint64_t x) noexcept {
+  static uint64_t Mix(uint64_t x) noexcept {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
     x ^= x >> 33;
@@ -99,6 +99,7 @@ TEST(VectorizedChunkCompactorTest,
   constexpr size_t kVecSize = 2048;
   constexpr size_t kPayloadCols = 12;
 
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250215ULL);
   std::vector<VectorizedWideChunk> chunks(kNumChunks);
   std::vector<std::vector<uint32_t>> stage1_sels(kNumChunks);
@@ -211,7 +212,7 @@ class SyntheticBatchSource final : public PipelineSource {
       return false;
     }
     out->Initialize({ValueType::kInt64, ValueType::kInt64}, rows_per_batch_);
-    const int64_t base = static_cast<int64_t>(emitted_ * rows_per_batch_);
+    const auto base = static_cast<int64_t>(emitted_ * rows_per_batch_);
     std::vector<int64_t> ks(rows_per_batch_);
     std::vector<int64_t> vs(rows_per_batch_);
     for (size_t i = 0; i < rows_per_batch_; ++i) {
@@ -313,11 +314,8 @@ TEST(VectorizedChunkCompactorTest,
   auto run_pipeline = [&](bool disable_compaction, size_t* consume_calls,
                           size_t* total_rows, int64_t* total_sum,
                           uint64_t* compacted_flushes) {
-    if (disable_compaction) {
-      ::setenv("TINYLAMB_DISABLE_CHUNK_COMPACTION", "1", 1);
-    } else {
-      ::unsetenv("TINYLAMB_DISABLE_CHUNK_COMPACTION");
-    }
+    const ScopedEnvVar compaction("TINYLAMB_DISABLE_CHUNK_COMPACTION",
+                                  disable_compaction ? "1" : nullptr);
     PipelineExecutor::ResetCompactedFlushCountForTest();
     auto sink = std::make_shared<CountingSumSink>();
     PipelineGraph graph;
@@ -340,7 +338,6 @@ TEST(VectorizedChunkCompactorTest,
     *total_rows = sink->total_rows;
     *total_sum = sink->total_sum;
     *compacted_flushes = PipelineExecutor::CompactedFlushCountForTest();
-    ::unsetenv("TINYLAMB_DISABLE_CHUNK_COMPACTION");
   };
 
   size_t enabled_calls = 0, enabled_rows = 0;

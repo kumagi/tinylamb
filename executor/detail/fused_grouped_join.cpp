@@ -26,6 +26,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -158,11 +159,45 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               << " join_type=" << static_cast<int>(join_type)
               << " left_rows=" << effective_left_rows << "\n";
   }
+  // This kernel needs random access to its build rows. The columnar charge
+  // does not cover expanding every cell into a Value. Decline before the
+  // allocation so BuildInput can replay the inputs through a spillable join.
+  QueryMemoryCharge build_charge;
+  auto reserve_build = [&](size_t count, size_t stride) {
+    return count <= SIZE_MAX / stride && build_charge.TryAdd(count * stride);
+  };
   auto materialize_columnar_side =
       [&](const Relation& side,
           std::optional<Relation>& holder) -> StatusOr<const Relation*> {
     if (!side.HasColumnarOnly()) {
       return &side;
+    }
+    if (!reserve_build(side.TotalRows(),
+                       sizeof(Row) + sizeof(const Row*) +
+                           (sizeof(Value) * side.schema.ColumnCount()))) {
+      return static_cast<const Relation*>(nullptr);
+    }
+    // Dictionary and gathered strings are copied once per logical row.
+    // The encoded input size can be much smaller than those owned copies.
+    for (const auto& chunk : side.columnar->chunks) {
+      size_t payload = 0;
+      for (const auto& column : chunk.columns) {
+        if (column.type != ValueType::kVarChar || !column.is_uniform) {
+          continue;
+        }
+        for (size_t r = 0; r < chunk.rows; ++r) {
+          std::string_view value;
+          if (column.TryReadNonNullString(r, &value)) {
+            if (value.size() > SIZE_MAX - payload) {
+              return static_cast<const Relation*>(nullptr);
+            }
+            payload += value.size();
+          }
+        }
+      }
+      if (!build_charge.TryAdd(payload)) {
+        return static_cast<const Relation*>(nullptr);
+      }
     }
     Relation mat;
     mat.schema = side.schema;
@@ -181,8 +216,14 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     std::optional<Relation> right_full_holder;
     ASSIGN_OR_RETURN(const Relation*, full_left_ptr,
                      materialize_columnar_side(left, left_full_holder));
+    if (full_left_ptr == nullptr) {
+      return not_fusable("build rows exceed budget");
+    }
     ASSIGN_OR_RETURN(const Relation*, full_right_ptr,
                      materialize_columnar_side(right_arg, right_full_holder));
+    if (full_right_ptr == nullptr) {
+      return not_fusable("build rows exceed budget");
+    }
     const Relation& full_left = *full_left_ptr;
     const Relation& full_right = *full_right_ptr;
     ASSIGN_OR_RETURN(
@@ -228,6 +269,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     if (right_col_only) {
       ASSIGN_OR_RETURN(const Relation*, rmat,
                        materialize_columnar_side(right_arg, right_holder));
+      if (rmat == nullptr) {
+        return rmat;
+      }
       right_ptr = rmat;
       right_col_only = false;
       right_col_owner.reset();
@@ -241,6 +285,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   if (right_arg.HasColumnarOnly() && !right_col_only) {
     ASSIGN_OR_RETURN(const Relation*, rmat,
                      materialize_columnar_side(right_arg, right_holder));
+    if (rmat == nullptr) {
+      return not_fusable("build rows exceed budget");
+    }
     right_ptr = rmat;
   }
   const Relation& right = right_arg;
@@ -320,6 +367,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         }
         if (sample_dup) {
           ASSIGN_OR_RETURN(const Relation*, rmat_ptr, fallback_to_right_rows());
+          if (rmat_ptr == nullptr) {
+            return not_fusable("build rows exceed budget");
+          }
           const Relation& rmat = *rmat_ptr;
           if (std::ranges::all_of(rmat.rows, [](const Row& row) {
                 return std::ranges::all_of(row.values_, [](const Value& value) {
@@ -347,7 +397,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       (join_type == JoinType::kInner && total_right_rows == 1 &&
        predicates.empty() && !left.HasSpill());
   if (singleton_right_relation) {
-    RETURN_IF_FAIL(fallback_to_right_rows().GetStatus());
+    ASSIGN_OR_RETURN(const Relation*, materialized, fallback_to_right_rows());
+    if (materialized == nullptr) {
+      return not_fusable("build rows exceed budget");
+    }
   }
   std::vector<EqualityKey> equality_keys =
       EqualityKeys(left.schema, right.schema, predicates);
@@ -529,6 +582,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
     if (!hoisted_indices.empty()) {
       ASSIGN_OR_RETURN(const Relation*, rmat_ptr, fallback_to_right_rows());
+      if (rmat_ptr == nullptr) {
+        return not_fusable("build rows exceed budget");
+      }
       const Relation& rmat = *rmat_ptr;
       std::vector<slot_t> hoist_cells;
       std::vector<ProgramShape> hoist_shapes;
@@ -1102,7 +1158,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
     if (need_right_rows) {
-      RETURN_IF_FAIL(fallback_to_right_rows().GetStatus());
+      ASSIGN_OR_RETURN(const Relation*, materialized, fallback_to_right_rows());
+      if (materialized == nullptr) {
+        return not_fusable("build rows exceed budget");
+      }
     }
   }
 
@@ -2329,6 +2388,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
     return read_right_cell(r_idx, col - left_width, col_scratch);
   };
+  // Spilled probes run on a single worker. They own a copy of every
+  // representative because the reader reuses its row on the next visit.
+  QueryMemoryCharge spilled_groups;
+  bool spilled_groups_exhausted = false;
   const auto resolve_group_index = [&](FusedWorkerLocal& local, Row& scratch,
                                        const Row* left_row, uint32_t r_idx,
                                        bool masked, size_t* cached_group,
@@ -2892,6 +2955,20 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                   read_right_cell(r_idx, i, &right_tmp);
             }
           }
+          size_t bytes = (2 * sizeof(FusedGroup)) + EstimateRowBytes(scratch);
+          for (const Value& key : local.key_scratch) {
+            // Both the canonical key and the offset map can own the key.
+            bytes += 2 * EstimateValueBytes(key);
+          }
+          if (!raw_aggregates.skip_accumulator_states) {
+            bytes += fusion->aggregates.size() * sizeof(AggregateAccumulator);
+          }
+          bytes += raw_aggregates.raw_slot_count *
+                   (sizeof(double) + 2 * sizeof(int64_t) + sizeof(uint8_t));
+          if (!spilled_groups.TryAdd(bytes)) {
+            spilled_groups_exhausted = true;
+            return Status::kMemoryLimitExceeded;
+          }
           group.representative = std::make_unique<Row>(scratch);
         } else {
           if ((deferred_left_probe != nullptr || left.HasColumnarOnly()) &&
@@ -2931,6 +3008,15 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     *out_group_index = group_index;
     return Status::kSuccess;
   };
+  // For a dense pair of (signed probe key, build group id), keep one
+  // shared counter per possible pair. Per-worker hash maps can approach
+  // the cardinality of the entire fact table on a selective HAVING.
+  std::vector<FusedGroupEmitter::CountGroup> filtered_counts;
+  std::shared_ptr<QueryMemoryCharge> output_count_charge;
+  std::vector<uint32_t> dense_counts;
+  std::shared_ptr<QueryMemoryCharge> dense_count_charge;
+  int64_t first_key = 0;
+  size_t key_span = 0;
   bool compact_log_allowed = false;
   const auto init_compact_shards = [&](FusedWorkerLocal& local) {
     if (local.compact_split_shards.empty()) {
@@ -2945,6 +3031,21 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   };
   const auto record_compact_split = [&](FusedWorkerLocal& local,
                                         uint64_t packed_u64) -> Status {
+    if (!dense_counts.empty()) {
+      const int64_t key =
+          std::bit_cast<int32_t>(static_cast<uint32_t>(packed_u64));
+      const auto dim = static_cast<size_t>(packed_u64 >> 32);
+      if (key < first_key ||
+          std::cmp_greater_equal(key - first_key, key_span) ||
+          dim >= layout.split_right_subgid_count) [[unlikely]] {
+        return StatusError(StatusCode::kCorrupt,
+                           "COUNT pair outside scan metadata");
+      }
+      const auto slot = (dim * key_span) + static_cast<size_t>(key - first_key);
+      std::atomic_ref<uint32_t>(dense_counts[slot])
+          .fetch_add(1, std::memory_order_relaxed);
+      return Status::kSuccess;
+    }
     if (compact_log_allowed && !local.compact_count_log &&
         ((local.compact_count_inputs == 1024 &&
           local.compact_counts.size() >= 820) ||
@@ -4378,6 +4479,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
   };
   if (!singleton_right_relation) {
+    // Include the hash slots and row indices even on the columnar path.
+    if (!reserve_build(right_build_count(), 2 * sizeof(UniqueIntSlot))) {
+      return not_fusable("build buckets exceed budget");
+    }
     build_buckets();
   }
   // Lean proof:
@@ -4477,9 +4582,31 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   const size_t log_entry_bytes =
       compact_split_key_only ? sizeof(uint64_t) : sizeof(CompactCountGroup);
   const size_t est_compact_log_rows = std::max(total_left, effective_left_rows);
+  // Unique build keys bound each count by the number of probe rows.
+  if (compact_split_key_only && compact_raw_left_key &&
+      layout.split_has_left_probe && layout.split_uses_right_subgid &&
+      layout.split_right_shift == 32 && !layout.split_uses_pk_subgid &&
+      build_int_keys_unique && (use_dense_int_rows || use_unique_int_table) &&
+      effective_left_rows <= std::numeric_limits<uint32_t>::max() &&
+      layout.split_right_subgid_count > 0) {
+    const auto& store = *deferred_left_probe->store;
+    const slot_t col = deferred_left_probe->projection[*layout.split_left_slot];
+    first_key = store.column_min_int[col];
+    key_span = static_cast<size_t>(store.column_max_int[col] - first_key) + 1;
+    if (key_span <= effective_left_rows * 2 / layout.split_right_subgid_count) {
+      const size_t cells = key_span * layout.split_right_subgid_count;
+      dense_count_charge = TryReserveQueryMemory(cells * sizeof(uint32_t));
+      if (dense_count_charge) {
+        dense_counts.resize(cells);
+        if (debug_fusion) {
+          std::cerr << "[fusion] dense counts cells=" << cells << '\n';
+        }
+      }
+    }
+  }
   auto compact_log_charge =
-      compact_counts && !compact_log_disabled && workers > 1 &&
-              !left.HasSpill() &&
+      dense_counts.empty() && compact_counts && !compact_log_disabled &&
+              workers > 1 && !left.HasSpill() &&
               (use_dense_int_rows || use_unique_int_table) &&
               est_compact_log_rows <= SIZE_MAX / (2 * log_entry_bytes)
           ? TryReserveQueryMemory(est_compact_log_rows * 2 * log_entry_bytes)
@@ -4595,6 +4722,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     return Status::kSuccess;
   };
   if (use_preassigned_build_groups) {
+    if (!reserve_build(layout.right_row_count, sizeof(uint32_t))) {
+      return not_fusable("group ids exceed budget");
+    }
     if (key_programs.empty()) {
       right_row_gid.assign(layout.right_row_count, kInvalidGid);
       FusedGroup g;
@@ -4626,6 +4756,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                                        left_width + right_columns[0]);
                })) {
       right_row_gid.assign(layout.right_row_count, kInvalidGid);
+      if (!reserve_build(active_build_count, sizeof(FusedGroup))) {
+        return not_fusable("build groups exceed budget");
+      }
       pre_groups.reserve(active_build_count);
       RETURN_IF_FAIL(for_each_build_nonnull_idx([&](uint32_t r_idx) -> Status {
         const auto gid = static_cast<uint32_t>(pre_groups.size());
@@ -4848,6 +4981,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           part_base[p] = static_cast<uint32_t>(total_groups);
           total_groups += part_reps[p].size();
         }
+        if (!reserve_build(total_groups, sizeof(FusedGroup))) {
+          return not_fusable("build groups exceed budget");
+        }
         pre_groups.resize(total_groups);
         RETURN_IF_FAIL(RunParallelTasks(n_parts, [&](size_t p) {
           const uint32_t base = part_base[p];
@@ -4867,6 +5003,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
         pre_local.raw_arena.has_int =
             !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
+        if (!reserve_build(active_build_count, sizeof(FusedGroup))) {
+          return not_fusable("build groups exceed budget");
+        }
         pre_local.int_offsets.Reserve(active_build_count);
         pre_local.groups.reserve(active_build_count);
         Row& pre_scratch = scratch_storage[0];
@@ -7463,6 +7602,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               .compact_raw_left_key = compact_raw_left_key,
               .compact_counts = compact_counts,
               .compact_log_allowed = compact_log_allowed,
+              .dense_split_counts = !dense_counts.empty(),
           },
       .keys =
           {
@@ -7556,6 +7696,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     // Small grouped joins need no helper or transfer. Besides thread startup,
     // this preserves the caller's expression scratch capacity across queries.
     locals[0].error = probe_task.Run(0, locals[0], scratch_storage[0]);
+    if (spilled_groups_exhausted &&
+        locals[0].error == StatusCode::kMemoryLimitExceeded) {
+      // No output has escaped. Replay the spill through partitioned grouping.
+      return not_fusable("probe groups exceed budget");
+    }
   } else {
     RETURN_IF_FAIL(RunParallelTasks(probe_workers, [&](size_t w) {
       locals[w].error = probe_task.Run(w, locals[w], scratch_storage[w]);
@@ -7710,7 +7855,46 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           std::ranges::any_of(locals, [](const auto& local) {
             return !local.compact_split_shards.empty();
           });
-      if (!any_sharded) {
+      if (!dense_counts.empty()) {
+        const auto survivors = static_cast<size_t>(std::ranges::count_if(
+            dense_counts,
+            [&](uint32_t n) { return n != 0 && compact_count_passes(n); }));
+        // Only bypass the mutable group vector when no second filter or
+        // top-N can still rearrange the groups. Charge the exact size.
+        if (survivors != 0U && fusion->topn_limit == 0 &&
+            (!fusion->having || layout.compact_integer_threshold) &&
+            !(fusion->post_having_active && layout.compact_integer_threshold)) {
+          output_count_charge = TryReserveQueryMemory(
+              survivors * sizeof(FusedGroupEmitter::CountGroup));
+        }
+        if (output_count_charge) {
+          filtered_counts.reserve(survivors);
+        } else {
+          groups.reserve(survivors);
+        }
+        for (size_t dim = 0; dim < layout.split_right_subgid_count; ++dim) {
+          for (size_t off = 0; off < key_span; ++off) {
+            const auto count = dense_counts[(dim * key_span) + off];
+            if (count != 0 && compact_count_passes(count)) {
+              const auto key =
+                  static_cast<uint32_t>(first_key + static_cast<int64_t>(off));
+              const auto packed = (static_cast<uint64_t>(dim) << 32) | key;
+              if (output_count_charge) {
+                filtered_counts.push_back(
+                    {packed, layout.split_right_rep_ptr[dim], count});
+              } else {
+                groups.push_back(make_split_group(packed, count));
+              }
+            }
+          }
+        }
+        if (debug_fusion) {
+          std::cerr << "[fusion] dense counts passed=" << survivors
+                    << " compact=" << filtered_counts.size() << '\n';
+        }
+        std::vector<uint32_t>().swap(dense_counts);
+        dense_count_charge.reset();
+      } else if (!any_sharded) {
         if (locals.size() == 1) {
           for (const auto& entry : locals.front().compact_counts) {
             if (compact_count_passes(entry.count)) {
@@ -9085,6 +9269,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       .has_stat_raw_agg = has_stat_raw_agg,
       .track_group_phases = track_group_phases,
       .use_group_ptrs = use_group_ptrs,
+      .filtered_counts = filtered_counts,
   };
   RETURN_IF_FAIL(emitter.Emit());
   if (!result.HasColumnarOnly() && !result.HasSpill() && !result.rows.empty() &&
@@ -9125,8 +9310,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
-  const size_t final_group_count =
-      use_group_ptrs ? group_ptrs.size() : groups.size();
+  const size_t final_group_count = use_group_ptrs
+                                       ? group_ptrs.size()
+                                       : groups.size() + filtered_counts.size();
   if (!use_group_ptrs && workers > 1 && groups.size() >= 16384) {
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
       const size_t begin = (groups.size() * w) / workers;

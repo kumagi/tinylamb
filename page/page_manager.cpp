@@ -52,6 +52,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/serdes.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
@@ -80,8 +81,6 @@ namespace {
 // is PageManager::kFuzzyCheckpointVersion (see docs/page_format.md).
 constexpr std::array<char, 8> kFuzzyCheckpointMagic = {'T', 'L', 'S', 'M',
                                                        'C', 'K', 'P', '1'};
-constexpr uint32_t kFuzzyCheckpointVersion =
-    PageManager::kFuzzyCheckpointVersion;
 constexpr uint32_t kColumnarStubSlotTag = 0x80000000U;
 constexpr uint32_t kDiskBackedSlotTag = 0x40000000U;
 constexpr uint32_t kBlocksFileRecordMagic = 0x544C424BU;    // 'TLBK'
@@ -2957,7 +2956,8 @@ std::atomic<bool> g_disable_predictive_translation_for_test{false};
 
 bool EnvDisablesPredictiveTranslation() {
   static const bool kDisabled = []() {
-    const char* env = std::getenv("TINYLAMB_DISABLE_PREDICTIVE_TRANSLATION");
+    const char* env =
+        platform::GetEnv("TINYLAMB_DISABLE_PREDICTIVE_TRANSLATION");
     return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
   }();
   return kDisabled;
@@ -5311,18 +5311,12 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   std::shared_lock<std::shared_mutex> stub_install_lk(stub_install_mu_);
   const size_t prior_unpersisted_ops =
       unpersisted_committed_ops_.exchange(0, std::memory_order_relaxed);
-  bool checkpoint_succeeded = false;
-  struct RestoreUnpersistedOps {
-    std::atomic<size_t>& counter;
-    size_t prior;
-    bool& succeeded;
-    ~RestoreUnpersistedOps() {
-      if (!succeeded && prior > 0) {
-        counter.fetch_add(prior, std::memory_order_relaxed);
-      }
+  ScopeExit restore_unpersisted_ops([&] {
+    if (prior_unpersisted_ops > 0) {
+      unpersisted_committed_ops_.fetch_add(prior_unpersisted_ops,
+                                           std::memory_order_relaxed);
     }
-  } restore_unpersisted_ops{unpersisted_committed_ops_, prior_unpersisted_ops,
-                            checkpoint_succeeded};
+  });
   const txn_id_t persisted_max_txn =
       max_committed_txn_id_.load(std::memory_order_acquire);
 
@@ -5904,8 +5898,8 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       AppendU64(out, f.pid);
       AppendU64(out, f.new_offset);
       AppendU32(out, f.new_length);
-      const uint8_t flags = static_cast<uint8_t>((f.has_src_desc ? 1U : 0U) |
-                                                 (f.has_src_seq ? 2U : 0U));
+      const auto flags = static_cast<uint8_t>((f.has_src_desc ? 1U : 0U) |
+                                              (f.has_src_seq ? 2U : 0U));
       out->push_back(static_cast<char>(flags));
       AppendU64(out, f.src_desc.disk_offset);
       AppendU32(out, f.src_desc.disk_length);
@@ -6497,7 +6491,6 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
               }
             }
             if (page == nullptr) {
-              emitted_or_missing = true;
               break;
             }
             // committed_* are written under the page content latch by commit
@@ -6980,7 +6973,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
         "directory fsync failed after checkpoint rename: " +
             std::string(::tinylamb::platform::StrError(dir_sync_errno)));
   }
-  checkpoint_succeeded = true;
+  restore_unpersisted_ops.Release();
   return Status::kSuccess;
 }
 

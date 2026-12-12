@@ -18,12 +18,15 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/executor_base.hpp"
 #include "query/sql_engine.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -1131,33 +1134,6 @@ TEST_F(SqlEngineTpchTest, Q22NotExistsIgnoresNullOrderCustkey) {
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
 
-struct ScopedScanProjectionEnv {
-  explicit ScopedScanProjectionEnv(const char* value) {
-    if (const char* cur = ::tinylamb::platform::GetEnv(kVar); cur != nullptr) {
-      had_prev = true;
-      prev = cur;
-    }
-    if (value == nullptr) {
-      ::tinylamb::platform::UnsetEnv(kVar);
-    } else {
-      ::tinylamb::platform::SetEnv(kVar, value, 1);
-    }
-  }
-  ~ScopedScanProjectionEnv() {
-    if (had_prev) {
-      ::tinylamb::platform::SetEnv(kVar, prev.c_str(), 1);
-    } else {
-      ::tinylamb::platform::UnsetEnv(kVar);
-    }
-  }
-  ScopedScanProjectionEnv(const ScopedScanProjectionEnv&) = delete;
-  ScopedScanProjectionEnv& operator=(const ScopedScanProjectionEnv&) = delete;
-
-  static constexpr const char* kVar = "TINYLAMB_SCAN_PROJECTION";
-  bool had_prev = false;
-  std::string prev;
-};
-
 std::string RowsToExplainText(const std::vector<Row>& rows,
                               bool strip_timing = false) {
   std::ostringstream oss;
@@ -1175,7 +1151,7 @@ std::string RowsToExplainText(const std::vector<Row>& rows,
 
 TEST_F(SqlEngineTpchTest,
        WideTableFullScanNarrowsProjectionAndPushesWorkerFilterByDefault) {
-  const ScopedScanProjectionEnv default_on(nullptr);
+  const ScopedEnvVar default_on("TINYLAMB_SCAN_PROJECTION", nullptr);
   TransactionContext context = database_->BeginContext();
   Run(*database_, context,
       "CREATE TABLE wide_scan_t ("
@@ -1187,7 +1163,7 @@ TEST_F(SqlEngineTpchTest,
     Table& tbl = *tbl_or.Value();
     constexpr int64_t kRows = 8500;
     for (int64_t i = 0; i < kRows; ++i) {
-      const double c1 = static_cast<double>(i % 100);
+      const auto c1 = static_cast<double>(i % 100);
       Row row({Value(i), Value(c1), Value(i * 2), Value("pad_a"),
                Value("pad_b"), Value(i + 1), Value(i + 2), Value("pad_c"),
                Value(i + 3), Value(i + 4)});
@@ -1216,7 +1192,7 @@ TEST_F(SqlEngineTpchTest,
   std::string disabled_plan;
   std::vector<Row> disabled_rows;
   {
-    const ScopedScanProjectionEnv disable("0");
+    const ScopedEnvVar disable("TINYLAMB_SCAN_PROJECTION", "0");
     disabled_plan =
         RowsToExplainText(Run(*database_, context, "EXPLAIN " + sql));
     disabled_rows = Run(*database_, context, sql);
@@ -1229,7 +1205,7 @@ TEST_F(SqlEngineTpchTest,
 
 TEST_F(SqlEngineTpchTest,
        Q19PlanStaysFastAndStableAcrossRepeatedRunsWithScanProjection) {
-  const ScopedScanProjectionEnv default_on(nullptr);
+  const ScopedEnvVar default_on("TINYLAMB_SCAN_PROJECTION", nullptr);
   TransactionContext context = database_->BeginContext();
   CreateSchema(*database_, context);
   {
@@ -1288,6 +1264,60 @@ TEST_F(SqlEngineTpchTest,
     }
   }
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineTpchTest, TopNDefersOnlyProvenUniqueUnsortedTlcsKeys) {
+  {
+    auto ctx = database_->BeginContext();
+    Run(*database_, ctx,
+        "CREATE TABLE dim (id INT64, dup INT64, label STRING)");
+    Run(*database_, ctx, "CREATE TABLE fact (k INT64, amount INT64)");
+    auto dim = ctx.GetTable("dim").MoveValue();
+    for (int64_t i = 128; i >= 1; --i) {
+      ASSERT_TRUE(
+          dim->Insert(ctx.txn_, Row({Value(i), Value(i == 2 ? 3 : i),
+                                     Value("name" + std::to_string(i))}))
+              .HasValue());
+    }
+    Run(*database_, ctx,
+        "INSERT INTO fact VALUES (3, 7), (3, 11), (2, 14), (1, 5)");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = database_->BeginContext();
+    ASSERT_SUCCESS(database_->CompactTableToTlcs(ctx, "dim"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  auto ctx = database_->BeginContext();
+  const auto file = ctx.GetTable("dim").MoveValue()->GetBackingTlcsStore();
+  ASSERT_NE(file, nullptr);
+  ASSERT_FALSE(file->ColumnSynopses()[0].is_unique_nonnull);
+  auto sql = [](const std::string& key) {
+    return "SELECT " + key +
+           ", label, SUM(amount) AS revenue FROM dim, fact "
+           "WHERE " +
+           key + " = k GROUP BY " + key + ", label ORDER BY revenue DESC, " +
+           key + " ASC LIMIT 2";
+  };
+
+  const auto good_plan =
+      RowsToExplainText(Run(*database_, ctx, "EXPLAIN " + sql("id")));
+  const auto bad_plan =
+      RowsToExplainText(Run(*database_, ctx, "EXPLAIN " + sql("dup")));
+  const auto rows = Run(*database_, ctx, sql("id"));
+  const auto duplicates = Run(*database_, ctx, sql("dup"));
+
+  EXPECT_NE(good_plan.find("__tpch_topn_core"), std::string::npos) << good_plan;
+  EXPECT_EQ(bad_plan.find("__tpch_topn_core"), std::string::npos) << bad_plan;
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0],
+            Row({Value(int64_t{3}), Value("name3"), Value(int64_t{18})}));
+  EXPECT_EQ(rows[1],
+            Row({Value(int64_t{2}), Value("name2"), Value(int64_t{14})}));
+  ASSERT_EQ(duplicates.size(), 2U);
+  EXPECT_EQ(duplicates[0][2], Value(int64_t{18}));
+  EXPECT_EQ(duplicates[1][2], Value(int64_t{18}));
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 TEST_F(SqlEngineTpchTest,
@@ -1394,21 +1424,15 @@ TEST_F(SqlEngineTpchTest,
       "         c_address, c_comment "
       "ORDER BY revenue DESC, c_custkey ASC LIMIT 20";
 
-  struct ScopedColumnarLimit {
-    size_t saved;
-    explicit ScopedColumnarLimit(size_t bytes)
-        : saved(ProcessMemoryBudget::Global().ColumnarPoolLimit()) {
-      ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(bytes);
-    }
-    ~ScopedColumnarLimit() {
-      ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);
-    }
-  };
   std::string plan;
   std::vector<Row> lazy_rows;
   size_t query_used_after_lazy = 0;
   {
-    const ScopedColumnarLimit tight_columnar(size_t{4} << 20);
+    auto& budget = ProcessMemoryBudget::Global();
+    const size_t previous = budget.ColumnarPoolLimit();
+    const ScopeExit restore(
+        [&] { budget.SetColumnarPoolLimitForTest(previous); });
+    budget.SetColumnarPoolLimitForTest(size_t{4} << 20);
     TransactionContext ro = database_->BeginReadOnlyContext();
     plan = RowsToExplainText(Run(*database_, ro, "EXPLAIN " + q10_sql));
     lazy_rows = Run(*database_, ro, q10_sql);

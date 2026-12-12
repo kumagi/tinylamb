@@ -16,7 +16,9 @@ std::vector<std::string> SplitComma(const std::string& s) {
   std::stringstream ss(s);
   std::string item;
   while (std::getline(ss, item, ',')) {
-    if (!item.empty()) out.push_back(item);
+    if (!item.empty()) {
+      out.push_back(item);
+    }
   }
   return out;
 }
@@ -48,7 +50,7 @@ int main(int argc, char** argv) {
       } else if (arg == "--shards" && i + 1 < argc) {
         shard_tables = SplitComma(argv[++i]);
       } else if (arg == "--sql" && i + 1 < argc) {
-        sqls.push_back(argv[++i]);
+        sqls.emplace_back(argv[++i]);
       } else if (arg == "--sql-file" && i + 1 < argc) {
         std::ifstream f(argv[++i]);
         sqls.emplace_back(std::istreambuf_iterator<char>(f),
@@ -128,7 +130,9 @@ int main(int argc, char** argv) {
                 << "\n";
       for (const auto& r : res.rows) {
         for (size_t c = 0; c < r.Count(); ++c) {
-          if (c > 0) std::cout << '|';
+          if (c > 0) {
+            std::cout << '|';
+          }
           std::cout << (r[c].IsNull() ? "NULL" : r[c].AsString());
         }
         std::cout << "\n";

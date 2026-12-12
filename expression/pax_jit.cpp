@@ -93,15 +93,15 @@ inline bool LaneSumFitsInt64(const int64_t* bases, const int64_t* steps,
   if (AbsI64ToU64(lo) <= max_abs && AbsI64ToU64(hi) <= max_abs) {
     return true;
   }
-  const __int128 bound = static_cast<__int128>(max_abs);
+  const auto bound = static_cast<__int128_t>(max_abs);
   for (uint32_t l = 0; l < nd; ++l) {
     if (l >= n) {
       break;
     }
     const uint32_t lane_rows = ((n - 1U - l) / nd) + 1U;
-    const __int128 start = static_cast<__int128>(bases[l]);
-    const __int128 end =
-        start + (static_cast<__int128>(lane_rows - 1U) * steps[l]);
+    const auto start = static_cast<__int128_t>(bases[l]);
+    const __int128_t end =
+        start + (static_cast<__int128_t>(lane_rows - 1U) * steps[l]);
     if (start < -bound || start > bound || end < -bound || end > bound) {
       return false;
     }
@@ -429,22 +429,23 @@ int ProjectRangeToOffset(const ClosedRange& r, int64_t base, uint64_t max_off,
   if (r.empty) {
     return 0;
   }
-  const auto b = static_cast<__int128>(base);
-  const __int128 max_v = b + static_cast<__int128>(max_off);
-  if (max_v > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+  const auto b = static_cast<__int128_t>(base);
+  const __int128_t max_v = b + static_cast<__int128_t>(max_off);
+  if (max_v > static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
     return -1;
   }
-  if (static_cast<__int128>(r.hi) < b || static_cast<__int128>(r.lo) > max_v) {
+  if (static_cast<__int128_t>(r.hi) < b ||
+      static_cast<__int128_t>(r.lo) > max_v) {
     return 0;
   }
   const uint64_t u_lo =
-      static_cast<__int128>(r.lo) <= b
+      static_cast<__int128_t>(r.lo) <= b
           ? 0ULL
-          : static_cast<uint64_t>(static_cast<__int128>(r.lo) - b);
+          : static_cast<uint64_t>(static_cast<__int128_t>(r.lo) - b);
   const uint64_t u_hi =
-      static_cast<__int128>(r.hi) >= max_v
+      static_cast<__int128_t>(r.hi) >= max_v
           ? max_off
-          : static_cast<uint64_t>(static_cast<__int128>(r.hi) - b);
+          : static_cast<uint64_t>(static_cast<__int128_t>(r.hi) - b);
   if (u_lo > u_hi) {
     return 0;
   }
@@ -555,14 +556,14 @@ inline bool AlpBitWeaveMantissaSumFitsInt64(int64_t base, uint32_t w,
   if (count == 0) {
     return true;
   }
-  const auto lo = static_cast<__int128>(base);
-  const __int128 hi = static_cast<__int128>(base) +
-                      static_cast<__int128>((uint64_t{1} << w) - 1ULL);
-  const __int128 abs_lo = lo < 0 ? -lo : lo;
-  const __int128 abs_hi = hi < 0 ? -hi : hi;
-  const __int128 max_abs = abs_lo > abs_hi ? abs_lo : abs_hi;
-  return max_abs * static_cast<__int128>(count) <=
-         static_cast<__int128>(std::numeric_limits<int64_t>::max());
+  const auto lo = static_cast<__int128_t>(base);
+  const __int128_t hi = static_cast<__int128_t>(base) +
+                        static_cast<__int128_t>((uint64_t{1} << w) - 1ULL);
+  const __int128_t abs_lo = lo < 0 ? -lo : lo;
+  const __int128_t abs_hi = hi < 0 ? -hi : hi;
+  const __int128_t max_abs = abs_lo > abs_hi ? abs_lo : abs_hi;
+  return max_abs * static_cast<__int128_t>(count) <=
+         static_cast<__int128_t>(std::numeric_limits<int64_t>::max());
 }
 
 // Build a 64-bit pass mask (or byte table) for an INT64 kDict / kOpDict cell.
@@ -665,11 +666,11 @@ const llvm::DataLayout& GetHostDataLayout() {
     InitializeLlvmOnce();
     auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
     if (target) {
-      if (auto machine = target->createTargetMachine()) {
+      auto machine = target->createTargetMachine();
+      if (machine) {
         return (*machine)->createDataLayout();
-      } else {
-        llvm::consumeError(machine.takeError());
       }
+      llvm::consumeError(machine.takeError());
     } else {
       llvm::consumeError(target.takeError());
     }
@@ -2332,40 +2333,40 @@ inline bool MonoAggFitsInt64(uint8_t mode, uint32_t n,
   if (!d0.has_max_abs) {
     return false;
   }
-  constexpr __int128 kMaxI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
-  const __int128 c0 = static_cast<__int128>(AbsI64ToU64(coeff0));
-  const __int128 m0 = static_cast<__int128>(d0.max_abs);
+  constexpr auto kMaxI64 =
+      static_cast<__int128_t>(std::numeric_limits<int64_t>::max());
+  const auto c0 = static_cast<__int128_t>(AbsI64ToU64(coeff0));
+  const auto m0 = static_cast<__int128_t>(d0.max_abs);
   if (c0 > kMaxI64 || m0 > kMaxI64) {
     return false;
   }
-  __int128 max_term = 0;
+  __int128_t max_term = 0;
   if (mode == 0) {
     max_term = c0 * m0;
   } else {
     if (!d1.has_max_abs) {
       return false;
     }
-    const __int128 m1 = static_cast<__int128>(d1.max_abs);
+    const auto m1 = static_cast<__int128_t>(d1.max_abs);
     if (m1 > kMaxI64) {
       return false;
     }
     if (mode == 1) {
-      const __int128 p01 = m0 * m1;
+      const __int128_t p01 = m0 * m1;
       if (p01 > kMaxI64) {
         return false;
       }
       max_term = c0 * p01;
     } else {
-      const __int128 c1 = static_cast<__int128>(AbsI64ToU64(coeff1));
+      const auto c1 = static_cast<__int128_t>(AbsI64ToU64(coeff1));
       if (c1 > kMaxI64) {
         return false;
       }
-      const __int128 c1m1 = c1 * m1;
+      const __int128_t c1m1 = c1 * m1;
       if (c1m1 > kMaxI64) {
         return false;
       }
-      const __int128 factor = c0 + c1m1;
+      const __int128_t factor = c0 + c1m1;
       if (factor > kMaxI64) {
         return false;
       }
@@ -2375,7 +2376,7 @@ inline bool MonoAggFitsInt64(uint8_t mode, uint32_t n,
   if (max_term > kMaxI64) {
     return false;
   }
-  return (max_term * static_cast<__int128>(n)) <= kMaxI64;
+  return (max_term * static_cast<__int128_t>(n)) <= kMaxI64;
 }
 
 inline bool Q1FitsInt64(uint32_t n, const CompressedColDesc& qty_d,
@@ -2389,24 +2390,24 @@ inline bool Q1FitsInt64(uint32_t n, const CompressedColDesc& qty_d,
       !tax_d.has_max_abs) {
     return false;
   }
-  constexpr __int128 kMaxI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
-  const __int128 n128 = static_cast<__int128>(n);
-  const __int128 mq = static_cast<__int128>(qty_d.max_abs);
-  const __int128 me = static_cast<__int128>(ext_d.max_abs);
-  const __int128 md = static_cast<__int128>(disc_d.max_abs);
-  const __int128 mt = static_cast<__int128>(tax_d.max_abs);
+  constexpr auto kMaxI64 =
+      static_cast<__int128_t>(std::numeric_limits<int64_t>::max());
+  const auto n128 = static_cast<__int128_t>(n);
+  const auto mq = static_cast<__int128_t>(qty_d.max_abs);
+  const auto me = static_cast<__int128_t>(ext_d.max_abs);
+  const auto md = static_cast<__int128_t>(disc_d.max_abs);
+  const auto mt = static_cast<__int128_t>(tax_d.max_abs);
   if (mq > kMaxI64 || me > kMaxI64 || md > kMaxI64 - 100 ||
       mt > kMaxI64 - 100) {
     return false;
   }
-  const __int128 dp_factor = 100 + md;
-  const __int128 max_dp = me * dp_factor;
+  const __int128_t dp_factor = 100 + md;
+  const __int128_t max_dp = me * dp_factor;
   if (max_dp > kMaxI64) {
     return false;
   }
-  const __int128 ch_factor = 100 + mt;
-  const __int128 max_ch = max_dp * ch_factor;
+  const __int128_t ch_factor = 100 + mt;
+  const __int128_t max_ch = max_dp * ch_factor;
   if (max_ch > kMaxI64) {
     return false;
   }
@@ -3108,9 +3109,9 @@ bool PrepareCompressedCol(const RegionSlice& reg, CompressedColDesc* desc,
   desc->has_max_abs = false;
   desc->max_abs = 0;
   auto set_base_offset_max_abs = [&](int64_t base, uint64_t max_off) {
-    const __int128 hi =
-        static_cast<__int128>(base) + static_cast<__int128>(max_off);
-    if (hi <= static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+    const __int128_t hi =
+        static_cast<__int128_t>(base) + static_cast<__int128_t>(max_off);
+    if (hi <= static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
       desc->max_abs =
           std::max(AbsI64ToU64(base), AbsI64ToU64(static_cast<int64_t>(hi)));
       desc->has_max_abs = true;
@@ -3203,9 +3204,9 @@ bool PrepareCompressedCol(const RegionSlice& reg, CompressedColDesc* desc,
   }
 }
 
-inline __int128 CombineI128(int64_t lo, int64_t hi) noexcept {
-  return (static_cast<__int128>(hi) << 64) |
-         static_cast<__int128>(static_cast<uint64_t>(lo));
+inline __int128_t CombineI128(int64_t lo, int64_t hi) noexcept {
+  return (static_cast<__int128_t>(hi) << 64) |
+         static_cast<__int128_t>(static_cast<uint64_t>(lo));
 }
 
 // ============================================================================
@@ -5930,7 +5931,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
     if (zm == 1 && f.rg_sums_present) {
       const size_t idx = (static_cast<size_t>(g) * f.column_count) + pred.col;
       res.count += n;
-      res.sum += static_cast<__int128>(f.rg_sums[idx]);
+      res.sum += static_cast<__int128_t>(f.rg_sums[idx]);
       ++res.stats.rgs_pruned_full;
       continue;
     }
@@ -5944,7 +5945,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
         const auto v = static_cast<int64_t>(ReadBE64(reg.begin));
         if (v >= r.lo && v <= r.hi) {
           res.count += n;
-          res.sum += static_cast<__int128>(v) * static_cast<__int128>(n);
+          res.sum += static_cast<__int128_t>(v) * static_cast<__int128_t>(n);
         }
         ++res.stats.rgs_jit_executed;
         continue;
@@ -5956,26 +5957,27 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
         const auto a = static_cast<int64_t>(ReadBE64(reg.begin));
         const auto d = static_cast<int64_t>(ReadBE64(reg.begin + 8));
         if (d > 0) {
-          const __int128 last =
-              static_cast<__int128>(a) +
-              (static_cast<__int128>(n - 1) * static_cast<__int128>(d));
+          const __int128_t last =
+              static_cast<__int128_t>(a) +
+              (static_cast<__int128_t>(n - 1) * static_cast<__int128_t>(d));
           if (last <=
-              static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
-            __int128 i_lo = 0;
+              static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
+            __int128_t i_lo = 0;
             if (r.lo > a) {
-              i_lo = (static_cast<__int128>(r.lo) - a + d - 1) / d;
+              i_lo = (static_cast<__int128_t>(r.lo) - a + d - 1) / d;
             }
-            __int128 i_hi = static_cast<__int128>(n) - 1;
+            __int128_t i_hi = static_cast<__int128_t>(n) - 1;
             if (r.hi < a) {
               i_hi = -1;
-            } else if (static_cast<__int128>(r.hi) < last) {
-              i_hi = (static_cast<__int128>(r.hi) - a) / d;
+            } else if (static_cast<__int128_t>(r.hi) < last) {
+              i_hi = (static_cast<__int128_t>(r.hi) - a) / d;
             }
-            const __int128 n128 = n;
+            const __int128_t n128 = n;
             if (i_lo <= i_hi && i_hi >= 0 && i_lo < n128) {
-              const __int128 cnt = i_hi - i_lo + 1;
-              const __int128 first_v = static_cast<__int128>(a) + (i_lo * d);
-              const __int128 last_v = static_cast<__int128>(a) + (i_hi * d);
+              const __int128_t cnt = i_hi - i_lo + 1;
+              const __int128_t first_v =
+                  static_cast<__int128_t>(a) + (i_lo * d);
+              const __int128_t last_v = static_cast<__int128_t>(a) + (i_hi * d);
               res.count += static_cast<uint64_t>(cnt);
               res.sum += cnt * (first_v + last_v) / 2;
             }
@@ -5999,7 +6001,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
           }
           if (proj == 1 && f.rg_sums_present) {
             res.count += n;
-            res.sum += static_cast<__int128>(
+            res.sum += static_cast<__int128_t>(
                 f.rg_sums[(static_cast<size_t>(g) * f.column_count) +
                           pred.col]);
             ++res.stats.rgs_pruned_full;
@@ -6017,9 +6019,9 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
                   fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
                      u_lo, u_hi - u_lo, &off_sum);
               res.count += cnt;
-              res.sum +=
-                  (static_cast<__int128>(cnt) * static_cast<__int128>(base)) +
-                  static_cast<__int128>(off_sum);
+              res.sum += (static_cast<__int128_t>(cnt) *
+                          static_cast<__int128_t>(base)) +
+                         static_cast<__int128_t>(off_sum);
               ++res.stats.rgs_jit_executed;
               continue;
             }
@@ -6043,7 +6045,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
         }
         if (proj == 1 && f.rg_sums_present) {
           res.count += n;
-          res.sum += static_cast<__int128>(
+          res.sum += static_cast<__int128_t>(
               f.rg_sums[(static_cast<size_t>(g) * f.column_count) + pred.col]);
           ++res.stats.rgs_pruned_full;
           continue;
@@ -6059,8 +6061,8 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
                    u_hi - u_lo, &off_sum);
             res.count += cnt;
             res.sum +=
-                (static_cast<__int128>(cnt) * static_cast<__int128>(base)) +
-                static_cast<__int128>(off_sum);
+                (static_cast<__int128_t>(cnt) * static_cast<__int128_t>(base)) +
+                static_cast<__int128_t>(off_sum);
             ++res.stats.rgs_jit_executed;
             continue;
           }
@@ -6098,7 +6100,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
               const uint64_t cnt =
                   fn(pd.codes, n, safe_n, pass_mask, dict_vals.data(), &rg_sum);
               res.count += cnt;
-              res.sum += static_cast<__int128>(rg_sum);
+              res.sum += static_cast<__int128_t>(rg_sum);
               ++res.stats.rgs_jit_executed;
               continue;
             }
@@ -6120,7 +6122,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
                                       &hlen_u64) &&
               !__builtin_add_overflow(hlen_u64, uint64_t{7}, &hlen_plus7) &&
               (hlen_plus7 / 8ULL) <= max_hbytes) {
-            const size_t hbytes = static_cast<size_t>(hlen_plus7 / 8ULL);
+            const auto hbytes = static_cast<size_t>(hlen_plus7 / 8ULL);
             const size_t low_off = 17 + hbytes;
             uint64_t u_lo = 0, u_hi = 0;
             const int proj = ProjectRangeToOffset(r, base, maxd, &u_lo, &u_hi);
@@ -6130,7 +6132,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
             }
             if (proj == 1 && f.rg_sums_present) {
               res.count += n;
-              res.sum += static_cast<__int128>(
+              res.sum += static_cast<__int128_t>(
                   f.rg_sums[(static_cast<size_t>(g) * f.column_count) +
                             pred.col]);
               ++res.stats.rgs_pruned_full;
@@ -6151,9 +6153,9 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
                        reinterpret_cast<const uint8_t*>(reg.begin + low_off), n,
                        safe_low_n, u_lo, u_hi, &off_sum);
                 res.count += cnt;
-                res.sum +=
-                    (static_cast<__int128>(cnt) * static_cast<__int128>(base)) +
-                    static_cast<__int128>(off_sum);
+                res.sum += (static_cast<__int128_t>(cnt) *
+                            static_cast<__int128_t>(base)) +
+                           static_cast<__int128_t>(off_sum);
                 ++res.stats.rgs_jit_executed;
                 continue;
               }
@@ -6185,7 +6187,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
               const uint64_t cnt =
                   fn(bases.data(), steps.data(), n, r.lo, r.hi, &rg_sum);
               res.count += cnt;
-              res.sum += static_cast<__int128>(rg_sum);
+              res.sum += static_cast<__int128_t>(rg_sum);
               ++res.stats.rgs_jit_executed;
               continue;
             }
@@ -6243,11 +6245,11 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
                  tmp_mask.data());
           if (tok && fok) {
             res.count += n;
-            res.sum += (static_cast<__int128>(tcnt) * tval) +
-                       (static_cast<__int128>(n - tcnt) * fval);
+            res.sum += (static_cast<__int128_t>(tcnt) * tval) +
+                       (static_cast<__int128_t>(n - tcnt) * fval);
           } else {
             res.count += tcnt;
-            res.sum += static_cast<__int128>(tcnt) * (tok ? tval : fval);
+            res.sum += static_cast<__int128_t>(tcnt) * (tok ? tval : fval);
           }
           ++res.stats.rgs_jit_executed;
           continue;
@@ -6361,7 +6363,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
           while (w != 0U) {
             const auto bi = static_cast<uint32_t>(std::countr_zero(w));
             w &= w - 1U;
-            res.sum += static_cast<__int128>(fallback_buf[(wi * 64U) + bi]);
+            res.sum += static_cast<__int128_t>(fallback_buf[(wi * 64U) + bi]);
           }
         }
         RecordDecompressedJit(&res.stats, reg.scheme,
@@ -6395,7 +6397,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
       const int64_t v = fallback_buf[i];
       if (v >= r.lo && v <= r.hi) {
         ++res.count;
-        res.sum += static_cast<__int128>(v);
+        res.sum += static_cast<__int128_t>(v);
       }
     }
   }
@@ -6714,9 +6716,9 @@ PaxJitAggResult PaxCompressedJit::FusedFilterAggregate(
         w &= w - 1;
         const uint32_t row = (wi * 64) + bit;
         for (const auto& t : terms) {
-          __int128 prod = t.coeff;
+          __int128_t prod = t.coeff;
           for (slot_t c : t.cols) {
-            prod *= static_cast<__int128>(term_bufs[c][row]);
+            prod *= static_cast<__int128_t>(term_bufs[c][row]);
           }
           res.sum += prod;
         }
@@ -6831,11 +6833,11 @@ PaxJitQ1Result PaxCompressedJit::FusedTpchQ1(
                   dst.returnflag = std::string(rf_pd.entries[rfc]);
                   dst.linestatus = std::string(ls_pd.entries[lsc]);
                 }
-                dst.sum_qty += static_cast<__int128>(s.sum_qty);
-                dst.sum_base_price += static_cast<__int128>(s.sum_base);
-                dst.sum_disc_price += static_cast<__int128>(s.sum_disc_price);
-                dst.sum_charge += static_cast<__int128>(s.sum_charge);
-                dst.sum_disc += static_cast<__int128>(s.sum_disc);
+                dst.sum_qty += static_cast<__int128_t>(s.sum_qty);
+                dst.sum_base_price += static_cast<__int128_t>(s.sum_base);
+                dst.sum_disc_price += static_cast<__int128_t>(s.sum_disc_price);
+                dst.sum_charge += static_cast<__int128_t>(s.sum_charge);
+                dst.sum_disc += static_cast<__int128_t>(s.sum_disc);
                 dst.count_order += s.count;
               }
             }
@@ -7764,20 +7766,19 @@ struct alignas(16) Q1IntSlot {
   int64_t sum_ext{0};   // offset 8
   int64_t sum_disc{0};  // offset 16
   int64_t count{0};     // offset 24
-  __int128 sum_dp{0};   // offset 32
-  __int128 sum_chg{0};  // offset 48
+  __int128_t sum_dp{0};   // offset 32
+  __int128_t sum_chg{0};  // offset 48
 };
 static_assert(sizeof(Q1IntSlot) == 64);
 
-#ifdef TINYLAMB_HAS_LLVM
-constexpr unsigned __int128 AbsI64ToU128(int64_t v) noexcept {
-  const auto wide = static_cast<__int128>(v);
-  return wide < 0 ? static_cast<unsigned __int128>(-wide)
-                  : static_cast<unsigned __int128>(wide);
+constexpr __uint128_t AbsI64ToU128(int64_t v) noexcept {
+  const auto wide = static_cast<__int128_t>(v);
+  return wide < 0 ? static_cast<__uint128_t>(-wide)
+                  : static_cast<__uint128_t>(wide);
 }
 
 bool CompressedColMaxAbsMantissa(const CompressedColDesc& d,
-                                 unsigned __int128* max_abs_out) noexcept {
+                                 __uint128_t* max_abs_out) noexcept {
   switch (d.kind) {
     case ColReadKind::kConst:
       *max_abs_out = AbsI64ToU128(d.base);
@@ -7786,18 +7787,16 @@ bool CompressedColMaxAbsMantissa(const CompressedColDesc& d,
       if (d.width == 0 || d.width > 56) {
         return false;
       }
-      const auto lo = static_cast<__int128>(d.base);
-      const __int128 hi =
-          lo + static_cast<__int128>((uint64_t{1} << d.width) - 1ULL);
-      if (hi > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+      const auto lo = static_cast<__int128_t>(d.base);
+      const __int128_t hi =
+          lo + static_cast<__int128_t>((uint64_t{1} << d.width) - 1ULL);
+      if (hi > static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
         return false;
       }
-      const unsigned __int128 abs_lo = lo < 0
-                                           ? static_cast<unsigned __int128>(-lo)
-                                           : static_cast<unsigned __int128>(lo);
-      const unsigned __int128 abs_hi = hi < 0
-                                           ? static_cast<unsigned __int128>(-hi)
-                                           : static_cast<unsigned __int128>(hi);
+      const __uint128_t abs_lo =
+          lo < 0 ? static_cast<__uint128_t>(-lo) : static_cast<__uint128_t>(lo);
+      const __uint128_t abs_hi =
+          hi < 0 ? static_cast<__uint128_t>(-hi) : static_cast<__uint128_t>(hi);
       *max_abs_out = abs_lo > abs_hi ? abs_lo : abs_hi;
       return true;
     }
@@ -7805,19 +7804,17 @@ bool CompressedColMaxAbsMantissa(const CompressedColDesc& d,
       if (d.width == 0 || d.width >= 8) {
         return false;
       }
-      const auto lo = static_cast<__int128>(d.base);
+      const auto lo = static_cast<__int128_t>(d.base);
       const uint64_t max_delta =
           (uint64_t{1} << (static_cast<uint32_t>(d.width) * 8U)) - 1ULL;
-      const __int128 hi = lo + static_cast<__int128>(max_delta);
-      if (hi > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+      const __int128_t hi = lo + static_cast<__int128_t>(max_delta);
+      if (hi > static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
         return false;
       }
-      const unsigned __int128 abs_lo = lo < 0
-                                           ? static_cast<unsigned __int128>(-lo)
-                                           : static_cast<unsigned __int128>(lo);
-      const unsigned __int128 abs_hi = hi < 0
-                                           ? static_cast<unsigned __int128>(-hi)
-                                           : static_cast<unsigned __int128>(hi);
+      const __uint128_t abs_lo =
+          lo < 0 ? static_cast<__uint128_t>(-lo) : static_cast<__uint128_t>(lo);
+      const __uint128_t abs_hi =
+          hi < 0 ? static_cast<__uint128_t>(-hi) : static_cast<__uint128_t>(hi);
       *max_abs_out = abs_lo > abs_hi ? abs_lo : abs_hi;
       return true;
     }
@@ -7825,12 +7822,10 @@ bool CompressedColMaxAbsMantissa(const CompressedColDesc& d,
       if (d.dict_vals == nullptr) {
         return false;
       }
-      unsigned __int128 max_abs = 0;
+      __uint128_t max_abs = 0;
       for (size_t i = 0; i < 64; ++i) {
-        const unsigned __int128 a = AbsI64ToU128(d.dict_vals[i]);
-        if (a > max_abs) {
-          max_abs = a;
-        }
+        const __uint128_t a = AbsI64ToU128(d.dict_vals[i]);
+        max_abs = std::max(a, max_abs);
       }
       *max_abs_out = max_abs;
       return true;
@@ -7852,46 +7847,41 @@ bool Q1DoubleMantissasFit(const CompressedColDesc& qty,
   if (disc_scale < 0 || tax_scale < 0) {
     return false;
   }
-  unsigned __int128 max_qty = 0;
-  unsigned __int128 max_ext = 0;
-  unsigned __int128 max_disc = 0;
-  unsigned __int128 max_tax = 0;
+  __uint128_t max_qty = 0;
+  __uint128_t max_ext = 0;
+  __uint128_t max_disc = 0;
+  __uint128_t max_tax = 0;
   if (!CompressedColMaxAbsMantissa(qty, &max_qty) ||
       !CompressedColMaxAbsMantissa(ext, &max_ext) ||
       !CompressedColMaxAbsMantissa(disc, &max_disc) ||
       !CompressedColMaxAbsMantissa(tax, &max_tax)) {
     return false;
   }
-  constexpr unsigned __int128 kI64Max =
-      static_cast<unsigned __int128>(std::numeric_limits<int64_t>::max());
-  constexpr unsigned __int128 kI128Max =
-      (~static_cast<unsigned __int128>(0)) >> 1;
-  const unsigned __int128 count = row_count;
+  constexpr auto kI64Max =
+      static_cast<__uint128_t>(std::numeric_limits<int64_t>::max());
+  constexpr __uint128_t kI128Max = (~static_cast<__uint128_t>(0)) >> 1;
+  const __uint128_t count = row_count;
   if (max_qty > kI64Max / count || max_ext > kI64Max / count ||
       max_disc > kI64Max / count) {
     return false;
   }
-  const unsigned __int128 max_disc_term =
-      static_cast<unsigned __int128>(disc_scale) + max_disc;
-  const unsigned __int128 max_tax_term =
-      static_cast<unsigned __int128>(tax_scale) + max_tax;
+  const __uint128_t max_disc_term =
+      static_cast<__uint128_t>(disc_scale) + max_disc;
+  const __uint128_t max_tax_term =
+      static_cast<__uint128_t>(tax_scale) + max_tax;
   if (max_disc_term > kI64Max || max_tax_term > kI64Max) {
     return false;
   }
-  const unsigned __int128 max_dp = max_ext * max_disc_term;
+  const __uint128_t max_dp = max_ext * max_disc_term;
   if (max_dp > kI128Max / count) {
     return false;
   }
   if (max_tax_term > 0 && max_dp > kI128Max / max_tax_term) {
     return false;
   }
-  const unsigned __int128 max_chg = max_dp * max_tax_term;
-  if (max_chg > kI128Max / count) {
-    return false;
-  }
-  return true;
+  const __uint128_t max_chg = max_dp * max_tax_term;
+  return max_chg <= kI128Max / count;
 }
-#endif
 
 using Q1DoubleFusedFn = void (*)(
     const uint64_t* mask_words, uint32_t n, const uint8_t* rf_codes,
@@ -9355,7 +9345,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       const auto v = static_cast<int64_t>(ReadBE64(reg.begin));
       if (v >= r.lo && v <= r.hi) {
         res.count += n;
-        res.sum += static_cast<__int128>(v) * static_cast<__int128>(n);
+        res.sum += static_cast<__int128_t>(v) * static_cast<__int128_t>(n);
       }
       RecordDirectCompressed(&res.stats, reg.scheme,
                              PaxJitOpKind::kFilterCountSumInt);
@@ -9366,26 +9356,26 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       const auto a = static_cast<int64_t>(ReadBE64(reg.begin));
       const auto d = static_cast<int64_t>(ReadBE64(reg.begin + 8));
       if (d > 0) {
-        const __int128 last =
-            static_cast<__int128>(a) +
-            (static_cast<__int128>(n - 1) * static_cast<__int128>(d));
+        const __int128_t last =
+            static_cast<__int128_t>(a) +
+            (static_cast<__int128_t>(n - 1) * static_cast<__int128_t>(d));
         if (last <=
-            static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
-          __int128 i_lo = 0;
+            static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
+          __int128_t i_lo = 0;
           if (r.lo > a) {
-            i_lo = (static_cast<__int128>(r.lo) - a + d - 1) / d;
+            i_lo = (static_cast<__int128_t>(r.lo) - a + d - 1) / d;
           }
-          __int128 i_hi = static_cast<__int128>(n) - 1;
+          __int128_t i_hi = static_cast<__int128_t>(n) - 1;
           if (r.hi < a) {
             i_hi = -1;
-          } else if (static_cast<__int128>(r.hi) < last) {
-            i_hi = (static_cast<__int128>(r.hi) - a) / d;
+          } else if (static_cast<__int128_t>(r.hi) < last) {
+            i_hi = (static_cast<__int128_t>(r.hi) - a) / d;
           }
-          const __int128 n128 = n;
+          const __int128_t n128 = n;
           if (i_lo <= i_hi && i_hi >= 0 && i_lo < n128) {
-            const __int128 cnt = i_hi - i_lo + 1;
-            const __int128 first_v = static_cast<__int128>(a) + (i_lo * d);
-            const __int128 last_v = static_cast<__int128>(a) + (i_hi * d);
+            const __int128_t cnt = i_hi - i_lo + 1;
+            const __int128_t first_v = static_cast<__int128_t>(a) + (i_lo * d);
+            const __int128_t last_v = static_cast<__int128_t>(a) + (i_hi * d);
             res.count += static_cast<uint64_t>(cnt);
             res.sum += cnt * (first_v + last_v) / 2;
           }
@@ -9400,7 +9390,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       if (pax_detail::ParseBp128Region(reg.begin, n, reg.param, reg.end,
                                        &parsed)) {
         uint64_t rg_cnt = 0;
-        __int128 rg_sum = 0;
+        __int128_t rg_sum = 0;
         bool ok = true;
         for (uint32_t b = 0; b < parsed.block_count; ++b) {
           const pax_detail::Bp128Block& blk = parsed.blocks[b];
@@ -9413,7 +9403,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
           }
           if (blk.minimum >= r.lo && blk.maximum <= r.hi) {
             rg_cnt += blk.rows;
-            rg_sum += static_cast<__int128>(pax_detail::Bp128BlockSum(blk));
+            rg_sum += static_cast<__int128_t>(pax_detail::Bp128BlockSum(blk));
             continue;
           }
           std::array<int64_t, pax_detail::kBp128BlockRows> dec{};
@@ -9421,7 +9411,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
           for (uint32_t i = 0; i < blk.rows; ++i) {
             if (dec[i] >= r.lo && dec[i] <= r.hi) {
               ++rg_cnt;
-              rg_sum += static_cast<__int128>(dec[i]);
+              rg_sum += static_cast<__int128_t>(dec[i]);
             }
           }
         }
@@ -9439,7 +9429,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       if (pax_detail::ParseFastPforRegion(reg.begin, n, reg.param, reg.end,
                                           &parsed)) {
         uint64_t rg_cnt = 0;
-        __int128 rg_sum = 0;
+        __int128_t rg_sum = 0;
         bool ok = true;
         for (uint32_t b = 0; b < parsed.block_count; ++b) {
           const pax_detail::FastPforBlock& blk = parsed.blocks[b];
@@ -9452,7 +9442,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
           }
           if (blk.minimum >= r.lo && blk.maximum <= r.hi) {
             rg_cnt += blk.rows;
-            rg_sum += static_cast<__int128>(blk.sum);
+            rg_sum += static_cast<__int128_t>(blk.sum);
             continue;
           }
           std::array<int64_t, pax_detail::kFastPforBlockRows> dec{};
@@ -9460,7 +9450,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
           for (uint32_t i = 0; i < blk.rows; ++i) {
             if (dec[i] >= r.lo && dec[i] <= r.hi) {
               ++rg_cnt;
-              rg_sum += static_cast<__int128>(dec[i]);
+              rg_sum += static_cast<__int128_t>(dec[i]);
             }
           }
         }
@@ -9479,7 +9469,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       if (pax_detail::ParseDeltaFastPforRegion(reg.begin, n, reg.param, reg.end,
                                                &parsed)) {
         uint64_t rg_cnt = 0;
-        __int128 rg_sum = 0;
+        __int128_t rg_sum = 0;
         bool ok = true;
         for (uint32_t b = 0; b < parsed.block_count; ++b) {
           const pax_detail::DeltaFastPforBlock& blk = parsed.blocks[b];
@@ -9492,7 +9482,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
           }
           if (blk.minimum >= r.lo && blk.maximum <= r.hi) {
             rg_cnt += blk.rows;
-            rg_sum += static_cast<__int128>(blk.sum);
+            rg_sum += static_cast<__int128_t>(blk.sum);
             continue;
           }
           std::array<int64_t, pax_detail::kDeltaFastPforBlockRows> dec{};
@@ -9500,7 +9490,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
           for (uint32_t i = 0; i < blk.rows; ++i) {
             if (dec[i] >= r.lo && dec[i] <= r.hi) {
               ++rg_cnt;
-              rg_sum += static_cast<__int128>(dec[i]);
+              rg_sum += static_cast<__int128_t>(dec[i]);
             }
           }
         }
@@ -9540,8 +9530,8 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
                 fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
                    u_lo, u_hi - u_lo, &off_sum);
             res.count += cnt;
-            res.sum += (static_cast<__int128>(cnt) * base) +
-                       static_cast<__int128>(off_sum);
+            res.sum += (static_cast<__int128_t>(cnt) * base) +
+                       static_cast<__int128_t>(off_sum);
             RecordDirectCompressed(&res.stats, reg.scheme,
                                    PaxJitOpKind::kFilterCountSumInt);
             continue;
@@ -9575,8 +9565,8 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
               fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
                  u_hi - u_lo, &off_sum);
           res.count += cnt;
-          res.sum += (static_cast<__int128>(cnt) * base) +
-                     static_cast<__int128>(off_sum);
+          res.sum += (static_cast<__int128_t>(cnt) * base) +
+                     static_cast<__int128_t>(off_sum);
           RecordDirectCompressed(&res.stats, reg.scheme,
                                  PaxJitOpKind::kFilterCountSumInt);
           continue;
@@ -9612,7 +9602,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
             const uint64_t cnt =
                 fn(pd.codes, n, safe_n, pass_mask, dict_vals.data(), &rg_sum);
             res.count += cnt;
-            res.sum += static_cast<__int128>(rg_sum);
+            res.sum += static_cast<__int128_t>(rg_sum);
             RecordDirectCompressed(&res.stats, reg.scheme,
                                    PaxJitOpKind::kFilterCountSumInt);
             continue;
@@ -9633,7 +9623,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
                                     &hlen_u64) &&
             !__builtin_add_overflow(hlen_u64, uint64_t{7}, &hlen_plus7) &&
             (hlen_plus7 / 8ULL) <= max_hbytes) {
-          const size_t hbytes = static_cast<size_t>(hlen_plus7 / 8ULL);
+          const auto hbytes = static_cast<size_t>(hlen_plus7 / 8ULL);
           const size_t low_off = 17 + hbytes;
           uint64_t u_lo = 0, u_hi = 0;
           const int proj = ProjectRangeToOffset(r, base, maxd, &u_lo, &u_hi);
@@ -9659,9 +9649,9 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
                      reinterpret_cast<const uint8_t*>(reg.begin + low_off), n,
                      safe_low_n, u_lo, u_hi, &off_sum);
               res.count += cnt;
-              res.sum +=
-                  (static_cast<__int128>(cnt) * static_cast<__int128>(base)) +
-                  static_cast<__int128>(off_sum);
+              res.sum += (static_cast<__int128_t>(cnt) *
+                          static_cast<__int128_t>(base)) +
+                         static_cast<__int128_t>(off_sum);
               RecordDirectCompressed(&res.stats, reg.scheme,
                                      PaxJitOpKind::kFilterCountSumInt);
               continue;
@@ -9691,7 +9681,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
             const uint64_t cnt =
                 fn(bases.data(), steps.data(), n, r.lo, r.hi, &rg_sum);
             res.count += cnt;
-            res.sum += static_cast<__int128>(rg_sum);
+            res.sum += static_cast<__int128_t>(rg_sum);
             RecordDirectCompressed(&res.stats, reg.scheme,
                                    PaxJitOpKind::kFilterCountSumInt);
             continue;
@@ -9752,11 +9742,11 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
             fn(reinterpret_cast<const uint8_t*>(reg.begin + 16), n, mask_ptr);
         if (tok && fok) {
           res.count += n;
-          res.sum += (static_cast<__int128>(tcnt) * tval) +
-                     (static_cast<__int128>(n - tcnt) * fval);
+          res.sum += (static_cast<__int128_t>(tcnt) * tval) +
+                     (static_cast<__int128_t>(n - tcnt) * fval);
         } else {
           res.count += tcnt;
-          res.sum += static_cast<__int128>(tcnt) * (tok ? tval : fval);
+          res.sum += static_cast<__int128_t>(tcnt) * (tok ? tval : fval);
         }
         RecordDirectCompressed(&res.stats, reg.scheme,
                                PaxJitOpKind::kFilterCountSumInt);
@@ -9828,7 +9818,7 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       for (uint32_t i = 0; i < n; ++i) {
         if (tmp[i] >= r.lo && tmp[i] <= r.hi) {
           ++res.count;
-          res.sum += static_cast<__int128>(tmp[i]);
+          res.sum += static_cast<__int128_t>(tmp[i]);
         }
       }
     }
@@ -9929,8 +9919,8 @@ PaxJitDoubleAggResult PaxCompressedJit::FilterCountSumDoubleBlock(
                 const uint64_t cnt =
                     fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9), n,
                        safe_n, u_lo, u_hi - u_lo, &off_sum);
-                const __int128 m_sum = (static_cast<__int128>(cnt) * base) +
-                                       static_cast<__int128>(off_sum);
+                const __int128_t m_sum = (static_cast<__int128_t>(cnt) * base) +
+                                         static_cast<__int128_t>(off_sum);
                 res.count += cnt;
                 res.sum += static_cast<double>(m_sum) / kAlpPow10[alp.exp];
                 RecordDirectCompressed(&res.stats, reg.scheme,
@@ -13031,10 +13021,10 @@ struct StarJoinRuntimeArgs {
   static constexpr size_t kMaxDims = StarJoinKernelKey::kMaxDims;
   static constexpr size_t kMaxAggs = StarJoinKernelKey::kMaxAggs;
 
-  StarJoinColRuntime dims[kMaxDims]{};
-  uint64_t dim_min[kMaxDims]{};
-  uint64_t dim_span[kMaxDims]{};
-  const void* dim_table[kMaxDims]{};
+  std::array<StarJoinColRuntime, kMaxDims> dims{};
+  std::array<uint64_t, kMaxDims> dim_min{};
+  std::array<uint64_t, kMaxDims> dim_span{};
+  std::array<const void*, kMaxDims> dim_table{};
   StarJoinColRuntime local_range{};
   uint64_t local_lo{0};
   uint64_t local_rspan{0};
@@ -13045,14 +13035,15 @@ struct StarJoinRuntimeArgs {
   const uint32_t* fact_gkey_dict_lut{nullptr};
   uint32_t fact_gkey_stride{1};
   uint32_t dense_groups{0};
-  StarJoinColRuntime aggs[kMaxAggs]{};
+  std::array<StarJoinColRuntime, kMaxAggs> aggs{};
   uint8_t* seen{nullptr};
-  uint64_t* cnt[kMaxAggs]{};
-  PaxCompressedJit::Star2DimAggState::Int128* sum_i[kMaxAggs]{};
-  PaxCompressedJit::Star2DimAggState::Int128* pos_i[kMaxAggs]{};
-  PaxCompressedJit::Star2DimAggState::Int128* neg_i[kMaxAggs]{};
-  PaxCompressedJit::Star2DimAggState::CntSumI64* cnt_sum_i64[kMaxAggs]{};
-  double* sum_d[kMaxAggs]{};
+  std::array<uint64_t*, kMaxAggs> cnt{};
+  std::array<PaxCompressedJit::Star2DimAggState::Int128*, kMaxAggs> sum_i{};
+  std::array<PaxCompressedJit::Star2DimAggState::Int128*, kMaxAggs> pos_i{};
+  std::array<PaxCompressedJit::Star2DimAggState::Int128*, kMaxAggs> neg_i{};
+  std::array<PaxCompressedJit::Star2DimAggState::CntSumI64*, kMaxAggs>
+      cnt_sum_i64{};
+  std::array<double*, kMaxAggs> sum_d{};
 };
 
 using StarJoinKernelFn = void (*)(uint32_t n, const StarJoinRuntimeArgs* args,
@@ -13068,7 +13059,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   static std::mutex mu;
   static std::map<StarJoinKernelKey, std::shared_ptr<StarJoinKernelEntry>>
       cache;
-  std::lock_guard<std::mutex> lock(mu);
+  std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
   }
@@ -13200,27 +13191,28 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   for (uint8_t d = 0; d < key.num_dims; ++d) {
     const bool use_dlut = (key.dim_dict_lut[d] != 0);
     idx_dims[d] = preload_col_idx(
-        offsetof(StarJoinRuntimeArgs, dims) + d * sizeof(StarJoinColRuntime),
+        offsetof(StarJoinRuntimeArgs, dims) + (d * sizeof(StarJoinColRuntime)),
         key.dim_cols[d], use_dlut);
     if (!use_dlut) {
       idx_dim_min[d] = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, dim_min) + d * sizeof(uint64_t), i64,
+          offsetof(StarJoinRuntimeArgs, dim_min) + (d * sizeof(uint64_t)), i64,
           "d.min"));
       idx_dim_span[d] = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, dim_span) + d * sizeof(uint64_t), i64,
+          offsetof(StarJoinRuntimeArgs, dim_span) + (d * sizeof(uint64_t)), i64,
           "d.span"));
     }
-    idx_dim_tbl[d] = add_ptr_arg(
-        load_field(offsetof(StarJoinRuntimeArgs, dim_table) + d * sizeof(void*),
-                   ptr_ty, "d.tbl"),
-        true);
+    idx_dim_tbl[d] =
+        add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, dim_table) +
+                                   (d * sizeof(void*)),
+                               ptr_ty, "d.tbl"),
+                    true);
   }
 
   ColParamIdx idx_loc{};
   int idx_loc_lo = -1;
   int idx_loc_rspan = -1;
   int idx_loc_dlut = -1;
-  if (key.has_local_range) {
+  if (key.has_local_range != 0U) {
     const bool use_dlut = (key.local_range_dict_lut != 0);
     idx_loc = preload_col_idx(offsetof(StarJoinRuntimeArgs, local_range),
                               key.local_range_col, use_dlut);
@@ -13242,9 +13234,9 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   int idx_fgk_span = -1;
   int idx_fgk_stride = -1;
   int idx_fgk_dlut = -1;
-  if (key.has_fact_gkey) {
-    if (key.fact_gkey_same_as_local_range) {
-      if (!key.local_range_dict_lut) {
+  if (key.has_fact_gkey != 0U) {
+    if (key.fact_gkey_same_as_local_range != 0U) {
+      if (key.local_range_dict_lut == 0U) {
         idx_fgk_min = add_scalar_arg(load_field(
             offsetof(StarJoinRuntimeArgs, fact_gkey_min), i64, "fgk.min"));
         idx_fgk_span = add_scalar_arg(load_field(
@@ -13253,7 +13245,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
             load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_stride), i32,
                        "fgk.stride"));
       }
-    } else if (key.fact_gkey_dict_lut) {
+    } else if (key.fact_gkey_dict_lut != 0U) {
       idx_fgk = preload_col_idx(offsetof(StarJoinRuntimeArgs, fact_gkey),
                                 key.fact_gkey_col, true);
       idx_fgk_dlut = add_ptr_arg(
@@ -13275,10 +13267,11 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   const int idx_dense_groups = add_scalar_arg(load_field(
       offsetof(StarJoinRuntimeArgs, dense_groups), i32, "dense.groups"));
   const int idx_seen =
-      key.has_seen ? add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, seen),
-                                            ptr_ty, "seen"),
-                                 false)
-                   : -1;
+      (key.has_seen != 0U)
+          ? add_ptr_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, seen), ptr_ty, "seen"),
+                false)
+          : -1;
 
   std::array<ColParamIdx, StarJoinKernelKey::kMaxAggs> idx_aggs{};
   std::array<int, StarJoinKernelKey::kMaxAggs> idx_cnt{};
@@ -13294,45 +13287,48 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   idx_cnt_sum_i64.fill(-1);
   idx_sum_d.fill(-1);
   for (uint8_t a = 0; a < key.num_aggs; ++a) {
-    if (key.agg_kind[a] != 0 && !(a == 0 && key.local_range_same_as_agg0)) {
-      idx_aggs[a] = preload_col_idx(
-          offsetof(StarJoinRuntimeArgs, aggs) + a * sizeof(StarJoinColRuntime),
-          key.agg_cols[a], false);
+    if (key.agg_kind[a] != 0 &&
+        (a != 0 || key.local_range_same_as_agg0 == 0U)) {
+      idx_aggs[a] = preload_col_idx(offsetof(StarJoinRuntimeArgs, aggs) +
+                                        (a * sizeof(StarJoinColRuntime)),
+                                    key.agg_cols[a], false);
     }
-    if (key.agg_kind[a] == 2 && key.agg_use_cnt_sum_i64[a]) {
+    if (key.agg_kind[a] == 2 && (key.agg_use_cnt_sum_i64[a] != 0U)) {
       idx_cnt_sum_i64[a] =
           add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, cnt_sum_i64) +
-                                     a * sizeof(void*),
+                                     (a * sizeof(void*)),
                                  ptr_ty, "agg.csi64"),
                       false);
       continue;
     }
-    if (key.agg_has_cnt[a]) {
+    if (key.agg_has_cnt[a] != 0U) {
       idx_cnt[a] = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, cnt) + a * sizeof(void*),
+          load_field(offsetof(StarJoinRuntimeArgs, cnt) + (a * sizeof(void*)),
                      ptr_ty, "agg.cnt"),
           false);
     }
-    if (key.agg_has_sum[a]) {
+    if (key.agg_has_sum[a] != 0U) {
       if (key.agg_kind[a] == 2) {
-        idx_sum_i[a] = add_ptr_arg(
-            load_field(offsetof(StarJoinRuntimeArgs, sum_i) + a * sizeof(void*),
-                       ptr_ty, "agg.sumi"),
-            false);
+        idx_sum_i[a] =
+            add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, sum_i) +
+                                       (a * sizeof(void*)),
+                                   ptr_ty, "agg.sumi"),
+                        false);
       } else if (key.agg_kind[a] == 3) {
-        idx_sum_d[a] = add_ptr_arg(
-            load_field(offsetof(StarJoinRuntimeArgs, sum_d) + a * sizeof(void*),
-                       ptr_ty, "agg.sumd"),
-            false);
+        idx_sum_d[a] =
+            add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, sum_d) +
+                                       (a * sizeof(void*)),
+                                   ptr_ty, "agg.sumd"),
+                        false);
       }
     }
-    if (key.agg_has_pos_neg[a]) {
+    if (key.agg_has_pos_neg[a] != 0U) {
       idx_pos_i[a] = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, pos_i) + a * sizeof(void*),
+          load_field(offsetof(StarJoinRuntimeArgs, pos_i) + (a * sizeof(void*)),
                      ptr_ty, "agg.posi"),
           false);
       idx_neg_i[a] = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, neg_i) + a * sizeof(void*),
+          load_field(offsetof(StarJoinRuntimeArgs, neg_i) + (a * sizeof(void*)),
                      ptr_ty, "agg.negi"),
           false);
     }
@@ -13365,8 +13361,11 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
     llvm::Value* dict_size{nullptr};
   };
   auto bind_col = [&](const ColParamIdx& cp) -> PreloadedCol {
-    return PreloadedCol{arg_at(cp.data), arg_at(cp.nulls), arg_at(cp.dict),
-                        arg_at(cp.base), arg_at(cp.dict_size)};
+    return PreloadedCol{.data = arg_at(cp.data),
+                        .nulls = arg_at(cp.nulls),
+                        .dict = arg_at(cp.dict),
+                        .base = arg_at(cp.base),
+                        .dict_size = arg_at(cp.dict_size)};
   };
 
   llvm::Value* n_arg = arg_at(idx_n);
@@ -13521,14 +13520,14 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   // 1. Optional local closed-range filter (evaluated first to short-circuit).
   llvm::Value* loc_val = nullptr;
   llvm::Value* loc_fgk_contrib = nullptr;
-  if (key.has_local_range) {
+  if (key.has_local_range != 0U) {
     llvm::BasicBlock* after_loc =
         llvm::BasicBlock::Create(*ctx, "after.loc", fn);
-    if (key.local_range_dict_lut) {
+    if (key.local_range_dict_lut != 0U) {
       emit_null_miss(key.local_range_col, p_loc, "loc");
       llvm::Value* cp = b.CreateInBoundsGEP(i8, p_loc.data, idx_phi);
       llvm::Value* code64 = b.CreateZExt(b.CreateLoad(i8, cp), i64, "loc.code");
-      if (key.fact_gkey_same_as_local_range) {
+      if (key.fact_gkey_same_as_local_range != 0U) {
         llvm::Value* lp = b.CreateInBoundsGEP(i32, p_loc_dlut, code64);
         loc_fgk_contrib = b.CreateLoad(i32, lp, "loc.fgk");
         llvm::Value* lok = b.CreateICmpNE(
@@ -13555,14 +13554,14 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   llvm::Value* cur_gid = b.getInt32(0);
   for (uint8_t d = 0; d < key.num_dims; ++d) {
     const std::string tag = "dim" + std::to_string(d);
-    if (key.dim_dict_lut[d]) {
+    if (key.dim_dict_lut[d] != 0U) {
       emit_null_miss(key.dim_cols[d], p_dims[d], (tag + ".fk").c_str());
       llvm::Value* cp = b.CreateInBoundsGEP(i8, p_dims[d].data, idx_phi);
       llvm::Value* code64 =
           b.CreateZExt(b.CreateLoad(i8, cp), i64, tag + ".code");
       llvm::BasicBlock* next_bb =
           llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
-      if (key.dim_is_bitset[d]) {
+      if (key.dim_is_bitset[d] != 0U) {
         llvm::Value* lp = b.CreateInBoundsGEP(i8, p_dim_tbl[d], code64);
         llvm::Value* pass = b.CreateLoad(i8, lp, tag + ".pass");
         llvm::Value* hit = b.CreateICmpNE(pass, b.getInt8(0), tag + ".hit");
@@ -13586,7 +13585,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
     llvm::BasicBlock* tbl_bb = llvm::BasicBlock::Create(*ctx, tag + ".tbl", fn);
     branch_miss(inb, tbl_bb);
 
-    if (key.dim_is_bitset[d]) {
+    if (key.dim_is_bitset[d] != 0U) {
       llvm::Value* widx = b.CreateLShr(off, b.getInt64(6), tag + ".widx");
       llvm::Value* bit = b.CreateAnd(off, b.getInt64(63), tag + ".bit");
       llvm::Value* wp = b.CreateInBoundsGEP(i64, p_dim_tbl[d], widx);
@@ -13611,10 +13610,11 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   }
 
   // 3. Optional fact-column GROUP BY key (late-materialized after dim filters).
-  if (key.has_fact_gkey) {
-    if (key.fact_gkey_same_as_local_range && key.local_range_dict_lut) {
+  if (key.has_fact_gkey != 0U) {
+    if ((key.fact_gkey_same_as_local_range != 0U) &&
+        (key.local_range_dict_lut != 0U)) {
       cur_gid = b.CreateAdd(cur_gid, loc_fgk_contrib, "gid.with.fgk");
-    } else if (key.fact_gkey_dict_lut) {
+    } else if (key.fact_gkey_dict_lut != 0U) {
       emit_null_miss(key.fact_gkey_col, p_fgk, "fgk");
       llvm::Value* cp = b.CreateInBoundsGEP(i8, p_fgk.data, idx_phi);
       llvm::Value* code64 = b.CreateZExt(b.CreateLoad(i8, cp), i64, "fgk.code");
@@ -13628,7 +13628,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
       cur_gid = b.CreateAdd(cur_gid, fcontrib, "gid.with.fgk");
     } else {
       llvm::Value* fgk_val =
-          key.fact_gkey_same_as_local_range
+          (key.fact_gkey_same_as_local_range != 0U)
               ? loc_val
               : emit_load_col_or_miss(key.fact_gkey_col, p_fgk, "fgk");
       llvm::Value* foff = b.CreateSub(fgk_val, p_fgk_min, "fgk.off");
@@ -13647,7 +13647,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   branch_miss(gid_ok, accum_bb);
 
   llvm::Value* gid64 = b.CreateZExt(cur_gid, i64, "gid64");
-  if (key.has_seen) {
+  if (key.has_seen != 0U) {
     llvm::Value* sp = b.CreateInBoundsGEP(i8, p_seen, gid64);
     b.CreateStore(b.getInt8(1), sp);
   }
@@ -13657,7 +13657,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
     const std::string atag = "agg" + std::to_string(a);
     if (kind == 0) {
       // COUNT(*)
-      if (key.agg_has_cnt[a]) {
+      if (key.agg_has_cnt[a] != 0U) {
         llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
         b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
       }
@@ -13667,7 +13667,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
         llvm::BasicBlock::Create(*ctx, atag + ".done", fn);
     if (kind == 1) {
       // COUNT(col): only check NULL flag.
-      if (key.agg_cols[a].has_null) {
+      if (key.agg_cols[a].has_null != 0U) {
         llvm::Value* np = b.CreateInBoundsGEP(i8, p_aggs[a].nulls, idx_phi);
         llvm::Value* is_null =
             b.CreateICmpNE(b.CreateLoad(i8, np), b.getInt8(0));
@@ -13676,7 +13676,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
         b.CreateCondBr(is_null, after_agg, nn_bb);
         b.SetInsertPoint(nn_bb);
       }
-      if (key.agg_has_cnt[a]) {
+      if (key.agg_has_cnt[a] != 0U) {
         llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
         b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
       }
@@ -13685,13 +13685,13 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
       continue;
     }
 
-    llvm::Value* val = (a == 0 && key.local_range_same_as_agg0)
+    llvm::Value* val = (a == 0 && (key.local_range_same_as_agg0 != 0U))
                            ? loc_val
                            : emit_load_col(key.agg_cols[a], p_aggs[a],
                                            after_agg, atag.c_str());
     if (kind == 2) {
       // SUM/AVG(INT64)
-      if (key.agg_use_cnt_sum_i64[a]) {
+      if (key.agg_use_cnt_sum_i64[a] != 0U) {
         llvm::StructType* cs_ty =
             llvm::StructType::get(*ctx, {i64, i64}, false);
         llvm::Value* slot_p =
@@ -13704,16 +13704,16 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
         b.CreateStore(b.CreateAdd(old_sum, val), sum_p);
         b.CreateBr(after_agg);
       } else {
-        if (key.agg_has_cnt[a]) {
+        if (key.agg_has_cnt[a] != 0U) {
           llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
           b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
         }
         llvm::Value* v128 = b.CreateSExt(val, i128);
-        if (key.agg_has_sum[a]) {
+        if (key.agg_has_sum[a] != 0U) {
           llvm::Value* sp = b.CreateInBoundsGEP(i128, p_sum_i[a], gid64);
           b.CreateStore(b.CreateAdd(b.CreateLoad(i128, sp), v128), sp);
         }
-        if (key.agg_has_pos_neg[a]) {
+        if (key.agg_has_pos_neg[a] != 0U) {
           llvm::Value* is_neg = b.CreateICmpSLT(val, b.getInt64(0));
           llvm::BasicBlock* pos_bb =
               llvm::BasicBlock::Create(*ctx, atag + ".pos", fn);
@@ -13748,11 +13748,11 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
       b.CreateStore(b.getInt8(1), non_finite_out);
       b.CreateRetVoid();
       b.SetInsertPoint(fin_bb);
-      if (key.agg_has_cnt[a]) {
+      if (key.agg_has_cnt[a] != 0U) {
         llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
         b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
       }
-      if (key.agg_has_sum[a]) {
+      if (key.agg_has_sum[a] != 0U) {
         llvm::Value* dv = b.CreateBitCast(val, f64);
         llvm::Value* dp = b.CreateInBoundsGEP(f64, p_sum_d[a], gid64);
         b.CreateStore(b.CreateFAdd(b.CreateLoad(f64, dp), dv), dp);
@@ -13884,9 +13884,10 @@ struct StarJitColSlot {
     return false;
   }
 
-  StarJitColKey Key() const {
-    return StarJitColKey{static_cast<uint8_t>(enc),
-                         static_cast<uint8_t>(nulls != nullptr ? 1U : 0U)};
+  [[nodiscard]] StarJitColKey Key() const {
+    return StarJitColKey{
+        .enc = static_cast<uint8_t>(enc),
+        .has_null = static_cast<uint8_t>(nulls != nullptr ? 1U : 0U)};
   }
 
   bool PrepareTile(uint32_t row_base, uint32_t* tile_n_inout,
@@ -13912,9 +13913,7 @@ struct StarJitColSlot {
       }
       const uint32_t off = row_base - dec_base;
       const uint32_t avail = dec_rows - off;
-      if (*tile_n_inout > avail) {
-        *tile_n_inout = avail;
-      }
+      *tile_n_inout = std::min(*tile_n_inout, avail);
       rt->data = reinterpret_cast<const uint8_t*>(dec_buf.data() + off);
       return true;
     }
@@ -13931,22 +13930,22 @@ struct StarJitColSlot {
         }
         return true;
       case StarJitColEnc::kFlatI64:
-        rt->data = ref->raw_bytes.data() + static_cast<size_t>(row_base) * 8U;
+        rt->data = ref->raw_bytes.data() + (static_cast<size_t>(row_base) * 8U);
         return true;
       case StarJitColEnc::kForU8:
         rt->data = ref->raw_bytes.data() + row_base;
         rt->base_or_const = static_cast<uint64_t>(ref->for_base);
         return true;
       case StarJitColEnc::kForU16:
-        rt->data = ref->raw_bytes.data() + static_cast<size_t>(row_base) * 2U;
+        rt->data = ref->raw_bytes.data() + (static_cast<size_t>(row_base) * 2U);
         rt->base_or_const = static_cast<uint64_t>(ref->for_base);
         return true;
       case StarJitColEnc::kForU32:
-        rt->data = ref->raw_bytes.data() + static_cast<size_t>(row_base) * 4U;
+        rt->data = ref->raw_bytes.data() + (static_cast<size_t>(row_base) * 4U);
         rt->base_or_const = static_cast<uint64_t>(ref->for_base);
         return true;
       case StarJitColEnc::kForU64:
-        rt->data = ref->raw_bytes.data() + static_cast<size_t>(row_base) * 8U;
+        rt->data = ref->raw_bytes.data() + (static_cast<size_t>(row_base) * 8U);
         rt->base_or_const = static_cast<uint64_t>(ref->for_base);
         return true;
       case StarJitColEnc::kNarrowDictI64:
@@ -14086,15 +14085,15 @@ bool RunStarJoinAggJit(uint32_t row_count,
                                  static_cast<uint64_t>(spec.local_lo);
     args.local_lo = static_cast<uint64_t>(spec.local_lo);
     args.local_rspan = local_rspan;
-    if (!key.local_range_same_as_agg0 &&
+    if ((key.local_range_same_as_agg0 == 0U) &&
         loc_slot.enc == StarJitColEnc::kNarrowDictI64) {
       key.local_range_dict_lut = 1U;
       const size_t dn = std::min<size_t>(spec.local_range_col.dict_size, 256U);
       bool any_hit = false;
-      if (key.fact_gkey_same_as_local_range) {
+      if (key.fact_gkey_same_as_local_range != 0U) {
         loc_fgk_lut.fill(kAbsent);
         for (size_t c = 0; c < dn; ++c) {
-          const uint64_t v =
+          const auto v =
               static_cast<uint64_t>(spec.local_range_col.dict_entries[c]);
           const uint64_t loff = v - static_cast<uint64_t>(spec.local_lo);
           const uint64_t foff = v - static_cast<uint64_t>(spec.fact_gkey_min);
@@ -14108,7 +14107,7 @@ bool RunStarJoinAggJit(uint32_t row_count,
       } else {
         loc_pass_lut.fill(0);
         for (size_t c = 0; c < dn; ++c) {
-          const uint64_t v =
+          const auto v =
               static_cast<uint64_t>(spec.local_range_col.dict_entries[c]);
           if (v - static_cast<uint64_t>(spec.local_lo) <= local_rspan) {
             loc_pass_lut[c] = 1U;
@@ -14124,7 +14123,7 @@ bool RunStarJoinAggJit(uint32_t row_count,
   }
 
   if (spec.has_fact_gkey) {
-    if (!key.fact_gkey_same_as_local_range) {
+    if (key.fact_gkey_same_as_local_range == 0U) {
       if (!fgk_slot.Init(&spec.fact_gkey_col, row_count)) {
         return false;
       }
@@ -14135,7 +14134,7 @@ bool RunStarJoinAggJit(uint32_t row_count,
         const size_t dn = std::min<size_t>(spec.fact_gkey_col.dict_size, 256U);
         bool any_hit = false;
         for (size_t c = 0; c < dn; ++c) {
-          const uint64_t v =
+          const auto v =
               static_cast<uint64_t>(spec.fact_gkey_col.dict_entries[c]);
           const uint64_t foff = v - static_cast<uint64_t>(spec.fact_gkey_min);
           if (foff < spec.fact_gkey_span) {
@@ -14183,7 +14182,7 @@ bool RunStarJoinAggJit(uint32_t row_count,
         args.sum_d[a] = state->sum_d[a];
       }
     }
-    if (kind != 0U && !(a == 0U && key.local_range_same_as_agg0)) {
+    if (kind != 0U && (a != 0U || key.local_range_same_as_agg0 == 0U)) {
       if (!agg_slots[a].Init(&spec.agg_cols[a], row_count,
                              /*only_nulls=*/kind == 1U)) {
         return false;
@@ -14204,11 +14203,12 @@ bool RunStarJoinAggJit(uint32_t row_count,
   if (spec.has_local_range) {
     any_pax_native |= loc_slot.is_pax_native;
   }
-  if (spec.has_fact_gkey && !key.fact_gkey_same_as_local_range) {
+  if (spec.has_fact_gkey && (key.fact_gkey_same_as_local_range == 0U)) {
     any_pax_native |= fgk_slot.is_pax_native;
   }
   for (uint32_t a = 0; a < spec.num_aggs; ++a) {
-    if (spec.agg_kind[a] != 0U && !(a == 0U && key.local_range_same_as_agg0)) {
+    if (spec.agg_kind[a] != 0U &&
+        (a != 0U || key.local_range_same_as_agg0 == 0U)) {
       any_pax_native |= agg_slots[a].is_pax_native;
     }
   }
@@ -14229,14 +14229,14 @@ bool RunStarJoinAggJit(uint32_t row_count,
         return false;
       }
     }
-    if (spec.has_fact_gkey && !key.fact_gkey_same_as_local_range) {
+    if (spec.has_fact_gkey && (key.fact_gkey_same_as_local_range == 0U)) {
       if (!fgk_slot.PrepareTile(base, &tile_n, &args.fact_gkey)) {
         return false;
       }
     }
     for (uint32_t a = 0; a < spec.num_aggs; ++a) {
       if (spec.agg_kind[a] != 0U &&
-          !(a == 0U && key.local_range_same_as_agg0)) {
+          (a != 0U || key.local_range_same_as_agg0 == 0U)) {
         if (!agg_slots[a].PrepareTile(base, &tile_n, &args.aggs[a])) {
           return false;
         }
@@ -14278,7 +14278,9 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
     return true;
   }
   auto has_flat_col = [&spec]() -> bool {
-    if (spec.fk0.kind == CompressedColRef::Kind::kFlatI64) return true;
+    if (spec.fk0.kind == CompressedColRef::Kind::kFlatI64) {
+      return true;
+    }
     if (spec.has_dim1 && spec.fk1.kind == CompressedColRef::Kind::kFlatI64) {
       return true;
     }
@@ -14391,9 +14393,9 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
       uint8_t* __restrict seen = state->seen;
       Star2DimAggState::CntSumI64* __restrict cs0 = state->cnt_sum_i64[0];
       uint64_t* __restrict cnt0 = state->cnt[0];
-      __int128* __restrict sum0 = state->sum_i[0];
-      __int128* __restrict pos0 = state->pos_i[0];
-      __int128* __restrict neg0 = state->neg_i[0];
+      __int128_t* __restrict sum0 = state->sum_i[0];
+      __int128_t* __restrict pos0 = state->pos_i[0];
+      __int128_t* __restrict neg0 = state->neg_i[0];
       uint64_t matched = 0;
       for (uint32_t r = 0; r < row_count; ++r) {
         const uint64_t raw = ap[r];
@@ -14507,9 +14509,9 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
     uint8_t* __restrict seen = state->seen;
     Star2DimAggState::CntSumI64* __restrict cs0 = state->cnt_sum_i64[0];
     uint64_t* __restrict cnt0 = state->cnt[0];
-    __int128* __restrict sum0 = state->sum_i[0];
-    __int128* __restrict pos0 = state->pos_i[0];
-    __int128* __restrict neg0 = state->neg_i[0];
+    __int128_t* __restrict sum0 = state->sum_i[0];
+    __int128_t* __restrict pos0 = state->pos_i[0];
+    __int128_t* __restrict neg0 = state->neg_i[0];
 
     std::array<int64_t, PaxChunk::kRowGroupSize> fk0_vals{};
     std::array<int64_t, PaxChunk::kRowGroupSize> fk1_vals{};
@@ -15026,9 +15028,9 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
             cs_p[gid].sum += sub_vals[j];
           }
         } else {
-          __int128* __restrict sum_p = state->sum_i[ai];
-          __int128* __restrict pos_p = state->pos_i[ai];
-          __int128* __restrict neg_p = state->neg_i[ai];
+          __int128_t* __restrict sum_p = state->sum_i[ai];
+          __int128_t* __restrict pos_p = state->pos_i[ai];
+          __int128_t* __restrict neg_p = state->neg_i[ai];
           for (uint32_t j = 0; j < nhit; ++j) {
             if (ac.nulls != nullptr && ac.nulls[row_base + hit_rows[j]] != 0U) {
               continue;
@@ -15123,7 +15125,8 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
   auto stage_emit = [&](std::string_view key, uint64_t cnt) {
     const size_t off = staged_buf.size();
     staged_buf.append(key.data(), key.size());
-    staged_emits.push_back(StagedEmit{off, key.size(), cnt});
+    staged_emits.push_back(
+        StagedEmit{.offset = off, .len = key.size(), .count = cnt});
   };
 
   std::vector<uint8_t> null_buf;
@@ -16313,28 +16316,30 @@ bool PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
           const uint32_t nexc = ReadBE16(freg->begin + 21);
           if (nexc == 0 && d > 0) {
             // Monotone ascending `v[i] = a + i * d`: exact O(1) slice!
-            const __int128 sub_n128 = sub_n;
-            const __int128 last_v =
-                static_cast<__int128>(a) +
-                (static_cast<__int128>(sub_n - 1U) * static_cast<__int128>(d));
+            const __int128_t sub_n128 = sub_n;
+            const __int128_t last_v = static_cast<__int128_t>(a) +
+                                      (static_cast<__int128_t>(sub_n - 1U) *
+                                       static_cast<__int128_t>(d));
             if (last_v < spec.filter_lo || a > spec.filter_hi) {
               row_base += sub_n;
               continue;  // Entire sub-region skipped in O(1)!
             }
-            const __int128 lo_num = static_cast<__int128>(spec.filter_lo) - a;
+            const __int128_t lo_num =
+                static_cast<__int128_t>(spec.filter_lo) - a;
             if (lo_num <= 0) {
               r_lo = 0U;
             } else {
-              const __int128 lo_idx = (lo_num + d - 1) / d;
+              const __int128_t lo_idx = (lo_num + d - 1) / d;
               r_lo =
                   (lo_idx >= sub_n128) ? sub_n : static_cast<uint32_t>(lo_idx);
             }
-            const __int128 hi_num = static_cast<__int128>(spec.filter_hi) - a;
+            const __int128_t hi_num =
+                static_cast<__int128_t>(spec.filter_hi) - a;
             const uint32_t r_hi = [&]() -> uint32_t {
               if (hi_num < 0) {
                 return 0U;
               }
-              const __int128 hi_idx = (hi_num / d) + 1;
+              const __int128_t hi_idx = (hi_num / d) + 1;
               return (hi_idx >= sub_n128) ? sub_n
                                           : static_cast<uint32_t>(hi_idx);
             }();
@@ -16770,28 +16775,30 @@ bool PaxCompressedJit::FusedTemplateSingleKeyAggBlock(
           const auto d = static_cast<int64_t>(ReadBE64(freg->begin + 8));
           const uint32_t nexc = ReadBE16(freg->begin + 21);
           if (nexc == 0 && d > 0) {
-            const __int128 sub_n128 = sub_n;
-            const __int128 last_v =
-                static_cast<__int128>(a) +
-                (static_cast<__int128>(sub_n - 1U) * static_cast<__int128>(d));
+            const __int128_t sub_n128 = sub_n;
+            const __int128_t last_v = static_cast<__int128_t>(a) +
+                                      (static_cast<__int128_t>(sub_n - 1U) *
+                                       static_cast<__int128_t>(d));
             if (last_v < spec.filter_lo || a > spec.filter_hi) {
               row_base += sub_n;
               continue;
             }
-            const __int128 lo_num = static_cast<__int128>(spec.filter_lo) - a;
+            const __int128_t lo_num =
+                static_cast<__int128_t>(spec.filter_lo) - a;
             if (lo_num <= 0) {
               r_lo = 0U;
             } else {
-              const __int128 lo_idx = (lo_num + d - 1) / d;
+              const __int128_t lo_idx = (lo_num + d - 1) / d;
               r_lo =
                   (lo_idx >= sub_n128) ? sub_n : static_cast<uint32_t>(lo_idx);
             }
-            const __int128 hi_num = static_cast<__int128>(spec.filter_hi) - a;
+            const __int128_t hi_num =
+                static_cast<__int128_t>(spec.filter_hi) - a;
             const uint32_t r_hi = [&]() -> uint32_t {
               if (hi_num < 0) {
                 return 0U;
               }
-              const __int128 hi_idx = (hi_num / d) + 1;
+              const __int128_t hi_idx = (hi_num / d) + 1;
               return (hi_idx >= sub_n128) ? sub_n
                                           : static_cast<uint32_t>(hi_idx);
             }();
@@ -17316,7 +17323,7 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
   static std::mutex mu;
   static std::map<DictDisjKernelKey, std::shared_ptr<DictDisjKernelEntry>>
       cache;
-  std::lock_guard<std::mutex> lock(mu);
+  std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
   }
@@ -17382,7 +17389,7 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
         static_cast<uint8_t>(
             PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset)) {
       if (bk.bitset_words >= 1 && bk.bitset_words <= 4) {
-        llvm::Value* bits_ptr = fn->getArg(3 + bi * 3);
+        llvm::Value* bits_ptr = fn->getArg(3 + (bi * 3));
         for (uint8_t wi = 0; wi < bk.bitset_words; ++wi) {
           preloaded_bits[bi][wi] = b.CreateLoad(
               i64, b.CreateConstInBoundsGEP1_64(i64, bits_ptr, wi));
@@ -17453,9 +17460,9 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
   llvm::Value* any_hit = nullptr;
   for (uint32_t bi = 0; bi < key.num_branches; ++bi) {
     const DictDisjBranchKey& bk = key.branches[bi];
-    llvm::Value* codes_ptr = fn->getArg(1 + bi * 3);
-    llvm::Value* nulls_ptr = fn->getArg(2 + bi * 3);
-    llvm::Value* bits_ptr = fn->getArg(3 + bi * 3);
+    llvm::Value* codes_ptr = fn->getArg(1 + (bi * 3));
+    llvm::Value* nulls_ptr = fn->getArg(2 + (bi * 3));
+    llvm::Value* bits_ptr = fn->getArg(3 + (bi * 3));
 
     llvm::Value* code32 = nullptr;
     if (bk.code_bytes == 1) {
@@ -17793,19 +17800,18 @@ bool PaxCompressedJit::FusedDictDisjScalarAggChunk(
     return false;
   }
 
-  uint64_t out_words[4] = {0, 0, 0, 0};
+  std::array<uint64_t, 4> out_words{};
   InvokeDictDisjKernel(
       fn, row_count, active[0].codes, active[0].nulls, active[0].bits,
       active[1].codes, active[1].nulls, active[1].bits, active[2].codes,
       active[2].nulls, active[2].bits, active[3].codes, active[3].nulls,
-      active[3].bits, spec.val_ptr, spec.val_nulls, &scalars, out_words);
+      active[3].bits, spec.val_ptr, spec.val_nulls, &scalars, out_words.data());
 
   out->matched_rows = out_words[0];
   out->non_null_values = out_words[1];
-  const unsigned __int128 raw_sum =
-      (static_cast<unsigned __int128>(out_words[3]) << 64) |
-      static_cast<unsigned __int128>(out_words[2]);
-  out->sum = static_cast<__int128>(raw_sum);
+  const __uint128_t raw_sum = (static_cast<__uint128_t>(out_words[3]) << 64) |
+                              static_cast<__uint128_t>(out_words[2]);
+  out->sum = static_cast<__int128_t>(raw_sum);
   return true;
 #endif
 }
@@ -17876,7 +17882,7 @@ bool PaxCompressedJit::MatchPaxNativeVarCharBlock(
         const char* cp = reinterpret_cast<const char*>(vd.codes);
         const uint8_t* dh = dict_hit.data();
         for (uint32_t i = 0; i < sub_n; ++i) {
-          const uint32_t lc = static_cast<uint32_t>(pax_detail::UnpackBitAt(
+          const auto lc = static_cast<uint32_t>(pax_detail::UnpackBitAt(
               cp, static_cast<uint64_t>(i) * vd.cw, vd.cw));
           if (lc >= vd.ncodes) {
             return false;
@@ -17974,7 +17980,7 @@ bool PaxCompressedJit::MatchPaxNativeVarCharBlock(
               if (k + 1 >= clen) {
                 return false;
               }
-              const uint8_t ch = static_cast<uint8_t>(sp[++k]);
+              const auto ch = static_cast<uint8_t>(sp[++k]);
               st = ((st << 1) | 1ULL) & cmask[ch];
               if ((st & win_bit) != 0ULL) {
                 hit = 1;
@@ -18137,7 +18143,7 @@ bool PaxCompressedJit::MatchPaxNativeVarCharBlock(
               if (k + 1 >= r1) {
                 return false;
               }
-              const uint8_t ch = static_cast<uint8_t>(fstream[++k]);
+              const auto ch = static_cast<uint8_t>(fstream[++k]);
               st = (((st << 1) | 1ULL) & cmask[ch]) & valid_mask;
               if ((st & win_bit) != 0ULL) {
                 hit = 1;
@@ -18258,7 +18264,7 @@ DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
                             DictGroupAggKernelKeyHash>
       cache;
 
-  std::lock_guard<std::mutex> lock(mu);
+  std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
   }
@@ -18300,7 +18306,7 @@ DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
   llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
 
   llvm::Function* prefetch_fn =
-      key.emit_prefetch
+      (key.emit_prefetch != 0U)
           ? IntrinsicDecl(mod.get(), llvm::Intrinsic::prefetch, {ptr_ty})
           : nullptr;
 
@@ -18468,7 +18474,7 @@ DictRadixCountFn GetDictRadixCountKernel(const DictRadixCountKey& key) {
                             DictRadixCountKeyHash>
       cache;
 
-  std::lock_guard<std::mutex> lock(mu);
+  std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
   }
@@ -18602,7 +18608,7 @@ DictRadixScatterFn GetDictRadixScatterKernel(const DictRadixScatterKey& key) {
                             DictRadixScatterKeyHash>
       cache;
 
-  std::lock_guard<std::mutex> lock(mu);
+  std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
   }
@@ -18744,11 +18750,8 @@ bool ValidateRadixSpec(const PaxCompressedJit::DictGroupAggSpec& spec) {
     return false;
   }
   const uint64_t num_parts = uint64_t{1} << spec.partition_bits;
-  if ((static_cast<uint64_t>(spec.null_code) >> spec.partition_shift) >=
-      num_parts) {
-    return false;
-  }
-  return true;
+  return (static_cast<uint64_t>(spec.null_code) >> spec.partition_shift) <
+         num_parts;
 }
 
 }  // namespace
@@ -18926,7 +18929,7 @@ bool ValidateCollapsedProbeAggSpec(
 struct CollapsedProbeAggSpecHash {
   size_t operator()(
       const PaxCompressedJit::CollapsedProbeAggSpec& s) const noexcept {
-    size_t h = static_cast<size_t>(s.join_code_enc);
+    auto h = static_cast<size_t>(s.join_code_enc);
     auto mix = [&](size_t v) { h = (h * 131U) ^ v; };
     mix(s.join_has_null ? 1U : 0U);
     mix(s.join_has_null_bitmap ? 1U : 0U);
@@ -18983,7 +18986,7 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
                             CollapsedProbeAggSpecHash>
       cache;
 
-  std::lock_guard<std::mutex> lock(mu);
+  std::scoped_lock lock(mu);
   if (auto it = cache.find(spec); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
   }

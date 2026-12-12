@@ -183,8 +183,8 @@ TEST_F(PredictiveTranslationTest, MicrobenchmarkHotLookup) {
     uint64_t checksum = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < kLookups; ++i) {
-      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-      const size_t idx = static_cast<size_t>((state >> 32) & (kHotPages - 1));
+      state = (state * 6364136223846793005ULL) + 1442695040888963407ULL;
+      const auto idx = static_cast<size_t>((state >> 32) & (kHotPages - 1));
       auto ref = pm_->GetPage(pids[idx], /*shared=*/true);
       checksum += ref.Value()->PageID();
     }

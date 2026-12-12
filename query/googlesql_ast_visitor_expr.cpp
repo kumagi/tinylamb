@@ -4926,7 +4926,7 @@ StatusOr<Expression> VisitExpression(
                 "dimension VECTOR(n)");
           }
           ASSIGN_OR_RETURN(int64_t, dim, (ParseIntLiteral(*params[0])));
-          if (dim < 1 || dim > static_cast<int64_t>(kMaxVectorDimension)) {
+          if (dim < 1 || std::cmp_greater(dim, kMaxVectorDimension)) {
             return AstError<Expression>(
                 "GoogleSQL AST: VECTOR dimension out of range (1.." +
                 std::to_string(kMaxVectorDimension) + ")");
@@ -4935,7 +4935,7 @@ StatusOr<Expression> VisitExpression(
                            (VisitExpression(*node.children[0])));
           return FunctionCallExp(
               safe_cast_target ? "__safe_cast_vector" : "__cast_vector",
-              {std::move(inner_expr), ConstantValueExp(Value(int64_t{dim}))});
+              {std::move(inner_expr), ConstantValueExp(Value(dim))});
         }
       }
     }
@@ -5241,7 +5241,7 @@ StatusOr<Expression> VisitExpression(
         if (f.deferred) {
           args.push_back(std::move(f.deferred));
         } else {
-          args.push_back(ConstantValueExp(std::move(f.folded)));
+          args.push_back(ConstantValueExp(f.folded));
         }
         args.push_back(ConstantValueExp(Value(int64_t{1})));
       }
@@ -5262,7 +5262,7 @@ StatusOr<Expression> VisitExpression(
     if (!declared_schema.empty()) {
       struct_val = ApplyStructFieldSchemaToValue(struct_val, declared_schema);
     }
-    return ConstantValueExp(std::move(struct_val));
+    return ConstantValueExp(struct_val);
   }
 
   if (node.kind == "DotIdentifier") {

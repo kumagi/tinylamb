@@ -2347,8 +2347,9 @@ TEST_F(PlanTest, IndexPlansRejectUnboundedBinaryVarCharOrderForEnumBand) {
       nullptr, std::vector<ColumnName>{key});
   const Plan sorted_plan = std::make_shared<SortPlan>(
       fresh_scan,
-      std::vector<SortKey>{{.expression = order_key, .ascending = true}});
-  auto collect_keys = [](Executor exec) {
+      std::vector<SortKey>{
+          {.expression = order_key, .ascending = true, .nulls_first = {}}});
+  auto collect_keys = [](const Executor& exec) {
     std::vector<std::string> out;
     Row r;
     while (exec->Next(&r, nullptr)) {

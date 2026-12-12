@@ -1165,19 +1165,19 @@ TEST_F(GroupByBugfixRegressionTest, CountStarOverWindowUnderGroupBy_39143) {
       "SELECT g, COUNT(*) OVER (PARTITION BY k) FROM t GROUP BY g", &err_part);
 
   ASSERT_TRUE(partitioned.HasValue());
-  ASSERT_EQ(partitioned.Value().size(), 2u);
+  ASSERT_EQ(partitioned.Value().size(), 2U);
   EXPECT_EQ(partitioned.Value()[0][0], Value("a"));
   EXPECT_EQ(partitioned.Value()[0][1], Value(int64_t{1}));
   EXPECT_EQ(partitioned.Value()[1][0], Value("b"));
   EXPECT_EQ(partitioned.Value()[1][1], Value(int64_t{1}));
 
   ASSERT_TRUE(unpartitioned.HasValue());
-  ASSERT_EQ(unpartitioned.Value().size(), 2u);
+  ASSERT_EQ(unpartitioned.Value().size(), 2U);
   EXPECT_EQ(unpartitioned.Value()[0][0], Value(int64_t{2}));
   EXPECT_EQ(unpartitioned.Value()[1][0], Value(int64_t{2}));
 
   ASSERT_TRUE(with_qualify.HasValue());
-  ASSERT_EQ(with_qualify.Value().size(), 2u);
+  ASSERT_EQ(with_qualify.Value().size(), 2U);
   EXPECT_EQ(with_qualify.Value()[0][0], Value("a"));
   EXPECT_EQ(with_qualify.Value()[1][0], Value("b"));
 
@@ -1194,8 +1194,8 @@ TEST_F(GroupByBugfixRegressionTest, SelectStarWithPrimaryKeyGroupBy_39144) {
   auto star_non_pk = RunRows("SELECT * FROM t GROUP BY g", &err_non_pk);
 
   ASSERT_TRUE(star_pk.HasValue());
-  ASSERT_EQ(star_pk.Value().size(), 3u);
-  ASSERT_EQ(star_pk.Value()[0].values_.size(), 3u);
+  ASSERT_EQ(star_pk.Value().size(), 3U);
+  ASSERT_EQ(star_pk.Value()[0].values_.size(), 3U);
   EXPECT_EQ(star_pk.Value()[0][0], Value(int64_t{1}));
   EXPECT_EQ(star_pk.Value()[0][1], Value("a"));
   EXPECT_DOUBLE_EQ(star_pk.Value()[0][2].value.double_value, 1.5);
@@ -1204,8 +1204,8 @@ TEST_F(GroupByBugfixRegressionTest, SelectStarWithPrimaryKeyGroupBy_39144) {
   EXPECT_DOUBLE_EQ(star_pk.Value()[2][2].value.double_value, 3.5);
 
   ASSERT_TRUE(star_pk_cnt.HasValue());
-  ASSERT_EQ(star_pk_cnt.Value().size(), 3u);
-  ASSERT_EQ(star_pk_cnt.Value()[0].values_.size(), 4u);
+  ASSERT_EQ(star_pk_cnt.Value().size(), 3U);
+  ASSERT_EQ(star_pk_cnt.Value()[0].values_.size(), 4U);
   EXPECT_EQ(star_pk_cnt.Value()[0][3], Value(int64_t{1}));
 
   EXPECT_FALSE(star_non_pk.HasValue());
@@ -1220,20 +1220,20 @@ TEST_F(GroupByBugfixRegressionTest, QualifiedStarUnderGroupBy_39145) {
       RunRows("SELECT a.*, COUNT(*) FROM t AS a GROUP BY a.k ORDER BY a.k");
 
   ASSERT_TRUE(star_all.HasValue());
-  ASSERT_EQ(star_all.Value().size(), 3u);
-  ASSERT_EQ(star_all.Value()[0].values_.size(), 3u);
+  ASSERT_EQ(star_all.Value().size(), 3U);
+  ASSERT_EQ(star_all.Value()[0].values_.size(), 3U);
   EXPECT_EQ(star_all.Value()[0][0], Value(int64_t{1}));
   EXPECT_EQ(star_all.Value()[0][1], Value("a"));
 
   ASSERT_TRUE(star_pk.HasValue());
-  ASSERT_EQ(star_pk.Value().size(), 3u);
-  ASSERT_EQ(star_pk.Value()[1].values_.size(), 3u);
+  ASSERT_EQ(star_pk.Value().size(), 3U);
+  ASSERT_EQ(star_pk.Value()[1].values_.size(), 3U);
   EXPECT_EQ(star_pk.Value()[1][0], Value(int64_t{2}));
   EXPECT_EQ(star_pk.Value()[1][1], Value("a"));
 
   ASSERT_TRUE(alias_star.HasValue());
-  ASSERT_EQ(alias_star.Value().size(), 3u);
-  ASSERT_EQ(alias_star.Value()[2].values_.size(), 4u);
+  ASSERT_EQ(alias_star.Value().size(), 3U);
+  ASSERT_EQ(alias_star.Value()[2].values_.size(), 4U);
   EXPECT_EQ(alias_star.Value()[2][0], Value(int64_t{3}));
   EXPECT_EQ(alias_star.Value()[2][1], Value("b"));
   EXPECT_EQ(alias_star.Value()[2][3], Value(int64_t{1}));
@@ -1248,21 +1248,21 @@ TEST_F(GroupByBugfixRegressionTest, JoinUsingWithGroupBy_39146) {
       "SELECT t.g, COUNT(*) FROM t JOIN u USING (g) GROUP BY g ORDER BY t.g");
 
   ASSERT_TRUE(count_res.HasValue());
-  ASSERT_EQ(count_res.Value().size(), 2u);
+  ASSERT_EQ(count_res.Value().size(), 2U);
   EXPECT_EQ(count_res.Value()[0][0], Value("a"));
   EXPECT_EQ(count_res.Value()[0][1], Value(int64_t{2}));
   EXPECT_EQ(count_res.Value()[1][0], Value("b"));
   EXPECT_EQ(count_res.Value()[1][1], Value(int64_t{1}));
 
   ASSERT_TRUE(sum_res.HasValue());
-  ASSERT_EQ(sum_res.Value().size(), 2u);
+  ASSERT_EQ(sum_res.Value().size(), 2U);
   EXPECT_EQ(sum_res.Value()[0][0], Value("a"));
   EXPECT_EQ(sum_res.Value()[0][1], Value(int64_t{20}));
   EXPECT_EQ(sum_res.Value()[1][0], Value("b"));
   EXPECT_EQ(sum_res.Value()[1][1], Value(int64_t{20}));
 
   ASSERT_TRUE(qual_res.HasValue());
-  ASSERT_EQ(qual_res.Value().size(), 2u);
+  ASSERT_EQ(qual_res.Value().size(), 2U);
   EXPECT_EQ(qual_res.Value()[0][0], Value("a"));
   EXPECT_EQ(qual_res.Value()[0][1], Value(int64_t{2}));
 }
@@ -1290,7 +1290,7 @@ TEST_F(GroupByBugfixRegressionTest, QualifyUngroupedColumnErrorLabel_39147) {
       << err_win;
 
   ASSERT_TRUE(valid_qualify.HasValue());
-  ASSERT_EQ(valid_qualify.Value().size(), 1u);
+  ASSERT_EQ(valid_qualify.Value().size(), 1U);
   EXPECT_EQ(valid_qualify.Value()[0][0], Value("a"));
   EXPECT_DOUBLE_EQ(valid_qualify.Value()[0][1].value.double_value, 4.0);
 }

@@ -3,6 +3,7 @@
 #define TINYLAMB_BENCHMARK_TPCC_MYSQL_SESSION_HPP
 
 #include <mysql.h>
+#include <mysqld_error.h>
 
 #include <charconv>
 #include <limits>
@@ -20,9 +21,18 @@ namespace tinylamb {
 // statements or retries. The transaction generator is shared with Tiny/PG.
 class TpccMySqlSession final : public TpccSqlSession {
  public:
+  TpccMySqlSession() = default;
+  TpccMySqlSession(const TpccMySqlSession&) = delete;
+  TpccMySqlSession& operator=(const TpccMySqlSession&) = delete;
+  TpccMySqlSession(TpccMySqlSession&&) = delete;
+  TpccMySqlSession& operator=(TpccMySqlSession&&) = delete;
   ~TpccMySqlSession() override {
-    if (connection_) mysql_close(connection_);
-    if (thread_initialized_) mysql_thread_end();
+    if (connection_ != nullptr) {
+      mysql_close(connection_);
+    }
+    if (thread_initialized_) {
+      mysql_thread_end();
+    }
   }
 
   Status Connect(int port) {
@@ -31,11 +41,15 @@ class TpccMySqlSession final : public TpccSqlSession {
       connection_ = nullptr;
     }
     if (!thread_initialized_) {
-      if (mysql_thread_init() != 0) return Status::kIOError;
+      if (mysql_thread_init()) {
+        return Status::kIOError;
+      }
       thread_initialized_ = true;
     }
     connection_ = mysql_init(nullptr);
-    if (!connection_) return Status::kIOError;
+    if (connection_ == nullptr) {
+      return Status::kIOError;
+    }
     unsigned int timeout = 15;
     const enum mysql_ssl_mode ssl_mode = SSL_MODE_DISABLED;
     if (mysql_options(connection_, MYSQL_OPT_CONNECT_TIMEOUT, &timeout) != 0 ||
@@ -46,8 +60,9 @@ class TpccMySqlSession final : public TpccSqlSession {
       error_ = mysql_error(connection_);
       return StatusError(StatusCode::kIOError, "MySQL client option failed");
     }
-    if (!mysql_real_connect(connection_, "127.0.0.1", "root", "", "bench",
-                            static_cast<unsigned int>(port), nullptr, 0)) {
+    if (mysql_real_connect(connection_, "127.0.0.1", "root", "", "bench",
+                           static_cast<unsigned int>(port), nullptr,
+                           0) == nullptr) {
       error_ = mysql_error(connection_);
       return Status::kIOError;
     }
@@ -74,7 +89,7 @@ class TpccMySqlSession final : public TpccSqlSession {
       rollback_failed_ = true;
     }
   }
-  std::string_view LastError() const override { return error_; }
+  [[nodiscard]] std::string_view LastError() const override { return error_; }
 
   Status Execute(std::string_view sql, std::vector<Row>* rows) override {
     rows->clear();
@@ -105,8 +120,9 @@ class TpccMySqlSession final : public TpccSqlSession {
           sql.starts_with("DELETE ")) {
         const auto affected = mysql_affected_rows(connection_);
         if (affected > static_cast<unsigned long long>(
-                           std::numeric_limits<int64_t>::max()))
+                           std::numeric_limits<int64_t>::max())) {
           return Status::kCorrupt;
+        }
         rows->emplace_back(
             std::vector<Value>{Value(std::string("affected")),
                                Value(static_cast<int64_t>(affected))});
@@ -117,11 +133,13 @@ class TpccMySqlSession final : public TpccSqlSession {
     const MYSQL_FIELD* fields = mysql_fetch_fields(result.get());
     while (MYSQL_ROW row = mysql_fetch_row(result.get())) {
       const unsigned long* lengths = mysql_fetch_lengths(result.get());
-      if (!lengths) return Status::kCorrupt;
+      if (lengths == nullptr) {
+        return Status::kCorrupt;
+      }
       std::vector<Value> values;
       values.reserve(count);
       for (unsigned int i = 0; i < count; ++i) {
-        if (!row[i]) {
+        if (row[i] == nullptr) {
           values.emplace_back();
           continue;
         }
@@ -136,8 +154,9 @@ class TpccMySqlSession final : public TpccSqlSession {
             int64_t value = 0;
             const auto [end, ec] =
                 std::from_chars(text.data(), text.data() + text.size(), value);
-            if (ec != std::errc() || end != text.data() + text.size())
+            if (ec != std::errc() || end != text.data() + text.size()) {
               return Status::kCorrupt;
+            }
             values.emplace_back(value);
             break;
           }
@@ -148,8 +167,9 @@ class TpccMySqlSession final : public TpccSqlSession {
             double value = 0;
             const auto [end, ec] =
                 std::from_chars(text.data(), text.data() + text.size(), value);
-            if (ec != std::errc() || end != text.data() + text.size())
+            if (ec != std::errc() || end != text.data() + text.size()) {
               return Status::kCorrupt;
+            }
             values.emplace_back(value);
             break;
           }

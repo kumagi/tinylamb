@@ -101,18 +101,20 @@ void OnPair16Encoder::IndexToken(uint16_t tid, std::string_view tok) {
     return;
   }
   if (len <= 8) {
-    const uint64_t w = LoadUpTo8(tok.data(), len);
+    const uint64_t w = LoadUpTo8(tok);
     short_maps_[len].emplace(w, tid);
     return;
   }
-  const uint64_t prefix = LoadUpTo8(tok.data(), 8);
-  const size_t slen = len - 8;
-  const uint64_t sword = LoadUpTo8(tok.data() + 8, slen);
+  const uint64_t prefix = LoadUpTo8(tok.substr(0, 8));
+  const auto suffix = tok.substr(8);
+  const uint64_t sword = LoadUpTo8(suffix);
   auto& bucket = long_buckets_[prefix];
   if (bucket.size() >= kMaxBucketSuffixes) {
     return;
   }
-  bucket.push_back(LongSuffix{sword, static_cast<uint8_t>(slen), tid});
+  bucket.push_back(LongSuffix{.suffix_word = sword,
+                              .suffix_len = static_cast<uint8_t>(suffix.size()),
+                              .token_id = tid});
   // Keep longest suffixes first so first match is the longest prefix match.
   std::sort(bucket.begin(), bucket.end(),
             [](const LongSuffix& a, const LongSuffix& b) {
@@ -128,7 +130,8 @@ std::pair<uint16_t, uint8_t> OnPair16Encoder::MatchLongest(
     const auto it = long_buckets_.find(prefix);
     if (it != long_buckets_.end()) {
       const size_t avail_suf = std::min<size_t>(rem - 8, 8);
-      const uint64_t rem_word = LoadUpTo8(data + 8, avail_suf);
+      const uint64_t rem_word =
+          LoadUpTo8(std::string_view(data + 8, avail_suf));
       for (const LongSuffix& entry : it->second) {
         if (entry.suffix_len <= avail_suf) {
           const uint64_t mask =
@@ -146,7 +149,7 @@ std::pair<uint16_t, uint8_t> OnPair16Encoder::MatchLongest(
 
   const size_t max_short = std::min<size_t>(rem, 8);
   if (max_short >= 2) {
-    const uint64_t w = LoadUpTo8(data, max_short);
+    const uint64_t w = LoadUpTo8(std::string_view(data, max_short));
     for (size_t len = max_short; len >= 2; --len) {
       if (short_maps_[len].empty()) {
         continue;

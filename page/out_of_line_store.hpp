@@ -89,6 +89,8 @@ class OutOfLineStore {
   explicit OutOfLineStore(std::string db_name);
   OutOfLineStore(const OutOfLineStore&) = delete;
   OutOfLineStore& operator=(const OutOfLineStore&) = delete;
+  OutOfLineStore(OutOfLineStore&&) = delete;
+  OutOfLineStore& operator=(OutOfLineStore&&) = delete;
   ~OutOfLineStore();
 
   [[nodiscard]] std::string SegmentPath(uint64_t segment_id) const;

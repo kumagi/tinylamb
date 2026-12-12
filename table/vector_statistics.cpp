@@ -17,6 +17,7 @@
 #include "table/vector_statistics.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -30,9 +31,8 @@ namespace {
 
 template <typename T>
 void AppendPod(std::string* dst, T v) {
-  char buf[sizeof(T)];
-  std::memcpy(buf, &v, sizeof(T));
-  dst->append(buf, sizeof(T));
+  const auto bytes = std::bit_cast<std::array<char, sizeof(T)>>(v);
+  dst->append(bytes.data(), bytes.size());
 }
 
 template <typename T>
@@ -40,21 +40,22 @@ bool ReadPod(std::string_view* src, T* out) noexcept {
   if (src->size() < sizeof(T)) {
     return false;
   }
-  std::memcpy(out, src->data(), sizeof(T));
+  const std::string_view bytes = src->substr(0, sizeof(T));
+  std::memcpy(out, bytes.data(), bytes.size());
   src->remove_prefix(sizeof(T));
   return true;
 }
 
 bool NormalizeUnit(std::span<const float> in, std::vector<float>* out) {
   double norm_sq = 0.0;
-  float norm_sq_f = 0.0f;
+  float norm_sq_f = 0.0F;
   for (const float x : in) {
     norm_sq += static_cast<double>(x) * static_cast<double>(x);
     norm_sq_f += x * x;
   }
   // Treat vectors whose FP32 squared norm underflows to 0.0f as zero vectors,
   // matching `VectorCosineDistanceRaw` returning NaN when FP32 norm is 0.0f.
-  if (norm_sq == 0.0 || norm_sq_f == 0.0f || !std::isfinite(norm_sq)) {
+  if (norm_sq == 0.0 || norm_sq_f == 0.0F || !std::isfinite(norm_sq)) {
     return false;
   }
   const double inv = 1.0 / std::sqrt(norm_sq);

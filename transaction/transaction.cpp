@@ -574,8 +574,12 @@ void Transaction::FinishRunningNoexcept() noexcept {
         }
         if (manager->page_manager_ != nullptr && !staged_records_.empty()) {
           try {
-            manager->page_manager_->ApplyTransactionAbort(txn_id_,
-                                                          staged_records_);
+            const Status undone = manager->page_manager_->ApplyTransactionAbort(
+                txn_id_, staged_records_);
+            if (!undone.ok()) {
+              LOG(ERROR) << "automatic transaction undo failed: " << undone;
+              manager->fail_stop_.store(true, std::memory_order_release);
+            }
             staged_records_.clear();
           } catch (...) {
             failed_.store(true, std::memory_order_release);
@@ -796,8 +800,12 @@ Status Transaction::Abort() {
     if (transaction_manager_->page_manager_ != nullptr &&
         !staged_records_.empty()) {
       try {
-        transaction_manager_->page_manager_->ApplyTransactionAbort(
+        undo_error = transaction_manager_->page_manager_->ApplyTransactionAbort(
             txn_id_, staged_records_);
+        if (!undo_error.ok()) {
+          transaction_manager_->fail_stop_.store(true,
+                                                 std::memory_order_release);
+        }
       } catch (...) {
         undo_error = StatusError(StatusCode::kRuntimeError,
                                  "abort undo threw without recovery");
@@ -1482,9 +1490,9 @@ OutOfLineStore* Transaction::OutOfLineStorePtr() const noexcept {
 TxnOutOfLineResolver Transaction::MakeOutOfLineResolver() const {
   OutOfLineStore* store = OutOfLineStorePtr();
   if (store == nullptr) {
-    return TxnOutOfLineResolver(nullptr, txn_id_, nullptr);
+    return {nullptr, txn_id_, nullptr};
   }
-  return TxnOutOfLineResolver(store, txn_id_, store->AcquirePin());
+  return {store, txn_id_, store->AcquirePin()};
 }
 
 StatusOr<OutOfLineValueId> Transaction::WriteOutOfLineValue(

@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/test_util.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb::relational_detail {
@@ -22,7 +23,7 @@ TEST(ParachuteFilterTest, ZeroFalseNegativesOnRangeEqualsAndIn) {
   std::vector<int64_t> sample;
   sample.reserve(kDimRows);
   for (size_t k = 0; k < kDimRows; ++k) {
-    const int64_t attr = static_cast<int64_t>((k * 7919U) % 10000U);
+    const auto attr = static_cast<int64_t>((k * 7919U) % 10000U);
     dim_attr[static_cast<int64_t>(k)] = attr;
     sample.push_back(attr);
   }
@@ -112,7 +113,7 @@ TEST(ParachuteFilterTest, MicrobenchmarkStarJoinSinglePassVsBaseline) {
     dim2_attr[static_cast<int64_t>(k)] = static_cast<int64_t>(k);
   }
 
-  std::mt19937_64 rng(20250613ULL);
+  auto rng = SeededTestRng<std::mt19937_64>(20250613ULL);
   std::vector<int64_t> fk1(kFactRows);
   std::vector<int64_t> fk2(kFactRows);
   std::vector<int64_t> payload(kFactRows);

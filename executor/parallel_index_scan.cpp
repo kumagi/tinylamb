@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/exception_status.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/index_scan.hpp"
@@ -24,19 +25,6 @@
 #include "type/row.hpp"
 
 namespace tinylamb {
-namespace {
-template <typename Callback>
-class ScopeExit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                   // scope-owned cleanup.
-
- public:
-  explicit ScopeExit(Callback callback) : callback_(std::move(callback)) {}
-  ~ScopeExit() { callback_(); }
-
- private:
-  Callback callback_;
-};
-}  // namespace
 
 ParallelIndexScan::ParallelIndexScan(
     Transaction& txn, const Table& table, const Index& index,

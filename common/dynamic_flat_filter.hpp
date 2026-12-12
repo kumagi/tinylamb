@@ -61,8 +61,8 @@ class DynamicFlatFilter {
   }
   [[nodiscard]] uint8_t Doublings() const noexcept { return doublings_; }
   [[nodiscard]] size_t MemoryBytes() const noexcept {
-    return sizeof(*this) + buckets_.capacity() * sizeof(Bucket) +
-           overflow_.capacity() * sizeof(std::pair<uint32_t, uint16_t>);
+    return sizeof(*this) + (buckets_.capacity() * sizeof(Bucket)) +
+           (overflow_.capacity() * sizeof(std::pair<uint32_t, uint16_t>));
   }
 
  private:
@@ -70,20 +70,20 @@ class DynamicFlatFilter {
     std::array<uint16_t, kSlotsPerBucket> slots{};
   };
 
-  static inline uint64_t Mix64(uint64_t x) noexcept {
+  static uint64_t Mix64(uint64_t x) noexcept {
     x ^= 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
   }
 
-  [[nodiscard]] inline size_t BucketIndex(uint64_t h) const noexcept {
+  [[nodiscard]] size_t BucketIndex(uint64_t h) const noexcept {
     return static_cast<size_t>(h >> (64U - depth_));
   }
 
   // Extracts the active fingerprint masked to the currently valid MSB bits
   // plus bit 0 = 1 (occupied sentinel; 0 always means empty).
-  [[nodiscard]] inline uint16_t Fingerprint(uint64_t h) const noexcept {
+  [[nodiscard]] uint16_t Fingerprint(uint64_t h) const noexcept {
     const auto raw = static_cast<uint16_t>(h >> (48U - depth_));
     return static_cast<uint16_t>((raw & valid_fp_mask_) | 1U);
   }

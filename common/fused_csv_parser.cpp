@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "common/platform/process.hpp"
+
 namespace tinylamb {
 
 namespace {
@@ -13,7 +15,7 @@ std::atomic<bool> g_disable_parallel_csv_for_test{false};
 
 bool EnvDisablesParallelCsv() {
   static const bool kDisabled = []() {
-    const char* env = std::getenv("TINYLAMB_DISABLE_FUSED_PARALLEL_CSV");
+    const char* env = platform::GetEnv("TINYLAMB_DISABLE_FUSED_PARALLEL_CSV");
     return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
   }();
   return kDisabled;
@@ -24,17 +26,17 @@ bool CountQuoteParity(const char* ptr, std::size_t len, char quote) {
   std::size_t count = 0;
   std::size_t i = 0;
   for (; i + 8 <= len; i += 8) {
-    count += (ptr[i + 0] == quote);
-    count += (ptr[i + 1] == quote);
-    count += (ptr[i + 2] == quote);
-    count += (ptr[i + 3] == quote);
-    count += (ptr[i + 4] == quote);
-    count += (ptr[i + 5] == quote);
-    count += (ptr[i + 6] == quote);
-    count += (ptr[i + 7] == quote);
+    count += static_cast<std::size_t>(ptr[i + 0] == quote);
+    count += static_cast<std::size_t>(ptr[i + 1] == quote);
+    count += static_cast<std::size_t>(ptr[i + 2] == quote);
+    count += static_cast<std::size_t>(ptr[i + 3] == quote);
+    count += static_cast<std::size_t>(ptr[i + 4] == quote);
+    count += static_cast<std::size_t>(ptr[i + 5] == quote);
+    count += static_cast<std::size_t>(ptr[i + 6] == quote);
+    count += static_cast<std::size_t>(ptr[i + 7] == quote);
   }
   for (; i < len; ++i) {
-    count += (ptr[i] == quote);
+    count += static_cast<std::size_t>(ptr[i] == quote);
   }
   return (count & 1U) != 0;
 }
@@ -209,7 +211,7 @@ bool CsvRowView::ParseDouble(std::string_view field, double* out) {
   bool fast_ok = true;
   while (p < end && *p >= '0' && *p <= '9') {
     if (digits < 18) {
-      int_part = int_part * 10 + static_cast<uint64_t>(*p - '0');
+      int_part = (int_part * 10) + static_cast<uint64_t>(*p - '0');
     } else {
       fast_ok = false;
       break;
@@ -221,7 +223,7 @@ bool CsvRowView::ParseDouble(std::string_view field, double* out) {
     ++p;
     while (p < end && *p >= '0' && *p <= '9') {
       if (digits < 18 && frac_scale < 1000000000000000000ULL) {
-        frac_part = frac_part * 10 + static_cast<uint64_t>(*p - '0');
+        frac_part = (frac_part * 10) + static_cast<uint64_t>(*p - '0');
         frac_scale *= 10;
       } else {
         fast_ok = false;
@@ -232,8 +234,9 @@ bool CsvRowView::ParseDouble(std::string_view field, double* out) {
     }
   }
   if (fast_ok && p == end && digits > 0) {
-    double val = static_cast<double>(int_part) +
-                 static_cast<double>(frac_part) / static_cast<double>(frac_scale);
+    double val =
+        static_cast<double>(int_part) +
+        (static_cast<double>(frac_part) / static_cast<double>(frac_scale));
     *out = neg ? -val : val;
     return true;
   }
@@ -289,7 +292,9 @@ bool FusedCsvParser::ParseChunk(
     if ((is_first_chunk && options.has_header) ||
         (start > 0 && data[start - 1] != '\n')) {
       const auto lf = data.find('\n', start);
-      if (lf == std::string_view::npos) return false;
+      if (lf == std::string_view::npos) {
+        return false;
+      }
       start = lf + 1;
     }
     std::vector<std::string_view> columns;
@@ -301,12 +306,15 @@ bool FusedCsvParser::ParseChunk(
         const auto sep = line.find(delim);
         columns.push_back(line.substr(0, sep));
         if (sep == std::string_view::npos ||
-            columns.size() == options.max_fields)
+            columns.size() == options.max_fields) {
           break;
+        }
         line.remove_prefix(sep + 1);
       }
       on_row(CsvRowView(columns.data(), columns.size()));
-      if (lf == std::string_view::npos) break;
+      if (lf == std::string_view::npos) {
+        break;
+      }
       start = lf + 1;
     }
     return false;
@@ -336,7 +344,7 @@ bool FusedCsvParser::ParseChunk(
     // If the byte immediately before chunk_begin is an unquoted '\n', then
     // chunk_begin itself is the start of a new record. Note that '\n' != quote,
     // so quote state at chunk_begin - 1 equals start_in_quote.
-    if (!(chunk_begin > 0 && ptr[chunk_begin - 1] == '\n' && !start_in_quote)) {
+    if (chunk_begin == 0 || ptr[chunk_begin - 1] != '\n' || start_in_quote) {
       bool in_q = start_in_quote;
       while (pos < chunk_end) {
         const char c = ptr[pos];

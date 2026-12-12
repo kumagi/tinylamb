@@ -28,6 +28,7 @@
 #include <tuple>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -82,19 +83,19 @@ void AssertModelMatch(Database& db, const std::map<int64_t, RowTuple>& model,
   auto got = ScanSorted(db);
   auto want = ModelSorted(model);
   if (got != want) {
-    std::fprintf(stderr, "[RECOVERY MISMATCH at %s] got=%zu want=%zu\n", where,
-                 got.size(), want.size());
+    (void)std::fprintf(stderr, "[RECOVERY MISMATCH at %s] got=%zu want=%zu\n",
+                       where, got.size(), want.size());
     for (const auto& r : got) {
-      std::fprintf(stderr, "  GOT:  id=%lld v=%lld len=%zu\n",
-                   static_cast<long long>(std::get<0>(r)),
-                   static_cast<long long>(std::get<1>(r)),
-                   std::get<2>(r).size());
+      (void)std::fprintf(stderr, "  GOT:  id=%lld v=%lld len=%zu\n",
+                         static_cast<long long>(std::get<0>(r)),
+                         static_cast<long long>(std::get<1>(r)),
+                         std::get<2>(r).size());
     }
     for (const auto& r : want) {
-      std::fprintf(stderr, "  WANT: id=%lld v=%lld len=%zu\n",
-                   static_cast<long long>(std::get<0>(r)),
-                   static_cast<long long>(std::get<1>(r)),
-                   std::get<2>(r).size());
+      (void)std::fprintf(stderr, "  WANT: id=%lld v=%lld len=%zu\n",
+                         static_cast<long long>(std::get<0>(r)),
+                         static_cast<long long>(std::get<1>(r)),
+                         std::get<2>(r).size());
     }
     assert(false);
   }
@@ -178,12 +179,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     assert(ctx.PreCommit() == Status::kSuccess);
   };
 
-  const bool trace = std::getenv("TINYLAMB_FUZZ_TRACE") != nullptr;
+  const bool trace = platform::GetEnv("TINYLAMB_FUZZ_TRACE") != nullptr;
   const int max_ops = fdp.ConsumeIntegralInRange<int>(1, 24);
   for (int i = 0; i < max_ops && fdp.remaining_bytes() > 0; ++i) {
     const int op = fdp.ConsumeIntegralInRange<int>(0, 6);
     if (trace) {
-      std::fprintf(stderr, "step=%d op=%d model=%zu\n", i, op, model.size());
+      (void)std::fprintf(stderr, "step=%d op=%d model=%zu\n", i, op,
+                         model.size());
     }
     if (op == 0) {
       // Committed or aborted insert/update/delete batch
