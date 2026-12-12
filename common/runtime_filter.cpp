@@ -8,6 +8,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 
 namespace tinylamb {
@@ -375,6 +376,14 @@ RuntimeFilterGroup::RuntimeFilterGroup(
           dense_bits_[off >> 6] |= uint64_t{1} << (off & 63);
         }
         has_dense_bits_ = true;
+      } else if (exact_keys_ == nullptr && candidate_keys->size() <= 500000 &&
+                 platform::GetEnv("TINYLAMB_DISABLE_MEMENTO_FILTER") ==
+                     nullptr) {
+        // SIGMOD'25 Memento Filter: when the key span is too wide/sparse for a
+        // dense bitmap and >4096 distinct keys bypass ExactSet, build a compact
+        // range filter so ZoneMap block pruning (`RejectRange`) can still
+        // eliminate interior empty blocks in O(1).
+        memento_filter_ = MementoFilter::BuildFromKeys(*candidate_keys);
       }
     }
   }
@@ -437,6 +446,9 @@ size_t RuntimeFilterGroup::MemoryBytes() const {
                  (string_bloom_bits_.size() * sizeof(uint64_t));
   for (const auto& s : string_exact_) {
     bytes += sizeof(std::string) + s.capacity();
+  }
+  if (memento_filter_ != nullptr) {
+    bytes += memento_filter_->MemoryBytes();
   }
   for (const std::unique_ptr<RuntimeFilter>& part : parts_) {
     bytes += part->MemoryBytes();

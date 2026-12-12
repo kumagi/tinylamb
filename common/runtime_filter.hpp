@@ -55,6 +55,7 @@
 
 #include "common/constants.hpp"
 #include "common/dynamic_flat_filter.hpp"
+#include "common/memento_filter.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
@@ -475,7 +476,14 @@ class RuntimeFilterGroup final {
       }
       return lo == exact_keys_->size() || (*exact_keys_)[lo] > max_key;
     }
+    if (memento_filter_ != nullptr &&
+        !memento_filter_->MayContainRange(min_key, max_key)) {
+      return true;
+    }
     return false;
+  }
+  [[nodiscard]] bool HasMementoRangeFilter() const noexcept {
+    return memento_filter_ != nullptr;
   }
   [[nodiscard]] bool has_dense_bits() const noexcept { return has_dense_bits_; }
   [[nodiscard]] const uint64_t* dense_bits_data() const noexcept {
@@ -543,6 +551,7 @@ class RuntimeFilterGroup final {
   const uint64_t* blocked_bloom_words_{nullptr};
   uint64_t blocked_bloom_mask_{0};
   const DynamicFlatFilter* dynamic_flat_filter_{nullptr};
+  std::shared_ptr<const MementoFilter> memento_filter_;
   int64_t lo_{0};
   int64_t hi_{0};
   bool has_bounds_{false};
