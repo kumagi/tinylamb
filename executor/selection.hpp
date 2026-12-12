@@ -25,6 +25,7 @@
 #include <string_view>
 #include <vector>
 
+#include "executor/detail/polar_adaptive_router.hpp"
 #include "executor/selection_vector.hpp"
 #include "executor_base.hpp"
 #include "expression/bytecode.hpp"
@@ -127,6 +128,12 @@ class Selection : public ExecutorBase {
     std::optional<BytecodeProgram> program;
   };
   std::vector<ConjunctPlan> conjunct_plans_;
+  // PVLDB 2024 POLAR adaptive routers for multi-conjunct evaluation order.
+  std::optional<PolarAdaptiveRouter> polar_compiled_router_;
+  std::optional<PolarAdaptiveRouter> polar_per_row_router_;
+  std::vector<size_t> polar_compiled_indices_;
+  std::vector<size_t> polar_uncompiled_indices_;
+  std::vector<Expression> polar_ordered_exprs_;
   // Second scratch buffer for the tiered selection-vector filtering.
   std::vector<uint32_t> scratch_indices_;
 };

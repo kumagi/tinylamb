@@ -652,6 +652,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/data_chunk.cpp
         executor/executor_base.cpp
         executor/selection.cpp
+        executor/detail/polar_adaptive_router.cpp
         executor/hash_join.cpp
         executor/band_join.cpp
         executor/zigzag_join.cpp
@@ -1495,6 +1496,7 @@ add_simple_test(common/sorted_distinct_runs_test.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
 add_simple_test(executor/columnar_tlcs_fast_path_test.cpp)
 add_simple_test(executor/zippy_topk_agg_test.cpp)
+add_simple_test(executor/polar_adaptive_router_test.cpp)
 add_simple_test(executor/distinct_test.cpp)
 add_simple_test(executor/sort_collation_test.cpp)
 add_simple_test(executor/sort_shape_executor_test.cpp)
