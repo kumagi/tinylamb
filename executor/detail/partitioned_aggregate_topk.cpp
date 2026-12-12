@@ -27,6 +27,7 @@
 #include "executor/detail/columnar_tlcs_internal.hpp"
 #include "executor/detail/partitioned_aggregate_internal.hpp"
 #include "executor/detail/typed_stream_aggregate_partitioned.hpp"
+#include "executor/detail/zippy_topk_agg.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 #include "type/value.hpp"
@@ -1556,5 +1557,185 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
   }
   RETURN_IF_FAIL(status);
   return finish(tables, rest_max_bucket, "quotient-heavy-topk");
+}
+
+StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
+    const PartitionedColumnarAggRequest& req, const KeyProjectionMap& km) {
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ZIPPY_TOPK") != nullptr) {
+    return std::optional<Relation>{};
+  }
+  if (req.candidate_blocks.empty() || !req.preds.Empty() ||
+      !req.stmt.HasLimit() || req.stmt.Limit() == 0 ||
+      !req.positional_having.empty() || req.any_scalar_distinct ||
+      req.agg_specs.size() != 1 || km.phys_specs.size() != 1 ||
+      req.order_bindings.empty() ||
+      req.order_bindings[0].binding.kind != OutputSlotBinding::Kind::kAgg ||
+      req.order_bindings[0].binding.index != 0 ||
+      req.order_bindings[0].order.Ascending()) {
+    return std::optional<Relation>{};
+  }
+  const ColKeyKind key_kind = km.phys_specs[0].kind;
+  if (key_kind != ColKeyKind::kColInt64 && key_kind != ColKeyKind::kColDate) {
+    return std::optional<Relation>{};
+  }
+  const ColAggKind agg_kind = req.agg_specs[0].kind;
+  const bool is_count = (agg_kind == ColAggKind::kCountStar);
+  const bool is_sum = (agg_kind == ColAggKind::kSumInt64);
+  if (!is_count && !is_sum) {
+    return std::optional<Relation>{};
+  }
+  if (is_sum && (req.order_bindings[0].order.NullsFirst() ||
+                 req.table_schema.GetColumn(req.agg_specs[0].full_col)
+                     .IsUnsigned())) {
+    return std::optional<Relation>{};
+  }
+  if (req.stmt.Offset() >
+      std::numeric_limits<size_t>::max() - req.stmt.Limit()) {
+    return std::optional<Relation>{};
+  }
+  const size_t topk_cap = req.stmt.Offset() + req.stmt.Limit();
+  if (topk_cap == 0 || topk_cap > 256) {
+    return std::optional<Relation>{};
+  }
+
+  const auto merge_begin = std::chrono::steady_clock::now();
+  const slot_t key_col = static_cast<slot_t>(km.phys_specs[0].full_col);
+  const slot_t val_col =
+      is_sum ? static_cast<slot_t>(req.agg_specs[0].full_col) : key_col;
+  std::vector<slot_t> decode_cols;
+  decode_cols.push_back(key_col);
+  if (is_sum && val_col != key_col) {
+    decode_cols.push_back(val_col);
+  }
+
+  ZippyTopKAggregator zippy;
+  TlcsFile::DecodedBlock decoded;
+  std::vector<uint8_t> io_scratch;
+  uint64_t total_scanned = 0;
+  const bool read_direct =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_DIRECT_COL_READ") ==
+      nullptr;
+
+  for (uint32_t block : req.candidate_blocks) {
+    RETURN_IF_FAIL(req.tlcs->DecodeBlockColumnsWithOptions(
+        block, decode_cols, req.table_schema, &decoded, true, &io_scratch, {},
+        read_direct));
+    const uint32_t nrows = decoded.row_count;
+    total_scanned += nrows;
+    if (nrows == 0) {
+      continue;
+    }
+    const auto& kchunk = decoded.columns[0];
+    if (is_count) {
+      if (!kchunk.has_null) {
+        zippy.AddCountBatch(kchunk.int_cells.data(), nrows);
+      } else {
+        for (uint32_t r = 0; r < nrows; ++r) {
+          if (kchunk.IsNull(r)) {
+            zippy.AddNullKeyCount();
+          } else {
+            zippy.AddCount(kchunk.int_cells[r]);
+          }
+        }
+      }
+    } else {
+      const auto& vchunk =
+          (val_col == key_col) ? decoded.columns[0] : decoded.columns[1];
+      if (!kchunk.has_null && !vchunk.has_null) {
+        zippy.AddSumBatch(kchunk.int_cells.data(), vchunk.int_cells.data(),
+                          nrows);
+      } else {
+        for (uint32_t r = 0; r < nrows && !zippy.IsInvalid(); ++r) {
+          const bool kn = kchunk.has_null && kchunk.IsNull(r);
+          const bool vn = vchunk.has_null && vchunk.IsNull(r);
+          if (kn) {
+            if (vn) {
+              zippy.AddNullKeyNullVal();
+            } else {
+              zippy.AddNullKeySum(vchunk.int_cells[r]);
+            }
+          } else if (vn) {
+            zippy.AddNullValKey(kchunk.int_cells[r]);
+          } else {
+            zippy.AddSum(kchunk.int_cells[r], vchunk.int_cells[r]);
+          }
+        }
+      }
+      if (zippy.IsInvalid()) {
+        return std::optional<Relation>{};
+      }
+    }
+  }
+
+  std::vector<ZippyTopKAggregator::Entry> entries;
+  if (!zippy.TryExtractExactTopK(topk_cap, &entries)) {
+    return std::optional<Relation>{};
+  }
+  RecordZippyTopKActivation();
+
+  const PartOrderKind fast_order_kind =
+      ClassifyPartOrderKind(req.order_bindings, req.key_specs, req.agg_specs);
+  std::vector<std::vector<SurvivorGroupRow>> single_surv(1);
+  std::vector<std::unique_ptr<QueryMemoryCharge>> surv_charges(1);
+  auto& out_vec = single_surv[0];
+  QueryMemoryCharge& survivor_charge = SurvivorChargeFor(surv_charges, 0);
+
+  std::vector<RuntimeKeyCell> full_keys(req.key_specs.size());
+  std::vector<Value> finished_aggs(1);
+  std::vector<Value> cached_keys(req.key_specs.size());
+
+  for (const auto& entry : entries) {
+    const RuntimeKeyCell phys_cell{.is_null = entry.key_is_null,
+                                   .int_val = entry.key};
+    km.ReconstructFull(req.key_specs, &phys_cell, full_keys.data());
+    RuntimeAggState ast;
+    if (is_count) {
+      ast.count = entry.agg;
+      finished_aggs[0] = Value(entry.agg);
+    } else {
+      ast.has_value = !entry.agg_is_null;
+      ast.int_val = entry.agg;
+      finished_aggs[0] = entry.agg_is_null ? Value() : Value(entry.agg);
+    }
+    SurvivorGroupRow row;
+    if (fast_order_kind != PartOrderKind::kNone) {
+      const auto& ob0 = req.order_bindings[0].binding;
+      RETURN_IF_FAIL(EvaluateNumericOrderValue(
+          ob0,
+          ob0.kind == OutputSlotBinding::Kind::kAgg ? &req.agg_specs[ob0.index]
+                                                    : nullptr,
+          ob0.kind == OutputSlotBinding::Kind::kKey ? &req.key_specs[ob0.index]
+                                                    : nullptr,
+          ob0.kind == OutputSlotBinding::Kind::kAgg ? &ast : nullptr,
+          ob0.kind == OutputSlotBinding::Kind::kKey ? &full_keys[ob0.index]
+                                                    : nullptr,
+          &row.num_null, &row.num_int, &row.num_double));
+    }
+    std::fill(cached_keys.begin(), cached_keys.end(), Value());
+    if (fast_order_kind == PartOrderKind::kNone &&
+        !req.order_bindings.empty()) {
+      row.order_keys.resize(req.order_bindings.size());
+      for (size_t k = 0; k < req.order_bindings.size(); ++k) {
+        ASSIGN_OR_RETURN(Value, ov,
+                         EvaluateBindingValue(req.order_bindings[k].binding,
+                                              req.key_specs, full_keys.data(),
+                                              finished_aggs, &cached_keys));
+        row.order_keys[k] = std::move(ov);
+      }
+    }
+    row.emit_vals.reserve(req.emit_bindings.size());
+    for (const auto& eb : req.emit_bindings) {
+      ASSIGN_OR_RETURN(
+          Value, ev,
+          EvaluateBindingValue(eb, req.key_specs, full_keys.data(),
+                               finished_aggs, &cached_keys));
+      row.emit_vals.push_back(std::move(ev));
+    }
+    PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
+  }
+
+  return FinalizePartitionedRelation(req, single_surv, entries.size(),
+                                     total_scanned, total_scanned, merge_begin,
+                                     "zippy-topk", &surv_charges);
 }
 }  // namespace tinylamb::relational_detail::partitioned_detail

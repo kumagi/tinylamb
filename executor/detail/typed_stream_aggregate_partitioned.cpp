@@ -6738,6 +6738,25 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
                                      "single-key-template", &surv_charges);
 }
 
+StatusOr<std::optional<Relation>> TryRunZippyTopKAggregateRequest(
+    const PartitionedColumnarAggRequest& req) {
+  if (req.candidate_blocks.empty() || req.key_specs.size() != 1 ||
+      !req.stmt.HasLimit() || req.stmt.Limit() == 0 ||
+      req.order_bindings.empty() || !req.positional_having.empty() ||
+      req.any_scalar_distinct || req.agg_specs.size() != 1 ||
+      (req.agg_specs[0].kind != ColAggKind::kCountStar &&
+       req.agg_specs[0].kind != ColAggKind::kSumInt64)) {
+    return std::optional<Relation>{};
+  }
+  ASSIGN_OR_RETURN(
+      KeyProjectionMap, km,
+      BuildKeyProjectionMap(*req.tlcs, req.candidate_blocks, req.key_specs));
+  if (km.phys_specs.size() != 1) {
+    return std::optional<Relation>{};
+  }
+  return TryRunZippyTopKAggregate(req, km);
+}
+
 StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopKRequest(
     const PartitionedColumnarAggRequest& req) {
   if (req.candidate_blocks.size() < 8 || req.key_specs.empty() ||
@@ -6777,6 +6796,22 @@ StatusOr<std::optional<Relation>> TryRunPartitionedColumnarTlcsAggregate(
                      TryRunDirectTwoKeyBoundedIntAggregate(req, &km));
     if (two_key_res) {
       return two_key_res;
+    }
+  }
+
+  // PVLDB 2024 Zippy: single-pass L1-resident exact Top-K aggregation for
+  // single integer/date keys (`ORDER BY COUNT(*) DESC` / `ORDER BY SUM(col)
+  // DESC LIMIT K`).
+  if (!req.order_bindings.empty() && req.stmt.HasLimit() &&
+      req.positional_having.empty() && !req.any_scalar_distinct &&
+      req.agg_specs.size() == 1 &&
+      (req.agg_specs[0].kind == ColAggKind::kCountStar ||
+       req.agg_specs[0].kind == ColAggKind::kSumInt64) &&
+      km.phys_specs.size() == 1) {
+    ASSIGN_OR_RETURN(std::optional<Relation>, zippy_res,
+                     TryRunZippyTopKAggregate(req, km));
+    if (zippy_res.has_value()) {
+      return zippy_res;
     }
   }
 

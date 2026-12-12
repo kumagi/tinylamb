@@ -83,6 +83,11 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
 StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopKRequest(
     const PartitionedColumnarAggRequest& req);
 
+// PVLDB 2024 "Zippy" single-pass L1-resident exact Top-K aggregation for
+// single integer/date keys with `COUNT(*)` or non-negative `SUM(INT64)`.
+StatusOr<std::optional<Relation>> TryRunZippyTopKAggregateRequest(
+    const PartitionedColumnarAggRequest& req);
+
 }  // namespace tinylamb::relational_detail
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_TYPED_STREAM_AGGREGATE_PARTITIONED_HPP
