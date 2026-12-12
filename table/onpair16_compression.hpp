@@ -20,6 +20,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -123,6 +124,24 @@ class OnPair16Encoder {
   // Long tokens (len 9..16): 8-byte prefix -> list of suffixes (longest first).
   std::unordered_map<uint64_t, std::vector<LongSuffix>> long_buckets_;
 };
+
+// TLCS wire-format helpers for TlcsColumnEncoding::kOnPair16.
+// Encodes a VARCHAR block into a self-contained binary frame (returns true only
+// if smaller than raw `bytes + 4*n` unless `allow_larger` is true).
+bool TryEncodeOnPair16VarChar(std::span<const char> bytes,
+                              std::span<const uint32_t> ends,
+                              const uint8_t* nulls, uint32_t n,
+                              std::vector<uint8_t>* out,
+                              bool allow_larger = false);
+
+// Decodes an OnPair16 TLCS VARCHAR frame. Supports full decode, lengths-only
+// decode, and O(length) random-access decode of sorted `selected_rows`.
+bool DecodeOnPair16VarCharBytes(std::span<const uint8_t> encoded,
+                                const uint8_t* nulls, uint32_t n,
+                                std::vector<uint8_t>* bytes_out,
+                                std::vector<uint32_t>* ends_out,
+                                bool lengths_only = false,
+                                std::span<const uint32_t> selected_rows = {});
 
 }  // namespace tinylamb
 

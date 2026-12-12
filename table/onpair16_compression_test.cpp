@@ -213,5 +213,75 @@ TEST(OnPair16CompressionTest, MicrobenchmarkCompressionDecodeAndRandomAccess) {
 #endif
 }
 
+TEST(OnPair16Test, TlcsWireRoundTripNullsLengthsAndSelectedRows) {
+  constexpr uint32_t kN = 1024;
+  std::vector<std::string> raw_strings(kN);
+  std::vector<uint8_t> nulls(kN, 0);
+  std::string concat;
+  std::vector<uint32_t> ends;
+  ends.reserve(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    if (i % 19 == 0) {
+      nulls[i] = 1;
+    } else if (i % 23 == 0) {
+      raw_strings[i] = "";
+    } else {
+      raw_strings[i] = "service/region-" + std::to_string(i % 7) + "/order-" +
+                       std::to_string(10000 + i) + "/status-ok";
+    }
+    concat.append(raw_strings[i]);
+    ends.push_back(static_cast<uint32_t>(concat.size()));
+  }
+
+  std::vector<uint8_t> wire;
+  ASSERT_TRUE(TryEncodeOnPair16VarChar(concat, ends, nulls.data(), kN, &wire));
+  EXPECT_LT(wire.size(), concat.size() + (kN * 4U));
+
+  std::vector<uint8_t> dec_bytes;
+  std::vector<uint32_t> dec_ends;
+  ASSERT_TRUE(DecodeOnPair16VarCharBytes(wire, nulls.data(), kN, &dec_bytes,
+                                         &dec_ends));
+  ASSERT_EQ(dec_ends.size(), kN);
+  uint32_t prev = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint32_t cur = dec_ends[i];
+    ASSERT_GE(cur, prev);
+    const std::string_view got(
+        reinterpret_cast<const char*>(dec_bytes.data() + prev), cur - prev);
+    if (nulls[i] != 0) {
+      EXPECT_TRUE(got.empty());
+    } else {
+      EXPECT_EQ(got, raw_strings[i]) << "row " << i;
+    }
+    prev = cur;
+  }
+
+  std::vector<uint8_t> len_bytes;
+  std::vector<uint32_t> len_ends;
+  ASSERT_TRUE(DecodeOnPair16VarCharBytes(wire, nulls.data(), kN, &len_bytes,
+                                         &len_ends, /*lengths_only=*/true));
+  EXPECT_TRUE(len_bytes.empty());
+  EXPECT_EQ(len_ends, dec_ends);
+
+  const std::array<uint32_t, 5> sel = {0, 1, 19, 23, 777};
+  std::vector<uint8_t> sel_bytes;
+  std::vector<uint32_t> sel_ends;
+  ASSERT_TRUE(DecodeOnPair16VarCharBytes(wire, nulls.data(), kN, &sel_bytes,
+                                         &sel_ends, /*lengths_only=*/false,
+                                         sel));
+  ASSERT_EQ(sel_ends.size(), kN);
+  for (const uint32_t r : sel) {
+    const uint32_t beg = r == 0 ? 0U : sel_ends[r - 1];
+    const uint32_t end = sel_ends[r];
+    const std::string_view got(
+        reinterpret_cast<const char*>(sel_bytes.data() + beg), end - beg);
+    if (nulls[r] != 0) {
+      EXPECT_TRUE(got.empty());
+    } else {
+      EXPECT_EQ(got, raw_strings[r]) << "selected row " << r;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

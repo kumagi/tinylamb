@@ -5409,5 +5409,119 @@ TEST(TlcsFileTest, AlpDoubleEncodingCompactsScansAndPointReadsBitExact) {
   }
 }
 
+TEST(TlcsFileTest, OnPair16EncodingCompactsScansSelectedRowsAndPointReads) {
+  const std::string prefix = "tlcs_onpair16_e2e_" + RandomString();
+  constexpr int64_t kRows = 2048;
+  std::vector<std::optional<std::string>> expected(kRows);
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    Schema sc("op16_t", {Column("id", ValueType::kInt64),
+                         Column("payload", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "op16_t"));
+      for (int64_t i = 0; i < kRows; ++i) {
+        if (i % 41 == 0) {
+          expected[i] = std::nullopt;
+          ASSERT_SUCCESS(
+              tbl.Insert(ctx.txn_, Row({Value(i), Value()})).GetStatus());
+        } else if (i % 53 == 0) {
+          expected[i] = "";
+          ASSERT_SUCCESS(
+              tbl.Insert(ctx.txn_, Row({Value(i), Value("")})).GetStatus());
+        } else {
+          std::string s = "tenant_" + std::to_string(i % 9) + "/catalog/item_" +
+                          std::to_string(100000 + i) + "/variant_" +
+                          std::to_string(i % 13);
+          expected[i] = s;
+          ASSERT_SUCCESS(
+              tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
+                  .GetStatus());
+        }
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      ScopedEnvVar force_op16("TINYLAMB_FORCE_SCHEME", "ONPAIR16");
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "op16_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  TransactionContext rctx = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, "op16_t"));
+  std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_GT(tlcs->BlockCount(), 0U);
+
+  size_t op16_blocks = 0;
+  for (uint32_t g = 0; g < tlcs->DirGroupCount(); ++g) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                          tlcs->GetDirGroup(g));
+    for (const auto& blk : dg->blocks) {
+      if (blk.columns[1].encoding == TlcsColumnEncoding::kOnPair16) {
+        ++op16_blocks;
+      }
+    }
+  }
+  EXPECT_GT(op16_blocks, 0U);
+
+  const Schema& sc = tbl.GetSchema();
+  const std::array<slot_t, 2> cols = {0, 1};
+  TlcsFile::DecodedBlock dblk;
+  std::vector<uint8_t> seen(kRows, 0);
+  for (uint32_t b = 0; b < tlcs->BlockCount(); ++b) {
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumns(b, cols, sc, &dblk));
+    const auto& id_col = dblk.Column(0);
+    const auto& str_col = dblk.Column(1);
+    for (uint32_t r = 0; r < dblk.row_count; ++r) {
+      const int64_t id = id_col.int_cells[r];
+      ASSERT_GE(id, 0);
+      ASSERT_LT(id, kRows);
+      seen[id] = 1;
+      if (!expected[id].has_value()) {
+        EXPECT_TRUE(str_col.IsNull(r)) << "id=" << id;
+      } else {
+        ASSERT_FALSE(str_col.IsNull(r)) << "id=" << id;
+        EXPECT_EQ(str_col.VarcharAt(r), *expected[id]) << "id=" << id;
+      }
+    }
+
+    const std::array<uint32_t, 3> sel = {0U, 41U, 100U};
+    if (dblk.row_count > 100U) {
+      TlcsFile::DecodedBlock sblk;
+      std::vector<uint8_t> scratch;
+      ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+          b, cols, sc, &sblk, /*materialize_dict_ints=*/true, &scratch, {},
+          /*read_projected_streams_directly=*/false, sel));
+      for (const uint32_t r : sel) {
+        const int64_t id = sblk.Column(0).int_cells[r];
+        if (!expected[id].has_value()) {
+          EXPECT_TRUE(sblk.Column(1).IsNull(r));
+        } else {
+          EXPECT_EQ(sblk.Column(1).VarcharAt(r), *expected[id]);
+        }
+      }
+    }
+
+    Row pt;
+    ASSERT_SUCCESS(tlcs->DecodeSingleRowByBlockIndex(b, 7, sc, &pt));
+    const int64_t pid = pt[0].value.int_value;
+    if (!expected[pid].has_value()) {
+      EXPECT_TRUE(pt[1].IsNull());
+    } else {
+      EXPECT_EQ(pt[1].value.varchar_value, *expected[pid]);
+    }
+  }
+  for (int64_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(seen[i], 1U) << "missing row id=" << i;
+  }
+
+  reopened->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
