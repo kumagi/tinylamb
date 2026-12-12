@@ -84,7 +84,8 @@ Status ComputeWindowColumns(
     TransactionContext& context,
     const std::vector<const WindowFunctionCallExpression*>& windows,
     std::vector<Row>& rows, const Schema& schema, const Scope* outer,
-    const CteMap& ctes, std::vector<std::vector<Value>>* outputs);
+    const CteMap& ctes, std::vector<std::vector<Value>>* outputs,
+    bool enable_coeval = true);
 
 // Evaluates `win_nodes` directly over a `HasColumnarOnly()` relation without
 // full row materialization, emitting a `HasColumnarOnly()` relation (or empty
