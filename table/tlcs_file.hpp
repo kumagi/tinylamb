@@ -95,6 +95,9 @@ enum class TlcsColumnEncoding : uint8_t {
   // ALP lossless floating-point compression on FastLanes 1024-value tiles
   // (Afroozeh et al., SIGMOD 2024 / FastLanes PVLDB 2025).
   kAlpDouble = 14,
+  // OnPair16 dictionary string compression with 16B SIMD decode and O(1)
+  // random access (arXiv 2025).
+  kOnPair16 = 15,
 };
 
 enum class TlcsDictKind : uint8_t {

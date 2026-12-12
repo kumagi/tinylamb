@@ -42,6 +42,7 @@
 
 #include "common/platform/process.hpp"
 #include "table/alp_compression.hpp"
+#include "table/onpair16_compression.hpp"
 #include "table/tlcs_compression.hpp"
 #include "table/tlcs_import.hpp"
 
@@ -1177,10 +1178,15 @@ Status FlushStagedBlock(const BlockStaging& stage,
           platform::GetEnv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING");
       return env == nullptr || std::strcmp(env, "0") == 0;
     }();
+    const char* force_scheme_env = platform::GetEnv("TINYLAMB_FORCE_SCHEME");
+    const bool force_onpair16 =
+        force_scheme_env != nullptr &&
+        std::strcmp(force_scheme_env, "ONPAIR16") == 0;
     const bool force_pax_scheme =
-        use_pax_native && platform::GetEnv("TINYLAMB_FORCE_SCHEME") != nullptr;
+        use_pax_native && force_scheme_env != nullptr && !force_onpair16;
     bool encoded_dict = false;
-    if (!force_pax_scheme && !online_dicts[c].Overflowed()) {
+    if (!force_pax_scheme && !(force_onpair16 && IsByteStringType(sc.type)) &&
+        !online_dicts[c].Overflowed()) {
       if (sc.type == ValueType::kInt64 || sc.type == ValueType::kDate) {
         encoded_dict = online_dicts[c].TryEncodeBlockInts(
             sc.ints.data(), nulls_ptr, n, sc.has_null, &scratch_codes);
@@ -1457,6 +1463,23 @@ Status FlushStagedBlock(const BlockStaging& stage,
       meta.data_size = static_cast<uint64_t>(n) * 8ULL;
       RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
     } else if (IsByteStringType(sc.type)) {
+      if (enable_compression && force_onpair16 && n > 0) {
+        const auto vc_bytes = std::span<const char>(
+            reinterpret_cast<const char*>(sc.varchar_bytes.data()),
+            sc.varchar_bytes.size());
+        const auto vc_ends = std::span<const uint32_t>(sc.varchar_ends.data(),
+                                                       sc.varchar_ends.size());
+        std::vector<uint8_t> op_buf;
+        if (TryEncodeOnPair16VarChar(vc_bytes, vc_ends, nulls_ptr, n, &op_buf,
+                                     /*allow_larger=*/true)) {
+          meta.encoding = TlcsColumnEncoding::kOnPair16;
+          RETURN_IF_FAIL(writer.AlignTo8());
+          meta.data_offset = writer.Offset();
+          meta.data_size = op_buf.size();
+          RETURN_IF_FAIL(writer.Append(op_buf.data(), op_buf.size()));
+          continue;
+        }
+      }
       if (enable_compression && force_pax_scheme && n > 0) {
         const PaxNativeBlock pax_blk = EncodePaxNativeVarcharBlock(
             sc.varchar_bytes, sc.varchar_ends,
@@ -1542,7 +1565,16 @@ Status FlushStagedBlock(const BlockStaging& stage,
               consider(TlcsColumnEncoding::kPaxNativeVarChar, scratch_for);
             }
           }
-          // 5. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
+          // 5. OnPair16 dictionary string compression (O(1) random access).
+          if (platform::GetEnv("TINYLAMB_DISABLE_ONPAIR16") == nullptr &&
+              (!tlcs_compression::HasZstdSupport() ||
+               best_enc == TlcsColumnEncoding::kVarChar ||
+               best_size > raw_total / 2) &&
+              TryEncodeOnPair16VarChar(vc_bytes, vc_ends, nulls_ptr, n,
+                                       &cand)) {
+            consider(TlcsColumnEncoding::kOnPair16, cand);
+          }
+          // 6. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
           if (!tlcs_compression::HasZstdSupport() &&
               tlcs_compression::TryEncodeVarCharPhraseTable(
                   vc_bytes, vc_ends, nulls_ptr, n, &cand)) {
@@ -1933,7 +1965,7 @@ Status ParseDirGroupBody(std::span<const uint8_t> raw, uint32_t block_count,
           !ReadU32(body_span, &dpos, &m.max_code)) {
         return StatusError(StatusCode::kCorrupt, "tlcs col meta truncated");
       }
-      if (enc > static_cast<uint32_t>(TlcsColumnEncoding::kAlpDouble)) {
+      if (enc > static_cast<uint32_t>(TlcsColumnEncoding::kOnPair16)) {
         return StatusError(StatusCode::kCorrupt,
                            "tlcs unknown column encoding");
       }
@@ -2076,6 +2108,7 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
         case TlcsColumnEncoding::kVarCharPhraseTable:
         case TlcsColumnEncoding::kZstdVarChar:
         case TlcsColumnEncoding::kPaxNativeVarChar:
+        case TlcsColumnEncoding::kOnPair16:
           if (!IsByteStringType(m.type) || (n > 0 && m.data_size == 0) ||
               !in_file(m.data_offset, m.data_size)) {
             return false;
@@ -2281,7 +2314,8 @@ bool IsCompressedVarCharEncoding(TlcsColumnEncoding enc) noexcept {
          enc == TlcsColumnEncoding::kVarCharFrontDict ||
          enc == TlcsColumnEncoding::kVarCharPhraseTable ||
          enc == TlcsColumnEncoding::kZstdVarChar ||
-         enc == TlcsColumnEncoding::kPaxNativeVarChar;
+         enc == TlcsColumnEncoding::kPaxNativeVarChar ||
+         enc == TlcsColumnEncoding::kOnPair16;
 }
 
 bool IsCompressedNumericEncoding(TlcsColumnEncoding enc) noexcept {
@@ -2337,6 +2371,12 @@ bool DecodeCompressedVarCharPayload(
     case TlcsColumnEncoding::kPaxNativeVarChar:
       return DecodePaxNativeVarcharBytes(raw, nulls, n, bytes_out, ends_out,
                                          lengths_only);
+    case TlcsColumnEncoding::kOnPair16:
+      if (!selected_rows.empty() && selected_rows_applied != nullptr) {
+        *selected_rows_applied = true;
+      }
+      return DecodeOnPair16VarCharBytes(raw, nulls, n, bytes_out, ends_out,
+                                        lengths_only, selected_rows);
     case TlcsColumnEncoding::kZstdVarChar: {
       uint8_t tag = 0;
       uint8_t subtag = 0;
@@ -5729,7 +5769,8 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       case TlcsColumnEncoding::kVarCharFrontDict:
       case TlcsColumnEncoding::kVarCharPhraseTable:
       case TlcsColumnEncoding::kZstdVarChar:
-      case TlcsColumnEncoding::kPaxNativeVarChar: {
+      case TlcsColumnEncoding::kPaxNativeVarChar:
+      case TlcsColumnEncoding::kOnPair16: {
         chunk.dict_codes.clear();
         chunk.int_cells.clear();
         std::span<const uint8_t> enc;
@@ -6362,7 +6403,8 @@ Status TlcsFile::DecodeSingleRowByBlockIndex(uint32_t block_idx,
       case TlcsColumnEncoding::kVarCharFrontDict:
       case TlcsColumnEncoding::kVarCharPhraseTable:
       case TlcsColumnEncoding::kZstdVarChar:
-      case TlcsColumnEncoding::kPaxNativeVarChar: {
+      case TlcsColumnEncoding::kPaxNativeVarChar:
+      case TlcsColumnEncoding::kOnPair16: {
         std::vector<uint8_t> enc(meta.data_size);
         if (meta.data_size > 0) {
           RETURN_IF_FAIL(

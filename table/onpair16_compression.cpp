@@ -242,4 +242,304 @@ OnPair16Encoder::CompressedColumn OnPair16Encoder::Compress(
   return col;
 }
 
+namespace {
+
+constexpr uint32_t kOnPair16WireMagic = 0x3631504FU;  // "OP16"
+constexpr size_t kOnPair16WireHeaderBytes = 16U;
+
+inline void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
+  out->push_back(static_cast<uint8_t>(v & 0xFFU));
+  out->push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+}
+
+inline void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
+  out->push_back(static_cast<uint8_t>(v & 0xFFU));
+  out->push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+  out->push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+  out->push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+}
+
+inline uint32_t ReadU32LeUnchecked(const uint8_t* p) noexcept {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+         (static_cast<uint32_t>(p[2]) << 16U) |
+         (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+inline uint16_t ReadU16LeUnchecked(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>(p[0]) |
+         static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8U);
+}
+
+}  // namespace
+
+bool TryEncodeOnPair16VarChar(std::span<const char> bytes,
+                              std::span<const uint32_t> ends,
+                              const uint8_t* nulls, uint32_t n,
+                              std::vector<uint8_t>* out, bool allow_larger) {
+  out->clear();
+  if (n == 0 || ends.size() != n) {
+    return false;
+  }
+  const size_t raw_total = bytes.size() + (static_cast<size_t>(n) * 4ULL);
+  if (!allow_larger && (n < 16 || bytes.size() < 256)) {
+    return false;
+  }
+
+  std::vector<std::string_view> inputs(n);
+  uint32_t prev_end = 0;
+  for (uint32_t r = 0; r < n; ++r) {
+    const uint32_t cur_end = ends[r];
+    if (cur_end < prev_end || cur_end > bytes.size()) {
+      return false;
+    }
+    if (nulls == nullptr || nulls[r] == 0) {
+      inputs[r] = std::string_view(bytes.data() + prev_end, cur_end - prev_end);
+    }
+    prev_end = cur_end;
+  }
+
+  OnPair16Encoder encoder;
+  const OnPair16Encoder::CompressedColumn col = encoder.Compress(inputs);
+  const auto dict_size = static_cast<uint32_t>(col.dict_lens.size());
+  const auto total_tokens = static_cast<uint32_t>(col.tokens.size());
+  if (dict_size < 256U || dict_size > OnPair16Encoder::kMaxDictSize) {
+    return false;
+  }
+
+  // Only store dictionary entries >= 256 (0..255 are implicit 1-byte literals).
+  const uint32_t extra_dict = dict_size - 256U;
+  size_t dict_payload_bytes = 0;
+  for (uint32_t i = 256U; i < dict_size; ++i) {
+    dict_payload_bytes += col.dict_lens[i];
+  }
+  const size_t wire_size = kOnPair16WireHeaderBytes + extra_dict +
+                           dict_payload_bytes +
+                           (static_cast<size_t>(n) * sizeof(uint32_t)) +
+                           (static_cast<size_t>(total_tokens) * sizeof(uint16_t));
+  if (!allow_larger && wire_size >= raw_total) {
+    return false;
+  }
+
+  out->reserve(wire_size);
+  AppendU32Le(out, kOnPair16WireMagic);
+  AppendU32Le(out, n);
+  AppendU32Le(out, dict_size);
+  AppendU32Le(out, total_tokens);
+  for (uint32_t i = 256U; i < dict_size; ++i) {
+    out->push_back(col.dict_lens[i]);
+  }
+  for (uint32_t i = 256U; i < dict_size; ++i) {
+    const uint8_t l = col.dict_lens[i];
+    const auto* p = reinterpret_cast<const uint8_t*>(col.dict_bytes[i].data());
+    out->insert(out->end(), p, p + l);
+  }
+  for (uint32_t r = 0; r < n; ++r) {
+    AppendU32Le(out, col.offsets[r + 1]);
+  }
+  for (const uint16_t tid : col.tokens) {
+    AppendU16Le(out, tid);
+  }
+  return out->size() == wire_size;
+}
+
+bool DecodeOnPair16VarCharBytes(std::span<const uint8_t> encoded,
+                                const uint8_t* nulls, uint32_t n,
+                                std::vector<uint8_t>* bytes_out,
+                                std::vector<uint32_t>* ends_out,
+                                bool lengths_only,
+                                std::span<const uint32_t> selected_rows) {
+  if (encoded.size() < kOnPair16WireHeaderBytes) {
+    return false;
+  }
+  const uint8_t* const base = encoded.data();
+  const uint32_t magic = ReadU32LeUnchecked(base);
+  const uint32_t wire_n = ReadU32LeUnchecked(base + 4U);
+  const uint32_t dict_size = ReadU32LeUnchecked(base + 8U);
+  const uint32_t total_tokens = ReadU32LeUnchecked(base + 12U);
+  if (magic != kOnPair16WireMagic || wire_n != n || dict_size < 256U ||
+      dict_size > OnPair16Encoder::kMaxDictSize) {
+    return false;
+  }
+
+  const uint32_t extra_dict = dict_size - 256U;
+  size_t pos = kOnPair16WireHeaderBytes;
+  if (extra_dict > encoded.size() - pos) {
+    return false;
+  }
+  const uint8_t* const extra_lens = base + pos;
+  pos += extra_dict;
+
+  thread_local std::vector<std::array<uint8_t, OnPair16Encoder::kMaxTokenLen>>
+      dict_bytes;
+  thread_local std::vector<uint8_t> dict_lens;
+  if (dict_bytes.size() < 256U) {
+    dict_bytes.resize(256U);
+    dict_lens.assign(256U, 1U);
+    for (size_t b = 0; b < 256U; ++b) {
+      dict_bytes[b].fill(0U);
+      dict_bytes[b][0] = static_cast<uint8_t>(b);
+    }
+  }
+  dict_bytes.resize(dict_size);
+  dict_lens.resize(dict_size);
+
+  size_t dict_payload_bytes = 0;
+  for (uint32_t i = 0; i < extra_dict; ++i) {
+    const uint8_t l = extra_lens[i];
+    if (l == 0U || l > OnPair16Encoder::kMaxTokenLen) {
+      return false;
+    }
+    dict_lens[256U + i] = l;
+    dict_payload_bytes += l;
+  }
+  if (dict_payload_bytes > encoded.size() - pos) {
+    return false;
+  }
+  if (!lengths_only) {
+    for (uint32_t i = 0; i < extra_dict; ++i) {
+      const uint8_t l = extra_lens[i];
+      auto& slot = dict_bytes[256U + i];
+      slot.fill(0U);
+      std::memcpy(slot.data(), base + pos, l);
+      pos += l;
+    }
+  } else {
+    pos += dict_payload_bytes;
+  }
+
+  const size_t offsets_bytes = static_cast<size_t>(n) * sizeof(uint32_t);
+  const size_t tokens_bytes = static_cast<size_t>(total_tokens) * sizeof(uint16_t);
+  if (offsets_bytes + tokens_bytes != encoded.size() - pos) {
+    return false;
+  }
+  const uint8_t* const offsets_ptr = base + pos;
+  const uint8_t* const tokens_ptr = offsets_ptr + offsets_bytes;
+
+  const auto read_end = [offsets_ptr](uint32_t r) noexcept -> uint32_t {
+    return ReadU32LeUnchecked(offsets_ptr + (static_cast<size_t>(r) * 4U));
+  };
+  const auto read_tok = [tokens_ptr](uint32_t ti) noexcept -> uint16_t {
+    return ReadU16LeUnchecked(tokens_ptr + (static_cast<size_t>(ti) * 2U));
+  };
+
+  if (lengths_only) {
+    bytes_out->clear();
+    ends_out->resize(n);
+    uint64_t total = 0;
+    uint32_t prev_tok = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      const uint32_t cur_tok = read_end(r);
+      if (cur_tok < prev_tok || cur_tok > total_tokens) {
+        return false;
+      }
+      if (nulls == nullptr || nulls[r] == 0) {
+        for (uint32_t ti = prev_tok; ti < cur_tok; ++ti) {
+          const uint16_t tid = read_tok(ti);
+          if (tid >= dict_size) {
+            return false;
+          }
+          total += dict_lens[tid];
+        }
+      }
+      (*ends_out)[r] = static_cast<uint32_t>(total);
+      prev_tok = cur_tok;
+    }
+    return true;
+  }
+
+  if (!selected_rows.empty()) {
+    for (size_t si = 0; si < selected_rows.size(); ++si) {
+      if (selected_rows[si] >= n ||
+          (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
+        return false;
+      }
+    }
+    // First pass: exact decoded byte total for selected rows only (O(selected)).
+    uint64_t total_bytes = 0;
+    for (const uint32_t row : selected_rows) {
+      if (nulls != nullptr && nulls[row] != 0) {
+        continue;
+      }
+      const uint32_t beg = row == 0 ? 0U : read_end(row - 1U);
+      const uint32_t end = read_end(row);
+      if (end < beg || end > total_tokens) {
+        return false;
+      }
+      for (uint32_t ti = beg; ti < end; ++ti) {
+        const uint16_t tid = read_tok(ti);
+        if (tid >= dict_size) {
+          return false;
+        }
+        total_bytes += dict_lens[tid];
+      }
+    }
+    bytes_out->resize(static_cast<size_t>(total_bytes) +
+                      OnPair16Encoder::kMaxTokenLen);
+    ends_out->resize(n);
+    uint8_t* const out_base = bytes_out->data();
+    uint32_t packed = 0;
+    uint32_t next_row = 0;
+    for (const uint32_t row : selected_rows) {
+      std::fill_n(ends_out->begin() + next_row, row - next_row, packed);
+      if (nulls == nullptr || nulls[row] == 0) {
+        const uint32_t beg = row == 0 ? 0U : read_end(row - 1U);
+        const uint32_t end = read_end(row);
+        for (uint32_t ti = beg; ti < end; ++ti) {
+          const uint16_t tid = read_tok(ti);
+          std::memcpy(out_base + packed, dict_bytes[tid].data(),
+                      OnPair16Encoder::kMaxTokenLen);
+          packed += dict_lens[tid];
+        }
+      }
+      (*ends_out)[row] = packed;
+      next_row = row + 1U;
+    }
+    std::fill(ends_out->begin() + next_row, ends_out->end(), packed);
+    bytes_out->resize(packed);
+    return true;
+  }
+
+  // Full column decode with branchless 16-byte SIMD copy.
+  uint64_t total_bytes = 0;
+  uint32_t prev_tok = 0;
+  for (uint32_t r = 0; r < n; ++r) {
+    const uint32_t cur_tok = read_end(r);
+    if (cur_tok < prev_tok || cur_tok > total_tokens) {
+      return false;
+    }
+    if (nulls == nullptr || nulls[r] == 0) {
+      for (uint32_t ti = prev_tok; ti < cur_tok; ++ti) {
+        const uint16_t tid = read_tok(ti);
+        if (tid >= dict_size) {
+          return false;
+        }
+        total_bytes += dict_lens[tid];
+      }
+    }
+    prev_tok = cur_tok;
+  }
+
+  bytes_out->resize(static_cast<size_t>(total_bytes) +
+                    OnPair16Encoder::kMaxTokenLen);
+  ends_out->resize(n);
+  uint8_t* const out_base = bytes_out->data();
+  uint32_t written = 0;
+  prev_tok = 0;
+  for (uint32_t r = 0; r < n; ++r) {
+    const uint32_t cur_tok = read_end(r);
+    if (nulls == nullptr || nulls[r] == 0) {
+      for (uint32_t ti = prev_tok; ti < cur_tok; ++ti) {
+        const uint16_t tid = read_tok(ti);
+        std::memcpy(out_base + written, dict_bytes[tid].data(),
+                    OnPair16Encoder::kMaxTokenLen);
+        written += dict_lens[tid];
+      }
+    }
+    (*ends_out)[r] = written;
+    prev_tok = cur_tok;
+  }
+  bytes_out->resize(written);
+  return true;
+}
+
 }  // namespace tinylamb
