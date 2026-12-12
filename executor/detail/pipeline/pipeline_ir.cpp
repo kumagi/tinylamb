@@ -8,6 +8,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/vectorized_chunk_compactor.hpp"
 
 namespace tinylamb {
 
@@ -138,6 +139,7 @@ std::optional<uint64_t> StreamingExecutorSource::TryExactUnfilteredRowCount(
 
 namespace {
 
+std::atomic<uint64_t> g_compacted_flushes{0};
 thread_local const PipelineExecutor* tl_render_executor = nullptr;
 
 class ScopedRenderExecutor {
@@ -357,12 +359,40 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
 
   RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
   RETURN_IF_FAIL(stage->source->Open(ctx_.get()));
+  const bool enable_compaction =
+      !stage->operators.empty() &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_CHUNK_COMPACTION") ==
+          nullptr;
   if (dop == 1) {
     for (const auto& op : stage->operators) {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
 
     DataChunk batch;
+    DataChunk compact_buf;
+    size_t compact_sources = 0;
+    AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
+    auto consume_and_spill = [&](const DataChunk& chunk,
+                                 bool compacted) -> Status {
+      const auto t0 = enable_compaction ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+      RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, chunk));
+      if (enable_compaction) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        compactor_ctrl.ObserveWindow(
+            static_cast<uint64_t>(std::max<int64_t>(1, dt)), chunk.Size());
+        if (compacted) {
+          g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (ctx_->grant.SpillRequested()) {
+        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
+        (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+      }
+      return Status::kSuccess;
+    };
     bool exhausted = false;
     while (!exhausted) {
       if (ctx_->txn != nullptr) {
@@ -376,13 +406,39 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         break;
       }
       RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
-      if (!batch.Empty()) {
-        RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, batch));
-        if (ctx_->grant.SpillRequested()) {
-          RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-          (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
-        }
+      if (batch.Empty()) {
+        continue;
       }
+      if (!enable_compaction) {
+        RETURN_IF_FAIL(consume_and_spill(batch, false));
+        continue;
+      }
+      const size_t threshold = compactor_ctrl.CurrentThresholdRows();
+      if (threshold == 0 || (compact_buf.Empty() && batch.Size() >= threshold)) {
+        RETURN_IF_FAIL(consume_and_spill(batch, false));
+        continue;
+      }
+      if (!compact_buf.Empty() &&
+          compact_buf.Size() + batch.Size() > kDefaultVectorSize) {
+        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2));
+        compact_buf.Reset();
+        compact_sources = 0;
+      }
+      if (compact_buf.Empty() && batch.Size() >= threshold) {
+        RETURN_IF_FAIL(consume_and_spill(batch, false));
+        continue;
+      }
+      compact_buf.AppendChunk(batch);
+      ++compact_sources;
+      if (compact_buf.Size() >= threshold) {
+        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2));
+        compact_buf.Reset();
+        compact_sources = 0;
+      }
+    }
+    if (!compact_buf.Empty()) {
+      RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2));
+      compact_buf.Reset();
     }
   } else {
     // Prepare per-worker operator chains deterministically before spawning
@@ -417,6 +473,27 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
       DataChunk batch;
       DataChunk scratch;
+      DataChunk compact_buf;
+      size_t compact_sources = 0;
+      AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
+      auto consume_worker = [&](const DataChunk& chunk,
+                                bool compacted) -> Status {
+        const auto t0 = enable_compaction
+                            ? std::chrono::steady_clock::now()
+                            : std::chrono::steady_clock::time_point{};
+        const Status st = stage->sink->Consume(ctx_.get(), worker_id, chunk);
+        if (st.ok() && enable_compaction) {
+          const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          compactor_ctrl.ObserveWindow(
+              static_cast<uint64_t>(std::max<int64_t>(1, dt)), chunk.Size());
+          if (compacted) {
+            g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        return st;
+      };
       auto apply_local_ops = [&](DataChunk* chunk, bool* exhausted) -> Status {
         for (const auto& op : worker_ops[worker_id]) {
           if (chunk->Empty()) {
@@ -479,14 +556,53 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           if (exhausted) {
             stop.store(true, std::memory_order_release);
           }
-          if (!batch.Empty()) {
-            const Status consume_st =
-                stage->sink->Consume(ctx_.get(), worker_id, batch);
-            if (!consume_st.ok()) {
-              worker_statuses[worker_id] = consume_st;
-              stop.store(true, std::memory_order_release);
-              break;
+          if (batch.Empty()) {
+            continue;
+          }
+          Status consume_st = Status::kSuccess;
+          if (!enable_compaction) {
+            consume_st = consume_worker(batch, false);
+          } else {
+            const size_t threshold = compactor_ctrl.CurrentThresholdRows();
+            if (threshold == 0 ||
+                (compact_buf.Empty() && batch.Size() >= threshold)) {
+              consume_st = consume_worker(batch, false);
+            } else {
+              if (!compact_buf.Empty() &&
+                  compact_buf.Size() + batch.Size() > kDefaultVectorSize) {
+                consume_st = consume_worker(compact_buf, compact_sources >= 2);
+                compact_buf.Reset();
+                compact_sources = 0;
+              }
+              if (consume_st.ok()) {
+                if (compact_buf.Empty() && batch.Size() >= threshold) {
+                  consume_st = consume_worker(batch, false);
+                } else {
+                  compact_buf.AppendChunk(batch);
+                  ++compact_sources;
+                  if (compact_buf.Size() >= threshold) {
+                    consume_st =
+                        consume_worker(compact_buf, compact_sources >= 2);
+                    compact_buf.Reset();
+                    compact_sources = 0;
+                  }
+                }
+              }
             }
+          }
+          if (!consume_st.ok()) {
+            worker_statuses[worker_id] = consume_st;
+            stop.store(true, std::memory_order_release);
+            break;
+          }
+        }
+        if (worker_statuses[worker_id].ok() && !compact_buf.Empty()) {
+          const Status flush_st =
+              consume_worker(compact_buf, compact_sources >= 2);
+          compact_buf.Reset();
+          if (!flush_st.ok()) {
+            worker_statuses[worker_id] = flush_st;
+            stop.store(true, std::memory_order_release);
           }
         }
       } catch (const std::bad_alloc&) {
@@ -812,6 +928,14 @@ PipelineExecutionMetrics PipelineExecutor::Metrics() const {
     return ctx_->Snapshot();
   }
   return completed_metrics_;
+}
+
+uint64_t PipelineExecutor::CompactedFlushCountForTest() noexcept {
+  return g_compacted_flushes.load(std::memory_order_relaxed);
+}
+
+void PipelineExecutor::ResetCompactedFlushCountForTest() noexcept {
+  g_compacted_flushes.store(0, std::memory_order_relaxed);
 }
 
 void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,

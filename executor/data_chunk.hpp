@@ -201,6 +201,9 @@ class DataChunk {
   // chunk the layout is inferred from the source column types.
   void AppendGather(const DataChunk& source, const uint32_t* selection,
                     size_t count);
+  // Appends all rows of `source` column-wise (slice copy + zone-map merge),
+  // inferring layout and column names on an empty chunk.
+  void AppendChunk(const DataChunk& source);
   void AppendGatherProjected(const DataChunk& source, const uint32_t* selection,
                              size_t count,
                              std::span<const size_t> projected_cols);

@@ -464,6 +464,11 @@ class PipelineExecutor final : public ExecutorBase {
     return graph_.output_schema;
   }
 
+  // Observability counters for SIGMOD'25 adaptive data chunk compaction in
+  // ExecuteBlockingStage (used by E2E tests).
+  [[nodiscard]] static uint64_t CompactedFlushCountForTest() noexcept;
+  static void ResetCompactedFlushCountForTest() noexcept;
+
  private:
   friend class DeferredPipelineSource;
   [[nodiscard]] Status Initialize();
