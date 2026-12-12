@@ -561,6 +561,7 @@ tinylamb_add_layer(tinylamb_table
         table/fastlanes_bitpack.cpp
         table/alp_compression.cpp
         table/fastlanes_for.cpp
+        table/fastlanes_delta.cpp
         table/fastlanes_rle.cpp
         table/onpair16_compression.cpp
         table/tlcs_compression.cpp
@@ -1582,6 +1583,7 @@ add_simple_test(table/table_statistics_test.cpp)
 add_simple_test(table/fastlanes_bitpack_test.cpp)
 add_simple_test(table/alp_compression_test.cpp)
 add_simple_test(table/fastlanes_for_test.cpp)
+add_simple_test(table/fastlanes_delta_test.cpp)
 add_simple_test(table/fastlanes_rle_test.cpp)
 add_simple_test(table/onpair16_compression_test.cpp)
 if(TINYLAMB_HAS_ZSTD)
