@@ -1,0 +1,259 @@
+/**
+ * Copyright 2026 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "common/random_string.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/window_eval.hpp"
+#include "expression/expression.hpp"
+#include "expression/window_function_expression.hpp"
+#include "type/column.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+#include "type/value.hpp"
+#include "type/value_type.hpp"
+
+namespace tinylamb {
+namespace {
+
+std::shared_ptr<WindowFunctionCallExpression> MakeWindow(
+    const std::string& fn, const std::string& arg_col, bool with_order,
+    bool rows_frame) {
+  auto w = std::make_shared<WindowFunctionCallExpression>();
+  w->function = fn;
+  if (!arg_col.empty()) {
+    w->args = {ColumnValueExp(arg_col)};
+  }
+  w->partition_by = {ColumnValueExp("g")};
+  if (with_order) {
+    WindowOrderTerm term;
+    term.expression = ColumnValueExp("ts");
+    term.ascending = true;
+    w->order_by = {term};
+  }
+  if (rows_frame) {
+    w->has_frame = true;
+    w->frame_unit = WindowFrameUnit::kRows;
+    w->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+    w->frame_end.type = WindowFrameBoundType::kCurrentRow;
+  }
+  return w;
+}
+
+class WindowCoEvalTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    database_ = Database::Create("window_coeval-" + RandomString()).MoveValue();
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  }
+  void TearDown() override {
+    context_.reset();
+    if (database_ != nullptr) {
+      database_->DeleteAll();
+    }
+    database_.reset();
+  }
+
+  std::unique_ptr<Database> database_;
+  std::unique_ptr<TransactionContext> context_;
+};
+
+TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
+  const Schema schema("t", {Column("g", ValueType::kInt64),
+                            Column("ts", ValueType::kInt64),
+                            Column("v", ValueType::kInt64),
+                            Column("d", ValueType::kDouble)});
+  std::mt19937_64 rng(12345);
+  std::vector<Row> rows;
+  rows.reserve(2048);
+  for (size_t i = 0; i < 2048; ++i) {
+    Value g = (i % 19 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 32));
+    // Intentionally small domain for ts to exercise peer groups and ties.
+    Value ts =
+        (i % 23 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 15));
+    Value v =
+        (i % 13 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 200) - 50);
+    Value d = (i % 17 == 0)
+                  ? Value()
+                  : Value(static_cast<double>(rng() % 1000) * 0.25);
+    rows.emplace_back(Row({g, ts, v, d}));
+  }
+
+  std::vector<std::shared_ptr<WindowFunctionCallExpression>> specs;
+  specs.push_back(MakeWindow("ROW_NUMBER", "", true, false));
+  specs.push_back(MakeWindow("RANK", "", true, false));
+  specs.push_back(MakeWindow("DENSE_RANK", "", true, false));
+  specs.push_back(MakeWindow("PERCENT_RANK", "", true, false));
+  specs.push_back(MakeWindow("CUME_DIST", "", true, false));
+  specs.push_back(MakeWindow("SUM", "v", true, true));
+  specs.push_back(MakeWindow("AVG", "v", true, false));
+  specs.push_back(MakeWindow("MIN", "v", true, false));
+  specs.push_back(MakeWindow("MAX", "v", false, false));
+  specs.push_back(MakeWindow("SUM", "v", false, false));
+  specs.push_back(MakeWindow("COUNT", "*", false, false));
+  specs.push_back(MakeWindow("MIN", "d", true, true));
+  specs.push_back(MakeWindow("MAX", "d", false, false));
+
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  ptrs.reserve(specs.size());
+  for (const auto& s : specs) {
+    ptrs.push_back(s.get());
+  }
+
+  std::vector<std::vector<Value>> legacy_out;
+  std::vector<std::vector<Value>> coeval_out;
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true),
+            Status::kSuccess);
+
+  ASSERT_EQ(coeval_out.size(), legacy_out.size());
+  for (size_t w = 0; w < ptrs.size(); ++w) {
+    ASSERT_EQ(coeval_out[w].size(), legacy_out[w].size()) << "w=" << w;
+    for (size_t r = 0; r < rows.size(); ++r) {
+      const Value& a = coeval_out[w][r];
+      const Value& b = legacy_out[w][r];
+      ASSERT_EQ(a.type, b.type) << "w=" << w << " r=" << r;
+      if (a.type == ValueType::kDouble) {
+        EXPECT_NEAR(a.value.double_value, b.value.double_value, 1e-12)
+            << "w=" << w << " r=" << r;
+      } else {
+        EXPECT_EQ(a, b) << "w=" << w << " r=" << r;
+      }
+    }
+  }
+}
+
+TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
+  const Schema schema("ov", {Column("g", ValueType::kInt64),
+                             Column("ts", ValueType::kInt64),
+                             Column("v", ValueType::kInt64)});
+  std::vector<Row> rows = {
+      Row({Value(int64_t{1}), Value(int64_t{1}),
+           Value(std::numeric_limits<int64_t>::max())}),
+      Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{1})}),
+  };
+  auto w1 = MakeWindow("ROW_NUMBER", "", true, false);
+  auto w2 = MakeWindow("SUM", "v", true, true);
+  std::vector<const WindowFunctionCallExpression*> ptrs = {w1.get(), w2.get()};
+
+  std::vector<std::vector<Value>> legacy_out;
+  std::vector<std::vector<Value>> coeval_out;
+  const Status s_legacy = relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false);
+  const Status s_coeval = relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true);
+  EXPECT_EQ(s_coeval, s_legacy);
+  EXPECT_NE(s_coeval, Status::kSuccess);
+}
+
+TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
+  constexpr size_t kNumRows = 200000;
+  constexpr int64_t kNumPartitions = 2000;
+  const Schema schema("bench", {Column("g", ValueType::kInt64),
+                                Column("ts", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+  std::mt19937_64 rng(777);
+  std::vector<Row> rows;
+  rows.reserve(kNumRows);
+  for (size_t i = 0; i < kNumRows; ++i) {
+    rows.emplace_back(
+        Row({Value(static_cast<int64_t>(rng() % kNumPartitions)),
+             Value(static_cast<int64_t>(rng() % 500)),
+             Value(static_cast<int64_t>(rng() % 10000))}));
+  }
+
+  // 8 window functions mixing ROW_NUMBER, RANK, DENSE_RANK, ROWS prefix,
+  // RANGE peer-group prefix, and unordered whole-partition aggregates over
+  // the same PARTITION BY g (and ORDER BY ts).
+  std::vector<std::shared_ptr<WindowFunctionCallExpression>> specs;
+  specs.push_back(MakeWindow("ROW_NUMBER", "", true, false));
+  specs.push_back(MakeWindow("RANK", "", true, false));
+  specs.push_back(MakeWindow("DENSE_RANK", "", true, false));
+  specs.push_back(MakeWindow("SUM", "v", true, true));
+  specs.push_back(MakeWindow("AVG", "v", true, false));
+  specs.push_back(MakeWindow("MIN", "v", true, true));
+  specs.push_back(MakeWindow("MAX", "v", false, false));
+  specs.push_back(MakeWindow("SUM", "v", false, false));
+
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  ptrs.reserve(specs.size());
+  for (const auto& s : specs) {
+    ptrs.push_back(s.get());
+  }
+
+  // Warmup + parity check.
+  std::vector<std::vector<Value>> legacy_out;
+  std::vector<std::vector<Value>> coeval_out;
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true),
+            Status::kSuccess);
+  ASSERT_EQ(coeval_out.size(), legacy_out.size());
+  for (size_t w = 0; w < ptrs.size(); ++w) {
+    for (size_t r = 0; r < kNumRows; r += 997) {
+      EXPECT_EQ(coeval_out[w][r], legacy_out[w][r]) << "w=" << w << " r=" << r;
+    }
+  }
+
+  constexpr int kIters = 3;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int it = 0; it < kIters; ++it) {
+    ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                  *context_, ptrs, rows, schema, nullptr, {}, &legacy_out,
+                  false),
+              Status::kSuccess);
+  }
+  auto t1 = std::chrono::steady_clock::now();
+
+  auto t2 = std::chrono::steady_clock::now();
+  for (int it = 0; it < kIters; ++it) {
+    ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                  *context_, ptrs, rows, schema, nullptr, {}, &coeval_out,
+                  true),
+              Status::kSuccess);
+  }
+  auto t3 = std::chrono::steady_clock::now();
+
+  const double legacy_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
+  const double coeval_ms =
+      std::chrono::duration<double, std::milli>(t3 - t2).count() / kIters;
+  std::cout << "[BENCH WindowCoEval] rows=" << kNumRows
+            << " partitions=" << kNumPartitions << " windows=" << ptrs.size()
+            << " legacy=" << legacy_ms << "ms coeval=" << coeval_ms
+            << "ms speedup=" << (legacy_ms / coeval_ms) << "x\n";
+  EXPECT_LT(coeval_ms, legacy_ms);
+}
+
+}  // namespace
+}  // namespace tinylamb

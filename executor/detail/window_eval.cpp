@@ -5766,39 +5766,421 @@ StatusOr<Value> ComputeWindowSingleRowFrame(
                                     current_rel, lo, hi);
 }
 
+namespace {
+
+std::string WindowPartitionOnlyKey(const WindowFunctionCallExpression& window) {
+  std::string key;
+  key.reserve(64);
+  key.append("P:");
+  for (const Expression& expression : window.partition_by) {
+    key.append(expression ? expression->ToString() : "(null)");
+    key.push_back('|');
+  }
+  return key;
+}
+
+bool IsFoldableWholePartitionAgg(const WindowFunctionCallExpression& window) {
+  if (!window.order_by.empty() || window.has_frame || window.distinct ||
+      window.where_filter || !window.inner_order_by.empty() ||
+      window.inner_limit || window.exclusion != WindowFrameExclusion::kNone) {
+    return false;
+  }
+  const std::string& fn = window.function;
+  return fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
+         fn == "COUNT";
+}
+
+enum class CoEvalKind : uint8_t {
+  kRowNumber,
+  kRank,
+  kDenseRank,
+  kPercentRank,
+  kCumeDist,
+  kCountStar,
+  kCountCol,
+  kSumInt64,
+  kAvgInt64,
+  kMinInt64,
+  kMaxInt64,
+  kSumDouble,
+  kAvgDouble,
+  kMinDouble,
+  kMaxDouble,
+};
+
+struct CoEvalTask {
+  size_t output_idx{0};
+  CoEvalKind kind{CoEvalKind::kRowNumber};
+  PrefixFrameMode mode{PrefixFrameMode::kRows};
+  size_t col_slot{0};
+};
+
+struct CoEvalState {
+  int64_t count{0};
+  int64_t int_acc{0};
+  double dbl_acc{0.0};
+  bool has_best{false};
+  bool best_nan{false};
+
+  void Reset() {
+    count = 0;
+    int_acc = 0;
+    dbl_acc = 0.0;
+    has_best = false;
+    best_nan = false;
+  }
+};
+
+std::optional<CoEvalTask> TryClassifyCoEvalTask(
+    const WindowFunctionCallExpression& window, const Schema& schema,
+    size_t output_idx, bool folded_unordered) {
+  const std::string& fn = window.function;
+  if (!folded_unordered && !window.where_filter && !window.distinct &&
+      window.inner_order_by.empty() && !window.inner_limit &&
+      window.exclusion == WindowFrameExclusion::kNone) {
+    if (fn == "ROW_NUMBER") {
+      return CoEvalTask{output_idx, CoEvalKind::kRowNumber,
+                        PrefixFrameMode::kRows, 0};
+    }
+    if (fn == "RANK") {
+      return CoEvalTask{output_idx, CoEvalKind::kRank, PrefixFrameMode::kPeer,
+                        0};
+    }
+    if (fn == "DENSE_RANK") {
+      return CoEvalTask{output_idx, CoEvalKind::kDenseRank,
+                        PrefixFrameMode::kPeer, 0};
+    }
+    if (fn == "PERCENT_RANK") {
+      return CoEvalTask{output_idx, CoEvalKind::kPercentRank,
+                        PrefixFrameMode::kPeer, 0};
+    }
+    if (fn == "CUME_DIST") {
+      return CoEvalTask{output_idx, CoEvalKind::kCumeDist,
+                        PrefixFrameMode::kPeer, 0};
+    }
+  }
+
+  // COUNT(*) with prefix or whole-partition frame.
+  const bool is_count_star =
+      fn == "COUNT" && !window.distinct && !window.where_filter &&
+      window.inner_order_by.empty() && !window.inner_limit &&
+      window.exclusion == WindowFrameExclusion::kNone &&
+      (window.args.empty() ||
+       (window.args.size() == 1 && window.args[0] &&
+        window.args[0]->Type() == TypeTag::kColumnValue &&
+        window.args[0]->AsColumnValue().GetColumnName().name == "*"));
+  if (is_count_star) {
+    const bool whole_partition = !window.has_frame && window.order_by.empty();
+    const bool prefix_frame =
+        !window.has_frame ||
+        (window.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
+         window.frame_end.type == WindowFrameBoundType::kCurrentRow &&
+         !window.frame_start.offset && !window.frame_end.offset);
+    if ((whole_partition || prefix_frame) &&
+        !(window.frame_unit == WindowFrameUnit::kGroups &&
+          window.order_by.empty())) {
+      return CoEvalTask{output_idx, CoEvalKind::kCountStar,
+                        ClassifyPrefixFrame(window), 0};
+    }
+  }
+
+  std::optional<size_t> slot;
+  if (!IsPrefixWindowEligible(window, schema, &slot)) {
+    return std::nullopt;
+  }
+  const PrefixFrameMode mode = ClassifyPrefixFrame(window);
+  const PrefixOp op = ClassifyPrefixOp(fn);
+  if (op == PrefixOp::kCount) {
+    return CoEvalTask{output_idx, CoEvalKind::kCountCol, mode, *slot};
+  }
+  const Column& col = schema.GetColumn(*slot);
+  if (col.IsUnsigned()) {
+    return std::nullopt;
+  }
+  if (col.Type() == ValueType::kInt64) {
+    switch (op) {
+      case PrefixOp::kSum:
+        return CoEvalTask{output_idx, CoEvalKind::kSumInt64, mode, *slot};
+      case PrefixOp::kAvg:
+        return CoEvalTask{output_idx, CoEvalKind::kAvgInt64, mode, *slot};
+      case PrefixOp::kMin:
+        return CoEvalTask{output_idx, CoEvalKind::kMinInt64, mode, *slot};
+      case PrefixOp::kMax:
+        return CoEvalTask{output_idx, CoEvalKind::kMaxInt64, mode, *slot};
+      default:
+        return std::nullopt;
+    }
+  }
+  if (col.Type() == ValueType::kDouble) {
+    switch (op) {
+      case PrefixOp::kSum:
+        return CoEvalTask{output_idx, CoEvalKind::kSumDouble, mode, *slot};
+      case PrefixOp::kAvg:
+        return CoEvalTask{output_idx, CoEvalKind::kAvgDouble, mode, *slot};
+      case PrefixOp::kMin:
+        return CoEvalTask{output_idx, CoEvalKind::kMinDouble, mode, *slot};
+      case PrefixOp::kMax:
+        return CoEvalTask{output_idx, CoEvalKind::kMaxDouble, mode, *slot};
+      default:
+        return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
+                             const Row& row) {
+  switch (task.kind) {
+    case CoEvalKind::kCountStar:
+      ++st.count;
+      return true;
+    case CoEvalKind::kCountCol:
+      st.count += !row[task.col_slot].IsNull();
+      return true;
+    case CoEvalKind::kSumInt64: {
+      const Value& v = row[task.col_slot];
+      if (v.IsNull()) {
+        return true;
+      }
+      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
+        return false;
+      }
+      if (__builtin_add_overflow(st.int_acc, v.value.int_value, &st.int_acc)) {
+        return false;
+      }
+      ++st.count;
+      return true;
+    }
+    case CoEvalKind::kAvgInt64: {
+      const Value& v = row[task.col_slot];
+      if (v.IsNull()) {
+        return true;
+      }
+      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
+        return false;
+      }
+      st.dbl_acc += static_cast<double>(v.value.int_value);
+      ++st.count;
+      return true;
+    }
+    case CoEvalKind::kMinInt64:
+    case CoEvalKind::kMaxInt64: {
+      const Value& v = row[task.col_slot];
+      if (v.IsNull()) {
+        return true;
+      }
+      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
+        return false;
+      }
+      const int64_t cur = v.value.int_value;
+      if (!st.has_best) {
+        st.has_best = true;
+        st.int_acc = cur;
+      } else if (task.kind == CoEvalKind::kMinInt64 ? (cur < st.int_acc)
+                                                    : (cur > st.int_acc)) {
+        st.int_acc = cur;
+      }
+      return true;
+    }
+    case CoEvalKind::kSumDouble:
+    case CoEvalKind::kAvgDouble: {
+      const Value& v = row[task.col_slot];
+      if (v.IsNull()) {
+        return true;
+      }
+      if (v.type != ValueType::kDouble || v.IsUnsigned()) {
+        return false;
+      }
+      st.dbl_acc += v.value.double_value;
+      ++st.count;
+      return true;
+    }
+    case CoEvalKind::kMinDouble:
+    case CoEvalKind::kMaxDouble: {
+      const Value& v = row[task.col_slot];
+      if (v.IsNull()) {
+        return true;
+      }
+      if (v.type != ValueType::kDouble) {
+        return false;
+      }
+      const double cur = v.value.double_value;
+      const bool cur_nan = std::isnan(cur);
+      if (!st.has_best) {
+        st.has_best = true;
+        st.dbl_acc = cur;
+        st.best_nan = cur_nan;
+      } else if (!st.best_nan &&
+                 (cur_nan || (task.kind == CoEvalKind::kMinDouble
+                                  ? (cur < st.dbl_acc)
+                                  : (cur > st.dbl_acc)))) {
+        st.dbl_acc = cur;
+        st.best_nan = cur_nan;
+      }
+      return true;
+    }
+    default:
+      return true;
+  }
+}
+
+inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
+  switch (task.kind) {
+    case CoEvalKind::kCountStar:
+    case CoEvalKind::kCountCol:
+      return Value(st.count);
+    case CoEvalKind::kSumInt64:
+      return st.count == 0 ? Value() : Value(st.int_acc);
+    case CoEvalKind::kAvgInt64:
+    case CoEvalKind::kAvgDouble:
+      return st.count == 0
+                 ? Value()
+                 : Value(st.dbl_acc / static_cast<double>(st.count));
+    case CoEvalKind::kSumDouble:
+      return st.count == 0 ? Value() : Value(st.dbl_acc);
+    case CoEvalKind::kMinInt64:
+    case CoEvalKind::kMaxInt64:
+      return st.has_best ? Value(st.int_acc) : Value();
+    case CoEvalKind::kMinDouble:
+    case CoEvalKind::kMaxDouble:
+      return st.has_best ? Value(st.dbl_acc) : Value();
+    default:
+      return Value();
+  }
+}
+
+}  // namespace
+
 Status ComputeWindowColumns(
     TransactionContext& context,
     const std::vector<const WindowFunctionCallExpression*>& windows,
     std::vector<Row>& rows, const Schema& schema, const Scope* outer,
-    const CteMap& ctes, std::vector<std::vector<Value>>* outputs) {
+    const CteMap& ctes, std::vector<std::vector<Value>>* outputs,
+    bool enable_coeval) {
   outputs->assign(windows.size(), {});
   if (windows.empty() || rows.empty()) {
     return Status::kSuccess;
   }
 
-  // Two calls may share a layout only if both their PARTITION/ORDER shape and
-  // their layout-detail requirements agree. A layout built for ROW_NUMBER
-  // (no peer/order values) reused by a RANGE frame would silently change the
-  // frame, so the requirement flags are part of the key.
-  const auto cache_key = [](const WindowFunctionCallExpression& window) {
-    bool need_peer_end = true;
-    const bool need_order_values =
-        WindowLayoutNeedsOrderValues(window, &need_peer_end);
-    std::string key = WindowLayoutKey(window);
-    key.append(need_order_values ? "|V" : "|v");
-    key.append(need_peer_end ? "|P" : "|p");
-    return key;
-  };
-  struct Requirement {
-    bool order_values{false};
-    bool peer_end{false};
-  };
-  std::unordered_map<std::string, Requirement> requirements;
+  if (!enable_coeval) {
+    // Legacy per-window path (retained for A/B benchmarking).
+    const auto cache_key = [](const WindowFunctionCallExpression& window) {
+      bool need_peer_end = true;
+      const bool need_order_values =
+          WindowLayoutNeedsOrderValues(window, &need_peer_end);
+      std::string key = WindowLayoutKey(window);
+      key.append(need_order_values ? "|V" : "|v");
+      key.append(need_peer_end ? "|P" : "|p");
+      return key;
+    };
+    struct Requirement {
+      bool order_values{false};
+      bool peer_end{false};
+    };
+    std::unordered_map<std::string, Requirement> requirements;
+    for (const WindowFunctionCallExpression* window : windows) {
+      Requirement& req = requirements[cache_key(*window)];
+      bool need_peer_end = true;
+      req.order_values |=
+          WindowLayoutNeedsOrderValues(*window, &need_peer_end);
+      req.peer_end |= need_peer_end;
+    }
+    WindowRuntime runtime{.context = context,
+                          .outer = outer,
+                          .ctes = &ctes,
+                          .schema = &schema,
+                          .uniform_cell_types = false};
+    std::unordered_map<std::string, WindowOrderLayout> layouts;
+    for (size_t i = 0; i < windows.size(); ++i) {
+      const std::string key = cache_key(*windows[i]);
+      auto it = layouts.find(key);
+      if (it == layouts.end()) {
+        const Requirement req = requirements.at(key);
+        ASSIGN_OR_RETURN(
+            WindowOrderLayout, built,
+            (BuildWindowOrderLayout(*windows[i], rows, runtime, std::nullopt,
+                                    req.order_values, req.peer_end)));
+        it = layouts.emplace(key, std::move(built)).first;
+      }
+      RETURN_IF_FAIL(ComputeOneWindowImpl(context, *windows[i], rows, schema,
+                                          outer, ctes, &(*outputs)[i],
+                                          &it->second, false));
+    }
+    return Status::kSuccess;
+  }
+
+  // PVLDB'26 Window Function Co-Evaluation (Lindner, Naumann, Lerner):
+  // 1. Validate all calls upfront in deterministic call order.
   for (const WindowFunctionCallExpression* window : windows) {
-    Requirement& req = requirements[cache_key(*window)];
-    bool need_peer_end = true;
-    req.order_values |= WindowLayoutNeedsOrderValues(*window, &need_peer_end);
-    req.peer_end |= need_peer_end;
+    RETURN_IF_FAIL(ValidateWindowFunctionCall(*window));
+  }
+
+  // 2. Group calls by exact PARTITION BY / ORDER BY key (taking the union of
+  //    order_values and peer_end requirements without splitting by flags), and
+  //    fold compatible unordered whole-partition aggregates OVER (PARTITION BY
+  //    k) into an existing ordered group sharing the same PARTITION BY key.
+  struct CoEvalGroup {
+    const WindowFunctionCallExpression* representative{nullptr};
+    bool need_order_values{false};
+    bool need_peer_end{false};
+    std::vector<size_t> member_indices;
+    std::vector<bool> folded_unordered;
+  };
+  std::vector<CoEvalGroup> groups;
+  std::unordered_map<std::string, size_t> layout_key_to_group;
+  std::unordered_map<std::string, size_t> part_key_to_ordered_group;
+
+  // Pass A: place all ordered calls first so unordered calls can fold into
+  // them.
+  for (size_t i = 0; i < windows.size(); ++i) {
+    const WindowFunctionCallExpression* w = windows[i];
+    if (w->order_by.empty()) {
+      continue;
+    }
+    const std::string lkey = WindowLayoutKey(*w);
+    auto [it, inserted] = layout_key_to_group.emplace(lkey, groups.size());
+    if (inserted) {
+      groups.push_back(CoEvalGroup{.representative = w});
+      part_key_to_ordered_group.try_emplace(WindowPartitionOnlyKey(*w),
+                                            it->second);
+    }
+    CoEvalGroup& grp = groups[it->second];
+    bool win_peer = true;
+    const bool win_vals = WindowLayoutNeedsOrderValues(*w, &win_peer);
+    grp.need_order_values |= win_vals;
+    grp.need_peer_end |= win_peer;
+    grp.member_indices.push_back(i);
+    grp.folded_unordered.push_back(false);
+  }
+
+  // Pass B: place unordered calls, folding whole-partition aggregates into a
+  // compatible ordered group whenever one shares the exact PARTITION BY key.
+  for (size_t i = 0; i < windows.size(); ++i) {
+    const WindowFunctionCallExpression* w = windows[i];
+    if (!w->order_by.empty()) {
+      continue;
+    }
+    if (IsFoldableWholePartitionAgg(*w)) {
+      const auto pit = part_key_to_ordered_group.find(WindowPartitionOnlyKey(*w));
+      if (pit != part_key_to_ordered_group.end()) {
+        CoEvalGroup& grp = groups[pit->second];
+        grp.member_indices.push_back(i);
+        grp.folded_unordered.push_back(true);
+        continue;
+      }
+    }
+    const std::string lkey = WindowLayoutKey(*w);
+    auto [it, inserted] = layout_key_to_group.emplace(lkey, groups.size());
+    if (inserted) {
+      groups.push_back(CoEvalGroup{.representative = w});
+    }
+    CoEvalGroup& grp = groups[it->second];
+    bool win_peer = true;
+    const bool win_vals = WindowLayoutNeedsOrderValues(*w, &win_peer);
+    grp.need_order_values |= win_vals;
+    grp.need_peer_end |= win_peer;
+    grp.member_indices.push_back(i);
+    grp.folded_unordered.push_back(false);
   }
 
   WindowRuntime runtime{.context = context,
@@ -5806,23 +6188,177 @@ Status ComputeWindowColumns(
                         .ctes = &ctes,
                         .schema = &schema,
                         .uniform_cell_types = false};
-  std::unordered_map<std::string, WindowOrderLayout> layouts;
-  // Keep call order for deterministic error precedence; layouts are built on
-  // first use from the union of the requirements of every call in the group.
-  for (size_t i = 0; i < windows.size(); ++i) {
-    const std::string key = cache_key(*windows[i]);
-    auto it = layouts.find(key);
-    if (it == layouts.end()) {
-      const Requirement req = requirements.at(key);
-      ASSIGN_OR_RETURN(
-          WindowOrderLayout, built,
-          (BuildWindowOrderLayout(*windows[i], rows, runtime, std::nullopt,
-                                  req.order_values, req.peer_end)));
-      it = layouts.emplace(key, std::move(built)).first;
+  const size_t n = rows.size();
+
+  // 3. Build one layout per co-evaluation group and run a single fused
+  //    partition-parallel pass over all co-evaluable tasks in that group.
+  for (const CoEvalGroup& grp : groups) {
+    ASSIGN_OR_RETURN(
+        WindowOrderLayout, layout,
+        (BuildWindowOrderLayout(*grp.representative, rows, runtime,
+                                std::nullopt, grp.need_order_values,
+                                grp.need_peer_end)));
+
+    std::vector<CoEvalTask> tasks;
+    std::vector<size_t> fallback_indices;
+    tasks.reserve(grp.member_indices.size());
+    for (size_t j = 0; j < grp.member_indices.size(); ++j) {
+      const size_t idx = grp.member_indices[j];
+      if (auto task = TryClassifyCoEvalTask(*windows[idx], schema, idx,
+                                            grp.folded_unordered[j])) {
+        tasks.push_back(*task);
+      } else {
+        fallback_indices.push_back(idx);
+      }
     }
-    RETURN_IF_FAIL(ComputeOneWindowImpl(context, *windows[i], rows, schema,
-                                        outer, ctes, &(*outputs)[i],
-                                        &it->second, false));
+
+    if (!tasks.empty()) {
+      for (const CoEvalTask& task : tasks) {
+        (*outputs)[task.output_idx].assign(n, Value());
+      }
+      bool any_whole = false;
+      bool any_peer_task = false;
+      for (const CoEvalTask& task : tasks) {
+        if (task.mode == PrefixFrameMode::kWholePartition) {
+          any_whole = true;
+        } else if (task.mode == PrefixFrameMode::kPeer) {
+          any_peer_task = true;
+        }
+      }
+
+      const size_t num_tasks = tasks.size();
+      std::vector<std::atomic<bool>> task_failed(num_tasks);
+      for (auto& flag : task_failed) {
+        flag.store(false, std::memory_order_relaxed);
+      }
+
+      const size_t workers =
+          (n >= 16384 && layout.partitions.size() > 1)
+              ? std::min<size_t>({8, layout.partitions.size(),
+                                  QueryParallelWorkerLimit(
+                                      std::thread::hardware_concurrency())})
+              : 1;
+
+      auto eval_partition = [&](size_t p, std::vector<CoEvalState>& states) {
+        const auto& partition = layout.partitions[p];
+        const std::span<const size_t> ordered = layout.Ordered(partition);
+        const size_t m = ordered.size();
+        if (m == 0) {
+          return;
+        }
+        const auto& peer_end = partition.peer_end;
+        const bool has_peers = any_peer_task && peer_end.size() == m;
+        for (CoEvalState& st : states) {
+          st.Reset();
+        }
+
+        size_t peer_start = 0;
+        size_t cur_peer_end = 0;
+        int64_t dense_rank = 0;
+        const double denom = m > 1 ? static_cast<double>(m - 1) : 1.0;
+        const double inv_m = 1.0 / static_cast<double>(m);
+
+        for (size_t k = 0; k < m; ++k) {
+          const size_t row_idx = ordered[k];
+          const Row& row = rows[row_idx];
+          if (has_peers && (k == 0 || k > cur_peer_end)) {
+            peer_start = k;
+            cur_peer_end = peer_end[k];
+            ++dense_rank;
+          }
+          const bool at_peer_end = has_peers && (k == cur_peer_end);
+
+          for (size_t t = 0; t < num_tasks; ++t) {
+            if (task_failed[t].load(std::memory_order_relaxed)) {
+              continue;
+            }
+            const CoEvalTask& task = tasks[t];
+            switch (task.kind) {
+              case CoEvalKind::kRowNumber:
+                (*outputs)[task.output_idx][row_idx] =
+                    Value(static_cast<int64_t>(k + 1));
+                break;
+              case CoEvalKind::kRank:
+                (*outputs)[task.output_idx][row_idx] =
+                    Value(static_cast<int64_t>(peer_start + 1));
+                break;
+              case CoEvalKind::kDenseRank:
+                (*outputs)[task.output_idx][row_idx] = Value(dense_rank);
+                break;
+              case CoEvalKind::kPercentRank:
+                (*outputs)[task.output_idx][row_idx] =
+                    Value(static_cast<double>(peer_start) / denom);
+                break;
+              case CoEvalKind::kCumeDist:
+                (*outputs)[task.output_idx][row_idx] =
+                    Value(static_cast<double>(cur_peer_end + 1) * inv_m);
+                break;
+              default: {
+                if (!AdvanceCoEvalAgg(task, states[t], row)) {
+                  task_failed[t].store(true, std::memory_order_relaxed);
+                  break;
+                }
+                if (task.mode == PrefixFrameMode::kRows) {
+                  (*outputs)[task.output_idx][row_idx] =
+                      FinalizeCoEvalAgg(task, states[t]);
+                } else if (task.mode == PrefixFrameMode::kPeer && at_peer_end) {
+                  const Value val = FinalizeCoEvalAgg(task, states[t]);
+                  auto& out_col = (*outputs)[task.output_idx];
+                  for (size_t q = peer_start; q <= cur_peer_end; ++q) {
+                    out_col[ordered[q]] = val;
+                  }
+                }
+                break;
+              }
+            }
+          }
+        }
+
+        if (any_whole) {
+          for (size_t t = 0; t < num_tasks; ++t) {
+            const CoEvalTask& task = tasks[t];
+            if (task.mode != PrefixFrameMode::kWholePartition ||
+                task_failed[t].load(std::memory_order_relaxed)) {
+              continue;
+            }
+            const Value val = FinalizeCoEvalAgg(task, states[t]);
+            auto& out_col = (*outputs)[task.output_idx];
+            for (size_t k = 0; k < m; ++k) {
+              out_col[ordered[k]] = val;
+            }
+          }
+        }
+      };
+
+      if (workers > 1) {
+        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+          std::vector<CoEvalState> states(num_tasks);
+          for (size_t p = worker; p < layout.partitions.size(); p += workers) {
+            eval_partition(p, states);
+          }
+        }));
+      } else {
+        std::vector<CoEvalState> states(num_tasks);
+        for (size_t p = 0; p < layout.partitions.size(); ++p) {
+          eval_partition(p, states);
+        }
+      }
+
+      for (size_t t = 0; t < num_tasks; ++t) {
+        if (task_failed[t].load(std::memory_order_relaxed)) {
+          fallback_indices.push_back(tasks[t].output_idx);
+        }
+      }
+    }
+
+    // Evaluate any non-co-evaluable or overflowed/mixed-type calls in
+    // deterministic call order, still reusing the shared layout.
+    std::sort(fallback_indices.begin(), fallback_indices.end());
+    for (size_t idx : fallback_indices) {
+      RETURN_IF_FAIL(ComputeOneWindowImpl(context, *windows[idx], rows, schema,
+                                          outer, ctes, &(*outputs)[idx],
+                                          &layout, false));
+    }
   }
   return Status::kSuccess;
 }
