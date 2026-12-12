@@ -1,0 +1,193 @@
+/**
+ * Copyright 2026 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <unordered_set>
+#include <vector>
+
+#include "executor/detail/rpt_transfer_graph.hpp"
+
+namespace tinylamb {
+namespace {
+
+TEST(RptDynamicExecutionTest, ZeroFalseNegativesAndZeroRowShortCircuit) {
+  // Star join: Fact (node 0, 20k rows) joined with D1 (unselective, 95% pass)
+  // and D2 (selective, 5% pass).
+  constexpr size_t kFactRows = 20000;
+  std::mt19937_64 rng(2026);
+
+  RptRelationColumnar fact;
+  fact.num_rows = kFactRows;
+  fact.key_columns.resize(2);
+  fact.key_columns[0].resize(kFactRows);
+  fact.key_columns[1].resize(kFactRows);
+  for (size_t i = 0; i < kFactRows; ++i) {
+    fact.key_columns[0][i] = rng() % 1000;
+    fact.key_columns[1][i] = rng() % 1000;
+  }
+
+  // D1 keeps 950/1000 keys (unselective -> should be aborted dynamically).
+  RptRelationColumnar d1;
+  d1.num_rows = 950;
+  d1.key_columns.resize(1);
+  for (uint64_t k = 0; k < 950; ++k) {
+    d1.key_columns[0].push_back(k);
+  }
+
+  // D2 keeps 50/1000 keys (highly selective -> should run first).
+  RptRelationColumnar d2;
+  d2.num_rows = 50;
+  d2.key_columns.resize(1);
+  for (uint64_t k = 0; k < 50; ++k) {
+    d2.key_columns[0].push_back(k);
+  }
+
+  std::vector<RptGraphNode> nodes = {
+      {kFactRows, false, true, true},
+      {950, true, true, true},
+      {50, true, true, true},
+  };
+  std::vector<RptGraphEdge> edges = {
+      {0, 1, {0}, {0}, {ValueType::kInt64}, false, false, false, false},
+      {0, 2, {1}, {0}, {ValueType::kInt64}, false, false, false, false},
+  };
+  RptGraphSolveOptions solve_opts;
+  solve_opts.enable_backward = false;
+  const auto plan = SolveRptTransferGraph(nodes, edges, solve_opts);
+
+  RptDynamicOptions dyn_opts;
+  dyn_opts.enable_dynamic_adaptation = true;
+  const auto dyn_res = ExecuteDynamicRpt({fact, d1, d2}, plan, dyn_opts);
+
+  EXPECT_GE(dyn_res.filters_aborted_unselective, 1U);
+  EXPECT_GT(dyn_res.probe_checks_saved, 0U);
+
+  // Verify 0% false negatives: every exact join match must survive in dyn_res.
+  std::unordered_set<uint32_t> survived(dyn_res.surviving_rows[0].begin(),
+                                        dyn_res.surviving_rows[0].end());
+  for (uint32_t r = 0; r < kFactRows; ++r) {
+    if (fact.key_columns[0][r] < 950 && fact.key_columns[1][r] < 50) {
+      ASSERT_TRUE(survived.contains(r)) << "False negative at fact row " << r;
+    }
+  }
+
+  // Zero-row short-circuit check: empty D2 should yield 0 surviving fact rows.
+  RptRelationColumnar empty_d2;
+  empty_d2.num_rows = 0;
+  empty_d2.key_columns.resize(1);
+  const auto empty_res =
+      ExecuteDynamicRpt({fact, d1, empty_d2}, plan, dyn_opts);
+  EXPECT_TRUE(empty_res.surviving_rows[0].empty());
+}
+
+TEST(RptDynamicExecutionTest, MicrobenchmarkStaticRptVsDynamicRptPlus) {
+  // 5-way star join with stale optimizer estimates:
+  // Fact table: 500,000 rows, 4 dimension foreign keys.
+  // Optimizer thinks D1, D2, D3 are small/selective (est=2,000) and D4 is
+  // larger (est=10,000), so static RPT runs D1 -> D2 -> D3 -> D4.
+  // At runtime:
+  //   D1, D2, D3 are actually non-selective (~95% pass rate, 9,500/10,000 keys)
+  //   D4 is actually ultra-selective (~1% pass rate, 100/10,000 keys)!
+  constexpr size_t kFactRows = 500000;
+  constexpr uint64_t kDomain = 10000;
+  std::mt19937_64 rng(20260901ULL);
+
+  RptRelationColumnar fact;
+  fact.num_rows = kFactRows;
+  fact.key_columns.resize(4);
+  for (size_t c = 0; c < 4; ++c) {
+    fact.key_columns[c].resize(kFactRows);
+    for (size_t r = 0; r < kFactRows; ++r) {
+      fact.key_columns[c][r] = rng() % kDomain;
+    }
+  }
+
+  auto make_dim = [&](size_t keep_keys) {
+    RptRelationColumnar d;
+    d.num_rows = keep_keys;
+    d.key_columns.resize(1);
+    d.key_columns[0].resize(keep_keys);
+    for (size_t k = 0; k < keep_keys; ++k) {
+      d.key_columns[0][k] = k;
+    }
+    return d;
+  };
+
+  const auto d1 = make_dim(9500);
+  const auto d2 = make_dim(9500);
+  const auto d3 = make_dim(9500);
+  const auto d4 = make_dim(100);  // 1% true selectivity!
+
+  // SolveRptTransferGraph emits Forward edges in reverse-BFS order (highest
+  // est_rows leaves first). Giving D1..D3 est=10,000 and D4 est=2,000 makes
+  // Static RPT schedule the 3 stale unselective dims before selective D4.
+  std::vector<RptGraphNode> nodes = {
+      {kFactRows, false, true, true},
+      {10000, true, true, true},  // D1 (stale est -> scheduled early)
+      {10000, true, true, true},  // D2 (stale est -> scheduled early)
+      {10000, true, true, true},  // D3 (stale est -> scheduled early)
+      {2000, true, true, true},   // D4 (scheduled last in static RPT)
+  };
+  std::vector<RptGraphEdge> edges = {
+      {0, 1, {0}, {0}, {ValueType::kInt64}, false, false, false, false},
+      {0, 2, {1}, {0}, {ValueType::kInt64}, false, false, false, false},
+      {0, 3, {2}, {0}, {ValueType::kInt64}, false, false, false, false},
+      {0, 4, {3}, {0}, {ValueType::kInt64}, false, false, false, false},
+  };
+  RptGraphSolveOptions solve_opts;
+  solve_opts.enable_backward = false;
+  const auto plan = SolveRptTransferGraph(nodes, edges, solve_opts);
+  ASSERT_EQ(plan.forward_edges, 4U);
+  ASSERT_EQ(plan.edges.back().src_node, 4U);
+
+  const std::vector<RptRelationColumnar> rels = {fact, d1, d2, d3, d4};
+
+  RptDynamicOptions static_opts;
+  static_opts.enable_dynamic_adaptation = false;
+  auto t0 = std::chrono::steady_clock::now();
+  const auto static_res = ExecuteDynamicRpt(rels, plan, static_opts);
+  auto t1 = std::chrono::steady_clock::now();
+
+  RptDynamicOptions dyn_opts;
+  dyn_opts.enable_dynamic_adaptation = true;
+  const auto dyn_res = ExecuteDynamicRpt(rels, plan, dyn_opts);
+  auto t2 = std::chrono::steady_clock::now();
+
+  const double static_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double dyn_ms =
+      std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+  std::printf(
+      "[RptPlusBench] 5-way star (500k fact, 3 stale unselective + 1 selective "
+      "dim):\n"
+      "  Static RPT : time=%.2f ms, probes=%llu, surviving=%zu\n"
+      "  Dynamic RPT+: time=%.2f ms, probes=%llu (saved=%llu, aborted=%zu), "
+      "surviving=%zu\n"
+      "  Speedup=%.2fx, probe_reduction=%.2fx\n",
+      static_ms, static_cast<unsigned long long>(static_res.probe_checks_performed),
+      static_res.surviving_rows[0].size(), dyn_ms,
+      static_cast<unsigned long long>(dyn_res.probe_checks_performed),
+      static_cast<unsigned long long>(dyn_res.probe_checks_saved),
+      dyn_res.filters_aborted_unselective, dyn_res.surviving_rows[0].size(),
+      static_ms / dyn_ms,
+      static_cast<double>(static_res.probe_checks_performed) /
+          static_cast<double>(dyn_res.probe_checks_performed));
+
+  EXPECT_EQ(dyn_res.filters_aborted_unselective, 3U);
+  EXPECT_LT(dyn_ms * 1.5, static_ms);
+}
+
+}  // namespace
+}  // namespace tinylamb

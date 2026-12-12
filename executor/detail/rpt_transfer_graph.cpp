@@ -277,4 +277,251 @@ RptGraphSolveResult SolveRptTransferGraph(
   return out;
 }
 
+namespace {
+
+inline uint64_t RptMix64(uint64_t x) noexcept {
+  x ^= 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+class RptBlockedBloom {
+ public:
+  void Build(const std::vector<uint64_t>& keys,
+             const std::vector<uint32_t>& active_rows) {
+    if (active_rows.empty()) {
+      words_.clear();
+      mask_ = 0;
+      return;
+    }
+    const size_t target_bits = std::max<size_t>(active_rows.size() * 10, 1024);
+    size_t num_words = 16;
+    while (num_words * 64 < target_bits) {
+      num_words <<= 1;
+    }
+    words_.assign(num_words, 0ULL);
+    mask_ = num_words - 1;
+    for (uint32_t r : active_rows) {
+      const uint64_t h = RptMix64(keys[r]);
+      const size_t w = static_cast<size_t>(h) & mask_;
+      const uint64_t b1 = uint64_t{1} << ((h >> 32) & 63U);
+      const uint64_t b2 = uint64_t{1} << ((h >> 38) & 63U);
+      const uint64_t b3 = uint64_t{1} << ((h >> 44) & 63U);
+      words_[w] |= (b1 | b2 | b3);
+    }
+  }
+
+  [[nodiscard]] inline bool MayContain(uint64_t key) const noexcept {
+    if (words_.empty()) {
+      return false;
+    }
+    const uint64_t h = RptMix64(key);
+    const uint64_t word = words_[static_cast<size_t>(h) & mask_];
+    const uint64_t mask = (uint64_t{1} << ((h >> 32) & 63U)) |
+                          (uint64_t{1} << ((h >> 38) & 63U)) |
+                          (uint64_t{1} << ((h >> 44) & 63U));
+    return (word & mask) == mask;
+  }
+
+ private:
+  size_t mask_{0};
+  std::vector<uint64_t> words_;
+};
+
+}  // namespace
+
+RptDynamicResult ExecuteDynamicRpt(
+    const std::vector<RptRelationColumnar>& relations,
+    const RptGraphSolveResult& plan, const RptDynamicOptions& options) {
+  RptDynamicResult res;
+  const size_t n = relations.size();
+  res.surviving_rows.resize(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (!relations[i].active_rows.empty()) {
+      res.surviving_rows[i] = relations[i].active_rows;
+    } else {
+      res.surviving_rows[i].resize(relations[i].num_rows);
+      for (size_t r = 0; r < relations[i].num_rows; ++r) {
+        res.surviving_rows[i][r] = static_cast<uint32_t>(r);
+      }
+    }
+  }
+
+  if (plan.edges.empty()) {
+    return res;
+  }
+
+  struct PendingFilter {
+    size_t dst_slot{0};
+    RptBlockedBloom bloom;
+    size_t src_rows{0};
+    size_t sample_pass{0};
+    bool active{true};
+  };
+
+  size_t ei = 0;
+  while (ei < plan.edges.size()) {
+    const size_t dst = plan.edges[ei].dst_node;
+    const RptTransferDirection dir = plan.edges[ei].direction;
+    size_t group_end = ei + 1;
+    if (options.enable_dynamic_adaptation) {
+      while (group_end < plan.edges.size() &&
+             plan.edges[group_end].dst_node == dst &&
+             plan.edges[group_end].direction == dir) {
+        ++group_end;
+      }
+    }
+
+    if (dst >= n || res.surviving_rows[dst].empty()) {
+      res.filters_skipped_empty += (group_end - ei);
+      ei = group_end;
+      continue;
+    }
+
+    std::vector<PendingFilter> filters;
+    filters.reserve(group_end - ei);
+    bool any_src_empty = false;
+    for (size_t k = ei; k < group_end; ++k) {
+      const RptSolvedEdge& e = plan.edges[k];
+      if (e.src_node >= n || e.src_key_slots.empty() ||
+          e.dst_key_slots.empty()) {
+        continue;
+      }
+      const auto& src_active = res.surviving_rows[e.src_node];
+      if (src_active.empty()) {
+        any_src_empty = true;
+        ++res.filters_skipped_empty;
+        if (options.enable_dynamic_adaptation) {
+          break;
+        }
+        continue;
+      }
+      const size_t src_slot = e.src_key_slots[0];
+      const size_t dst_slot = e.dst_key_slots[0];
+      if (src_slot >= relations[e.src_node].key_columns.size() ||
+          dst_slot >= relations[dst].key_columns.size()) {
+        continue;
+      }
+      PendingFilter pf;
+      pf.dst_slot = dst_slot;
+      pf.src_rows = src_active.size();
+      pf.bloom.Build(relations[e.src_node].key_columns[src_slot], src_active);
+      ++res.filters_built;
+      filters.push_back(std::move(pf));
+    }
+
+    if (any_src_empty) {
+      res.surviving_rows[dst].clear();
+      ei = group_end;
+      continue;
+    }
+    if (filters.empty()) {
+      ei = group_end;
+      continue;
+    }
+
+    const auto& dst_rows = res.surviving_rows[dst];
+    std::vector<uint32_t> next_rows;
+    next_rows.reserve(dst_rows.size());
+
+    if (!options.enable_dynamic_adaptation) {
+      const PendingFilter& f = filters[0];
+      const auto& dst_col = relations[dst].key_columns[f.dst_slot];
+      for (uint32_t r : dst_rows) {
+        ++res.probe_checks_performed;
+        if (f.bloom.MayContain(dst_col[r])) {
+          next_rows.push_back(r);
+        }
+      }
+      res.surviving_rows[dst].swap(next_rows);
+      ei = group_end;
+      continue;
+    }
+
+    const size_t sample_n = std::min(dst_rows.size(), options.probe_sample_rows);
+    for (size_t i = 0; i < sample_n; ++i) {
+      const uint32_t r = dst_rows[i];
+      bool keep = true;
+      for (PendingFilter& f : filters) {
+        ++res.probe_checks_performed;
+        const bool hit =
+            f.bloom.MayContain(relations[dst].key_columns[f.dst_slot][r]);
+        if (hit) {
+          ++f.sample_pass;
+        } else {
+          keep = false;
+        }
+      }
+      if (keep) {
+        next_rows.push_back(r);
+      }
+    }
+
+    if (sample_n == dst_rows.size()) {
+      res.surviving_rows[dst].swap(next_rows);
+      ei = group_end;
+      continue;
+    }
+
+    std::vector<size_t> active_order;
+    active_order.reserve(filters.size());
+    const size_t remaining_rows = dst_rows.size() - sample_n;
+    for (size_t fi = 0; fi < filters.size(); ++fi) {
+      const double pass_rate = static_cast<double>(filters[fi].sample_pass) /
+                               static_cast<double>(sample_n);
+      if (pass_rate > options.max_useful_pass_rate) {
+        filters[fi].active = false;
+        ++res.filters_aborted_unselective;
+        res.probe_checks_saved += remaining_rows;
+      } else {
+        active_order.push_back(fi);
+      }
+    }
+
+    std::sort(active_order.begin(), active_order.end(), [&](size_t a, size_t b) {
+      return filters[a].sample_pass < filters[b].sample_pass;
+    });
+
+    if (active_order.empty()) {
+      next_rows.insert(next_rows.end(),
+                       dst_rows.begin() + static_cast<std::ptrdiff_t>(sample_n),
+                       dst_rows.end());
+    } else if (active_order.size() == 1) {
+      const PendingFilter& f0 = filters[active_order[0]];
+      const auto& col0 = relations[dst].key_columns[f0.dst_slot];
+      for (size_t i = sample_n; i < dst_rows.size(); ++i) {
+        const uint32_t r = dst_rows[i];
+        ++res.probe_checks_performed;
+        if (f0.bloom.MayContain(col0[r])) {
+          next_rows.push_back(r);
+        }
+      }
+    } else {
+      const size_t kNumActive = active_order.size();
+      for (size_t i = sample_n; i < dst_rows.size(); ++i) {
+        const uint32_t r = dst_rows[i];
+        bool keep = true;
+        for (size_t ai = 0; ai < kNumActive; ++ai) {
+          const PendingFilter& f = filters[active_order[ai]];
+          ++res.probe_checks_performed;
+          if (!f.bloom.MayContain(relations[dst].key_columns[f.dst_slot][r])) {
+            keep = false;
+            res.probe_checks_saved += (kNumActive - 1 - ai);
+            break;
+          }
+        }
+        if (keep) {
+          next_rows.push_back(r);
+        }
+      }
+    }
+
+    res.surviving_rows[dst].swap(next_rows);
+    ei = group_end;
+  }
+
+  return res;
+}
+
 }  // namespace tinylamb
