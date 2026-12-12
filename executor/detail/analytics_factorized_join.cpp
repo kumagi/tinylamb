@@ -30,6 +30,7 @@
 #include "common/string_util.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/factorized_ftree.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/linear_chained_hash_table.hpp"
@@ -1186,6 +1187,8 @@ bool IsEagerFallbackStatus(const Status& st) {
          st.GetMessage() == "eager fallback";
 }
 
+std::atomic<uint64_t> g_factorized_ftree_hits{0};
+
 }  // namespace
 
 uint64_t LinearChainedFactorizedJoinHitsForTest() noexcept {
@@ -1194,6 +1197,14 @@ uint64_t LinearChainedFactorizedJoinHitsForTest() noexcept {
 
 void ResetLinearChainedFactorizedJoinHitsForTest() noexcept {
   g_lcht_factorized_join_hits.store(0, std::memory_order_relaxed);
+}
+
+uint64_t FactorizedFTreeHitsForTest() noexcept {
+  return g_factorized_ftree_hits.load(std::memory_order_relaxed);
+}
+
+void ResetFactorizedFTreeHitsForTest() noexcept {
+  g_factorized_ftree_hits.store(0, std::memory_order_relaxed);
 }
 
 StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
@@ -4256,6 +4267,410 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     }
     return uf_to_eq[uf_find(uf_find, it->second)];
   };
+
+  // PVLDB 2026 FactDB Factorized f-tree fast path for 3-way M:N:K scalar
+  // inner joins `A(k1, vA) ⋈ B(k1, k2, vB) ⋈ C(k2, vC)`, supporting COUNT(*),
+  // SUM(vA/vB/vC), cross-branch SUM(vA * vC), and MIN/MAX(vA + vC) in
+  // O(|A| + |B| + |C|) space and time without flat Cartesian materialization.
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FACTORIZED_FTREE") ==
+          nullptr &&
+      n_active == 3 && n_eq == 2 && fusion->group_keys.empty() &&
+      !fusion->having && eq_classes[0].type == ValueType::kInt64 &&
+      eq_classes[1].type == ValueType::kInt64) {
+    std::optional<size_t> b_ar;
+    for (size_t ar = 0; ar < 3; ++ar) {
+      if (b_adj[ar].size() == 2) {
+        b_ar = ar;
+        break;
+      }
+    }
+    if (b_ar.has_value() && eq_classes[0].members.size() == 2 &&
+        eq_classes[1].members.size() == 2) {
+      size_t a_ar = 0;
+      size_t c_ar = 0;
+      slot_t a_key_col = 0;
+      slot_t b_k1_col = 0;
+      slot_t b_k2_col = 0;
+      slot_t c_key_col = 0;
+      bool found_a = false;
+      bool found_b1 = false;
+      bool found_b2 = false;
+      bool found_c = false;
+      for (const auto& [m_ar, m_col] : eq_classes[0].members) {
+        if (m_ar == *b_ar) {
+          b_k1_col = m_col;
+          found_b1 = true;
+        } else {
+          a_ar = m_ar;
+          a_key_col = m_col;
+          found_a = true;
+        }
+      }
+      for (const auto& [m_ar, m_col] : eq_classes[1].members) {
+        if (m_ar == *b_ar) {
+          b_k2_col = m_col;
+          found_b2 = true;
+        } else {
+          c_ar = m_ar;
+          c_key_col = m_col;
+          found_c = true;
+        }
+      }
+      const bool keys_signed_i64 =
+          found_a && found_b1 && found_b2 && found_c && a_ar != c_ar &&
+          !relations[active_rels[a_ar]].schema.GetColumn(a_key_col).IsUnsigned() &&
+          !relations[active_rels[*b_ar]].schema.GetColumn(b_k1_col).IsUnsigned() &&
+          !relations[active_rels[*b_ar]].schema.GetColumn(b_k2_col).IsUnsigned() &&
+          !relations[active_rels[c_ar]].schema.GetColumn(c_key_col).IsUnsigned();
+      if (keys_signed_i64) {
+        enum class FTreeAggRole : uint8_t {
+          kCountStar,
+          kSumA,
+          kSumB,
+          kSumC,
+          kSumAMulC,
+          kMinAPlusC,
+          kMaxAPlusC,
+        };
+        std::vector<FTreeAggRole> ftree_roles(fusion->aggregates.size());
+        std::vector<SimpleAggKind> ftree_kinds(fusion->aggregates.size());
+        std::optional<slot_t> a_val_col;
+        std::optional<slot_t> b_val_col;
+        std::optional<slot_t> c_val_col;
+        bool ftree_aggs_ok = true;
+        auto bind_val_col = [&](size_t ar, slot_t col) -> bool {
+          const Column& cdef = relations[active_rels[ar]].schema.GetColumn(col);
+          if (cdef.Type() != ValueType::kInt64 || cdef.IsUnsigned()) {
+            return false;
+          }
+          std::optional<slot_t>* target = nullptr;
+          if (ar == a_ar) {
+            target = &a_val_col;
+          } else if (ar == *b_ar) {
+            target = &b_val_col;
+          } else if (ar == c_ar) {
+            target = &c_val_col;
+          } else {
+            return false;
+          }
+          if (target->has_value() && **target != col) {
+            return false;
+          }
+          *target = col;
+          return true;
+        };
+        for (size_t ai = 0; ai < fusion->aggregates.size(); ++ai) {
+          const AggregateExpression* agg = fusion->aggregates[ai];
+          if (agg == nullptr || agg->Distinct() || agg->WhereFilter() ||
+              agg->Having() != AggregateHavingModifier::kNone ||
+              !agg->InnerOrderBy().empty() || agg->SecondaryArg() ||
+              !agg->ExtraArgs().empty() || !agg->TrailingArgs().empty() ||
+              agg->NeedsGroupContext() || agg->HasInnerGroupBy()) {
+            ftree_aggs_ok = false;
+            break;
+          }
+          if (fusion->count_star[ai]) {
+            ftree_roles[ai] = FTreeAggRole::kCountStar;
+            ftree_kinds[ai] = SimpleAggKind::kCountStar;
+            continue;
+          }
+          const Expression& child = agg->Child();
+          if (!child) {
+            ftree_aggs_ok = false;
+            break;
+          }
+          if (agg->GetType() == AggregationType::kSum &&
+              child->Type() == TypeTag::kColumnValue) {
+            auto res = resolve_to_ar_col(child->AsColumnValue().GetColumnName());
+            if (!res.has_value() || !bind_val_col(res->first, res->second)) {
+              ftree_aggs_ok = false;
+              break;
+            }
+            ftree_kinds[ai] = SimpleAggKind::kSum;
+            if (res->first == a_ar) {
+              ftree_roles[ai] = FTreeAggRole::kSumA;
+            } else if (res->first == *b_ar) {
+              ftree_roles[ai] = FTreeAggRole::kSumB;
+            } else {
+              ftree_roles[ai] = FTreeAggRole::kSumC;
+            }
+          } else if (child->Type() == TypeTag::kBinaryExp) {
+            const auto& bin = child->AsBinaryExpression();
+            if (!bin.Left() || !bin.Right() ||
+                bin.Left()->Type() != TypeTag::kColumnValue ||
+                bin.Right()->Type() != TypeTag::kColumnValue) {
+              ftree_aggs_ok = false;
+              break;
+            }
+            auto lres =
+                resolve_to_ar_col(bin.Left()->AsColumnValue().GetColumnName());
+            auto rres =
+                resolve_to_ar_col(bin.Right()->AsColumnValue().GetColumnName());
+            if (!lres.has_value() || !rres.has_value()) {
+              ftree_aggs_ok = false;
+              break;
+            }
+            const bool is_ac =
+                (lres->first == a_ar && rres->first == c_ar) ||
+                (lres->first == c_ar && rres->first == a_ar);
+            if (!is_ac || !bind_val_col(lres->first, lres->second) ||
+                !bind_val_col(rres->first, rres->second)) {
+              ftree_aggs_ok = false;
+              break;
+            }
+            if (agg->GetType() == AggregationType::kSum &&
+                bin.Op() == BinaryOperation::kMultiply) {
+              ftree_roles[ai] = FTreeAggRole::kSumAMulC;
+              ftree_kinds[ai] = SimpleAggKind::kSum;
+            } else if (agg->GetType() == AggregationType::kMin &&
+                       bin.Op() == BinaryOperation::kAdd) {
+              ftree_roles[ai] = FTreeAggRole::kMinAPlusC;
+              ftree_kinds[ai] = SimpleAggKind::kMin;
+            } else if (agg->GetType() == AggregationType::kMax &&
+                       bin.Op() == BinaryOperation::kAdd) {
+              ftree_roles[ai] = FTreeAggRole::kMaxAPlusC;
+              ftree_kinds[ai] = SimpleAggKind::kMax;
+            } else {
+              ftree_aggs_ok = false;
+              break;
+            }
+          } else {
+            ftree_aggs_ok = false;
+            break;
+          }
+        }
+        if (ftree_aggs_ok) {
+          for (const Expression& se : fusion->select_items) {
+            if (!AllNonAggColumnsAllowed(
+                    se, [](const ColumnName&) { return false; })) {
+              ftree_aggs_ok = false;
+              break;
+            }
+          }
+        }
+        if (ftree_aggs_ok) {
+          auto extract_branch = [&](const Relation& rel, slot_t key_col,
+                                    std::optional<slot_t> val_col,
+                                    std::vector<uint64_t>* keys_out,
+                                    std::vector<int64_t>* vals_out,
+                                    uint64_t* max_abs_out) -> bool {
+            keys_out->reserve(rel.TotalRows());
+            vals_out->reserve(rel.TotalRows());
+            Value kv;
+            Value vv;
+            auto visit_row = [&](const ColumnarChunk* ch, const Row* row,
+                                 size_t ri) -> bool {
+              ReadColValueOrRow(ch, row, ri, key_col, &kv);
+              if (kv.IsNull()) {
+                return true;
+              }
+              if (kv.type != ValueType::kInt64 || kv.IsUnsigned() ||
+                  kv.IsInterval()) {
+                return false;
+              }
+              int64_t v = 0;
+              if (val_col.has_value()) {
+                ReadColValueOrRow(ch, row, ri, *val_col, &vv);
+                if (vv.IsNull() || vv.type != ValueType::kInt64 ||
+                    vv.IsUnsigned() || vv.IsInterval() ||
+                    vv.value.int_value ==
+                        std::numeric_limits<int64_t>::min()) {
+                  return false;
+                }
+                v = vv.value.int_value;
+                const auto absv =
+                    static_cast<uint64_t>(v < 0 ? -v : v);
+                if (absv > *max_abs_out) {
+                  *max_abs_out = absv;
+                }
+              }
+              keys_out->push_back(static_cast<uint64_t>(kv.value.int_value));
+              vals_out->push_back(v);
+              return true;
+            };
+            if (rel.HasColumnarOnly()) {
+              for (const ColumnarChunk& ch : rel.columnar->chunks) {
+                for (size_t ri = 0; ri < ch.rows; ++ri) {
+                  if (!visit_row(&ch, nullptr, ri)) {
+                    return false;
+                  }
+                }
+              }
+            } else {
+              for (const Row& row : rel.InMemoryRows()) {
+                if (!visit_row(nullptr, &row, 0)) {
+                  return false;
+                }
+              }
+            }
+            return true;
+          };
+
+          std::vector<uint64_t> a_keys;
+          std::vector<int64_t> a_vals;
+          std::vector<uint64_t> c_keys;
+          std::vector<int64_t> c_vals;
+          std::vector<uint64_t> b_k1;
+          std::vector<uint64_t> b_k2;
+          std::vector<int64_t> b_vals;
+          uint64_t max_abs_a = 0;
+          uint64_t max_abs_b = 0;
+          uint64_t max_abs_c = 0;
+
+          bool extracted =
+              extract_branch(relations[active_rels[a_ar]], a_key_col, a_val_col,
+                             &a_keys, &a_vals, &max_abs_a) &&
+              extract_branch(relations[active_rels[c_ar]], c_key_col, c_val_col,
+                             &c_keys, &c_vals, &max_abs_c);
+          if (extracted) {
+            const Relation& brel = relations[active_rels[*b_ar]];
+            b_k1.reserve(brel.TotalRows());
+            b_k2.reserve(brel.TotalRows());
+            b_vals.reserve(brel.TotalRows());
+            Value k1v;
+            Value k2v;
+            Value bv;
+            auto visit_b = [&](const ColumnarChunk* ch, const Row* row,
+                               size_t ri) -> bool {
+              ReadColValueOrRow(ch, row, ri, b_k1_col, &k1v);
+              ReadColValueOrRow(ch, row, ri, b_k2_col, &k2v);
+              if (k1v.IsNull() || k2v.IsNull()) {
+                return true;
+              }
+              if (k1v.type != ValueType::kInt64 || k1v.IsUnsigned() ||
+                  k1v.IsInterval() || k2v.type != ValueType::kInt64 ||
+                  k2v.IsUnsigned() || k2v.IsInterval()) {
+                return false;
+              }
+              int64_t v = 0;
+              if (b_val_col.has_value()) {
+                ReadColValueOrRow(ch, row, ri, *b_val_col, &bv);
+                if (bv.IsNull() || bv.type != ValueType::kInt64 ||
+                    bv.IsUnsigned() || bv.IsInterval() ||
+                    bv.value.int_value ==
+                        std::numeric_limits<int64_t>::min()) {
+                  return false;
+                }
+                v = bv.value.int_value;
+                const auto absv =
+                    static_cast<uint64_t>(v < 0 ? -v : v);
+                if (absv > max_abs_b) {
+                  max_abs_b = absv;
+                }
+              }
+              b_k1.push_back(static_cast<uint64_t>(k1v.value.int_value));
+              b_k2.push_back(static_cast<uint64_t>(k2v.value.int_value));
+              b_vals.push_back(v);
+              return true;
+            };
+            if (brel.HasColumnarOnly()) {
+              for (const ColumnarChunk& ch : brel.columnar->chunks) {
+                for (size_t ri = 0; ri < ch.rows; ++ri) {
+                  if (!visit_b(&ch, nullptr, ri)) {
+                    extracted = false;
+                    break;
+                  }
+                }
+                if (!extracted) {
+                  break;
+                }
+              }
+            } else {
+              for (const Row& row : brel.InMemoryRows()) {
+                if (!visit_b(nullptr, &row, 0)) {
+                  extracted = false;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (extracted) {
+            FactorizedThreeWayTree ftree;
+            ftree.Build(a_keys.data(), a_vals.data(), a_keys.size(),
+                        b_k1.data(), b_k2.data(), b_vals.data(), b_k1.size(),
+                        c_keys.data(), c_vals.data(), c_keys.size());
+            const uint64_t flat_tuples = ftree.RepresentedFlatTuples();
+            const platform::UInt128 worst_term = std::max<platform::UInt128>(
+                {static_cast<platform::UInt128>(max_abs_a),
+                 static_cast<platform::UInt128>(max_abs_b),
+                 static_cast<platform::UInt128>(max_abs_c),
+                 static_cast<platform::UInt128>(max_abs_a) *
+                     static_cast<platform::UInt128>(max_abs_c),
+                 static_cast<platform::UInt128>(max_abs_a) +
+                     static_cast<platform::UInt128>(max_abs_c)});
+            const platform::UInt128 max_safe =
+                static_cast<platform::UInt128>(
+                    std::numeric_limits<int64_t>::max() / 4);
+            const bool overflow_safe =
+                (flat_tuples <= max_safe) &&
+                (worst_term == 0 ||
+                 static_cast<platform::UInt128>(flat_tuples) <= (max_safe / worst_term));
+            if (overflow_safe) {
+              const FactorizedThreeWayAggResult agg_res = ftree.Aggregate();
+              std::vector<Row> rep_rows;
+              std::vector<std::vector<AggSlotState>> group_aggs;
+              if (agg_res.count > 0) {
+                rep_rows.emplace_back();
+                std::vector<AggSlotState> slots(fusion->aggregates.size());
+                for (size_t ai = 0; ai < fusion->aggregates.size(); ++ai) {
+                  auto& st = slots[ai];
+                  st.count = agg_res.count;
+                  switch (ftree_roles[ai]) {
+                    case FTreeAggRole::kCountStar:
+                      break;
+                    case FTreeAggRole::kSumA:
+                      st.numeric_mode = 1;
+                      st.sum_i128 = static_cast<platform::Int128>(agg_res.sum_a);
+                      break;
+                    case FTreeAggRole::kSumB:
+                      st.numeric_mode = 1;
+                      st.sum_i128 = static_cast<platform::Int128>(agg_res.sum_b);
+                      break;
+                    case FTreeAggRole::kSumC:
+                      st.numeric_mode = 1;
+                      st.sum_i128 = static_cast<platform::Int128>(agg_res.sum_c);
+                      break;
+                    case FTreeAggRole::kSumAMulC:
+                      st.numeric_mode = 1;
+                      st.sum_i128 =
+                          static_cast<platform::Int128>(agg_res.sum_a_mul_c);
+                      break;
+                    case FTreeAggRole::kMinAPlusC:
+                      st.has_extremum = true;
+                      st.extremum = Value(agg_res.min_a_plus_c);
+                      break;
+                    case FTreeAggRole::kMaxAPlusC:
+                      st.has_extremum = true;
+                      st.extremum = Value(agg_res.max_a_plus_c);
+                      break;
+                  }
+                }
+                group_aggs.push_back(std::move(slots));
+              }
+              std::vector<const Relation*> keep_rels;
+              keep_rels.reserve(3);
+              for (size_t ar = 0; ar < 3; ++ar) {
+                keep_rels.push_back(&relations[active_rels[ar]]);
+              }
+              auto res_or = EmitGroupedProjectionRelation(
+                  context, full_active_schema, rep_rows, group_aggs,
+                  ftree_kinds, Row(), *fusion, /*joins_delta=*/2,
+                  /*comparisons_delta=*/ftree.ProductNodeCount(), keep_rels);
+              if (res_or.HasValue()) {
+                fusion->fired = true;
+                g_factorized_ftree_hits.fetch_add(1, std::memory_order_relaxed);
+                return std::optional<Relation>(res_or.MoveValue());
+              }
+              if (!IsEagerFallbackStatus(res_or.GetStatus())) {
+                return res_or.GetStatus();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   // Validate GROUP BY keys: must all be simple ColumnValues.
   struct GroupKeyRef {

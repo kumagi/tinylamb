@@ -7478,11 +7478,36 @@ run_zero_payload_first:
         continue;
       }
       const AggregateExpression* agg = fusion->aggregates[ai];
+      const auto is_ftree_cross_branch_child = [&]() -> bool {
+        if (non_absorbed_count != 3 || !fusion->group_keys.empty() ||
+            agg == nullptr || !agg->Child() ||
+            agg->Child()->Type() != TypeTag::kBinaryExp) {
+          return false;
+        }
+        const auto& bin = agg->Child()->AsBinaryExpression();
+        if (!bin.Left() || !bin.Right() ||
+            bin.Left()->Type() != TypeTag::kColumnValue ||
+            bin.Right()->Type() != TypeTag::kColumnValue) {
+          return false;
+        }
+        if (agg->GetType() == AggregationType::kSum &&
+            bin.Op() == BinaryOperation::kMultiply) {
+          return true;
+        }
+        if ((agg->GetType() == AggregationType::kMin ||
+             agg->GetType() == AggregationType::kMax) &&
+            bin.Op() == BinaryOperation::kAdd) {
+          return true;
+        }
+        return false;
+      };
       if (agg == nullptr || agg->Distinct() || agg->WhereFilter() ||
           agg->Having() != AggregateHavingModifier::kNone ||
           !agg->InnerOrderBy().empty() || agg->SecondaryArg() ||
           !agg->ExtraArgs().empty() || !agg->TrailingArgs().empty() ||
-          !agg->Child() || agg->Child()->Type() != TypeTag::kColumnValue ||
+          !agg->Child() ||
+          (agg->Child()->Type() != TypeTag::kColumnValue &&
+           !is_ftree_cross_branch_child()) ||
           agg->NeedsGroupContext() || agg->HasInnerGroupBy()) {
         aggs_simple = false;
         break;

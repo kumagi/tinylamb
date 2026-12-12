@@ -406,6 +406,11 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     const std::vector<PredicateInfo>& predicates, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion);
 
+// Observability hooks for PVLDB'26 FactDB 3-way factorized f-tree execution
+// inside TryFactorizedJoinTreeAggregate.
+uint64_t FactorizedFTreeHitsForTest() noexcept;
+void ResetFactorizedFTreeHitsForTest() noexcept;
+
 // Direct 1-pass fact scan + O(1) dense array lookup for star joins with 1..3
 // small unique bounded-integer dimension tables (e.g. B3).
 // Lean proof:
