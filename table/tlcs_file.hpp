@@ -98,6 +98,9 @@ enum class TlcsColumnEncoding : uint8_t {
   // OnPair16 dictionary string compression with 16B SIMD decode and O(1)
   // random access (arXiv 2025).
   kOnPair16 = 15,
+  // FastLanes 16-lane interleaved bit-packed FOR (1024-value SIMD tiles,
+  // Afroozeh & Boncz, PVLDB 2025).
+  kFastLanesFor = 16,
 };
 
 enum class TlcsDictKind : uint8_t {

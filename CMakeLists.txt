@@ -558,6 +558,7 @@ tinylamb_add_layer(tinylamb_table
         table/lstable_bridge.cpp
         table/fastlanes_bitpack.cpp
         table/alp_compression.cpp
+        table/fastlanes_for.cpp
         table/onpair16_compression.cpp
         table/tlcs_compression.cpp
         table/tlcs_file.cpp
@@ -1566,6 +1567,7 @@ add_simple_test(plan/plan_memo_oracle_test.cpp)
 add_simple_test(table/table_statistics_test.cpp)
 add_simple_test(table/fastlanes_bitpack_test.cpp)
 add_simple_test(table/alp_compression_test.cpp)
+add_simple_test(table/fastlanes_for_test.cpp)
 add_simple_test(table/onpair16_compression_test.cpp)
 if(TINYLAMB_HAS_ZSTD)
     target_compile_definitions(onpair16_compression_test PRIVATE TINYLAMB_HAS_ZSTD=1)
