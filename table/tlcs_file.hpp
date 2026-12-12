@@ -92,6 +92,9 @@ enum class TlcsColumnEncoding : uint8_t {
   kPaxNativeNumeric = 12,
   // LSTable-native 67-scheme adaptive PAX block (VARCHAR).
   kPaxNativeVarChar = 13,
+  // ALP lossless floating-point compression on FastLanes 1024-value tiles
+  // (Afroozeh et al., SIGMOD 2024 / FastLanes PVLDB 2025).
+  kAlpDouble = 14,
 };
 
 enum class TlcsDictKind : uint8_t {
