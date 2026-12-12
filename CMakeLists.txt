@@ -712,6 +712,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/ordered_join_input.cpp
         executor/detail/build_input_joins.cpp
         executor/detail/analytics_factorized_join.cpp
+        executor/detail/linear_chained_hash_table.cpp
         executor/detail/execution_strategies.cpp
         executor/detail/fused_grouped_join_program.cpp
         executor/detail/fused_dense_split.cpp
@@ -1496,6 +1497,7 @@ add_simple_test(executor/detail/planning_heuristics_test.cpp)
 add_simple_test(executor/detail/typed_stream_aggregate_test.cpp)
 add_simple_test(executor/detail/fused_grouped_join_test.cpp)
 add_simple_test(executor/detail/analytics_factorized_join_test.cpp)
+add_simple_test(executor/linear_chained_hash_table_test.cpp)
 add_simple_test(executor/detail/execution_strategies_test.cpp)
 add_simple_test(executor/merge_append_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
