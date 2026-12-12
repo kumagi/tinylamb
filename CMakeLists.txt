@@ -743,6 +743,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/columnar_tlcs_aggregate_state.cpp
         executor/detail/typed_stream_aggregate_partitioned.cpp
         executor/detail/partitioned_aggregate_topk.cpp
+        executor/detail/zippy_topk_agg.cpp
         executor/columnar_tlcs_scan_executor.cpp
         executor/detail/explain_format.cpp
         executor/detail/work_table_index.cpp
@@ -1493,6 +1494,7 @@ add_simple_test(executor/relational_regression_test_part1.cpp
 add_simple_test(common/sorted_distinct_runs_test.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
 add_simple_test(executor/columnar_tlcs_fast_path_test.cpp)
+add_simple_test(executor/zippy_topk_agg_test.cpp)
 add_simple_test(executor/distinct_test.cpp)
 add_simple_test(executor/sort_collation_test.cpp)
 add_simple_test(executor/sort_shape_executor_test.cpp)

@@ -5,6 +5,7 @@
 #include "common/platform/process.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
+#include "executor/detail/zippy_topk_agg.hpp"
 #include "expression/pax_jit.hpp"
 
 namespace tinylamb::relational_detail {
@@ -416,6 +417,114 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
       static_cast<unsigned>(std::countr_zero(partitions));
   const size_t capacity =
       std::min(rows, statement.Offset() + statement.Limit());
+  // PVLDB 2024 Zippy: single-pass L1-resident branchless exact Top-K for
+  // unfiltered single integer/date key `ORDER BY COUNT(*)|SUM(col) DESC LIMIT
+  // K`, avoiding multi-MB partition/hash/position staging buffers.
+  const bool zippy_agg_ok =
+      plan.aggregates.size() == 1 &&
+      (slots[0] == SIZE_MAX ||
+       plan.aggregates[0].aggregate->GetType() == AggregationType::kSum);
+  const bool zippy_ord_ok = !plan.order_items.empty() &&
+                            !plan.order_items[0].constant &&
+                            !plan.order_items[0].is_key &&
+                            plan.order_items[0].index == 0 &&
+                            !plan.order_ascending[0];
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ZIPPY_TOPK") == nullptr &&
+      filters.empty() && keys.size() == 1 && zippy_agg_ok && zippy_ord_ok &&
+      capacity >= 1 && capacity <= 256) {
+    const auto zippy_started = std::chrono::steady_clock::now();
+    partitioned_detail::ZippyTopKAggregator zippy;
+    if (slots[0] == SIZE_MAX) {
+      zippy.AddCountBatch(keys[0], rows);
+    } else {
+      zippy.AddSumBatch(keys[0], inputs[slots[0]], rows);
+    }
+    std::vector<partitioned_detail::ZippyTopKAggregator::Entry> zentries;
+    if (zippy.TryExtractExactTopK(capacity, &zentries)) {
+      partitioned_detail::RecordZippyTopKActivation();
+      std::sort(zentries.begin(), zentries.end(),
+                [&](const auto& left, const auto& right) {
+                  for (size_t i = 0; i < plan.order_items.size(); ++i) {
+                    const auto& item = plan.order_items[i];
+                    if (item.constant) {
+                      continue;
+                    }
+                    const int64_t a = item.is_key ? left.key : left.agg;
+                    const int64_t b = item.is_key ? right.key : right.agg;
+                    const int cmp = (a > b) - (a < b);
+                    if (cmp != 0) {
+                      return plan.order_ascending[i] ? cmp < 0 : cmp > 0;
+                    }
+                  }
+                  return left.key < right.key;
+                });
+      if (zentries.size() > capacity) {
+        zentries.resize(capacity);
+      }
+      Relation output(runtime);
+      std::vector<Column> columns;
+      columns.reserve(statement.SelectList().size());
+      for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+        ValueType col_type = ValueType::kNull;
+        bool col_unsigned = false;
+        if (i < plan.emit_items.size()) {
+          const auto& item = plan.emit_items[i];
+          if (item.constant) {
+            col_type = ValueTypeOf(*item.constant);
+            col_unsigned = item.constant->IsUnsigned();
+          } else if (item.is_key) {
+            const Column& src = schema.GetColumn(plan.key_offsets[item.index]);
+            col_type = src.Type() == ValueType::kDate ? ValueType::kDate
+                                                      : ValueType::kInt64;
+          } else {
+            col_type = ValueType::kInt64;
+          }
+        }
+        columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
+                             col_type);
+        columns.back().SetUnsigned(col_unsigned);
+      }
+      const bool key_is_date =
+          schema.GetColumn(plan.key_offsets[0]).Type() == ValueType::kDate;
+      for (const auto& entry : zentries) {
+        std::vector<Value> values;
+        values.reserve(plan.emit_items.size());
+        for (const auto& item : plan.emit_items) {
+          if (item.constant) {
+            values.push_back(*item.constant);
+          } else if (item.is_key) {
+            values.push_back(key_is_date ? Value::DateFromDays(entry.key)
+                                         : Value(entry.key));
+          } else {
+            values.emplace_back(entry.agg);
+          }
+        }
+        for (size_t i = 0; i < columns.size(); ++i) {
+          if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
+            columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
+            columns[i].SetUnsigned(values[i].IsUnsigned());
+          }
+        }
+        output.AddRow(Row(std::move(values)));
+      }
+      RETURN_IF_FAIL(output.GetStatus());
+      output.schema = Schema("", std::move(columns));
+      if (runtime != nullptr) {
+        runtime->scan_rows += rows;
+        runtime->scan_output_rows += rows;
+        ++runtime->typed_parallel_aggregations;
+        ++runtime->partitioned_numeric_aggregations;
+        runtime->aggregate_input_rows += rows;
+        runtime->aggregate_updates += rows;
+        runtime->aggregate_groups += zippy.HotCount();
+        ++runtime->topn_finish_uses;
+        runtime->topn_finish_capacity = capacity;
+        runtime->topn_finish_input_rows = zentries.size();
+        runtime->aggregate_ms += ElapsedMs(zippy_started);
+      }
+      return std::optional<Relation>(std::move(output));
+    }
+  }
   // Bounds include row/hash staging, rounded hash slots, every group state,
   // and worst-case retained payloads across workers. Skew can put all rows
   // in one partition; do not budget as though partitions were balanced.

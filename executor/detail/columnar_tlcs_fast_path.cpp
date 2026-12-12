@@ -4243,6 +4243,19 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     if (!is_group_all && !plan_any_distinct) {
       if (!plan_order.empty() && stmt.HasLimit() && plan_having.empty() &&
           preds.contains_prechecks.empty() && plan_agg_specs.size() == 1 &&
+          (plan_agg_specs[0].kind == ColAggKind::kCountStar ||
+           plan_agg_specs[0].kind == ColAggKind::kSumInt64) &&
+          key_specs.size() == 1 &&
+          (key_specs[0].kind == ColKeyKind::kColInt64 ||
+           key_specs[0].kind == ColKeyKind::kColDate)) {
+        ASSIGN_OR_RETURN(std::optional<Relation>, zippy_res,
+                         TryRunZippyTopKAggregateRequest(part_req));
+        if (zippy_res) {
+          return zippy_res;
+        }
+      }
+      if (!plan_order.empty() && stmt.HasLimit() && plan_having.empty() &&
+          preds.contains_prechecks.empty() && plan_agg_specs.size() == 1 &&
           plan_agg_specs[0].kind == ColAggKind::kCountStar &&
           candidate_blocks.size() >= 8) {
         ASSIGN_OR_RETURN(std::optional<Relation>, hh_res,
