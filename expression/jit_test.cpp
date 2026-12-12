@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "expression/jit.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -269,6 +270,85 @@ TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
   EXPECT_EQ(sum->Sum(input.data(), input.size()),
             std::accumulate(input.begin(), input.end(), int64_t{0}));
   EXPECT_GT(filter->CompileMilliseconds(), 0.0);
+}
+
+TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kGreaterThan);
+  auto projection = JitInt64Kernels::CompileProjection();
+  auto sum = JitInt64Kernels::CompileSum();
+  ASSERT_TRUE(filter.has_value());
+  ASSERT_TRUE(projection.has_value());
+  ASSERT_TRUE(sum.has_value());
+
+  for (size_t count : {0U, 1U, 7U, 8U, 15U, 16U, 31U, 32U, 63U, 65U, 1023U}) {
+    std::vector<int64_t> input(count + 2, 0), output(count + 2, 12345);
+    std::vector<uint8_t> selected(count + 2, 123);
+    for (int64_t generation : {0, 7}) {
+      for (size_t i = 1; i <= count; ++i) {
+        input[i] = static_cast<int64_t>(i) - 500 + generation;
+      }
+
+      filter->Filter(input.data() + 1, selected.data() + 1, count, generation);
+      projection->Project(input.data() + 1, output.data() + 1, count, -3, 5);
+      const int64_t total = sum->Sum(input.data() + 1, count);
+
+      EXPECT_EQ(total, std::accumulate(input.begin() + 1, input.end() - 1,
+                                       int64_t{0}));
+      for (size_t i = 1; i <= count; ++i) {
+        EXPECT_EQ(selected[i], input[i] > generation);
+        EXPECT_EQ(output[i], (input[i] * -3) + 5);
+      }
+      EXPECT_EQ(selected.front(), 123);
+      EXPECT_EQ(selected.back(), 123);
+      EXPECT_EQ(output.front(), 12345);
+      EXPECT_EQ(output.back(), 12345);
+    }
+  }
+}
+
+TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  auto sum = JitInt64Kernels::CompileSumChecked();
+  auto projection = JitInt64Kernels::CompileProjectionChecked();
+  ASSERT_TRUE(sum.has_value());
+  ASSERT_TRUE(projection.has_value());
+  constexpr int64_t max = std::numeric_limits<int64_t>::max();
+  constexpr int64_t min = std::numeric_limits<int64_t>::min();
+
+  for (size_t count : {3U, 33U, 65U, 1025U}) {
+    std::vector<int64_t> input(count, 0), output(count);
+    input[0] = max;
+    input[1] = 1;
+    input[2] = -1;
+    bool overflow = false;
+
+    std::ignore = sum->SumChecked(input.data(), count, &overflow);
+
+    // The final sum fits, but adding the first two values overflows.
+    EXPECT_TRUE(overflow);
+
+    bool multiply = false, add = false;
+    projection->ProjectChecked(input.data(), output.data(), count, 2, 0,
+                               &multiply, &add);
+    EXPECT_TRUE(multiply);
+    EXPECT_FALSE(add);
+
+    input[0] = min;
+    projection->ProjectChecked(input.data(), output.data(), count, 1, -1,
+                               &multiply, &add);
+    EXPECT_FALSE(multiply);
+    EXPECT_TRUE(add);
+
+    std::fill(input.begin(), input.end(), 1);
+    EXPECT_EQ(sum->SumChecked(input.data(), count, &overflow),
+              static_cast<int64_t>(count));
+    EXPECT_FALSE(overflow);
+  }
 }
 
 TEST(JitTest, CompileFilter_ForEveryComparisonOperator_MatchesScalarReference) {
