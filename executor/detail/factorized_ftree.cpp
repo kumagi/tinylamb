@@ -29,7 +29,7 @@ void FactorizedBranchIndex::Build(const uint64_t* keys, const int64_t* vals,
   }
 
   // Pass 1: count rows per distinct join key.
-  slices_.reserve(n / 4 + 16);
+  slices_.reserve((n / 4) + 16);
   for (size_t i = 0; i < n; ++i) {
     ++slices_[keys[i]].count;
   }
@@ -73,8 +73,8 @@ void FactorizedBranchIndex::EnsureSummary(
   for (uint32_t i = 0; i < cnt; ++i) {
     const int64_t v = data[i];
     sum += v;
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
+    mn = std::min(v, mn);
+    mx = std::max(v, mx);
   }
   slice->sum = sum;
   slice->min_val = mn;
@@ -102,7 +102,8 @@ void FactorizedThreeWayTree::Build(const uint64_t* a_keys,
     if (sc == nullptr) {
       continue;
     }
-    product_nodes_.push_back(ProductNode{b_vals[i], sa, sc});
+    product_nodes_.push_back(
+        ProductNode{.b_val = b_vals[i], .a_slice = sa, .c_slice = sc});
   }
 }
 

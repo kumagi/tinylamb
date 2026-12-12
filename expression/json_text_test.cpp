@@ -251,7 +251,7 @@ TEST(JsonTextRenderer, RendersBoolArraysAndRejectsNonFiniteDoublesWhenStrict) {
 
 TEST(JsonTextRenderer, FormatsVectorUsingFormatVectorText) {
   std::string payload;
-  ASSERT_EQ(EncodeVectorPayload(std::array<float, 2>{1.5f, -2.0f}, &payload),
+  ASSERT_EQ(EncodeVectorPayload(std::array<float, 2>{1.5F, -2.0F}, &payload),
             Status::kSuccess);
   const Value vec = Value::VectorFromPayload(payload);
 

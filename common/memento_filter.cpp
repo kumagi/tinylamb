@@ -48,8 +48,8 @@ MementoFilter::MementoFilter(size_t expected_keys, uint8_t memento_bits)
     : memento_bits_(
           std::clamp(memento_bits, kMinMementoBits, kMaxMementoBits)),
       memento_mask_((uint32_t{1} << memento_bits_) - 1U) {
-  const size_t target_cap =
-      NextPow2AtLeast(std::max<size_t>(64, (expected_keys * 100U) / 60U + 16U));
+  const size_t target_cap = NextPow2AtLeast(
+      std::max<size_t>(64, ((expected_keys * 100U) / 60U) + 16U));
   levels_.push_back(MakeLevel(target_cap));
 }
 
@@ -62,12 +62,8 @@ uint8_t MementoFilter::ChooseMementoBits(
   uint64_t max_u = 0;
   for (const int64_t k : keys) {
     const uint64_t u = ToOrderedU64(k);
-    if (u < min_u) {
-      min_u = u;
-    }
-    if (u > max_u) {
-      max_u = u;
-    }
+    min_u = std::min(u, min_u);
+    max_u = std::max(u, max_u);
   }
   const uint64_t span = max_u - min_u;
   if (span == 0) {
@@ -76,7 +72,7 @@ uint8_t MementoFilter::ChooseMementoBits(
   // Choose memento width so average inter-key gap or typical block range fits
   // in ~1-2 prefixes while preserving high precision inside each prefix.
   const uint64_t avg_gap = std::max<uint64_t>(1, span / keys.size());
-  uint8_t bits = static_cast<uint8_t>(std::bit_width(avg_gap));
+  auto bits = static_cast<uint8_t>(std::bit_width(avg_gap));
   // Clamp to [8, 14] so typical TLCS range queries (256..16384 wide) touch
   // only 1-2 prefix buckets while keeping memento granularity sharp.
   return std::clamp<uint8_t>(bits, 8, 14);
@@ -96,7 +92,7 @@ std::shared_ptr<MementoFilter> MementoFilter::BuildFromKeys(
 bool MementoFilter::InsertIntoLevel(Level& lvl, uint64_t prefix,
                                     uint32_t memento) noexcept {
   const uint64_t h = Mix64(prefix);
-  const uint32_t fp15 = static_cast<uint32_t>((h >> 49U) & 0x7FFFU);
+  const auto fp15 = static_cast<uint32_t>((h >> 49U) & 0x7FFFU);
   const uint32_t entry = PackSlot(fp15, memento);
   size_t idx = static_cast<size_t>(h) & lvl.mask;
   for (;;) {
@@ -116,7 +112,7 @@ bool MementoFilter::InsertIntoLevel(Level& lvl, uint64_t prefix,
 void MementoFilter::Insert(int64_t key) {
   const uint64_t u = ToOrderedU64(key);
   const uint64_t prefix = u >> memento_bits_;
-  const uint32_t memento = static_cast<uint32_t>(u & memento_mask_);
+  const auto memento = static_cast<uint32_t>(u & memento_mask_);
   if (levels_.back().count >= levels_.back().max_count) {
     levels_.push_back(MakeLevel(levels_.back().slots.size() * 2U));
   }
@@ -169,13 +165,10 @@ bool MementoFilter::MayContainPoint(int64_t key) const noexcept {
   }
   const uint64_t u = ToOrderedU64(key);
   const uint64_t prefix = u >> memento_bits_;
-  const uint32_t m = static_cast<uint32_t>(u & memento_mask_);
-  for (const Level& lvl : levels_) {
-    if (LevelHasRange(lvl, prefix, m, m)) {
-      return true;
-    }
-  }
-  return false;
+  const auto m = static_cast<uint32_t>(u & memento_mask_);
+  return std::ranges::any_of(levels_, [prefix, m](const Level& lvl) {
+    return LevelHasRange(lvl, prefix, m, m);
+  });
 }
 
 bool MementoFilter::MayContainRange(int64_t lo, int64_t hi) const noexcept {
@@ -186,16 +179,13 @@ bool MementoFilter::MayContainRange(int64_t lo, int64_t hi) const noexcept {
   const uint64_t u_hi = ToOrderedU64(hi);
   const uint64_t p_lo = u_lo >> memento_bits_;
   const uint64_t p_hi = u_hi >> memento_bits_;
-  const uint32_t m_lo = static_cast<uint32_t>(u_lo & memento_mask_);
-  const uint32_t m_hi = static_cast<uint32_t>(u_hi & memento_mask_);
+  const auto m_lo = static_cast<uint32_t>(u_lo & memento_mask_);
+  const auto m_hi = static_cast<uint32_t>(u_hi & memento_mask_);
 
   if (p_lo == p_hi) {
-    for (const Level& lvl : levels_) {
-      if (LevelHasRange(lvl, p_lo, m_lo, m_hi)) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(levels_, [p_lo, m_lo, m_hi](const Level& lvl) {
+      return LevelHasRange(lvl, p_lo, m_lo, m_hi);
+    });
   }
 
   const uint64_t num_prefixes = (p_hi - p_lo) + 1ULL;

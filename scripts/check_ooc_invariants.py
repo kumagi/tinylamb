@@ -88,7 +88,6 @@ DEFAULT_ALLOWLIST = {
     ("executor/spill_file.hpp", "read_all_rows"): 2,
     ("executor/spill_file.cpp", "read_all_rows"): 2,
     ("executor/hash_join.cpp", "read_all_rows"): 17,
-    ("executor/set_operation.cpp", "read_all_rows"): 1,
     ("executor/window.cpp", "read_all_rows"): 1,
     ("executor/detail/ooc/chunk_codec.cpp", "grant_blind_rows"): 1,  # local DataChunk sub in codec splitter
 }

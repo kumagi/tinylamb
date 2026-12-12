@@ -543,10 +543,10 @@ double MeasureMedianMs(Fn fn, size_t reps, Expected expected, uint64_t& sink) {
 
 // Uncompressed AOT baselines (noinline so the compiler cannot fold across
 // calls).
-[[gnu::noinline]] std::pair<uint64_t, __int128> RawRangeFilterSum(
+[[gnu::noinline]] std::pair<uint64_t, __int128_t> RawRangeFilterSum(
     const int64_t* col, size_t n, int64_t lo, int64_t hi) {
   uint64_t cnt = 0;
-  __int128 sum = 0;
+  __int128_t sum = 0;
   for (size_t i = 0; i < n; ++i) {
     const int64_t v = col[i];
     if (v >= lo && v <= hi) {
@@ -557,41 +557,41 @@ double MeasureMedianMs(Fn fn, size_t reps, Expected expected, uint64_t& sink) {
   return {cnt, sum};
 }
 
-[[gnu::noinline]] std::pair<uint64_t, __int128> RawTpchQ6(
+[[gnu::noinline]] std::pair<uint64_t, __int128_t> RawTpchQ6(
     const int64_t* shipdate, const int64_t* discount, const int64_t* quantity,
     const int64_t* extprice, size_t n, int64_t d_lo, int64_t d_hi,
     int64_t disc_lo, int64_t disc_hi, int64_t qty_lt) {
   uint64_t cnt = 0;
-  __int128 sum = 0;
+  __int128_t sum = 0;
   for (size_t i = 0; i < n; ++i) {
     if (shipdate[i] >= d_lo && shipdate[i] < d_hi && discount[i] >= disc_lo &&
         discount[i] <= disc_hi && quantity[i] < qty_lt) {
       ++cnt;
-      sum += static_cast<__int128>(extprice[i]) * discount[i];
+      sum += static_cast<__int128_t>(extprice[i]) * discount[i];
     }
   }
   return {cnt, sum};
 }
 
-[[gnu::noinline]] std::pair<uint64_t, __int128> RawTpchQ14Scan(
+[[gnu::noinline]] std::pair<uint64_t, __int128_t> RawTpchQ14Scan(
     const int64_t* shipdate, const int64_t* discount, const int64_t* extprice,
     size_t n, int64_t d_lo, int64_t d_hi) {
   uint64_t cnt = 0;
-  __int128 sum = 0;
+  __int128_t sum = 0;
   for (size_t i = 0; i < n; ++i) {
     if (shipdate[i] >= d_lo && shipdate[i] < d_hi) {
       ++cnt;
-      sum += static_cast<__int128>(extprice[i]) * (100 - discount[i]);
+      sum += static_cast<__int128_t>(extprice[i]) * (100 - discount[i]);
     }
   }
   return {cnt, sum};
 }
 
-[[gnu::noinline]] std::pair<uint64_t, __int128> RawTpchQ12Scan(
+[[gnu::noinline]] std::pair<uint64_t, __int128_t> RawTpchQ12Scan(
     const std::string* shipmode, const int64_t* receiptdate,
     const int64_t* extprice, size_t n, int64_t d_lo, int64_t d_hi) {
   uint64_t cnt = 0;
-  __int128 sum = 0;
+  __int128_t sum = 0;
   for (size_t i = 0; i < n; ++i) {
     if (receiptdate[i] >= d_lo && receiptdate[i] < d_hi &&
         (shipmode[i] == "MAIL" || shipmode[i] == "SHIP")) {
@@ -616,11 +616,11 @@ RawTpchQ1(const int64_t* shipdate, const std::string* rf, const std::string* ls,
       g.returnflag = rf[i];
       g.linestatus = ls[i];
     }
-    const __int128 q = qty[i];
-    const __int128 e = ext[i];
-    const __int128 d = disc[i];
-    const __int128 t = tax[i];
-    const __int128 dp = e * (100 - d);
+    const __int128_t q = qty[i];
+    const __int128_t e = ext[i];
+    const __int128_t d = disc[i];
+    const __int128_t t = tax[i];
+    const __int128_t dp = e * (100 - d);
     g.sum_qty += q;
     g.sum_base_price += e;
     g.sum_disc_price += dp;
@@ -665,11 +665,11 @@ AotPaxTpchQ1(const PaxChunk& chunk, const Schema& sc, int64_t sd_le) {
         dst.returnflag = rf_s;
         dst.linestatus = ls_s;
       }
-      const __int128 q = qty[i];
-      const __int128 e = ext[i];
-      const __int128 d = disc[i];
-      const __int128 t = tax[i];
-      const __int128 dp = e * (100 - d);
+      const __int128_t q = qty[i];
+      const __int128_t e = ext[i];
+      const __int128_t d = disc[i];
+      const __int128_t t = tax[i];
+      const __int128_t dp = e * (100 - d);
       dst.sum_qty += q;
       dst.sum_base_price += e;
       dst.sum_disc_price += dp;
@@ -1138,12 +1138,12 @@ int main(int argc, char** argv) try {
         },
         10, raw_sum, sink);
     // AOT baseline using VarcharFilterSelection + DecodeInt64ColumnRg
-    auto run_aot_q12 = [&]() -> __int128 {
+    auto run_aot_q12 = [&]() -> __int128_t {
       auto sv1 = tinylamb::VarcharFilterSelection(li.chunk, 14, StrScanOp::kEq,
                                                   "MAIL", &li.schema);
       auto sv2 = tinylamb::VarcharFilterSelection(li.chunk, 14, StrScanOp::kEq,
                                                   "SHIP", &li.schema);
-      __int128 sum = 0;
+      __int128_t sum = 0;
       const auto& f = li.chunk.GetFooter();
       std::vector<int64_t> rd, ext;
       for (uint32_t g = 0; g < f.row_group_count; ++g) {
@@ -1165,7 +1165,7 @@ int main(int argc, char** argv) try {
       }
       return sum;
     };
-    const __int128 aot_sum = run_aot_q12();
+    const __int128_t aot_sum = run_aot_q12();
     if (aot_sum != raw_sum) {
       std::cerr << "TPC-H Q12-scan AOT MISMATCH!\n";
       return 2;

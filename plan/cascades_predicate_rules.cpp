@@ -451,10 +451,14 @@ Expression QualifyScanConjunct(const Memo& memo, GroupId input,
                                const Expression& conjunct) {
   auto rewritten = RewriteColumnsWithMap(
       conjunct, [&](const ColumnName& col) -> std::optional<Expression> {
-        if (!col.schema.empty()) return ColumnValueExp(col);
+        if (!col.schema.empty()) {
+          return ColumnValueExp(col);
+        }
         auto owner =
             ResolveUniqueColumnOwner(memo, memo.Get(input).relations, col.name);
-        if (!owner) return std::nullopt;
+        if (!owner) {
+          return std::nullopt;
+        }
         return ColumnValueExp(ColumnName(*owner, col.name));
       });
   return rewritten ? *rewritten : Expression{};

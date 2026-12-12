@@ -898,28 +898,24 @@ bool LSTablePageBlock::MatchesZoneMaps(
       }
     }
   }
-  for (const auto& [col_id, rf] : extra_runtime_filters) {
+  return std::ranges::all_of(extra_runtime_filters, [&](const auto& entry) {
+    const auto& [col_id, rf] = entry;
     if (rf == nullptr) {
-      continue;
+      return true;
     }
     if (rf->RejectsAll()) {
       return false;
     }
     if (!columns.Contains(col_id)) {
-      continue;
+      return true;
     }
     const LSTableColumnBlock& col = columns[col_id];
     if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
         !col.is_unsigned) {
-      if (!col.has_min_max) {
-        return false;
-      }
-      if (rf->RejectRange(col.min_int, col.max_int)) {
-        return false;
-      }
+      return col.has_min_max && !rf->RejectRange(col.min_int, col.max_int);
     }
-  }
-  return true;
+    return true;
+  });
 }
 
 std::shared_ptr<const LSTableIntegerRuns> LSTableStore::IntegerRuns(
@@ -2910,8 +2906,11 @@ void CopyColumnBlockView(const LSTableColumnBlock& src,
 
 const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
     size_t bi, slot_t col,
-    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out)
-    const {
+    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out,
+    bool* memory_limited) const {
+  if (memory_limited != nullptr) {
+    *memory_limited = false;
+  }
   if (bi >= blocks.size() || !HasColumn(col)) {
     return nullptr;
   }
@@ -2989,6 +2988,9 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kQuery);
   if (decoded->charged_bytes > 0 &&
       !transient_charge->TryAddWithReclaim(decoded->charged_bytes)) {
+    if (memory_limited != nullptr) {
+      *memory_limited = true;
+    }
     return nullptr;
   }
   decoded->memory_charge = std::move(transient_charge);
@@ -2999,6 +3001,9 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
 const LSTablePageBlock* LSTableStore::MaterializeBlockView(
     size_t bi, LazyBlockScratch* scratch,
     std::span<const slot_t> needed_cols) const {
+  if (scratch != nullptr) {
+    scratch->memory_limited = false;
+  }
   if (bi >= blocks.size()) {
     return nullptr;
   }
@@ -3043,8 +3048,8 @@ const LSTablePageBlock* LSTableStore::MaterializeBlockView(
       return true;
     }
     if (ColumnIsLazy(c)) {
-      const LSTableColumnBlock* resolved =
-          ResolveBlockColumn(bi, c, &scratch->transient);
+      const LSTableColumnBlock* resolved = ResolveBlockColumn(
+          bi, c, &scratch->transient, &scratch->memory_limited);
       if (resolved == nullptr) {
         return false;
       }

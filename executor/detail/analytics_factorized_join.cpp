@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +42,9 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/pax_jit.hpp"
 #include "table/scan_options.hpp"
@@ -1548,9 +1551,9 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         std::optional<size_t> lcht_null_gid;
         uint64_t lcht_comparisons = 0;
 
-        auto lcht_get_group =
-            [&](const ColumnarChunk* chunk, const Row* probe_row,
-                size_t ri) -> AggSlotState* {
+        auto lcht_get_group = [&](const ColumnarChunk* chunk,
+                                  const Row* probe_row,
+                                  size_t ri) -> AggSlotState* {
           if (lcht_n_gkeys == 0) {
             if (lcht_group_aggs.empty()) {
               lcht_rep_rows.emplace_back(
@@ -3036,7 +3039,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
 
     if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
       const ColumnarChunk& ch0 = chunks[0];
-      std::fprintf(
+      (void)std::fprintf(
           stderr,
           "[fusion] p4_collapsed: eligible=%d chunks=%zu jdicts=%zu gdicts=%zu "
           "jentries=%zu total_probe=%zu ch0(j_enc=%d j_dict=%d g_enc=%d "
@@ -3086,8 +3089,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               if (it != unify_str.end()) {
                 gk_remaps[di][c] = it->second;
               } else {
-                const uint32_t gid =
-                    static_cast<uint32_t>(global_gk_values.size());
+                const auto gid = static_cast<uint32_t>(global_gk_values.size());
                 if (gid >= kMaxDirectGroupDict) {
                   eligible = false;
                   break;
@@ -3111,8 +3113,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               if (const uint32_t* found = unify_int.Find(v)) {
                 gk_remaps[di][c] = *found;
               } else {
-                const uint32_t gid =
-                    static_cast<uint32_t>(global_gk_values.size());
+                const auto gid = static_cast<uint32_t>(global_gk_values.size());
                 if (gid >= kMaxDirectGroupDict) {
                   eligible = false;
                   break;
@@ -3129,7 +3130,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         }
       }
 
-      const uint32_t null_gid = static_cast<uint32_t>(global_gk_values.size());
+      const auto null_gid = static_cast<uint32_t>(global_gk_values.size());
       const size_t total_slots = static_cast<size_t>(null_gid) + 1;
       std::shared_ptr<QueryMemoryCharge> weights_charge;
       bool weights_budget_ok = eligible;
@@ -3226,9 +3227,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         if (want_sum && val_col.has_value()) {
           uint64_t max_weight = 0;
           for (const uint64_t w : collapsed_cnt) {
-            if (w > max_weight) {
-              max_weight = w;
-            }
+            max_weight = std::max(w, max_weight);
           }
           __extension__ using U128 = unsigned __int128;
           const U128 denom =
@@ -3236,7 +3235,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
           if (max_weight == 0) {
             use_slots64 = true;
           } else if (denom > 0 && denom <= static_cast<U128>(INT64_MAX)) {
-            const uint64_t safe_abs =
+            const auto safe_abs =
                 static_cast<uint64_t>(static_cast<U128>(INT64_MAX) / denom);
             const uint64_t max_safe_cap = static_cast<uint64_t>(INT64_MAX) / 2U;
             sum_abs_lim = std::min(safe_abs, max_safe_cap);
@@ -3244,7 +3243,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               if (v == INT64_MIN) {
                 return false;
               }
-              const uint64_t av = static_cast<uint64_t>(v < 0 ? -v : v);
+              const auto av = static_cast<uint64_t>(v < 0 ? -v : v);
               return av <= lim;
             };
             bool all_safe = true;
@@ -4316,12 +4315,20 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           found_c = true;
         }
       }
-      const bool keys_signed_i64 =
-          found_a && found_b1 && found_b2 && found_c && a_ar != c_ar &&
-          !relations[active_rels[a_ar]].schema.GetColumn(a_key_col).IsUnsigned() &&
-          !relations[active_rels[*b_ar]].schema.GetColumn(b_k1_col).IsUnsigned() &&
-          !relations[active_rels[*b_ar]].schema.GetColumn(b_k2_col).IsUnsigned() &&
-          !relations[active_rels[c_ar]].schema.GetColumn(c_key_col).IsUnsigned();
+      const bool keys_signed_i64 = found_a && found_b1 && found_b2 && found_c &&
+                                   a_ar != c_ar &&
+                                   !relations[active_rels[a_ar]]
+                                        .schema.GetColumn(a_key_col)
+                                        .IsUnsigned() &&
+                                   !relations[active_rels[*b_ar]]
+                                        .schema.GetColumn(b_k1_col)
+                                        .IsUnsigned() &&
+                                   !relations[active_rels[*b_ar]]
+                                        .schema.GetColumn(b_k2_col)
+                                        .IsUnsigned() &&
+                                   !relations[active_rels[c_ar]]
+                                        .schema.GetColumn(c_key_col)
+                                        .IsUnsigned();
       if (keys_signed_i64) {
         enum class FTreeAggRole : uint8_t {
           kCountStar,
@@ -4381,7 +4388,8 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           }
           if (agg->GetType() == AggregationType::kSum &&
               child->Type() == TypeTag::kColumnValue) {
-            auto res = resolve_to_ar_col(child->AsColumnValue().GetColumnName());
+            auto res =
+                resolve_to_ar_col(child->AsColumnValue().GetColumnName());
             if (!res.has_value() || !bind_val_col(res->first, res->second)) {
               ftree_aggs_ok = false;
               break;
@@ -4410,9 +4418,8 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
               ftree_aggs_ok = false;
               break;
             }
-            const bool is_ac =
-                (lres->first == a_ar && rres->first == c_ar) ||
-                (lres->first == c_ar && rres->first == a_ar);
+            const bool is_ac = (lres->first == a_ar && rres->first == c_ar) ||
+                               (lres->first == c_ar && rres->first == a_ar);
             if (!is_ac || !bind_val_col(lres->first, lres->second) ||
                 !bind_val_col(rres->first, rres->second)) {
               ftree_aggs_ok = false;
@@ -4473,16 +4480,12 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 ReadColValueOrRow(ch, row, ri, *val_col, &vv);
                 if (vv.IsNull() || vv.type != ValueType::kInt64 ||
                     vv.IsUnsigned() || vv.IsInterval() ||
-                    vv.value.int_value ==
-                        std::numeric_limits<int64_t>::min()) {
+                    vv.value.int_value == std::numeric_limits<int64_t>::min()) {
                   return false;
                 }
                 v = vv.value.int_value;
-                const auto absv =
-                    static_cast<uint64_t>(v < 0 ? -v : v);
-                if (absv > *max_abs_out) {
-                  *max_abs_out = absv;
-                }
+                const auto absv = static_cast<uint64_t>(v < 0 ? -v : v);
+                *max_abs_out = std::max(absv, *max_abs_out);
               }
               keys_out->push_back(static_cast<uint64_t>(kv.value.int_value));
               vals_out->push_back(v);
@@ -4547,16 +4550,12 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 ReadColValueOrRow(ch, row, ri, *b_val_col, &bv);
                 if (bv.IsNull() || bv.type != ValueType::kInt64 ||
                     bv.IsUnsigned() || bv.IsInterval() ||
-                    bv.value.int_value ==
-                        std::numeric_limits<int64_t>::min()) {
+                    bv.value.int_value == std::numeric_limits<int64_t>::min()) {
                   return false;
                 }
                 v = bv.value.int_value;
-                const auto absv =
-                    static_cast<uint64_t>(v < 0 ? -v : v);
-                if (absv > max_abs_b) {
-                  max_abs_b = absv;
-                }
+                const auto absv = static_cast<uint64_t>(v < 0 ? -v : v);
+                max_abs_b = std::max(absv, max_abs_b);
               }
               b_k1.push_back(static_cast<uint64_t>(k1v.value.int_value));
               b_k2.push_back(static_cast<uint64_t>(k2v.value.int_value));
@@ -4591,7 +4590,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                         b_k1.data(), b_k2.data(), b_vals.data(), b_k1.size(),
                         c_keys.data(), c_vals.data(), c_keys.size());
             const uint64_t flat_tuples = ftree.RepresentedFlatTuples();
-            const platform::UInt128 worst_term = std::max<platform::UInt128>(
+            const auto worst_term = std::max<platform::UInt128>(
                 {static_cast<platform::UInt128>(max_abs_a),
                  static_cast<platform::UInt128>(max_abs_b),
                  static_cast<platform::UInt128>(max_abs_c),
@@ -4599,13 +4598,13 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                      static_cast<platform::UInt128>(max_abs_c),
                  static_cast<platform::UInt128>(max_abs_a) +
                      static_cast<platform::UInt128>(max_abs_c)});
-            const platform::UInt128 max_safe =
-                static_cast<platform::UInt128>(
-                    std::numeric_limits<int64_t>::max() / 4);
+            const auto max_safe = static_cast<platform::UInt128>(
+                std::numeric_limits<int64_t>::max() / 4);
             const bool overflow_safe =
                 (flat_tuples <= max_safe) &&
                 (worst_term == 0 ||
-                 static_cast<platform::UInt128>(flat_tuples) <= (max_safe / worst_term));
+                 static_cast<platform::UInt128>(flat_tuples) <=
+                     (max_safe / worst_term));
             if (overflow_safe) {
               const FactorizedThreeWayAggResult agg_res = ftree.Aggregate();
               std::vector<Row> rep_rows;
@@ -4621,15 +4620,18 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                       break;
                     case FTreeAggRole::kSumA:
                       st.numeric_mode = 1;
-                      st.sum_i128 = static_cast<platform::Int128>(agg_res.sum_a);
+                      st.sum_i128 =
+                          static_cast<platform::Int128>(agg_res.sum_a);
                       break;
                     case FTreeAggRole::kSumB:
                       st.numeric_mode = 1;
-                      st.sum_i128 = static_cast<platform::Int128>(agg_res.sum_b);
+                      st.sum_i128 =
+                          static_cast<platform::Int128>(agg_res.sum_b);
                       break;
                     case FTreeAggRole::kSumC:
                       st.numeric_mode = 1;
-                      st.sum_i128 = static_cast<platform::Int128>(agg_res.sum_c);
+                      st.sum_i128 =
+                          static_cast<platform::Int128>(agg_res.sum_c);
                       break;
                     case FTreeAggRole::kSumAMulC:
                       st.numeric_mode = 1;
@@ -8351,9 +8353,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
           const size_t c_end = (nchunks * (w + 1)) / cworkers;
           uint8_t* __restrict seen = wl.dense_present.data();
           std::array<std::vector<uint64_t>, 2> w_cnt;
-          std::array<std::vector<__int128>, 2> w_sum_i;
-          std::array<std::vector<__int128>, 2> w_pos_i;
-          std::array<std::vector<__int128>, 2> w_neg_i;
+          std::array<std::vector<__int128_t>, 2> w_sum_i;
+          std::array<std::vector<__int128_t>, 2> w_pos_i;
+          std::array<std::vector<__int128_t>, 2> w_neg_i;
           std::array<std::vector<double>, 2> w_sum_d;
           for (size_t ai = 0; ai < n_aggs; ++ai) {
             w_cnt[ai].assign(dense_total_groups, 0);
@@ -8391,9 +8393,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
               const uint8_t* __restrict an =
                   acol.has_null ? acol.nulls.data() : nullptr;
               uint64_t* __restrict cnt0 = w_cnt[0].data();
-              __int128* __restrict sum0 = w_sum_i[0].data();
-              __int128* __restrict pos0 = w_pos_i[0].data();
-              __int128* __restrict neg0 = w_neg_i[0].data();
+              __int128_t* __restrict sum0 = w_sum_i[0].data();
+              __int128_t* __restrict pos0 = w_pos_i[0].data();
+              __int128_t* __restrict neg0 = w_neg_i[0].data();
               if (fn0 == nullptr && fn1 == nullptr && an == nullptr) {
                 for (size_t r = 0; r < nr; ++r) {
                   const uint64_t o0 = static_cast<uint64_t>(fk0[r]) - min0_u;
@@ -8777,7 +8779,8 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     const std::vector<Relation>& relations,
     const std::vector<uint8_t>& absorbed,
     const std::vector<PredicateInfo>& predicates, const Scope* outer,
-    const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
+    const CteMap& ctes, GroupedJoinFusionSpec* fusion,
+    std::optional<double> lower_bound = std::nullopt) {
   constexpr size_t kMaxStarAggs = PaxCompressedJit::Star2DimAggSpec::kMaxAggs;
   constexpr size_t kMaxStarDims =
       2 + PaxCompressedJit::Star2DimAggSpec::kMaxExtraDims;
@@ -8802,7 +8805,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     return std::optional<Relation>{};
   }
 
-  // Collect 3..6 active relations: 1 fact + 2..5 small dimensions.
+  // The grouped product scan can also run without any dimension joins.
   std::vector<size_t> active_rels;
   size_t fact_ar = 0;
   for (size_t i = 0; i < relations.size(); ++i) {
@@ -8817,7 +8820,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     active_rels.push_back(i);
   }
   const size_t n_active = active_rels.size();
-  if (n_active < 2 || n_active > 1 + kMaxStarDims) {
+  if ((n_active < 2 && !lower_bound) || n_active > 1 + kMaxStarDims) {
     return std::optional<Relation>{};
   }
   const size_t n_dims = n_active - 1;
@@ -8940,8 +8943,70 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
   // INT64/DATE fact column (e.g. BigBench B3 `s.region, i.category, ss.yr` or
   // B5 `ss.yr`).
   const size_t n_gkeys = fusion->group_keys.size();
-  if (n_gkeys == 0) {
+  // A grand total or a fact-only grouping needs no dimension payloads.
+  // Reuse the membership bitmaps and zone maps for SUM(x*y).
+  const bool keyed_product =
+      n_gkeys == 1 && fusion->aggregates.size() == 1 &&
+      fusion->aggregates[0]->Child() &&
+      fusion->aggregates[0]->Child()->Type() == TypeTag::kBinaryExp;
+  if (lower_bound && !keyed_product) {
     return std::optional<Relation>{};
+  }
+  const bool direct_product = n_gkeys == 0 || keyed_product;
+  std::array<slot_t, 2> operands{};
+  std::array<bool, 2> floating{};
+  bool zero_if_null = false;
+  if (direct_product) {
+    if (!use_tlcs || (!keyed_product && !fact_local_preds.empty()) ||
+        fusion->aggregates.size() != 1 ||
+        ClassifySimpleAgg(fusion->aggregates[0], fusion->count_star[0]) !=
+            SimpleAggKind::kSum) {
+      return std::optional<Relation>{};
+    }
+    auto product = fusion->aggregates[0]->Child();
+    if (product->Type() == TypeTag::kFunctionCallExp) {
+      const auto& fn = product->AsFunctionCallExpression();
+      if (!IdentifierEquals(fn.FuncName(), "coalesce") ||
+          fn.Args().size() != 2 || !fn.Args()[1] ||
+          fn.Args()[1]->Type() != TypeTag::kConstantValue) {
+        return std::optional<Relation>{};
+      }
+      const Value& zero = fn.Args()[1]->AsConstantValue().GetValue();
+      const bool is_zero =
+          (zero.type == ValueType::kInt64 && zero.value.int_value == 0) ||
+          (zero.type == ValueType::kDouble && zero.value.double_value == 0.0);
+      if (!is_zero) {
+        return std::optional<Relation>{};
+      }
+      zero_if_null = true;
+      auto child = fn.Args()[0];
+      product = std::move(child);
+    }
+    if (!product || product->Type() != TypeTag::kBinaryExp ||
+        product->AsBinaryExpression().Op() != BinaryOperation::kMultiply) {
+      return std::optional<Relation>{};
+    }
+    for (size_t j = 0; j < 2; ++j) {
+      const auto& term = j == 0 ? product->AsBinaryExpression().Left()
+                                : product->AsBinaryExpression().Right();
+      if (!term || term->Type() != TypeTag::kColumnValue) {
+        return std::optional<Relation>{};
+      }
+      auto col = resolve_to_ar_col(term->AsColumnValue().GetColumnName());
+      if (!col || col->first != fact_ar) {
+        return std::optional<Relation>{};
+      }
+      operands[j] = col->second;
+      const auto& meta = fact_table.GetSchema().GetColumn(operands[j]);
+      floating[j] = meta.Type() == ValueType::kDouble;
+      if (meta.IsUnsigned() || meta.IsInterval() || meta.IsNumericColumn() ||
+          (!floating[j] && meta.Type() != ValueType::kInt64)) {
+        return std::optional<Relation>{};
+      }
+    }
+    if (!floating[0] && !floating[1]) {
+      return std::optional<Relation>{};
+    }
   }
   bool has_fact_gkey = false;
   slot_t fact_gkey_col = 0;
@@ -8988,6 +9053,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
       return std::optional<Relation>{};
     }
     agg_kinds[ai] = *kind;
+    if (direct_product) {
+      continue;
+    }
     if (fusion->count_star[ai]) {
       pax_agg_kind[ai] = 0;
     } else {
@@ -9082,9 +9150,26 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     has_local_range = true;
   }
 
+  if (keyed_product) {
+    if (!has_fact_gkey || fact_gkey_type != ValueType::kInt64 ||
+        !has_local_range || local_range_col != fact_gkey_col ||
+        fusion->having || fusion->post_having_active ||
+        fusion->topn_limit != 0 || fusion->select_items.size() != 2 ||
+        fusion->select_names.size() != 2 || !fusion->select_items[0] ||
+        fusion->select_items[0]->Type() != TypeTag::kColumnValue ||
+        resolve_to_ar_col(
+            fusion->select_items[0]->AsColumnValue().GetColumnName()) !=
+            std::make_optional(std::pair{fact_ar, fact_gkey_col}) ||
+        !fusion->select_items[1] ||
+        fusion->select_items[1]->Type() != TypeTag::kAggregateExp ||
+        &fusion->select_items[1]->AsAggregateExpression() !=
+            fusion->aggregates[0]) {
+      return std::optional<Relation>{};
+    }
+  }
   // Fast block-0 encoding feasibility check BEFORE building dimension LUTs,
   // RuntimeFilters, ZoneMap scans, or WorkerAgg accumulators.
-  {
+  if (!direct_product) {
     auto check_col_needed = [&](auto&& col_enc_supported) -> bool {
       for (const DimEdge& de : dims) {
         if (!col_enc_supported(de.fact_col)) {
@@ -9150,7 +9235,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
 
   // Determine dense [fact_gkey_min, fact_gkey_min + fact_gkey_span) range for
   // an optional INT64/DATE fact-column GROUP BY key.
-  constexpr size_t kMaxDenseGroups = 131072;
+  const size_t kMaxDenseGroups = keyed_product ? (1U << 26) : (1U << 21);
   bool fact_gkey_same_as_local_range = false;
   int64_t fact_gkey_min = 0;
   uint64_t fact_gkey_span = 0;
@@ -9217,7 +9302,6 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
   // Materialize the small dimension tables and build PK-unique dense arrays
   // (compact 1-bit bitset for semi-filter-only dims, or dense LUT for dims
   // contributing group keys).
-  constexpr size_t kMaxSmallDimRows = 250000;
   constexpr uint64_t kMaxSmallDimSpan = 4000000;
   constexpr uint32_t kAbsent = PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
   for (DimEdge& de : dims) {
@@ -9227,6 +9311,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
       return std::optional<Relation>{};
     }
     if (d_total == 0) {
+      if (direct_product) {
+        return std::optional<Relation>{};
+      }
       // Empty dimension -> empty grouped result.
       std::vector<const Relation*> keep_rels;
       for (size_t ar = 0; ar < n_active; ++ar) {
@@ -9479,6 +9566,200 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
       active_blocks.push_back(b);
     }
   }
+  if (direct_product) {
+    std::vector<slot_t> cols;
+    cols.reserve(dims.size() + operands.size() + (keyed_product ? 1U : 0U));
+    for (const auto& de : dims) {
+      cols.push_back(de.fact_col);
+    }
+    cols.insert(cols.end(), operands.begin(), operands.end());
+    size_t workers = ParallelWorkerCount(active_blocks.size());
+    struct Totals {
+      std::vector<double> sum;
+      // 0 missing, 1 all NULL, 2 at least one non-NULL product.
+      std::vector<uint8_t> state;
+    };
+    std::shared_ptr<QueryMemoryCharge> charge;
+    if (keyed_product) {
+      cols.push_back(fact_gkey_col);
+      const size_t bytes =
+          dense_total_groups * (sizeof(double) + sizeof(uint8_t));
+      const size_t available = QueryMemoryBudget::Global().Remaining();
+      workers = std::min(workers, available / 2 / bytes);
+      if (workers == 0U) {
+        return std::optional<Relation>{};
+      }
+      charge = TryReserveQueryMemory(workers * bytes);
+      if (!charge) {
+        return std::optional<Relation>{};
+      }
+    }
+    std::vector<Totals> totals(workers);
+    struct Partial {
+      double sum{0};
+      uint64_t count{0};
+      uint64_t matched{0};
+      bool invalid{false};
+    };
+    std::vector<Partial> parts(workers);
+    std::vector<Status> statuses(workers, Status::kSuccess);
+    auto scan = [&](size_t w) -> Status {
+      TlcsFile::DecodedBlock block;
+      std::vector<uint8_t> io;
+      Partial part;
+      auto& local = totals[w];
+      if (keyed_product) {
+        local.sum.resize(dense_total_groups);
+        local.state.resize(dense_total_groups);
+      }
+      for (size_t bi = active_blocks.size() * w / workers;
+           bi < active_blocks.size() * (w + 1) / workers; ++bi) {
+        RETURN_IF_FAIL(context.txn_.CheckStatementTimeout());
+        RETURN_IF_FAIL(fact_tlcs->DecodeBlockColumnsWithOptions(
+            active_blocks[bi], cols, fact_table.GetSchema(), &block, true, &io,
+            {}, true));
+        if (block.row_count == 0) {
+          continue;
+        }
+        if (block.columns.size() != cols.size() ||
+            std::ranges::any_of(block.columns, [&](const auto& col) {
+              return col.int_cells.size() != block.row_count;
+            })) {
+          return Status::kCorrupt;
+        }
+        for (size_t r = 0; r < block.row_count; ++r) {
+          bool match = true;
+          for (size_t di : dim_order) {
+            const auto& col = block.columns[di];
+            const auto& de = dims[di];
+            if (col.IsNull(r)) {
+              match = false;
+              break;
+            }
+            const uint64_t off = static_cast<uint64_t>(col.int_cells[r]) -
+                                 static_cast<uint64_t>(de.min_pk);
+            if (off >= de.span ||
+                !(de.dense_bits[off >> 6] & (uint64_t{1} << (off & 63)))) {
+              match = false;
+              break;
+            }
+          }
+          if (!match) {
+            continue;
+          }
+          size_t group = 0;
+          if (keyed_product) {
+            const auto& col = block.columns.back();
+            if (col.IsNull(r)) {
+              continue;
+            }
+            const int64_t k = col.int_cells[r];
+            if (k < local_lo || k > local_hi) {
+              continue;
+            }
+            group = static_cast<size_t>(static_cast<uint64_t>(k) -
+                                        static_cast<uint64_t>(fact_gkey_min));
+            if (group >= dense_total_groups) {
+              return Status::kCorrupt;
+            }
+          }
+          ++part.matched;
+          if (block.columns[n_dims].IsNull(r) ||
+              block.columns[n_dims + 1].IsNull(r)) {
+            if (keyed_product) {
+              if (!local.state[group]) {
+                local.state[group] = 1;
+              }
+            } else if (zero_if_null) {
+              ++part.count;
+            }
+            continue;
+          }
+          auto value = [&](size_t j) {
+            const auto v = block.columns[n_dims + j].int_cells[r];
+            return floating[j] ? std::bit_cast<double>(v)
+                               : static_cast<double>(v);
+          };
+          const double x = value(0) * value(1);
+          if (keyed_product) {
+            local.state[group] = 2;
+            local.sum[group] += x;
+            if (!std::isfinite(local.sum[group])) {
+              part.invalid = true;
+            }
+            continue;
+          }
+          part.sum += x;
+          ++part.count;
+          if (!std::isfinite(part.sum)) {
+            part.invalid = true;
+          }
+        }
+      }
+      parts[w] = part;
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(
+        RunParallelTasks(workers, [&](size_t w) { statuses[w] = scan(w); }));
+    for (const auto& status : statuses) {
+      RETURN_IF_FAIL(status);
+    }
+    AggSlotState total;
+    total.numeric_mode = 2;
+    uint64_t matched = 0;
+    for (const auto& part : parts) {
+      total.sum_dbl += part.sum;
+      total.count += part.count;
+      matched += part.matched;
+      if (part.invalid || !std::isfinite(total.sum_dbl)) {
+        return std::optional<Relation>{};
+      }
+    }
+    if (keyed_product) {
+      Relation out(context.execution_runtime());
+      out.schema =
+          Schema("", {Column(fusion->select_names[0], ValueType::kInt64),
+                      Column(fusion->select_names[1], ValueType::kDouble)});
+      for (size_t g = 0; g < dense_total_groups; ++g) {
+        uint8_t state = 0;
+        double value = 0;
+        for (const auto& local : totals) {
+          state = std::max(state, local.state[g]);
+          value += local.sum[g];
+        }
+        if (!std::isfinite(value)) {
+          return std::optional<Relation>{};
+        }
+        if (lower_bound && (state != 2 || !(value > *lower_bound))) {
+          continue;
+        }
+        if (state != 0U) {
+          out.AddRow(Row({Value(fact_gkey_min + static_cast<int64_t>(g)),
+                          state == 2 ? Value(value) : Value()}));
+        }
+      }
+      RETURN_IF_FAIL(out.FinishSpill());
+      RETURN_IF_FAIL(out.GetStatus());
+      if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+        std::cerr << "[afj] grouped product rows=" << out.TotalRows()
+                  << " workers=" << workers << '\n';
+      }
+      fusion->fired = true;
+      return std::optional<Relation>(std::move(out));
+    }
+    Row rep;
+    rep.values_.resize(full_active_schema.ColumnCount());
+    ASSIGN_OR_RETURN(
+        Relation, out,
+        EmitGroupedProjectionRelation(context, full_active_schema, {rep},
+                                      {{total}}, agg_kinds, std::nullopt,
+                                      *fusion, n_dims, matched, {}));
+    fusion->fired = true;
+    if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+      std::cerr << "[afj] scalar product matched=" << matched << '\n';
+    }
+    return std::optional<Relation>(std::move(out));
+  }
   if (active_blocks.empty()) {
     std::vector<const Relation*> keep_rels;
     for (size_t ar = 0; ar < n_active; ++ar) {
@@ -9560,13 +9841,41 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     }
   }
 
-  const size_t workers = ParallelWorkerCount(active_blocks.size());
+  // The dense domain is replicated per worker. Size the actual accumulator
+  // layout before launching workers, retaining the general spillable path
+  // when even one copy cannot be charged.
+  size_t bytes_per_group = seen_via_agg == SIZE_MAX ? sizeof(uint8_t) : 0;
+  for (size_t ai = 0; ai < n_aggs; ++ai) {
+    if (agg_use_i64_aos[ai]) {
+      bytes_per_group += sizeof(PaxCompressedJit::Star2DimAggState::CntSumI64);
+      continue;
+    }
+    bytes_per_group += sizeof(uint64_t);
+    if (pax_agg_kind[ai] == 2) {
+      bytes_per_group += 3 * sizeof(__int128_t);
+    } else if (pax_agg_kind[ai] == 3) {
+      bytes_per_group += sizeof(double);
+    }
+  }
+  const size_t bytes_per_worker = dense_total_groups * bytes_per_group;
+  size_t workers = ParallelWorkerCount(active_blocks.size());
+  std::shared_ptr<QueryMemoryCharge> state_charge;
+  while (workers != 0) {
+    state_charge = TryReserveQueryMemory(workers * bytes_per_worker);
+    if (state_charge) {
+      break;
+    }
+    workers /= 2;
+  }
+  if (!state_charge) {
+    return std::optional<Relation>{};
+  }
   struct WorkerAgg {
     std::vector<uint8_t> seen;
     std::array<std::vector<uint64_t>, kMaxStarAggs> cnt;
-    std::array<std::vector<__int128>, kMaxStarAggs> sum_i;
-    std::array<std::vector<__int128>, kMaxStarAggs> pos_i;
-    std::array<std::vector<__int128>, kMaxStarAggs> neg_i;
+    std::array<std::vector<__int128_t>, kMaxStarAggs> sum_i;
+    std::array<std::vector<__int128_t>, kMaxStarAggs> pos_i;
+    std::array<std::vector<__int128_t>, kMaxStarAggs> neg_i;
     std::array<std::vector<PaxCompressedJit::Star2DimAggState::CntSumI64>,
                kMaxStarAggs>
         cnt_sum_i64;
@@ -10160,6 +10469,65 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
 }
 
 }  // namespace
+
+StatusOr<std::optional<Relation>> TryGroupedProductHaving(
+    TransactionContext& context, const Table& table,
+    const std::shared_ptr<const TlcsFile>& tlcs, const SelectStatement& stmt,
+    const AggregateExpression& having_sum, double lower_bound) {
+  const auto& select = stmt.SelectList();
+  if (!tlcs || stmt.Sources().size() != 1 || !stmt.WhereClause() ||
+      stmt.GroupBy().size() != 1 || select.size() != 2 || stmt.IsGroupAll() ||
+      stmt.Distinct() || stmt.HasDistinctOn() || stmt.Qualify() ||
+      stmt.AsStruct() || stmt.ForUpdate() || stmt.HasLimit() ||
+      stmt.Offset() != 0U || !stmt.OrderBy().empty() || !select[1].expression ||
+      select[1].expression->Type() != TypeTag::kAggregateExp) {
+    return std::optional<Relation>{};
+  }
+  const auto& source = stmt.Sources()[0];
+  if (source.sample || source.query || source.unnest || source.is_lateral ||
+      source.join_condition || source.from_nested_join) {
+    return std::optional<Relation>{};
+  }
+  // SELECT and HAVING may have distinct aggregate nodes. Both must be
+  // exactly the same two-column product, including column qualification.
+  const auto& sum = select[1].expression->AsAggregateExpression();
+  auto product = [](const AggregateExpression& agg)
+      -> std::optional<std::pair<ColumnName, ColumnName>> {
+    if (ClassifySimpleAgg(&agg, false) != SimpleAggKind::kSum ||
+        agg.InnerLimit() || agg.RespectNulls() ||
+        agg.Child()->Type() != TypeTag::kBinaryExp) {
+      return std::nullopt;
+    }
+    const auto& mul = agg.Child()->AsBinaryExpression();
+    if (mul.Op() != BinaryOperation::kMultiply ||
+        mul.Left()->Type() != TypeTag::kColumnValue ||
+        mul.Right()->Type() != TypeTag::kColumnValue) {
+      return std::nullopt;
+    }
+    return std::pair{mul.Left()->AsColumnValue().GetColumnName(),
+                     mul.Right()->AsColumnValue().GetColumnName()};
+  };
+  const auto columns = product(sum);
+  if (!columns || columns != product(having_sum)) {
+    return std::optional<Relation>{};
+  }
+  GroupedJoinFusionSpec spec;
+  spec.eligible = true;
+  spec.group_keys = stmt.GroupBy();
+  spec.aggregates.push_back(&sum);
+  spec.count_star.push_back(false);
+  for (const auto& item : select) {
+    spec.select_names.push_back(ProjectionName(item, spec.select_items.size()));
+    spec.select_items.push_back(item.expression);
+  }
+  std::vector<Relation> inputs(1);
+  inputs.front().schema = table.GetSchema().WithName(
+      source.alias.empty() ? source.table : source.alias);
+  return TrySmallDimStarDirectAggregateImpl(
+      context, table, tlcs.get(), nullptr, 0,
+      SplitConjuncts(stmt.WhereClause()), inputs, {}, {}, nullptr, {}, &spec,
+      lower_bound);
+}
 
 StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     TransactionContext& context, const Table& fact_table,

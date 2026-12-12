@@ -5,7 +5,6 @@
 #include <gtest/gtest.h>
 
 #include <array>
-#include <clocale>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +17,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/scope_exit.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -1828,8 +1828,11 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
 
   EXPECT_TRUE(create.Columns()[0].IsFloat32());
   EXPECT_TRUE(create.Columns()[0].HasDefault());
-  ASSERT_TRUE(create.Columns()[0].DefaultValue().has_value());
-  EXPECT_DOUBLE_EQ(create.Columns()[0].DefaultValue()->value.double_value,
+  const auto& float_default = create.Columns()[0].DefaultValue();
+  if (!float_default.has_value()) {
+    FAIL() << "Expected a column default";
+  }
+  EXPECT_DOUBLE_EQ(float_default->value.double_value,
                    static_cast<double>(static_cast<float>(1.234567890123456)));
 
   EXPECT_EQ(create.Columns()[1].MaxLength(), 5U);
@@ -1841,10 +1844,12 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
             DeclaredNumericKind::kNumeric);
   EXPECT_EQ(create.Columns()[4].NumericPrecision(), 10U);
   EXPECT_EQ(create.Columns()[4].NumericScale(), 2U);
-  ASSERT_TRUE(create.Columns()[4].DefaultValue().has_value());
-  EXPECT_EQ(create.Columns()[4].DefaultValue()->type, ValueType::kNumeric);
-  EXPECT_EQ(create.Columns()[4].DefaultValue()->AsNumeric().ToString(),
-            "12.35");
+  const auto& numeric_default = create.Columns()[4].DefaultValue();
+  if (!numeric_default.has_value()) {
+    FAIL() << "Expected a column default";
+  }
+  EXPECT_EQ(numeric_default->type, ValueType::kNumeric);
+  EXPECT_EQ(numeric_default->AsNumeric().ToString(), "12.35");
 
   EXPECT_EQ(create.Columns()[5].GetDeclaredNumericKind(),
             DeclaredNumericKind::kBigNumeric);
@@ -2206,11 +2211,8 @@ TEST(GoogleSqlAstTest, SqlTemplateKeywordScanIsAsciiCaseInsensitive) {
   EXPECT_EQ(c_tpl.parameters[0], Value(int64_t{1}));
   EXPECT_EQ(c_tpl.fingerprint, "SELECT interval 5 DAY + 0");
 
-  const char* prev = std::setlocale(LC_ALL, nullptr);
-  const std::string saved = prev != nullptr ? prev : "C";
-  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+  if (const ScopedTestLocale turkish("tr_TR.UTF-8"); turkish.Active()) {
     const SqlTemplate tr_tpl = ExtractSqlTemplate("SELECT interval 5 DAY + 1");
-    std::setlocale(LC_ALL, saved.c_str());
 
     EXPECT_EQ(tr_tpl.fingerprint, c_tpl.fingerprint);
     EXPECT_EQ(tr_tpl.parameters, c_tpl.parameters);
@@ -2223,10 +2225,9 @@ TEST(GoogleSqlAstTest, ParseSucceedsUnderSigChldIgnored) {
     GTEST_SKIP() << "skipped";
   }
   const auto prev_handler = std::signal(SIGCHLD, SIG_IGN);
-  struct Guard {
-    void (*prev)(int);
-    ~Guard() { std::signal(SIGCHLD, prev); }
-  } guard{prev_handler};
+  ASSERT_NE(prev_handler, SIG_ERR);
+  const ScopeExit restore_handler(
+      [&] { EXPECT_NE(std::signal(SIGCHLD, prev_handler), SIG_ERR); });
 
   // Disable zygote so this exercises the direct spawn + reap loop.
   ScopedEnvVar disable_auto("TINYLAMB_DISABLE_AUTO_ZYGOTE", "1");

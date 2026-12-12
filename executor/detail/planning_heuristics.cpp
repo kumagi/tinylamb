@@ -1202,9 +1202,9 @@ size_t ProbeJoinEstimate(const Relation& left,
       probe_row(row);
     }
   } else {
-    const std::span<const Row> left_rows = left.InMemoryRows();
-    for (size_t i = 0; i < left_rows.size(); i += stride) {
-      probe_row(left_rows[i]);
+    const std::span<const Row> resident_rows = left.InMemoryRows();
+    for (size_t i = 0; i < resident_rows.size(); i += stride) {
+      probe_row(resident_rows[i]);
     }
   }
   return stride > 1 ? estimate * stride : estimate;

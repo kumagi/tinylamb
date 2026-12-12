@@ -89,7 +89,7 @@ bool TryParseHexDigits(std::string_view text, size_t pos, size_t count,
   }
   uint32_t value = 0;
   for (size_t k = 0; k < count; ++k) {
-    const unsigned char ch = static_cast<unsigned char>(text[pos + k]);
+    const auto ch = static_cast<unsigned char>(text[pos + k]);
     uint32_t digit = 0;
     if (ch >= '0' && ch <= '9') {
       digit = static_cast<uint32_t>(ch - '0');
@@ -172,7 +172,7 @@ bool ReadQuoted(std::string_view text, size_t* i, std::string* out) {
         case '5':
         case '6':
         case '7': {
-          uint32_t val = static_cast<uint32_t>(next - '0');
+          auto val = static_cast<uint32_t>(next - '0');
           size_t pos = *i + 2;
           for (int extra = 0; extra < 2 && pos < text.size(); ++extra) {
             const char d = text[pos];
@@ -214,7 +214,7 @@ bool ReadQuoted(std::string_view text, size_t* i, std::string* out) {
                 next_pos += 6;
               }
             }
-            if (cp <= 0x10FFFFU && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+            if (cp <= 0x10FFFFU && (cp < 0xD800U || cp > 0xDFFFU)) {
               AppendUtf8CodePoint(cp, out);
               *i = next_pos;
               continue;
@@ -226,7 +226,7 @@ bool ReadQuoted(std::string_view text, size_t* i, std::string* out) {
         case 'U': {
           uint32_t cp = 0;
           if (TryParseHexDigits(text, *i + 2, 8, &cp) && cp <= 0x10FFFFU &&
-              !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+              (cp < 0xD800U || cp > 0xDFFFU)) {
             AppendUtf8CodePoint(cp, out);
             *i += 10;
             continue;
@@ -1171,15 +1171,10 @@ std::optional<std::string> FirstMemberOfEnumSchema(
 bool MessageHasField(const std::string& message_name,
                      std::string_view field_name) {
   const auto* fields = FindProtoMessageFields(message_name);
-  if (fields == nullptr) {
-    return false;
-  }
-  for (const ProtoFieldSchema& field : *fields) {
-    if (NameEquals(field.name, field_name)) {
-      return true;
-    }
-  }
-  return false;
+  return fields != nullptr &&
+         std::ranges::any_of(*fields, [&](const ProtoFieldSchema& field) {
+           return NameEquals(field.name, field_name);
+         });
 }
 
 // Absent enum-typed fields read as their registered enum schema's first

@@ -132,8 +132,7 @@ std::string ValueText(const Value& value, uint32_t pg_type_oid = 0) {
         std::array<char, 32> buf{};
         const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), f);
         if (res.ec == std::errc{}) {
-          return std::string(buf.data(),
-                             static_cast<size_t>(res.ptr - buf.data()));
+          return {buf.data(), static_cast<size_t>(res.ptr - buf.data())};
         }
         return FormatDoubleShortest(static_cast<double>(f));
       }
@@ -540,15 +539,19 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       const int hour = static_cast<int>(sec_of_day / 3600);
       const int minute = static_cast<int>((sec_of_day % 3600) / 60);
       const int second = static_cast<int>(sec_of_day % 60);
-      char time_buf[32];
-      if (usec != 0) {
-        std::snprintf(time_buf, sizeof(time_buf), " %02d:%02d:%02d.%06lld",
-                      hour, minute, second, static_cast<long long>(usec));
-      } else {
-        std::snprintf(time_buf, sizeof(time_buf), " %02d:%02d:%02d", hour,
-                      minute, second);
+      std::array<char, 32> time_buf{};
+      const int time_size =
+          usec != 0 ? std::snprintf(time_buf.data(), time_buf.size(),
+                                    " %02d:%02d:%02d.%06lld", hour, minute,
+                                    second, static_cast<long long>(usec))
+                    : std::snprintf(time_buf.data(), time_buf.size(),
+                                    " %02d:%02d:%02d", hour, minute, second);
+      if (time_size < 0 || std::cmp_greater_equal(time_size, time_buf.size())) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Could not format TIMESTAMP binary parameter");
       }
-      std::string literal = "'" + date_str + time_buf;
+      std::string literal = "'" + date_str;
+      literal.append(time_buf.data(), static_cast<size_t>(time_size));
       if (param_oid == 1184) {
         literal += "+00";
       }
@@ -1571,7 +1574,7 @@ std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
         size_t idx = 0;
         bool overflow = false;
         while (j < n && std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
-          const size_t digit = static_cast<size_t>(sql[j] - '0');
+          const auto digit = static_cast<size_t>(sql[j] - '0');
           if (idx > (std::numeric_limits<size_t>::max() - digit) / 10U) {
             overflow = true;
           } else {
@@ -1889,11 +1892,9 @@ void InferSqlParameterTypes(std::string_view sql, size_t param_count,
     if (fixed[slot]) {
       return;
     }
-    if ((*param_types)[slot] == 0U) {
-      (*param_types)[slot] = oid;
-    } else if ((*param_types)[slot] == 20U && oid == 701U) {
-      // Widen int8 -> float8 if the same parameter is also used in float8
-      // context.
+    // Widen int8 -> float8 when a parameter is reused in a float8 context.
+    if ((*param_types)[slot] == 0U ||
+        ((*param_types)[slot] == 20U && oid == 701U)) {
       (*param_types)[slot] = oid;
     }
   };
@@ -1933,9 +1934,13 @@ void InferSqlParameterTypes(std::string_view sql, size_t param_count,
         continue;
       }
       const std::string col_lower = AsciiToLower(col.name);
-      qualified_col_oid[tbl_lower + "." + col_lower] = col.pg_type_oid;
+      std::string qualified = tbl_lower;
+      qualified.append(".").append(col_lower);
+      qualified_col_oid[qualified] = col.pg_type_oid;
       if (!alias_lower.empty()) {
-        qualified_col_oid[alias_lower + "." + col_lower] = col.pg_type_oid;
+        qualified = alias_lower;
+        qualified.append(".").append(col_lower);
+        qualified_col_oid[qualified] = col.pg_type_oid;
       }
       auto it = unqualified_col_oid.find(col_lower);
       if (it == unqualified_col_oid.end()) {
@@ -2371,8 +2376,8 @@ void InferSqlParameterTypes(std::string_view sql, size_t param_count,
               tokens[col_pos + 2].kind == SqlTokKind::kIdent) {
             col_pos += 2;
           }
-          if (!(col_pos + 1 < n &&
-                tokens[col_pos + 1].kind == SqlTokKind::kLParen)) {
+          if (col_pos + 1 >= n ||
+              tokens[col_pos + 1].kind != SqlTokKind::kLParen) {
             const uint32_t col_oid = lookup_col_oid_at(col_pos);
             if (IsNumericPgOid(col_oid)) {
               set_inferred(tokens[i - 1].param_index, col_oid);
@@ -2570,6 +2575,8 @@ std::string ReadyForQuery(char transaction_status) {
   return Message('Z', std::string(1, transaction_status));
 }
 
+namespace {
+
 std::string SanitizeClientErrorMessage(std::string_view message) {
   static constexpr std::array<std::string_view, 29> kInternalPrefixes = {
       "ERROR: ",
@@ -2624,6 +2631,8 @@ std::string SanitizeClientErrorMessage(std::string_view message) {
   }
   return out;
 }
+
+}  // namespace
 
 std::string ErrorResponse(std::string_view message, std::string_view sqlstate,
                           std::string_view severity,

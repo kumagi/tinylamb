@@ -43,7 +43,7 @@ inline bool IsTempTablePhysicalName(std::string_view name) noexcept {
     return false;
   }
   for (size_t i = 0; i < kTempTablePhysicalPrefix.size(); ++i) {
-    unsigned char c = static_cast<unsigned char>(name[i]);
+    auto c = static_cast<unsigned char>(name[i]);
     if (c >= 'A' && c <= 'Z') {
       c = static_cast<unsigned char>(c - 'A' + 'a');
     }

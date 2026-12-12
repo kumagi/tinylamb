@@ -16,6 +16,7 @@
 
 #include "type/column.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -230,9 +231,7 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
       if (!HasNumericScale()) {
         s = Numeric128::kDefaultScale;
       }
-      if (s > p) {
-        s = p;
-      }
+      s = std::min(s, p);
     }
     if (value->type == ValueType::kNumeric) {
       ASSIGN_OR_RETURN(Numeric128, rescaled,
@@ -391,7 +390,7 @@ Encoder& operator<<(Encoder& a, const Column& c) {
   flags |= static_cast<uint8_t>((c.collation_ & 0x03U) << 4U);
   flags |= static_cast<uint8_t>((static_cast<uint8_t>(c.numeric_kind_) & 0x03U)
                                 << 6U);
-  const uint8_t attr_flags = static_cast<uint8_t>(
+  const auto attr_flags = static_cast<uint8_t>(
       (c.not_null_ ? 0x01U : 0U) | (c.default_value_.has_value() ? 0x02U : 0U) |
       (c.is_vector_ ? 0x04U : 0U) | (c.is_bool_ ? 0x08U : 0U));
   a << c.col_name_ << raw_type << flags << c.integer_bits_ << c.max_length_

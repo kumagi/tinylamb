@@ -2298,15 +2298,15 @@ TEST_F(TableTest, FailedRelocationUpdatePreservesVectorDeltaAndSearchPostings) {
        Column("k2", ValueType::kInt64), Column("body", ValueType::kVarChar),
        v_col});
   auto make_vec = [](float a, float b, float c, float d) {
-    const float vals[4] = {a, b, c, d};
+    const std::array vals{a, b, c, d};
     std::string payload(sizeof(uint16_t) + sizeof(vals), '\0');
     const uint16_t dim = 4;
     std::memcpy(payload.data(), &dim, sizeof(dim));
-    std::memcpy(payload.data() + sizeof(dim), vals, sizeof(vals));
+    std::memcpy(payload.data() + sizeof(dim), vals.data(), sizeof(vals));
     return Value::VectorFromPayload(payload);
   };
-  const Value v_target = make_vec(1.0f, 0.0f, 0.0f, 0.0f);
-  const Value v_other = make_vec(0.0f, 1.0f, 0.0f, 0.0f);
+  const Value v_target = make_vec(1.0F, 0.0F, 0.0F, 0.0F);
+  const Value v_other = make_vec(0.0F, 1.0F, 0.0F, 0.0F);
   RowPosition target_pos;
   {
     TransactionContext ctx = rs_->BeginContext();

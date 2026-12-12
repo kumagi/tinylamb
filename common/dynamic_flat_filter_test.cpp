@@ -47,7 +47,7 @@ class ChainedDynamicBloomFilter {
     const uint64_t h2 = Mix64(h1 ^ 0x517cc1b727220a95ULL);
     const size_t mask = (bits.size() * 64) - 1;
     for (uint64_t k = 0; k < 4; ++k) {
-      const size_t bit = static_cast<size_t>((h1 + k * h2) & mask);
+      const auto bit = static_cast<size_t>((h1 + k * h2) & mask);
       bits[bit >> 6U] |= (uint64_t{1} << (bit & 63U));
     }
     ++active_count_;
@@ -60,7 +60,7 @@ class ChainedDynamicBloomFilter {
       const size_t mask = (bits.size() * 64) - 1;
       bool hit = true;
       for (uint64_t k = 0; k < 4; ++k) {
-        const size_t bit = static_cast<size_t>((h1 + k * h2) & mask);
+        const auto bit = static_cast<size_t>((h1 + k * h2) & mask);
         if ((bits[bit >> 6U] & (uint64_t{1} << (bit & 63U))) == 0) {
           hit = false;
           break;
@@ -76,7 +76,7 @@ class ChainedDynamicBloomFilter {
   [[nodiscard]] size_t SliceCount() const noexcept { return slices_.size(); }
 
  private:
-  static inline uint64_t Mix64(uint64_t x) noexcept {
+  static uint64_t Mix64(uint64_t x) noexcept {
     x ^= 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
@@ -143,6 +143,7 @@ TEST(DynamicFlatFilterTest, MicrobenchmarkFlatQueryThroughputVsChainedDynamic) {
   constexpr size_t kBuildKeys = 120000;
   constexpr size_t kProbes = 2000000;
 
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20260601ULL);
   std::vector<uint64_t> build_keys(kBuildKeys);
   for (size_t i = 0; i < kBuildKeys; ++i) {
@@ -215,7 +216,7 @@ TEST(DynamicFlatFilterTest, RuntimeFilterBuilderStreamingOverflowIntegration) {
   std::vector<int64_t> build_keys;
   build_keys.reserve(10000);
   for (int64_t i = 0; i < 10000; ++i) {
-    const int64_t k = i * 97LL - 500000LL;
+    const int64_t k = (i * 97LL) - 500000LL;
     build_keys.push_back(k);
     builder.Observe(k);
   }
@@ -236,7 +237,7 @@ TEST(DynamicFlatFilterTest, RuntimeFilterBuilderStreamingOverflowIntegration) {
   size_t rejected = 0;
   constexpr size_t kAbsent = 20000;
   for (size_t i = 0; i < kAbsent; ++i) {
-    const int64_t absent = static_cast<int64_t>(i) * 97LL - 500000LL + 13;
+    const int64_t absent = (static_cast<int64_t>(i) * 97LL) - 500000LL + 13;
     if (group->Reject(absent)) {
       ++rejected;
     }

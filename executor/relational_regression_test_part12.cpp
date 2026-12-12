@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "executor/relational_regression_test.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -1684,29 +1685,6 @@ TEST_F(RelationalRegressionTest,
     ASSERT_SUCCESS(setup.PreCommit());
   }
 
-  struct ScopedEnv {
-    const char* name;
-    bool had_prev = false;
-    std::string prev;
-    ScopedEnv(const char* env_name, const char* val) : name(env_name) {
-      if (const char* cur = std::getenv(name); cur != nullptr) {
-        had_prev = true;
-        prev = cur;
-      }
-      if (val != nullptr) {
-        ::tinylamb::platform::SetEnv(name, val, 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-    ~ScopedEnv() {
-      if (had_prev) {
-        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
 
   const std::vector<std::string> queries{
       "SELECT id, v / w FROM NumericSortTbl WHERE w != 0 ORDER BY id;",
@@ -1721,11 +1699,11 @@ TEST_F(RelationalRegressionTest,
     std::vector<Row> pipeline_rows;
     std::vector<Row> legacy_rows;
     {
-      ScopedEnv mode("TINYLAMB_EXEC_ENGINE", nullptr);
+      const ScopedEnvVar mode("TINYLAMB_EXEC_ENGINE", nullptr);
       pipeline_rows = RelationalRun(*rs_, sql);
     }
     {
-      ScopedEnv mode("TINYLAMB_EXEC_ENGINE", "legacy");
+      const ScopedEnvVar mode("TINYLAMB_EXEC_ENGINE", "legacy");
       legacy_rows = RelationalRun(*rs_, sql);
     }
     ASSERT_EQ(pipeline_rows.size(), legacy_rows.size()) << sql;
@@ -2013,8 +1991,8 @@ TEST_F(RelationalRegressionTest,
 TEST_F(RelationalRegressionTest, SpillJoinAndSortWithValuesLargerThan64KiB) {
   RelationalRun(*rs_, "CREATE TABLE t_big_l (k INT64, body STRING);");
   RelationalRun(*rs_, "CREATE TABLE t_big_r (k INT64, body STRING);");
-  const std::string big_a(100 * 1024, 'a');
-  const std::string big_b(100 * 1024, 'b');
+  const std::string big_a(size_t{100} * 1024, 'a');
+  const std::string big_b(size_t{100} * 1024, 'b');
   {
     auto ctx = rs_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, ctx.GetTable("t_big_l"));
@@ -2038,11 +2016,7 @@ TEST_F(RelationalRegressionTest, SpillJoinAndSortWithValuesLargerThan64KiB) {
   // hash join and sort spill rows containing 100 KiB resolved values (#38861).
   auto& qmb = QueryMemoryBudget::Global();
   const size_t prev_limit = qmb.Limit();
-  struct RestoreQmb {
-    QueryMemoryBudget* budget;
-    size_t prev;
-    ~RestoreQmb() { budget->ResetForTest(prev); }
-  } restore_qmb{&qmb, prev_limit};
+  const ScopeExit restore_qmb([&] { qmb.ResetForTest(prev_limit); });
   qmb.ResetForTest(256ULL << 10, /*isolate_from_process=*/true);
   const auto rows = RelationalRun(*rs_,
                                   "SELECT l.k, LENGTH(l.body), LENGTH(r.body) "
@@ -2053,8 +2027,8 @@ TEST_F(RelationalRegressionTest, SpillJoinAndSortWithValuesLargerThan64KiB) {
   ASSERT_EQ(rows.size(), 6U);
   for (size_t i = 0; i < 6; ++i) {
     EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(5 - i)));
-    EXPECT_EQ(rows[i][1], Value(int64_t{100 * 1024}));
-    EXPECT_EQ(rows[i][2], Value(int64_t{100 * 1024}));
+    EXPECT_EQ(rows[i][1], Value(int64_t{100} * 1024));
+    EXPECT_EQ(rows[i][2], Value(int64_t{100} * 1024));
   }
 }
 
@@ -2062,11 +2036,7 @@ TEST_F(RelationalRegressionTest,
        SharedRowBufferZeroCopyCloneAndSingleBudgetRelease) {
   auto& qmb = QueryMemoryBudget::Global();
   const size_t prev_limit = qmb.Limit();
-  struct RestoreQmb {
-    QueryMemoryBudget* budget;
-    size_t prev;
-    ~RestoreQmb() { budget->ResetForTest(prev); }
-  } restore_qmb{&qmb, prev_limit};
+  const ScopeExit restore_qmb([&] { qmb.ResetForTest(prev_limit); });
   qmb.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
   const size_t baseline_used = qmb.Used();
 

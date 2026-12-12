@@ -128,7 +128,7 @@ inline CharSet ConsumeEscapeCharSet(std::string_view pattern, size_t& pos,
   const size_t n = pattern.size();
   if (pos + 1 >= n) {
     pos = n;
-    return CharSet();
+    return {};
   }
   const char next = pattern[pos + 1];
   if (next == 'x' && pos + 3 < n) {

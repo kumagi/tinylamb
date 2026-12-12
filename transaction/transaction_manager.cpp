@@ -768,7 +768,12 @@ Status TransactionManager::PreCommit(Transaction& txn,
       // (e.g. std::bad_alloc while restoring an image), and PreCommit's
       // callers only understand a Status. Finish the cleanup regardless.
       try {
-        ApplyTransactionAbortRecords(txn);
+        const Status undo_status = ApplyTransactionAbortRecords(txn);
+        if (!undo_status.ok()) {
+          LOG(ERROR) << "commit-failure undo failed for transaction "
+                     << txn.ID() << ": " << undo_status;
+          fail_stop_.store(true, std::memory_order_release);
+        }
       } catch (const std::exception& error) {
         LOG(ERROR) << "commit-failure undo threw for transaction " << txn.ID()
                    << ": " << error.what();
@@ -1010,7 +1015,11 @@ Status TransactionManager::Abort(Transaction& txn) {
     RemoveWaitForEdgesOf(txn.ID());
     if (!txn.IsReadOnly()) {
       try {
-        ApplyTransactionAbortRecords(txn);
+        const Status undo_status = ApplyTransactionAbortRecords(txn);
+        if (!undo_status.ok()) {
+          LOG(ERROR) << "fail-stop undo failed for transaction " << txn.ID()
+                     << ": " << undo_status;
+        }
       } catch (const std::exception& error) {
         LOG(ERROR) << "ApplyTransactionAbortRecords threw in fail-stop for "
                       "transaction "
@@ -2562,10 +2571,12 @@ void TransactionManager::VisitLiveVersionImages(
     for (const SpilledPayloadRef& ref : spilled_refs) {
       StatusOr<std::optional<std::string>> loaded = ReadSpilledVersionPayload(
           ref.segment, ref.offset, ref.length, ref.crc32);
-      if (loaded.HasValue() && loaded.Value().has_value() &&
-          !loaded.Value()->empty()) {
-        visitor(*loaded.Value());
-      } else if (!loaded.HasValue()) {
+      if (loaded.HasValue()) {
+        const auto& image = loaded.Value();
+        if (image.has_value() && !image->empty()) {
+          visitor(*image);
+        }
+      } else {
         LOG(WARN) << "VisitLiveVersionImages: failed to read spilled version "
                      "payload: "
                   << loaded.GetStatus().GetMessage();

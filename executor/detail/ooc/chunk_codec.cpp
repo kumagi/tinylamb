@@ -5,13 +5,13 @@
 #include <array>
 #include <bit>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -155,12 +155,8 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
       if (v != const_val) {
         is_constant = false;
       }
-      if (v < min_val) {
-        min_val = v;
-      }
-      if (v > max_val) {
-        max_val = v;
-      }
+      min_val = std::min(v, min_val);
+      max_val = std::max(v, max_val);
       if (v != run_val) {
         run_val = v;
         ++runs;
@@ -206,7 +202,8 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
           : std::numeric_limits<size_t>::max();
   size_t for_bp_bytes = std::numeric_limits<size_t>::max();
   uint8_t for_bw = 0;
-  if (has_non_null && std::getenv("TINYLAMB_DISABLE_OOC_FOR_BP") == nullptr) {
+  if (has_non_null &&
+      platform::GetEnv("TINYLAMB_DISABLE_OOC_FOR_BP") == nullptr) {
     const uint64_t span =
         static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
     for_bw = span == 0 ? 0 : static_cast<uint8_t>(64 - std::countl_zero(span));

@@ -1166,9 +1166,12 @@ TEST(TransactionExtraTest, MovedFromTransactionSafelyNoOpsReadSetAndVersion) {
   Transaction orig = tm.Begin();
   Transaction moved(std::move(orig));
 
+  // The moved-from transaction must accept diagnostic calls as no-ops.
+  // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   const bool added = orig.AddReadSet(RowPosition{1, 0});
   const Status reg = orig.RegisterVersionWrite(RowPosition{1, 0}, std::nullopt,
                                                std::string_view("x"));
+  // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
 
   EXPECT_FALSE(added);
   EXPECT_EQ(reg, Status::kSuccess);

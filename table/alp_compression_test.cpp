@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <random>
 #include <vector>
 
@@ -58,7 +59,7 @@ TEST(AlpCompressionTest, BitExactEdgeCasesAndFallback) {
   vals[3] = std::numeric_limits<double>::infinity();
   vals[4] = -std::numeric_limits<double>::infinity();
   vals[5] = std::numeric_limits<double>::denorm_min();
-  vals[6] = 3.14159265358979323846;
+  vals[6] = std::numbers::pi;
 
   // Add a partial tail tile (< 1024).
   for (int i = 0; i < 333; ++i) {
@@ -75,6 +76,8 @@ TEST(AlpCompressionTest, BitExactEdgeCasesAndFallback) {
   VerifyBitExact(vals, decoded);
 
   // Random incompressible doubles should fall back cleanly and remain bit-exact.
+
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(99);
   std::vector<double> random_vals(2048);
   for (double& v : random_vals) {
@@ -90,6 +93,7 @@ TEST(AlpCompressionTest, BitExactEdgeCasesAndFallback) {
 
 TEST(AlpCompressionTest, MicrobenchmarkCompressionRatioAndDecodeSpeed) {
   constexpr size_t kNumValues = 262144;  // 2 MiB raw doubles (256 tiles)
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250601ULL);
 
   struct Dataset {
@@ -122,7 +126,7 @@ TEST(AlpCompressionTest, MicrobenchmarkCompressionRatioAndDecodeSpeed) {
       if ((rng() % 100) == 0) {
         d[i] = std::numeric_limits<double>::quiet_NaN();
       } else {
-        d[i] = 20.0 + static_cast<double>(rng() % 6000) / 1000.0;
+        d[i] = 20.0 + (static_cast<double>(rng() % 6000) / 1000.0);
       }
     }
     datasets.push_back({"sensor_3dec_1pct_exc", std::move(d)});

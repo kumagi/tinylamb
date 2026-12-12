@@ -105,6 +105,7 @@ Expression MakeWindowCall(FuzzedDataProvider& fdp) {
 
   std::vector<Expression> part_by;
   const int npart = fdp.ConsumeIntegralInRange<int>(0, 2);
+  part_by.reserve(static_cast<size_t>(npart));
   for (int i = 0; i < npart; ++i) {
     part_by.push_back(
         ColumnValueExp(kCols[fdp.ConsumeIntegralInRange<size_t>(0, 4)]));

@@ -151,17 +151,12 @@ struct UniqueKeyTracker {
     if (key_offsets.empty() || row.values_.empty()) {
       return false;
     }
-    for (const size_t offset : key_offsets) {
-      if (offset >= row.values_.size()) {
-        return false;
-      }
-      // SQL says NULL != NULL for secondary UNIQUE constraints/indexes;
-      // PRIMARY KEY preserves tinylamb's sentinel-based NULL conflict rule.
-      if (!is_primary_key && row[offset].IsNull()) {
-        return false;
-      }
-    }
-    return true;
+    // SQL says NULL != NULL for secondary UNIQUE constraints/indexes;
+    // PRIMARY KEY preserves tinylamb's sentinel-based NULL conflict rule.
+    return std::ranges::all_of(key_offsets, [&](size_t offset) {
+      return offset < row.values_.size() &&
+             (is_primary_key || !row[offset].IsNull());
+    });
   }
 
   [[nodiscard]] std::string RowKey(const Row& row) const {
@@ -995,7 +990,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
             const Row existing_row = existing.MoveValue();
             const size_t slot = sim_rows.size();
             sim_rows.push_back(SimOnConflictRow{
-                .existing_pos = *found_pos,
+                .existing_pos = found_pos,
                 .old_row = existing_row,
                 .current_row = existing_row,
                 .modified = false,

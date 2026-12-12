@@ -25,6 +25,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace tinylamb {
@@ -83,12 +84,13 @@ inline u128 AbsU128(const Numeric128& v) noexcept {
   return raw < 0 ? -static_cast<u128>(raw) : static_cast<u128>(raw);
 }
 
-inline Numeric128 FromSignedU128(bool neg, u128 mag, uint8_t scale) noexcept {
-  if (mag == 0) {
+inline Numeric128 FromSignedU128(bool neg, u128 magnitude,
+                                 uint8_t scale) noexcept {
+  if (magnitude == 0) {
     return Numeric128::Zero(scale);
   }
   const i128 signed_val =
-      neg ? -static_cast<i128>(mag) : static_cast<i128>(mag);
+      neg ? -static_cast<i128>(magnitude) : static_cast<i128>(magnitude);
   return FromI128(signed_val, scale);
 }
 
@@ -193,7 +195,7 @@ UInt256 Sub256(const UInt256& a, const UInt256& b) noexcept {
 int BitLength256(const UInt256& a) noexcept {
   for (int i = 3; i >= 0; --i) {
     if (a.limbs[i] != 0) {
-      return i * 64 + (64 - __builtin_clzll(a.limbs[i]));
+      return (i * 64) + (64 - __builtin_clzll(a.limbs[i]));
     }
   }
   return 0;
@@ -231,10 +233,10 @@ void SetBit256(UInt256* a, int bit) noexcept {
 }
 
 UInt256 MulU128To256(u128 a, u128 b) noexcept {
-  const uint64_t a0 = static_cast<uint64_t>(a);
-  const uint64_t a1 = static_cast<uint64_t>(a >> 64);
-  const uint64_t b0 = static_cast<uint64_t>(b);
-  const uint64_t b1 = static_cast<uint64_t>(b >> 64);
+  const auto a0 = static_cast<uint64_t>(a);
+  const auto a1 = static_cast<uint64_t>(a >> 64);
+  const auto b0 = static_cast<uint64_t>(b);
+  const auto b1 = static_cast<uint64_t>(b >> 64);
 
   const u128 p00 = static_cast<u128>(a0) * b0;
   const u128 p01 = static_cast<u128>(a0) * b1;
@@ -260,7 +262,7 @@ UInt256 Mul256ByU64(const UInt256& a, uint64_t b) noexcept {
   UInt256 out;
   u128 carry = 0;
   for (size_t i = 0; i < 4; ++i) {
-    const u128 prod = static_cast<u128>(a.limbs[i]) * b + carry;
+    const u128 prod = (static_cast<u128>(a.limbs[i]) * b) + carry;
     out.limbs[i] = static_cast<uint64_t>(prod);
     carry = prod >> 64;
   }
@@ -337,7 +339,7 @@ std::string_view TrimAsciiWhitespace(std::string_view sv) noexcept {
 u128 ParseDecimalU128(std::string_view digits) noexcept {
   u128 v = 0;
   for (char c : digits) {
-    v = v * 10 + static_cast<uint8_t>(c - '0');
+    v = (v * 10) + static_cast<uint8_t>(c - '0');
   }
   return v;
 }
@@ -353,7 +355,7 @@ std::string U128ToDecimalString(u128 v) {
     buf[pos] = static_cast<char>('0' + static_cast<uint8_t>(v % 10));
     v /= 10;
   }
-  return std::string(buf.data() + pos, buf.size() - pos);
+  return {buf.data() + pos, buf.size() - pos};
 }
 
 StatusOr<Numeric128> AddSubImpl(const Numeric128& lhs, const Numeric128& rhs,
@@ -436,8 +438,8 @@ Numeric128 Numeric128::FromInt64(int64_t v, uint8_t scale) {
   const bool neg = v < 0;
   const u128 mag =
       neg ? static_cast<u128>(0) - static_cast<u128>(v) : static_cast<u128>(v);
-  const u128 scaled = mag * kPow10U128[clamped_scale];
-  return FromSignedU128(neg, scaled, clamped_scale);
+  const u128 magnitude = mag * kPow10U128[clamped_scale];
+  return FromSignedU128(neg, magnitude, clamped_scale);
 }
 
 Numeric128 Numeric128::FromUint64(uint64_t v, uint8_t scale) {
@@ -445,8 +447,8 @@ Numeric128 Numeric128::FromUint64(uint64_t v, uint8_t scale) {
   if (v == 0) {
     return Zero(clamped_scale);
   }
-  const u128 scaled = static_cast<u128>(v) * kPow10U128[clamped_scale];
-  return FromSignedU128(false, scaled, clamped_scale);
+  const u128 magnitude = static_cast<u128>(v) * kPow10U128[clamped_scale];
+  return FromSignedU128(false, magnitude, clamped_scale);
 }
 
 StatusOr<Numeric128> Numeric128::TryFromInt64(int64_t v, uint8_t precision,
@@ -562,7 +564,7 @@ StatusOr<Numeric128> Numeric128::Parse(std::string_view text, uint8_t precision,
     }
     while (pos < trimmed.size() && IsAsciiDigit(trimmed[pos])) {
       if (exp_val < 1000000) {
-        exp_val = exp_val * 10 + static_cast<int64_t>(trimmed[pos] - '0');
+        exp_val = (exp_val * 10) + static_cast<int64_t>(trimmed[pos] - '0');
       }
       ++pos;
     }
@@ -614,7 +616,7 @@ StatusOr<Numeric128> Numeric128::Parse(std::string_view text, uint8_t precision,
       return Zero(scale);
     }
     const int64_t keep = m - drop;
-    if (keep > static_cast<int64_t>(precision)) {
+    if (std::cmp_greater(keep, precision)) {
       return StatusError(StatusCode::kInvalidArgument,
                          FormatOutOfRange(precision, scale, trimmed));
     }
@@ -682,10 +684,9 @@ StatusOr<Numeric128> Numeric128::Subtract(const Numeric128& lhs,
 
 StatusOr<Numeric128> Numeric128::Multiply(const Numeric128& lhs,
                                           const Numeric128& rhs) {
-  const uint8_t sum_scale = static_cast<uint8_t>(lhs.scale_ + rhs.scale_);
+  const auto sum_scale = static_cast<uint8_t>(lhs.scale_ + rhs.scale_);
   const uint8_t min_scale = std::min<uint8_t>(
-      sum_scale,
-      std::max<uint8_t>(kMaxNumericScale, std::max(lhs.scale_, rhs.scale_)));
+      sum_scale, std::max<uint8_t>({kMaxNumericScale, lhs.scale_, rhs.scale_}));
   const uint8_t max_scale = std::min<uint8_t>(kMaxScale, sum_scale);
 
   if (lhs.IsZero() || rhs.IsZero()) {
@@ -716,8 +717,8 @@ StatusOr<Numeric128> Numeric128::Multiply(const Numeric128& lhs,
     return quot;
   };
 
-  for (int sc = static_cast<int>(max_scale); sc >= static_cast<int>(min_scale);
-       --sc) {
+  for (int sc = static_cast<int>(max_scale);
+       std::cmp_greater_equal(sc, min_scale); --sc) {
     const auto target_scale = static_cast<uint8_t>(sc);
     const UInt256 quot = scale_product(target_scale);
     if (quot.FitsInU128() && quot.ToU128() < kMaxUnscaledBound) {
@@ -733,8 +734,8 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
   if (rhs.IsZero()) {
     return StatusError(StatusCode::kInvalidArgument, "division by zero");
   }
-  const uint8_t target_scale =
-      std::max<uint8_t>(kMaxNumericScale, std::max(lhs.scale_, rhs.scale_));
+  const auto target_scale =
+      std::max<uint8_t>({kMaxNumericScale, lhs.scale_, rhs.scale_});
   if (lhs.IsZero()) {
     return Zero(target_scale);
   }
@@ -750,7 +751,7 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
   const UInt256 den = UInt256::FromU128(b);
   UInt256 quot = UInt256::Zero();
   UInt256 rem = UInt256::Zero();
-  if (shift <= static_cast<int>(kMaxPrecision)) {
+  if (std::cmp_less_equal(shift, kMaxPrecision)) {
     const UInt256 num = MulU128To256(a, kPow10U128[static_cast<size_t>(shift)]);
     DivMod256(num, den, &quot, &rem);
   } else {
@@ -880,7 +881,7 @@ StatusOr<Numeric128> Numeric128::Trunc(int64_t digits) const {
                                         digits, static_cast<int64_t>(scale_)));
     return Zero(out_scale);
   }
-  if (digits >= static_cast<int64_t>(scale_)) {
+  if (std::cmp_greater_equal(digits, scale_)) {
     return *this;
   }
   const u128 mag = AbsU128(*this);
@@ -892,11 +893,11 @@ StatusOr<Numeric128> Numeric128::Trunc(int64_t digits) const {
   // Negative digits: truncate integer places to multiples of 10^(-digits).
   const int64_t neg_digits =
       digits == std::numeric_limits<int64_t>::min() ? int64_t{100} : -digits;
-  if (neg_digits >= static_cast<int64_t>(kMaxPrecision)) {
+  if (std::cmp_greater_equal(neg_digits, kMaxPrecision)) {
     return Zero(0);
   }
   const int64_t total_drop = static_cast<int64_t>(scale_) + neg_digits;
-  if (total_drop >= static_cast<int64_t>(kMaxPrecision)) {
+  if (std::cmp_greater_equal(total_drop, kMaxPrecision)) {
     return Zero(0);
   }
   const u128 q = mag / kPow10U128[static_cast<size_t>(total_drop)];
@@ -912,7 +913,7 @@ StatusOr<Numeric128> Numeric128::Round(int64_t digits) const {
                                         digits, static_cast<int64_t>(scale_)));
     return Zero(out_scale);
   }
-  if (digits >= static_cast<int64_t>(scale_)) {
+  if (std::cmp_greater_equal(digits, scale_)) {
     return *this;
   }
   const u128 mag = AbsU128(*this);
@@ -929,11 +930,11 @@ StatusOr<Numeric128> Numeric128::Round(int64_t digits) const {
   // Negative digits: round integer part to nearest multiple of 10^(-digits).
   const int64_t neg_digits =
       digits == std::numeric_limits<int64_t>::min() ? int64_t{100} : -digits;
-  if (neg_digits > static_cast<int64_t>(kMaxPrecision)) {
+  if (std::cmp_greater(neg_digits, kMaxPrecision)) {
     return Zero(0);
   }
   const int64_t total_drop = static_cast<int64_t>(scale_) + neg_digits;
-  if (total_drop > static_cast<int64_t>(kMaxPrecision)) {
+  if (std::cmp_greater(total_drop, kMaxPrecision)) {
     return Zero(0);
   }
   const u128 divisor = kPow10U128[static_cast<size_t>(total_drop)];
@@ -1051,13 +1052,13 @@ uint64_t Numeric128::Hash() const noexcept {
     return Mix64(0x9e3779b97f4a7c15ULL);
   }
   u128 mag = AbsU128(*this);
-  int32_t eff_scale = static_cast<int32_t>(scale_);
+  auto eff_scale = static_cast<int32_t>(scale_);
   while (mag % 10 == 0) {
     mag /= 10;
     --eff_scale;
   }
-  const uint64_t lo = static_cast<uint64_t>(mag);
-  const uint64_t hi = static_cast<uint64_t>(mag >> 64);
+  const auto lo = static_cast<uint64_t>(mag);
+  const auto hi = static_cast<uint64_t>(mag >> 64);
   uint64_t h = Mix64(lo ^ 0x9e3779b97f4a7c15ULL);
   h ^= Mix64(hi + 0xbf58476d1ce4e5b9ULL);
   h ^= Mix64((static_cast<uint64_t>(static_cast<uint32_t>(eff_scale)) << 1) |
@@ -1246,8 +1247,9 @@ StatusOr<Numeric128> Numeric128::TryDeserialize(std::string_view in) {
     return StatusError(StatusCode::kCorrupt,
                        "Truncated or invalid serialized Numeric128");
   }
-  const auto hi = static_cast<int64_t>(ReadLe64(in.data()));
-  const uint64_t lo = ReadLe64(in.data() + 8);
+  const char* bytes = in.data();
+  const auto hi = static_cast<int64_t>(ReadLe64(bytes));
+  const uint64_t lo = ReadLe64(bytes + 8);
   const auto scale = static_cast<uint8_t>(in[16]);
   if (scale > kMaxScale) {
     return StatusError(StatusCode::kCorrupt,
@@ -1316,7 +1318,7 @@ std::string Numeric128::ToPgBinary() const {
     return out;
   }
 
-  const uint8_t pad = static_cast<uint8_t>((4 - (scale_ % 4)) % 4);
+  const auto pad = static_cast<uint8_t>((4 - (scale_ % 4)) % 4);
   const int frac_groups = static_cast<int>(scale_ + pad) / 4;
   UInt256 val = MulU128To256(AbsU128(*this), kPow10U128[pad]);
 
@@ -1334,7 +1336,7 @@ std::string Numeric128::ToPgBinary() const {
   }
 
   std::string out;
-  out.reserve(8 + digits.size() * 2);
+  out.reserve(8 + (digits.size() * 2));
   AppendBe16(&out, static_cast<uint16_t>(digits.size()));
   AppendBe16(&out, static_cast<uint16_t>(weight));
   AppendBe16(&out, IsNegative() ? kPgNumericNeg : kPgNumericPos);
@@ -1353,12 +1355,13 @@ StatusOr<Numeric128> Numeric128::FromPgBinary(std::string_view in) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid PostgreSQL binary numeric: header too short");
   }
-  const uint16_t ndigits = ReadBe16(in.data());
-  const auto weight = static_cast<int16_t>(ReadBe16(in.data() + 2));
-  const uint16_t sign = ReadBe16(in.data() + 4);
-  const uint16_t dscale = ReadBe16(in.data() + 6);
+  const char* bytes = in.data();
+  const uint16_t ndigits = ReadBe16(bytes);
+  const auto weight = static_cast<int16_t>(ReadBe16(bytes + 2));
+  const uint16_t sign = ReadBe16(bytes + 4);
+  const uint16_t dscale = ReadBe16(bytes + 6);
 
-  if (in.size() != 8 + static_cast<size_t>(ndigits) * 2) {
+  if (in.size() != 8 + (static_cast<size_t>(ndigits) * 2)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid PostgreSQL binary numeric: length mismatch");
   }
@@ -1378,7 +1381,7 @@ StatusOr<Numeric128> Numeric128::FromPgBinary(std::string_view in) {
   std::vector<uint16_t> digits;
   digits.reserve(ndigits);
   for (uint16_t i = 0; i < ndigits; ++i) {
-    const uint16_t d = ReadBe16(in.data() + 8 + static_cast<size_t>(i) * 2);
+    const uint16_t d = ReadBe16(bytes + 8 + (static_cast<size_t>(i) * 2));
     if (d >= 10000) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Invalid PostgreSQL binary numeric base-10000 digit");
@@ -1401,16 +1404,16 @@ StatusOr<Numeric128> Numeric128::FromPgBinary(std::string_view in) {
   }
 
   std::string decimal;
-  decimal.reserve((last - first) * 4 + 16);
+  decimal.reserve(((last - first) * 4) + 16);
   if (sign == kPgNumericNeg) {
     decimal.push_back('-');
   }
   for (size_t i = first; i < last; ++i) {
     const uint16_t d = digits[i];
-    decimal.push_back(static_cast<char>('0' + (d / 1000) % 10));
-    decimal.push_back(static_cast<char>('0' + (d / 100) % 10));
-    decimal.push_back(static_cast<char>('0' + (d / 10) % 10));
-    decimal.push_back(static_cast<char>('0' + d % 10));
+    decimal.push_back(static_cast<char>('0' + ((d / 1000) % 10)));
+    decimal.push_back(static_cast<char>('0' + ((d / 100) % 10)));
+    decimal.push_back(static_cast<char>('0' + ((d / 10) % 10)));
+    decimal.push_back(static_cast<char>('0' + (d % 10)));
   }
   const int64_t exp10 =
       4LL * (eff_weight - static_cast<int64_t>(last - first - 1));

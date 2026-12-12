@@ -222,19 +222,21 @@ struct TrailingField final {
 };
 
 struct ThrowingBadAlloc {
-  friend Encoder& operator<<(Encoder& /*enc*/, const ThrowingBadAlloc&) {
+  friend Encoder& operator<<(Encoder& /*enc*/,
+                             const ThrowingBadAlloc& /*unused*/) {
     throw std::bad_alloc();
   }
 };
 
 struct ThrowingLengthError {
-  friend Encoder& operator<<(Encoder& /*enc*/, const ThrowingLengthError&) {
+  friend Encoder& operator<<(Encoder& /*enc*/,
+                             const ThrowingLengthError& /*unused*/) {
     throw std::length_error("too long");
   }
 };
 
 struct ThrowingElement {
-  friend Decoder& operator>>(Decoder& /*dec*/, ThrowingElement&) {
+  friend Decoder& operator>>(Decoder& /*dec*/, ThrowingElement& /*unused*/) {
     throw std::bad_alloc();
   }
 };

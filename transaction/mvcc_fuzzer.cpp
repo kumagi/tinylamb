@@ -55,6 +55,10 @@ struct ScopedDbDir {
     std::filesystem::create_directories(dir, ec);
     base = (dir / "db").string();
   }
+  ScopedDbDir(const ScopedDbDir&) = delete;
+  ScopedDbDir& operator=(const ScopedDbDir&) = delete;
+  ScopedDbDir(ScopedDbDir&&) = delete;
+  ScopedDbDir& operator=(ScopedDbDir&&) = delete;
 
   ~ScopedDbDir() {
     std::error_code ec;
@@ -202,42 +206,42 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const int max_ops = fdp.ConsumeIntegralInRange<int>(1, 36);
   for (int i = 0; i < max_ops && fdp.remaining_bytes() > 0; ++i) {
     const auto s = fdp.ConsumeIntegralInRange<size_t>(0, kNumSlots - 1);
+    ActiveSlot& slot = slots[s];
     const int op = fdp.ConsumeIntegralInRange<int>(0, 6);
 
     if (op == 0) {
       // Begin txn in slot s if empty
-      if (!slots[s].ctx.has_value()) {
+      if (!slot.ctx.has_value()) {
         const bool ro = fdp.ConsumeBool();
-        slots[s].read_only = ro;
-        slots[s].ctx.emplace(ro ? db->BeginReadOnlyContext()
-                                : db->BeginContext());
-        slots[s].snapshot = committed;
-        slots[s].staged.clear();
+        slot.read_only = ro;
+        slot.ctx.emplace(ro ? db->BeginReadOnlyContext() : db->BeginContext());
+        slot.snapshot = committed;
+        slot.staged.clear();
       }
     } else if (op == 1) {
       // Full scan + snapshot isolation assertion
-      if (slots[s].ctx.has_value()) {
-        VerifySlotView(slots[s]);
+      if (slot.ctx.has_value()) {
+        VerifySlotView(slot);
       }
     } else if (op == 2) {
       // Insert new unique id
-      if (slots[s].ctx.has_value() && !slots[s].read_only) {
-        auto tbl_res = slots[s].ctx->GetTable("t");
+      if (auto* ctx = slot.ctx ? &*slot.ctx : nullptr;
+          ctx != nullptr && !slot.read_only) {
+        auto tbl_res = ctx->GetTable("t");
         assert(tbl_res.HasValue());
         const int64_t id = next_insert_id++;
         const auto v = fdp.ConsumeIntegralInRange<int64_t>(-500, 500);
         const std::string tag = fdp.ConsumeRandomLengthString(10);
         auto pos = tbl_res.Value()->Insert(
-            slots[s].ctx->txn_,
-            Row({Value(id), Value(v), Value(std::string(tag))}));
+            ctx->txn_, Row({Value(id), Value(v), Value(std::string(tag))}));
         if (pos.HasValue()) {
-          slots[s].staged[id] =
-              RowEntry{.val = v, .tag = tag, .pos = pos.Value()};
+          slot.staged[id] = RowEntry{.val = v, .tag = tag, .pos = pos.Value()};
         }
       }
     } else if (op == 3) {
       // Update existing row visible in this slot
-      if (slots[s].ctx.has_value() && !slots[s].read_only) {
+      if (auto* ctx = slot.ctx ? &*slot.ctx : nullptr;
+          ctx != nullptr && !slot.read_only) {
         auto eff = EffectiveState(slots[s]);
         if (!eff.empty()) {
           auto it = eff.begin();
@@ -250,28 +254,29 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             // If a later-committed txn already updated/deleted this row,
             // Update() fails with a first-committer-wins conflict and we abort
             // cleanly below.
-            auto tbl_res = slots[s].ctx->GetTable("t");
+            auto tbl_res = ctx->GetTable("t");
             assert(tbl_res.HasValue());
             const auto new_v = fdp.ConsumeIntegralInRange<int64_t>(-500, 500);
             const std::string new_tag = fdp.ConsumeRandomLengthString(10);
             auto pos = tbl_res.Value()->Update(
-                slots[s].ctx->txn_, it->second.pos,
+                ctx->txn_, it->second.pos,
                 Row({Value(id), Value(new_v), Value(std::string(new_tag))}));
             if (pos.HasValue()) {
-              slots[s].staged[id] =
+              slot.staged[id] =
                   RowEntry{.val = new_v, .tag = new_tag, .pos = pos.Value()};
             } else {
               // Write-write conflict or stale version: abort cleanly!
-              std::ignore = slots[s].ctx->Abort();
-              slots[s].ctx.reset();
-              slots[s].staged.clear();
+              std::ignore = ctx->Abort();
+              slot.ctx.reset();
+              slot.staged.clear();
             }
           }
         }
       }
     } else if (op == 4) {
       // Delete existing row visible in this slot
-      if (slots[s].ctx.has_value() && !slots[s].read_only) {
+      if (auto* ctx = slot.ctx ? &*slot.ctx : nullptr;
+          ctx != nullptr && !slot.read_only) {
         auto eff = EffectiveState(slots[s]);
         if (!eff.empty()) {
           auto it = eff.begin();
@@ -279,27 +284,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                        fdp.ConsumeIntegralInRange<size_t>(0, eff.size() - 1));
           const int64_t id = it->first;
           if (!key_held_by_other(s, id)) {
-            auto tbl_res = slots[s].ctx->GetTable("t");
+            auto tbl_res = ctx->GetTable("t");
             assert(tbl_res.HasValue());
-            Status st =
-                tbl_res.Value()->Delete(slots[s].ctx->txn_, it->second.pos);
+            Status st = tbl_res.Value()->Delete(ctx->txn_, it->second.pos);
             if (st == Status::kSuccess) {
-              slots[s].staged[id] = std::nullopt;
+              slot.staged[id] = std::nullopt;
             } else {
-              std::ignore = slots[s].ctx->Abort();
-              slots[s].ctx.reset();
-              slots[s].staged.clear();
+              std::ignore = ctx->Abort();
+              slot.ctx.reset();
+              slot.staged.clear();
             }
           }
         }
       }
     } else if (op == 5) {
       // Commit slot s
-      if (slots[s].ctx.has_value()) {
-        VerifySlotView(slots[s]);
-        Status st = slots[s].ctx->PreCommit();
+      if (auto* ctx = slot.ctx ? &*slot.ctx : nullptr) {
+        VerifySlotView(slot);
+        Status st = ctx->PreCommit();
         if (st == Status::kSuccess) {
-          for (const auto& [k, v] : slots[s].staged) {
+          for (const auto& [k, v] : slot.staged) {
             if (v.has_value()) {
               committed[k] = *v;
             } else {
@@ -307,28 +311,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             }
           }
         } else {
-          std::ignore = slots[s].ctx->Abort();
+          std::ignore = ctx->Abort();
         }
-        slots[s].ctx.reset();
-        slots[s].staged.clear();
+        slot.ctx.reset();
+        slot.staged.clear();
       }
     } else if (op == 6) {
       // Abort slot s
-      if (slots[s].ctx.has_value()) {
-        assert(slots[s].ctx->Abort() == Status::kSuccess);
-        slots[s].ctx.reset();
-        slots[s].staged.clear();
+      if (auto* ctx = slot.ctx ? &*slot.ctx : nullptr) {
+        assert(ctx->Abort() == Status::kSuccess);
+        slot.ctx.reset();
+        slot.staged.clear();
       }
     }
   }
 
   // Drain all remaining slots and verify final committed state.
-  for (size_t s = 0; s < kNumSlots; ++s) {
-    if (slots[s].ctx.has_value()) {
-      VerifySlotView(slots[s]);
-      std::ignore = slots[s].ctx->Abort();
-      slots[s].ctx.reset();
-      slots[s].staged.clear();
+  for (ActiveSlot& slot : slots) {
+    if (auto* ctx = slot.ctx ? &*slot.ctx : nullptr) {
+      VerifySlotView(slot);
+      std::ignore = ctx->Abort();
+      slot.ctx.reset();
+      slot.staged.clear();
     }
   }
   {

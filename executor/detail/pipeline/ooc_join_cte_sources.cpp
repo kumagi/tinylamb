@@ -70,12 +70,10 @@ bool ExpressionReferencesCte(  // NOLINT(misc-no-recursion)
     }
     return ExpressionReferencesCte(qe.Test(), cte_name);
   }
-  for (const Expression& child : ExpressionChildren(expr)) {
-    if (ExpressionReferencesCte(child, cte_name)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(ExpressionChildren(expr),
+                             [&](const Expression& child) {
+                               return ExpressionReferencesCte(child, cte_name);
+                             });
 }
 
 bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
@@ -88,13 +86,10 @@ bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
       StatementReferencesCte(*node->first, cte_name)) {
     return true;
   }
-  for (const auto& branch : node->branches) {
-    if (branch != nullptr && branch.get() != self &&
-        StatementReferencesCte(*branch, cte_name)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(node->branches, [&](const auto& branch) {
+    return branch != nullptr && branch.get() != self &&
+           StatementReferencesCte(*branch, cte_name);
+  });
 }
 
 bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
@@ -764,6 +759,8 @@ struct OocAppendableChunkStore {
 
   OocAppendableChunkStore(const OocAppendableChunkStore&) = delete;
   OocAppendableChunkStore& operator=(const OocAppendableChunkStore&) = delete;
+  OocAppendableChunkStore(OocAppendableChunkStore&&) = delete;
+  OocAppendableChunkStore& operator=(OocAppendableChunkStore&&) = delete;
 
   [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept {
     size_t b = options_.memory_budget_bytes;
@@ -1015,15 +1012,14 @@ struct OocAppendableChunkStore {
     }
 
     if (need_spill) {
-      const Status trans = TransitionToSpill();
+      Status trans = TransitionToSpill();
       if (trans != Status::kSuccess) {
         if (grant_cache_ && extra_reserved > 0) {
           grant_cache_->Release(extra_reserved);
         }
         return trans;
       }
-      const Status wr =
-          WriteChunkToWriter(chunk, has_non_null, min_key, max_key);
+      Status wr = WriteChunkToWriter(chunk, has_non_null, min_key, max_key);
       if (wr != Status::kSuccess) {
         if (grant_cache_ && extra_reserved > 0) {
           grant_cache_->Release(extra_reserved);
@@ -1097,7 +1093,7 @@ struct OocAppendableChunkStore {
           if (!staging_chunk_.Empty()) {
             RETURN_IF_FAIL(FlushStaging());
           }
-          if (!grant_cache_->Reserve(row_bytes)) {
+          if (!grant_cache_.has_value() || !grant_cache_->Reserve(row_bytes)) {
             if (!spilled_) {
               RETURN_IF_FAIL(TransitionToSpill());
             }
@@ -1985,7 +1981,7 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
         if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
           return true;
         }
-        RETURN_IF_FAIL(right_cache_->AppendRow(rr, rpos, *rk));
+        RETURN_IF_FAIL(right_cache_->AppendRow(rr, rpos, rk));
         ++right_lookahead_idx_;
 
         ASSIGN_OR_RETURN(bool, passes, PairPasses(cur_left_row_, rr));

@@ -29,6 +29,15 @@ class AnswerTest(unittest.TestCase):
         self.assertIsNotNone(tpcds.compare([[tpcds.normalize(float('inf'))]],
                                            [[tpcds.normalize(float('-inf'))]]))
 
+    def test_float_matching_compares_only_rows_with_the_same_dimensions(self):
+        actual = [[i, i * 2.0 + 1e-8] for i in range(200)]
+        expected = [[i, i * 2] for i in reversed(range(200))]
+
+        with mock.patch.object(tpcds, "cell_equal", wraps=tpcds.cell_equal) as equal:
+            self.assertIsNone(tpcds.compare(actual, expected))
+
+        self.assertEqual(equal.call_count, 2 * len(actual))
+
 
 class WorkerTest(unittest.TestCase):
     def test_dead_worker_can_be_closed_repeatedly(self):

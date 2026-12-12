@@ -1988,10 +1988,8 @@ StatusOr<size_t> DecodeMemcomparableFormatNumeric(const char* src,
                        "corrupt memcomparable numeric: malformed mantissa");
   }
   int scale = static_cast<int>(digits.size()) - exponent;
-  if (scale < 0) {
-    scale = 0;
-  }
-  if (scale > static_cast<int>(Numeric128::kMaxScale)) {
+  scale = std::max(scale, 0);
+  if (std::cmp_greater(scale, Numeric128::kMaxScale)) {
     return StatusError(StatusCode::kCorrupt,
                        "corrupt memcomparable numeric: scale out of range");
   }
@@ -2205,7 +2203,7 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
     case ValueType::kNumeric: {
       std::string encoded(1, static_cast<char>(kMemcomparableNumeric));
       value.numeric_value.AppendMemcomparable(&encoded);
-      std::memcpy(dst, encoded.data(), encoded.size());
+      std::ranges::copy(encoded, dst);
       return encoded.size();
     }
     case ValueType::kArray: {
@@ -2250,8 +2248,7 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
         const uint16_t be_len = htobe16(static_cast<uint16_t>(name.size()));
         std::memcpy(cursor, &be_len, sizeof(be_len));
         cursor += sizeof(be_len);
-        std::memcpy(cursor, name.data(), name.size());
-        cursor += name.size();
+        cursor = std::ranges::copy(name, cursor).out;
         *cursor++ = field.IsNull() ? 0 : 1;
         if (!field.IsNull()) {
           cursor += field.EncodeMemcomparableFormatTo(cursor);
@@ -2505,7 +2502,7 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
         std::memcpy(&be_len, p, sizeof(be_len));
         p += sizeof(be_len);
         const uint16_t name_len = be16toh(be_len);
-        if (static_cast<size_t>(end - p) < name_len + 1U) {
+        if (static_cast<size_t>(end - p) < (size_t{name_len} + 1)) {
           return StatusError(StatusCode::kCorrupt,
                              "corrupt memcomparable struct: truncated");
         }

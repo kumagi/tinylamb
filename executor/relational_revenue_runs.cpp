@@ -1,8 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "executor/relational_revenue_runs.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -21,14 +24,19 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
+#include "common/runtime_filter.hpp"
+#include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -51,6 +59,412 @@
 
 namespace tinylamb::relational_detail {
 
+namespace {
+
+// Exact membership for qualifying rows. Repeated build keys require the
+// general join (which preserves multiplicity), even across worker boundaries.
+struct RevenueKeys {
+  uint64_t base;
+  uint64_t span;
+  std::vector<uint64_t> bits;
+
+  explicit RevenueKeys(const TlcsFile::ColumnSynopsis& column)
+      : base(static_cast<uint64_t>(column.min_int)),
+        span(static_cast<uint64_t>(column.max_int) - base) {}
+
+  [[nodiscard]] size_t Bytes() const {
+    return (span / 64 + 1) * sizeof(uint64_t);
+  }
+
+  bool Insert(int64_t key) {
+    const uint64_t k = static_cast<uint64_t>(key) - base;
+    if (k > span) {
+      return false;
+    }
+    const uint64_t mask = uint64_t{1} << (k % 64);
+    const auto previous =
+        std::atomic_ref(bits[k / 64]).fetch_or(mask, std::memory_order_relaxed);
+    return (previous & mask) == 0;
+  }
+  // Readers start only after all insertion tasks have joined.
+  [[nodiscard]] bool Contains(int64_t key) const {
+    const uint64_t k = static_cast<uint64_t>(key) - base;
+    return k <= span && (bits[k / 64] & (uint64_t{1} << (k % 64))) != 0;
+  }
+};
+
+// A writer belongs to one scan worker and one hash partition. Its order
+// records precede the line records. The writer retains ownership until the
+// reduction finishes, including on cancellation or a failed append.
+struct RevenuePartition {
+  SpillSegmentWriter writer;
+  uint64_t orders_end{0};
+  explicit RevenuePartition(SpillStore& store, size_t buffer_bytes)
+      : writer(&store, buffer_bytes) {}
+};
+struct RevenueOrder {
+  uint32_t key;
+  int32_t date;
+  int64_t priority;
+};
+struct RevenueLine {
+  uint32_t key;
+  uint32_t valid;
+  double amount;
+};
+struct RevenueSum {
+  uint32_t key;
+  bool used;
+  bool valid;
+  double amount;
+};
+
+template <class Record, class Visit>
+Status ReadRevenueRecords(PipelineContext& ctx, SpillSegmentId id, uint64_t pos,
+                          uint64_t end, Visit visit) {
+  std::array<Record, 4096> batch{};
+  while (pos < end) {
+    RETURN_IF_FAIL(ctx.txn->txn_.CheckStatementTimeout());
+    const size_t n = std::min<uint64_t>(sizeof(batch), end - pos);
+    RETURN_IF_FAIL(ctx.spill_store.Read(id, pos, batch.data(), n));
+    for (size_t i = 0; i < n / sizeof(Record); ++i) {
+      visit(batch[i]);
+    }
+    pos += n;
+  }
+  return Status::kSuccess;
+}
+
+struct RevenueInput {
+  std::shared_ptr<Table> table;
+  std::shared_ptr<const TlcsFile> file;
+  std::vector<slot_t> cols;
+};
+
+constexpr size_t kPartitions = 64;
+constexpr size_t kWriterBuffer = 4096;
+// Four fixed-width chunks of up to 32K cells, decode scratch and one
+// bounded staging buffer per partition. The bitmap is shared by all workers.
+constexpr size_t kWorkerBytes =
+    (2U << 20) + (kPartitions * (kWriterBuffer + sizeof(RevenuePartition)));
+
+// A bounded external join for unordered keys. Scan fixed block ranges so
+// contributions are reduced in input order regardless of task scheduling.
+StatusOr<std::shared_ptr<PipelineSource>> PartitionRevenue(
+    PipelineContext& ctx, const RevenueInput& customer,
+    const RevenueInput& orders, const RevenueInput& lines,
+    std::string_view segment, int64_t date_hi, int64_t ship_lo, size_t limit) {
+  // Admission can wait. Only use the clean generation that was planned.
+  if (ctx.txn->txn_.RequiresHistoricalRead()) {
+    return nullptr;
+  }
+  for (const auto* source : {&customer, &orders, &lines}) {
+    if (ResolveCleanBackingTlcs(*source->table, *ctx.txn) != source->file) {
+      return nullptr;
+    }
+  }
+  RevenueKeys customers(customer.file->ColumnSynopses()[customer.cols[0]]);
+  RevenueKeys eligible(orders.file->ColumnSynopses()[orders.cols[0]]);
+
+  auto active = ctx.grant.TrackActiveConsumer();
+  const size_t budget =
+      ctx.grant.Unlimited()
+          ? ctx.OperatorBudgetBytes()
+          : std::min(ctx.OperatorBudgetBytes(), ctx.grant.GrantedBytes());
+  const size_t index_bytes = customers.Bytes() + eligible.Bytes();
+  if (budget <= index_bytes) {
+    return nullptr;
+  }
+  const size_t workers = std::min(
+      {ctx.permitted_dop, ParallelWorkerCount(lines.file->BlockCount()),
+       (budget - index_bytes) / kWorkerBytes});
+  if (workers == 0U) {
+    return nullptr;
+  }
+  const size_t scan_bytes = index_bytes + (workers * kWorkerBytes);
+  QueryMemoryGrant::LocalBatchCache grant(&ctx.grant);
+  if (!grant.Reserve(scan_bytes)) {
+    return nullptr;
+  }
+  ctx.effective_dop = std::max(ctx.effective_dop, workers);
+  std::vector<RevenuePartition> files;
+  files.reserve(workers * kPartitions);
+  for (size_t i = 0; i < workers * kPartitions; ++i) {
+    files.emplace_back(ctx.spill_store, kWriterBuffer);
+  }
+  // Low hash bits select the spill partition, higher bits index its local
+  // table.
+  const auto hash = [](uint32_t key) {
+    return BlockedBloomRuntimeFilter::MixKey(key);
+  };
+  const auto output = [&](size_t worker, uint32_t key) -> RevenuePartition& {
+    return files[(worker * kPartitions) + (hash(key) % kPartitions)];
+  };
+  std::atomic<bool> unsupported{false};
+  auto run = [&](size_t count, auto task) -> Status {
+    std::vector<Status> statuses(count, Status::kSuccess);
+    RETURN_IF_FAIL(RunParallelTasks(count, [&](size_t w) {
+      statuses[w] = task(w);
+      if (!statuses[w].ok()) {
+        unsupported.store(true);
+      }
+    }));
+    for (const auto& status : statuses) {
+      RETURN_IF_FAIL(status);
+    }
+    return Status::kSuccess;
+  };
+  auto scan = [&](const RevenueInput& source, auto consume) -> Status {
+    const size_t blocks = source.file->BlockCount();
+    return run(workers, [&](size_t w) -> Status {
+      TlcsFile::DecodedBlock block;
+      std::vector<uint8_t> io;
+      for (size_t b = blocks * w / workers;
+           b < blocks * (w + 1) / workers && !unsupported.load(); ++b) {
+        RETURN_IF_FAIL(ctx.txn->txn_.CheckStatementTimeout());
+        RETURN_IF_FAIL(source.file->DecodeBlockColumnsWithOptions(
+            static_cast<uint32_t>(b), source.cols, source.table->GetSchema(),
+            &block, true, &io, {}, true));
+        if (block.row_count == 0) {
+          continue;
+        }
+        for (const auto& col : block.columns) {
+          if (col.type != ValueType::kVarChar &&
+              col.int_cells.size() != block.row_count) {
+            return StatusError(StatusCode::kCorrupt, "short revenue column");
+          }
+        }
+        RETURN_IF_FAIL(consume(w, block));
+      }
+      return Status::kSuccess;
+    });
+  };
+
+  customers.bits.resize(customers.Bytes() / 8);
+  RETURN_IF_FAIL(scan(
+      customer, [&](size_t, const TlcsFile::DecodedBlock& block) -> Status {
+        const auto& key = block.columns[0];
+        const auto& value = block.columns[1];
+        for (uint32_t r = 0; r < block.row_count; ++r) {
+          if (!key.IsNull(r) && !value.IsNull(r) &&
+              value.VarcharAt(r) == segment &&
+              !customers.Insert(key.int_cells[r])) {
+            unsupported.store(true);
+            break;
+          }
+        }
+        return Status::kSuccess;
+      }));
+  if (unsupported.load()) {
+    return nullptr;
+  }
+
+  eligible.bits.resize(eligible.Bytes() / 8);
+  RETURN_IF_FAIL(scan(
+      orders, [&](size_t w, const TlcsFile::DecodedBlock& block) -> Status {
+        const auto& key = block.columns[0];
+        const auto& fk = block.columns[1];
+        const auto& date = block.columns[2];
+        const auto& priority = block.columns[3];
+        for (uint32_t r = 0; r < block.row_count; ++r) {
+          if (date.IsNull(r) || date.int_cells[r] > date_hi || key.IsNull(r) ||
+              fk.IsNull(r) || !customers.Contains(fk.int_cells[r])) {
+            continue;
+          }
+          if (priority.IsNull(r) ||
+              !std::in_range<int32_t>(date.int_cells[r]) ||
+              !eligible.Insert(key.int_cells[r])) {
+            unsupported.store(true);
+            break;
+          }
+          const auto off = static_cast<uint32_t>(
+              static_cast<uint64_t>(key.int_cells[r]) - eligible.base);
+          RETURN_IF_FAIL(output(w, off).writer.WritePod(
+              RevenueOrder{off, static_cast<int32_t>(date.int_cells[r]),
+                           priority.int_cells[r]}));
+        }
+        return Status::kSuccess;
+      }));
+  if (unsupported.load()) {
+    return nullptr;
+  }
+  std::vector<uint64_t>().swap(customers.bits);
+  for (auto& file : files) {
+    file.orders_end = file.writer.BytesWritten();
+  }
+
+  RETURN_IF_FAIL(
+      scan(lines, [&](size_t w, const TlcsFile::DecodedBlock& block) -> Status {
+        const auto& key = block.columns[0];
+        const auto& date = block.columns[1];
+        const auto& price = block.columns[2];
+        const auto& disc = block.columns[3];
+        for (uint32_t r = 0; r < block.row_count; ++r) {
+          if (date.IsNull(r) || date.int_cells[r] < ship_lo || key.IsNull(r) ||
+              !eligible.Contains(key.int_cells[r])) {
+            continue;
+          }
+          const auto off = static_cast<uint32_t>(
+              static_cast<uint64_t>(key.int_cells[r]) - eligible.base);
+          const bool valid = !price.IsNull(r) && !disc.IsNull(r);
+          const double amount =
+              valid ? std::bit_cast<double>(price.int_cells[r]) *
+                          (1.0 - std::bit_cast<double>(disc.int_cells[r]))
+                    : 0;
+          if (!std::isfinite(amount)) {
+            unsupported.store(true);
+            break;
+          }
+          RETURN_IF_FAIL(
+              output(w, off).writer.WritePod(RevenueLine{off, valid, amount}));
+        }
+        return Status::kSuccess;
+      }));
+  if (unsupported.load()) {
+    return nullptr;
+  }
+  std::vector<uint64_t>().swap(eligible.bits);
+  RETURN_IF_FAIL(run(workers, [&](size_t w) -> Status {
+    for (size_t p = 0; p < kPartitions; ++p) {
+      RETURN_IF_FAIL(files[(w * kPartitions) + p].writer.Flush());
+    }
+    return Status::kSuccess;
+  }));
+
+  // Size the hash table from each partition's actual line count, including
+  // repeated keys. Throttle concurrent reducers under skew.
+  const size_t retained =
+      files.size() * (kWriterBuffer + sizeof(RevenuePartition));
+  grant.Release(scan_bytes - retained);
+  std::array<size_t, kPartitions> sizes{};
+  for (size_t i = 0; i < files.size(); ++i) {
+    sizes[i % kPartitions] +=
+        (files[i].writer.BytesWritten() - files[i].orders_end) /
+        sizeof(RevenueLine);
+  }
+  const size_t largest = *std::ranges::max_element(sizes);
+  if (largest == 0U) {
+    return std::make_shared<RowVectorSource>(std::vector<Row>{},
+                                             "PartitionedRevenueTopN");
+  }
+  if (largest > (budget - retained) / sizeof(RevenueSum) / 2) {
+    return nullptr;
+  }
+  struct Candidate {
+    RevenueOrder order;
+    double sum;
+    bool valid;
+  };
+  const size_t per_worker = (std::bit_ceil(2 * largest) * sizeof(RevenueSum)) +
+                            (128U << 10) + (limit * sizeof(Candidate));
+  const size_t reducers =
+      std::min({workers, kPartitions, (budget - retained) / per_worker});
+  if (reducers == 0U || !grant.Reserve(reducers * per_worker)) {
+    return nullptr;
+  }
+  const auto better = [](const Candidate& a, const Candidate& b) {
+    if (a.valid != b.valid) {
+      return a.valid;
+    }
+    if (a.sum != b.sum) {
+      return a.sum > b.sum;
+    }
+    if (a.order.date != b.order.date) {
+      return a.order.date < b.order.date;
+    }
+    return a.order.key < b.order.key;
+  };
+  auto offer = [&](std::vector<Candidate>& heap, const Candidate& row) {
+    if (heap.size() == limit) {
+      if (!better(row, heap.front())) {
+        return;
+      }
+      std::pop_heap(heap.begin(), heap.end(), better);
+      heap.pop_back();
+    }
+    heap.push_back(row);
+    std::push_heap(heap.begin(), heap.end(), better);
+  };
+  std::vector<std::vector<Candidate>> heaps(reducers);
+  RETURN_IF_FAIL(run(reducers, [&](size_t w) -> Status {
+    auto& heap = heaps[w];
+    heap.reserve(limit);
+    for (size_t p = w; p < kPartitions; p += reducers) {
+      if (!sizes[p]) {
+        continue;
+      }
+      std::vector<RevenueSum> sums(std::bit_ceil(2 * sizes[p]));
+      // At most one entry per input line. At least half the slots stay free.
+      const auto find = [&](uint32_t key) -> RevenueSum& {
+        size_t pos = (hash(key) / kPartitions) & (sums.size() - 1);
+        while (sums[pos].used && sums[pos].key != key) {
+          pos = (pos + 1) & (sums.size() - 1);
+        }
+        return sums[pos];
+      };
+      for (size_t i = p; i < files.size(); i += kPartitions) {
+        const auto& part = files[i];
+        RETURN_IF_FAIL(ReadRevenueRecords<RevenueLine>(
+            ctx, part.writer.SegmentId(), part.orders_end,
+            part.writer.BytesWritten(), [&](const RevenueLine& row) {
+              auto& sum = find(row.key);
+              sum.key = row.key;
+              sum.used = true;
+              sum.valid |= row.valid != 0;
+              sum.amount += row.amount;
+              if (!std::isfinite(sum.amount)) {
+                unsupported.store(true);
+              }
+            }));
+      }
+      for (size_t i = p; i < files.size(); i += kPartitions) {
+        const auto& part = files[i];
+        RETURN_IF_FAIL(ReadRevenueRecords<RevenueOrder>(
+            ctx, part.writer.SegmentId(), 0, part.orders_end,
+            [&](const RevenueOrder& row) {
+              const auto& sum = find(row.key);
+              if (sum.used) {
+                offer(heap, {row, sum.amount, sum.valid});
+              }
+            }));
+      }
+    }
+    return Status::kSuccess;
+  }));
+  if (unsupported.load()) {
+    return nullptr;
+  }
+  for (size_t i = 1; i < heaps.size(); ++i) {
+    for (const auto& row : heaps[i]) {
+      offer(heaps.front(), row);
+    }
+  }
+  std::ranges::sort(heaps.front(), better);
+  std::vector<Row> result;
+  result.reserve(heaps.front().size());
+  for (const auto& row : heaps.front()) {
+    const auto id = static_cast<int64_t>(eligible.base + row.order.key);
+    result.push_back(
+        Row({Value(id), row.valid ? Value(row.sum) : Value(),
+             Value::DateFromDays(row.order.date), Value(row.order.priority)}));
+  }
+  return std::make_shared<RowVectorSource>(std::move(result),
+                                           "PartitionedRevenueTopN");
+}
+
+struct RevenueQuery {
+  std::shared_ptr<Table> customer, orders, lines;
+  slot_t c_pk_slot, c_flt_slot, o_pk_slot, o_ck_slot, o_dt_slot, o_sp_slot,
+      l_ok_slot, l_sd_slot, l_pr_slot, l_ds_slot;
+  std::string c_flt_val;
+  int64_t o_dt_hi, l_sd_lo;
+  size_t limit;
+  Schema output;
+  StatusOr<std::optional<Relation>> Contiguous(
+      TransactionContext& context) const;
+  void PlanPartitioned(TransactionContext& context, PipelineGraph& graph) const;
+};
+
 // Lean-backed (AnalyticalOperators/RevenueAggregatesAndJoinWitnesses.lean:
 // RevenueRuns_sound) fast path for 3-table shipping-priority revenue Top-K
 // queries (TPC-H Q3):
@@ -64,31 +478,33 @@ namespace tinylamb::relational_detail {
 //
 // Exploits contiguous l_orderkey runs per morsel (zero hash-table lookups for
 // interior runs!) + exact `mergeBoundary` across morsels (RevenueRuns_sound).
-StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
+StatusOr<std::optional<RevenueQuery>> MatchRevenueQuery(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_REVENUE_RUNS") !=
       nullptr) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
-  if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
+  if (statement.Qualify() || statement.HasDistinctOn() ||
+      statement.IsGroupByAll() || statement.ForUpdate() ||
+      !statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || statement.Distinct() ||
       statement.Having() || !statement.HasLimit() || statement.Limit() == 0 ||
       statement.Limit() > 4096 || statement.Offset() > 0 ||
       statement.WithTies() || HasWindowFunctions(statement) ||
       !statement.WhereClause() || statement.Sources().size() != 3 ||
       statement.GroupBy().size() != 3 || statement.SelectList().size() != 4) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   const auto& sources = statement.Sources();
   for (size_t i = 0; i < 3; ++i) {
     const auto& s = sources[i];
     if (s.query != nullptr || s.unnest != nullptr || s.is_lateral ||
-        s.sample.has_value() || !s.using_columns.empty() || s.table.empty() ||
-        ctes.contains(AsciiToLower(s.table)) ||
+        s.sample.has_value() || s.vector_search || !s.using_columns.empty() ||
+        s.table.empty() || ctes.contains(AsciiToLower(s.table)) ||
         (i > 0 && s.join_type != JoinType::kInner &&
          s.join_type != JoinType::kCross)) {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
   }
   std::vector<std::shared_ptr<Table>> tables(3);
@@ -98,7 +514,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl,
                      context.GetTable(sources[i].table));
     if (!tbl) {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
     tables[i] = std::move(tbl);
     schemas[i] = tables[i]->GetSchema();
@@ -137,7 +553,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
       statement.SelectList()[2].expression->Type() != TypeTag::kColumnValue ||
       !statement.SelectList()[3].expression ||
       statement.SelectList()[3].expression->Type() != TypeTag::kColumnValue) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   auto s0_r = resolve_col(
       statement.SelectList()[0].expression->AsColumnValue().GetColumnName());
@@ -147,7 +563,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
       statement.SelectList()[3].expression->AsColumnValue().GetColumnName());
   if (!s0_r || !s2_r || !s3_r || s2_r->first != s3_r->first ||
       s0_r->first == s2_r->first) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   const size_t line_idx = s0_r->first;
   const slot_t l_ok_slot = s0_r->second;
@@ -158,14 +574,14 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   if (schemas[line_idx].GetColumn(l_ok_slot).Type() != ValueType::kInt64 ||
       schemas[ord_idx].GetColumn(o_dt_slot).Type() != ValueType::kDate ||
       schemas[ord_idx].GetColumn(o_sp_slot).Type() != ValueType::kInt64) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
 
   // Verify GROUP BY matches (l_orderkey, o_orderdate, o_shippriority).
   std::array<bool, 3> gb_ok{false, false, false};
   for (const Expression& g : statement.GroupBy()) {
     if (!g || g->Type() != TypeTag::kColumnValue) {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
     auto gr = resolve_col(g->AsColumnValue().GetColumnName());
     if (gr && *gr == *s0_r) {
@@ -175,21 +591,22 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     } else if (gr && *gr == *s3_r) {
       gb_ok[2] = true;
     } else {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
   }
   if (!gb_ok[0] || !gb_ok[1] || !gb_ok[2]) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
 
   // Match SUM(l_extendedprice * (1 - l_discount)).
   const auto& agg =
       statement.SelectList()[1].expression->AsAggregateExpression();
   if (agg.GetType() != AggregationType::kSum || agg.Distinct() ||
-      agg.WhereFilter() || !agg.Child() ||
-      agg.Child()->Type() != TypeTag::kBinaryExp ||
+      agg.WhereFilter() || agg.HavingCondition() ||
+      !agg.InnerOrderBy().empty() || agg.InnerLimit() || agg.RespectNulls() ||
+      !agg.Child() || agg.Child()->Type() != TypeTag::kBinaryExp ||
       agg.Child()->AsBinaryExpression().Op() != BinaryOperation::kMultiply) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   auto match_one_minus =
       [&](const Expression& sub) -> std::optional<std::pair<size_t, slot_t>> {
@@ -226,7 +643,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     }
   }
   if (!pr || !dr || pr->first != line_idx || dr->first != line_idx) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   const slot_t l_pr_slot = pr->second;
   const slot_t l_ds_slot = dr->second;
@@ -236,29 +653,33 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
       statement.OrderBy()[0].nulls_first.value_or(false) ||
       !statement.OrderBy()[1].ascending ||
       !statement.OrderBy()[1].nulls_first.value_or(true)) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   const std::string rev_name = ProjectionName(statement.SelectList()[1], 1);
   const std::string dt_name = ProjectionName(statement.SelectList()[2], 2);
   if (!statement.OrderBy()[0].expression ||
       statement.OrderBy()[0].expression->Type() != TypeTag::kColumnValue ||
+      !statement.OrderBy()[0]
+           .expression->AsColumnValue()
+           .GetColumnName()
+           .schema.empty() ||
       !IdentifierEquals(statement.OrderBy()[0]
                             .expression->AsColumnValue()
                             .GetColumnName()
                             .name,
                         rev_name)) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   if (!statement.OrderBy()[1].expression ||
       statement.OrderBy()[1].expression->Type() != TypeTag::kColumnValue) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   {
     const auto& cn =
         statement.OrderBy()[1].expression->AsColumnValue().GetColumnName();
     auto r = resolve_col(cn);
-    if ((!r || *r != *s2_r) && !IdentifierEquals(cn.name, dt_name)) {
-      return std::optional<Relation>{};
+    if (r ? *r != *s2_r : !IdentifierEquals(cn.name, dt_name)) {
+      return std::optional<RevenueQuery>{};
     }
   }
 
@@ -283,7 +704,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   }
   for (const Expression& conj : all_conj) {
     if (!conj || conj->Type() != TypeTag::kBinaryExp) {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
     const auto& be = conj->AsBinaryExpression();
     if (be.Op() == BinaryOperation::kEquals &&
@@ -292,12 +713,15 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
       auto l = resolve_col(be.Left()->AsColumnValue().GetColumnName());
       auto r = resolve_col(be.Right()->AsColumnValue().GetColumnName());
       if (!l || !r || l->first == r->first) {
-        return std::optional<Relation>{};
+        return std::optional<RevenueQuery>{};
       }
       if ((l->first == cust_idx && r->first == ord_idx) ||
           (r->first == cust_idx && l->first == ord_idx)) {
         if (r->first == cust_idx) {
           std::swap(l, r);
+        }
+        if (c_pk_slot) {
+          return std::optional<RevenueQuery>{};
         }
         c_pk_slot = l->second;
         o_ck_slot = r->second;
@@ -309,12 +733,15 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
           std::swap(l, r);
         }
         if (l->second != l_ok_slot) {
-          return std::optional<Relation>{};
+          return std::optional<RevenueQuery>{};
+        }
+        if (o_pk_slot) {
+          return std::optional<RevenueQuery>{};
         }
         o_pk_slot = r->second;
         continue;
       }
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
     Expression ce;
     Expression le;
@@ -337,18 +764,24 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         op = BinaryOperation::kLessThanEquals;
       }
     } else {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
     auto cr = resolve_col(ce->AsColumnValue().GetColumnName());
     const Value& lv = le->AsConstantValue().GetValue();
     if (!cr || lv.IsNull()) {
-      return std::optional<Relation>{};
+      return std::optional<RevenueQuery>{};
     }
     if (cr->first == cust_idx && op == BinaryOperation::kEquals &&
         lv.type == ValueType::kVarChar && !c_flt_slot) {
       c_flt_slot = cr->second;
       c_flt_val = std::string(lv.value.varchar_value);
       continue;
+    }
+    if (lv.type == ValueType::kDate && ((op == BinaryOperation::kLessThan &&
+                                         lv.value.int_value == INT64_MIN) ||
+                                        (op == BinaryOperation::kGreaterThan &&
+                                         lv.value.int_value == INT64_MAX))) {
+      return std::optional<RevenueQuery>{};
     }
     if (cr->first == ord_idx && cr->second == o_dt_slot &&
         lv.type == ValueType::kDate &&
@@ -365,7 +798,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         (op == BinaryOperation::kGreaterThan ||
          op == BinaryOperation::kGreaterThanEquals)) {
       if (l_sd_slot && *l_sd_slot != cr->second) {
-        return std::optional<Relation>{};
+        return std::optional<RevenueQuery>{};
       }
       l_sd_slot = cr->second;
       l_sd_lo = std::max(l_sd_lo, op == BinaryOperation::kGreaterThan
@@ -373,32 +806,116 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
                                       : lv.value.int_value);
       continue;
     }
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
   if (!c_pk_slot || !o_ck_slot || !o_pk_slot || !c_flt_slot || !l_sd_slot) {
-    return std::optional<Relation>{};
+    return std::optional<RevenueQuery>{};
   }
 
+  return std::optional<RevenueQuery>(RevenueQuery{
+      .customer = tables[cust_idx],
+      .orders = tables[ord_idx],
+      .lines = tables[line_idx],
+      .c_pk_slot = *c_pk_slot,
+      .c_flt_slot = *c_flt_slot,
+      .o_pk_slot = *o_pk_slot,
+      .o_ck_slot = *o_ck_slot,
+      .o_dt_slot = o_dt_slot,
+      .o_sp_slot = o_sp_slot,
+      .l_ok_slot = l_ok_slot,
+      .l_sd_slot = *l_sd_slot,
+      .l_pr_slot = l_pr_slot,
+      .l_ds_slot = l_ds_slot,
+      .c_flt_val = std::move(c_flt_val),
+      .o_dt_hi = o_dt_hi,
+      .l_sd_lo = l_sd_lo,
+      .limit = statement.Limit(),
+      .output = Schema("", {Column(ProjectionName(statement.SelectList()[0], 0),
+                                   ValueType::kInt64),
+                            Column(rev_name, ValueType::kDouble),
+                            Column(dt_name, ValueType::kDate),
+                            Column(ProjectionName(statement.SelectList()[3], 3),
+                                   ValueType::kInt64)})});
+}
+
+void RevenueQuery::PlanPartitioned(TransactionContext& context,
+                                   PipelineGraph& graph) const {
+  if (context.txn_.RequiresHistoricalRead()) {
+    return;
+  }
+  const auto plain_int = [](const Table& table, slot_t id) {
+    const auto& col = table.GetSchema().GetColumn(id);
+    return col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+           !col.IsInterval();
+  };
+  const auto& flt = customer->GetSchema().GetColumn(c_flt_slot);
+  const auto& price = lines->GetSchema().GetColumn(l_pr_slot);
+  const auto& disc = lines->GetSchema().GetColumn(l_ds_slot);
+  if (!plain_int(*customer, c_pk_slot) || !plain_int(*orders, o_ck_slot) ||
+      !plain_int(*orders, o_pk_slot) || !plain_int(*orders, o_sp_slot) ||
+      !plain_int(*lines, l_ok_slot) || flt.Type() != ValueType::kVarChar ||
+      flt.GetCollation() > 1 || price.Type() != ValueType::kDouble ||
+      disc.Type() != ValueType::kDouble || price.IsNumericColumn() ||
+      disc.IsNumericColumn()) {
+    return;
+  }
+
+  RevenueInput c{.table = customer,
+                 .file = customer->GetBackingTlcsStore(),
+                 .cols = {c_pk_slot, c_flt_slot}};
+  RevenueInput o{.table = orders,
+                 .file = orders->GetBackingTlcsStore(),
+                 .cols = {o_pk_slot, o_ck_slot, o_dt_slot, o_sp_slot}};
+  RevenueInput l{.table = lines,
+                 .file = lines->GetBackingTlcsStore(),
+                 .cols = {l_ok_slot, l_sd_slot, l_pr_slot, l_ds_slot}};
+  if (!c.file || !o.file || !l.file || !c.file->HasColumnSynopses() ||
+      !o.file->HasColumnSynopses() ||
+      c_pk_slot >= c.file->ColumnSynopses().size() ||
+      o_pk_slot >= o.file->ColumnSynopses().size() ||
+      c.file->BlockCount() == 0U || o.file->BlockCount() == 0U ||
+      l.file->BlockCount() == 0U) {
+    return;
+  }
+  const RevenueKeys cust(c.file->ColumnSynopses()[c_pk_slot]);
+  const RevenueKeys ord(o.file->ColumnSynopses()[o_pk_slot]);
+  if (cust.span > UINT32_MAX || ord.span > UINT32_MAX) {
+    return;
+  }
+  // A larger key domain than the entire operator allowance cannot benefit.
+  const size_t cap = ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
+  if (cap != 0U && cust.Bytes() + ord.Bytes() + kWorkerBytes > cap) {
+    return;
+  }
+  // Grouped output estimates miss the membership indexes for the input joins.
+  const size_t workers = ParallelWorkerCount(l.file->BlockCount());
+  const size_t estimate = cust.Bytes() + ord.Bytes() + (workers * kWorkerBytes);
+  graph.estimated_grant_bytes = std::max(graph.estimated_grant_bytes,
+                                         PipelineGrantRequestBytes(estimate));
+  graph.requested_dop = std::max(graph.requested_dop, workers);
+  graph.try_fused_root =
+      [c = std::move(c), o = std::move(o), l = std::move(l), seg = c_flt_val,
+       hi = o_dt_hi, lo = l_sd_lo, k = limit](
+          PipelineContext& ctx) -> StatusOr<std::shared_ptr<PipelineSource>> {
+    return PartitionRevenue(ctx, c, o, l, seg, hi, lo, k);
+  };
+}
+
+StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
+    TransactionContext& context) const {
   auto make_empty = [&]() -> Relation {
     Relation out(context.execution_runtime());
-    out.schema =
-        Schema("", {Column(ProjectionName(statement.SelectList()[0], 0),
-                           ValueType::kInt64),
-                    Column(rev_name, ValueType::kDouble),
-                    Column(dt_name, ValueType::kDate),
-                    Column(ProjectionName(statement.SelectList()[3], 3),
-                           ValueType::kInt64)});
+    out.schema = output;
     return out;
   };
-
   // Step 1: Parallel scan of customer -> dense cust_mult[c_custkey - c_min].
-  std::vector<slot_t> ccols{*c_pk_slot, *c_flt_slot};
+  std::vector<slot_t> ccols{c_pk_slot, c_flt_slot};
   std::ranges::sort(ccols);
   ccols.erase(std::ranges::unique(ccols).begin(), ccols.end());
-  auto c_store = GetOrBuildLSTableStore(context.txn_, *tables[cust_idx], true,
-                                        &ccols, false);
-  if (!c_store || !c_store->HasColumn(*c_pk_slot) ||
-      !c_store->HasColumn(*c_flt_slot)) {
+  auto c_store =
+      GetOrBuildLSTableStore(context.txn_, *customer, true, &ccols, false);
+  if (!c_store || !c_store->HasColumn(c_pk_slot) ||
+      !c_store->HasColumn(c_flt_slot)) {
     return std::optional<Relation>{};
   }
   int64_t c_min = std::numeric_limits<int64_t>::max();
@@ -407,7 +924,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     if (blk.row_count == 0) {
       continue;
     }
-    const auto& c_pk = blk.columns[*c_pk_slot];
+    const auto& c_pk = blk.columns[c_pk_slot];
     if (!c_pk.has_min_max) {
       return std::optional<Relation>{};
     }
@@ -432,8 +949,8 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     size_t lcnt = 0;
     for (size_t b = w; b < cb; b += cw) {
       const LSTablePageBlock& blk = c_store->blocks[b];
-      const auto& c_pk = blk.columns[*c_pk_slot];
-      const auto& c_fl = blk.columns[*c_flt_slot];
+      const auto& c_pk = blk.columns[c_pk_slot];
+      const auto& c_fl = blk.columns[c_flt_slot];
       if (c_fl.dict != nullptr && c_fl.dict->active &&
           !c_fl.dict_codes.empty()) {
         uint32_t wc = UINT32_MAX;
@@ -487,24 +1004,24 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   // qualifying orders map `ord_info[o_orderkey]`.
   // Prefer direct TLCS block streaming (avoiding multi-GiB ColumnarCache
   // expansion on cold SF=30+ runs) when a clean backing TLCS exists.
-  std::vector<slot_t> ocols{*o_pk_slot, *o_ck_slot, o_dt_slot, o_sp_slot};
+  std::vector<slot_t> ocols{o_pk_slot, o_ck_slot, o_dt_slot, o_sp_slot};
   std::ranges::sort(ocols);
   ocols.erase(std::ranges::unique(ocols).begin(), ocols.end());
-  auto o_tlcs = ResolveCleanBackingTlcs(*tables[ord_idx], context);
+  auto o_tlcs = ResolveCleanBackingTlcs(*orders, context);
   std::shared_ptr<const LSTableStore> o_store;
   if (o_tlcs != nullptr) {
     o_store = o_tlcs->ResidentStore();
     if (o_store &&
-        (!o_store->HasColumn(*o_pk_slot) || !o_store->HasColumn(*o_ck_slot) ||
+        (!o_store->HasColumn(o_pk_slot) || !o_store->HasColumn(o_ck_slot) ||
          !o_store->HasColumn(o_dt_slot) || !o_store->HasColumn(o_sp_slot))) {
       o_store.reset();
     }
   }
   if (!o_store && !o_tlcs) {
-    o_store = GetOrBuildLSTableStore(context.txn_, *tables[ord_idx], true,
-                                     &ocols, false);
-    if (!o_store || !o_store->HasColumn(*o_pk_slot) ||
-        !o_store->HasColumn(*o_ck_slot) || !o_store->HasColumn(o_dt_slot) ||
+    o_store =
+        GetOrBuildLSTableStore(context.txn_, *orders, true, &ocols, false);
+    if (!o_store || !o_store->HasColumn(o_pk_slot) ||
+        !o_store->HasColumn(o_ck_slot) || !o_store->HasColumn(o_dt_slot) ||
         !o_store->HasColumn(o_sp_slot)) {
       return std::optional<Relation>{};
     }
@@ -539,8 +1056,8 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         if (c_dt.has_min_max && c_dt.min_int > o_dt_hi) {
           continue;
         }
-        const auto& c_ok = blk.columns[*o_pk_slot];
-        const auto& c_ck = blk.columns[*o_ck_slot];
+        const auto& c_ok = blk.columns[o_pk_slot];
+        const auto& c_ck = blk.columns[o_ck_slot];
         const auto& c_sp = blk.columns[o_sp_slot];
         for (uint32_t r = 0; r < nr; ++r) {
           if ((c_dt.has_null && c_dt.IsNull(r)) ||
@@ -577,11 +1094,11 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
       return static_cast<size_t>(
           std::distance(ocols.begin(), std::ranges::find(ocols, s)));
     };
-    const size_t pos_pk = find_opos(*o_pk_slot);
-    const size_t pos_ck = find_opos(*o_ck_slot);
+    const size_t pos_pk = find_opos(o_pk_slot);
+    const size_t pos_ck = find_opos(o_ck_slot);
     const size_t pos_dt = find_opos(o_dt_slot);
     const size_t pos_sp = find_opos(o_sp_slot);
-    const Schema& o_schema = schemas[ord_idx];
+    const Schema& o_schema = orders->GetSchema();
     std::atomic<bool> o_decode_failed{false};
     auto scan_o_tlcs = [&](size_t w) {
       auto& out = w_ords[w];
@@ -791,29 +1308,28 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   // Prefer direct 2-stage TLCS block streaming (ZoneMap prune -> Stage 1
   // {l_orderkey, l_shipdate} -> Stage 2 gather {l_extendedprice, l_discount}
   // only for qualifying rows) when lineitem is not already resident in RAM.
-  std::vector<slot_t> lcols{l_ok_slot, *l_sd_slot, l_pr_slot, l_ds_slot};
+  std::vector<slot_t> lcols{l_ok_slot, l_sd_slot, l_pr_slot, l_ds_slot};
   std::ranges::sort(lcols);
   lcols.erase(std::ranges::unique(lcols).begin(), lcols.end());
   std::shared_ptr<const TlcsFile> l_tlcs =
-      ResolveCleanBackingTlcs(*tables[line_idx], context);
+      ResolveCleanBackingTlcs(*lines, context);
   std::shared_ptr<const LSTableStore> l_store =
       l_tlcs ? l_tlcs->ResidentStore() : nullptr;
   const bool l_use_tlcs =
       (l_tlcs != nullptr && l_store == nullptr && l_tlcs->BlockCount() > 0);
   if (!l_use_tlcs && !l_store) {
-    l_store = GetOrBuildLSTableStore(context.txn_, *tables[line_idx], true,
-                                     &lcols, false);
+    l_store = GetOrBuildLSTableStore(context.txn_, *lines, true, &lcols, false);
   }
   if (!l_use_tlcs &&
       (!l_store || !l_store->HasColumn(l_ok_slot) ||
-       !l_store->HasColumn(*l_sd_slot) || !l_store->HasColumn(l_pr_slot) ||
+       !l_store->HasColumn(l_sd_slot) || !l_store->HasColumn(l_pr_slot) ||
        !l_store->HasColumn(l_ds_slot))) {
     return std::optional<Relation>{};
   }
   const bool pr_dbl =
-      schemas[line_idx].GetColumn(l_pr_slot).Type() == ValueType::kDouble;
+      lines->GetSchema().GetColumn(l_pr_slot).Type() == ValueType::kDouble;
   const bool ds_dbl =
-      schemas[line_idx].GetColumn(l_ds_slot).Type() == ValueType::kDouble;
+      lines->GetSchema().GetColumn(l_ds_slot).Type() == ValueType::kDouble;
   auto dbl_at = [](const LSTableColumnBlock& col, uint32_t r,
                    bool is_d) noexcept -> double {
     const int64_t bits = col.IntAt(r);
@@ -833,7 +1349,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     int64_t shipprio{0};
     bool shipprio_null{false};
   };
-  const size_t K = statement.Limit();
+  const size_t K = limit;
   auto entry_better = [](const RunEntry& a,
                          const RunEntry& b) noexcept -> bool {
     const bool an = (a.non_null == 0);
@@ -919,7 +1435,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     };
 
     if (l_use_tlcs) {
-      const std::array<slot_t, 2> s1_cols{l_ok_slot, *l_sd_slot};
+      const std::array<slot_t, 2> s1_cols{l_ok_slot, l_sd_slot};
       const std::array<slot_t, 2> s2_cols{l_pr_slot, l_ds_slot};
       auto dbl_at_chunk = [](const TlcsFile::DecodedColumnChunk& col,
                              uint32_t r, bool is_d) noexcept -> double {
@@ -943,8 +1459,8 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         }
         int64_t sd_min = 0;
         int64_t sd_max = 0;
-        if (l_tlcs->BlockIntBounds(static_cast<uint32_t>(b), *l_sd_slot,
-                                   &sd_min, &sd_max) &&
+        if (l_tlcs->BlockIntBounds(static_cast<uint32_t>(b), l_sd_slot, &sd_min,
+                                   &sd_max) &&
             sd_max < l_sd_lo) {
           continue;
         }
@@ -957,7 +1473,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         }
         if (!l_tlcs
                  ->DecodeBlockColumns(static_cast<uint32_t>(b), s1_cols,
-                                      schemas[line_idx], &blk_s1,
+                                      lines->GetSchema(), &blk_s1,
                                       /*materialize_dict_ints=*/true,
                                       &io_scratch,
                                       /*allow_zero_copy_cache=*/true)
@@ -1004,11 +1520,11 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         const bool gathered = hit_rows.size() * 4 <= nr &&
                               l_tlcs->TryGatherMmapFixedColumns(
                                   static_cast<uint32_t>(b), s2_cols, hit_rows,
-                                  schemas[line_idx], &blk_s2);
+                                  lines->GetSchema(), &blk_s2);
         if (!gathered &&
             !l_tlcs
                  ->DecodeBlockColumns(
-                     static_cast<uint32_t>(b), s2_cols, schemas[line_idx],
+                     static_cast<uint32_t>(b), s2_cols, lines->GetSchema(),
                      &blk_s2, /*materialize_dict_ints=*/true, &io_scratch,
                      /*allow_zero_copy_cache=*/true)
                  .ok()) {
@@ -1039,7 +1555,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         if (nr == 0) {
           continue;
         }
-        const auto& c_sd = blk.columns[*l_sd_slot];
+        const auto& c_sd = blk.columns[l_sd_slot];
         if (c_sd.has_min_max && c_sd.max_int < l_sd_lo) {
           continue;
         }
@@ -1156,6 +1672,32 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   }
   RETURN_IF_FAIL(out.GetStatus());
   return std::optional<Relation>(std::move(out));
+}
+
+}  // namespace
+
+StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes) {
+  ASSIGN_OR_RETURN(std::optional<RevenueQuery>, query,
+                   MatchRevenueQuery(context, statement, ctes));
+  if (!query) {
+    return std::optional<Relation>{};
+  }
+  return query->Contiguous(context);
+}
+
+void PlanPartitionedRevenueTopN(TransactionContext& context,
+                                const SelectStatement& statement,
+                                PipelineGraph& graph) {
+  auto query = MatchRevenueQuery(context, statement, {});
+  if (!query.HasValue()) {
+    return;
+  }
+  const auto& matched = query.Value();
+  if (matched.has_value()) {
+    matched->PlanPartitioned(context, graph);
+  }
 }
 
 }  // namespace tinylamb::relational_detail

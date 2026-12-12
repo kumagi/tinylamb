@@ -36,6 +36,43 @@ TPC-C／OLTP のトランザクション計測、TPC-DS の `--profile` での T
 従来のクライアントを使う。
 既存の ClickBench データセットの SQL は `prepare --queries-only` で更新できる。
 
+## 12スイート・4 DB の ADBC 一括計測
+
+`run_12suites_adbc.py` は EVO-X2 のスケール比較を TinyLamb、DuckDB、ClickHouse、
+Lakeserve で回し直す。対象は TPC-H、TPC-DS、ClickBench、JOB、STATS-CEB、H2O、
+LDBC-SNB、BigBench、CostBench、PBench、Iceberg SQL、Public BI。
+既定は32スレッド、SF 0.1、0.3、1、3、10、30、100、ウォームアップ1回と計測3回。
+BI 4スイートは固定データを使う。
+エンジンのメモリ予算は既定で24 GiB。ホストの空きメモリに応じて `--memory-mib` で調整できる。
+
+`requirements-tpcds.txt` と `requirements.txt`、ClickHouse ADBC ドライバー、Lakeserve
+0.2.1 以降が必要。TinyLamb サーバーと ADBC ライブラリは同じビルドを指定する。
+GoogleSQL のパーサーが別の場所にある場合は `TINYLAMB_GOOGLESQL_BIN` を設定する。
+
+```bash
+python benchmark/comparison/run_12suites_adbc.py \
+  --base "$HOME/evo-bench-12suites" \
+  --output /path/to/new-results \
+  --tinylamb-server /path/to/build/tinylamb_server \
+  --tinylamb-adbc-library /path/to/build/libadbc_driver_tinylamb.so \
+  --clickhouse /path/to/clickhouse --lakeserve /path/to/lakeserve
+```
+
+縮小確認は `--scales 0.1 --threads 4 --repeats 1` を追加する。入力は既存の
+EVO-X2 のスナップショットとクエリを再利用する。ClickHouse のスナップショットのコピーと
+Lakeserve のテーブル作成用 Parquet を格納できる領域に出力先を置く。
+TPC-H、TPC-DS、ClickBench は DB ごとにプロセスを分けて順番に測定する。
+計測結果は都度新規に取得する。CostBench の読み取り・INSERT・集計更新も ADBC を使う。
+各スイートの JSON にサンプル、接続経路、SQL、実行・照合エラーを保存し、
+`summary.json` の合計は4 DB で照合を通過した項目を対象にする。
+途中で止まった実行は同じ引数と出力先に `--resume` を追加して続けられる。
+4 DB 版の集計と速度・サイズ図は、実行先を入力にして生成する。
+
+```bash
+python benchmark/comparison/reports/lakeserve/plot_12suites_adbc.py \
+  /path/to/new-results /path/to/report
+```
+
 ## TPC-Cの3製品比較
 
 2026-11-06 の TPC-C W=1 比較（Tinylamb C8・PostgreSQL・MySQL、10 接続、warmup 5 秒＋30 秒、3 試行）は完了済みですが、結果ディレクトリは削除されています。測定条件と履歴は `BenchmarkHistory.md` を参照してください。

@@ -88,8 +88,7 @@ void FlockCoordinator::PrepareCluster(
                                std::to_string(r) + ": " + st.error_message() +
                                " " + resp.error());
     }
-    return std::vector<proto::TableMeta>(resp.tables().begin(),
-                                         resp.tables().end());
+    return {resp.tables().begin(), resp.tables().end()};
   };
 
   std::vector<proto::TableMeta> metas;
@@ -128,22 +127,22 @@ void FlockCoordinator::AttachDatabases(
   std::vector<std::future<std::vector<proto::TableMeta>>> futs;
   futs.reserve(n);
   for (uint32_t r = 0; r < n; ++r) {
-    futs.push_back(std::async(std::launch::async, [&, r]() {
-      grpc::ClientContext ctx;
-      proto::LoadDatabaseRequest req;
-      req.set_rank(r);
-      req.set_world_size(n);
-      req.set_db_prefix(rank_db_prefixes[r]);
-      proto::LoadDatabaseResponse resp;
-      grpc::Status st = stubs_[r]->LoadDatabase(&ctx, req, &resp);
-      if (!st.ok() || !resp.ok()) {
-        throw std::runtime_error("AttachDatabases failed on rank " +
-                                 std::to_string(r) + ": " +
-                                 st.error_message() + " " + resp.error());
-      }
-      return std::vector<proto::TableMeta>(resp.tables().begin(),
-                                           resp.tables().end());
-    }));
+    futs.push_back(std::async(
+        std::launch::async, [&, r]() -> std::vector<proto::TableMeta> {
+          grpc::ClientContext ctx;
+          proto::LoadDatabaseRequest req;
+          req.set_rank(r);
+          req.set_world_size(n);
+          req.set_db_prefix(rank_db_prefixes[r]);
+          proto::LoadDatabaseResponse resp;
+          grpc::Status st = stubs_[r]->LoadDatabase(&ctx, req, &resp);
+          if (!st.ok() || !resp.ok()) {
+            throw std::runtime_error("AttachDatabases failed on rank " +
+                                     std::to_string(r) + ": " +
+                                     st.error_message() + " " + resp.error());
+          }
+          return {resp.tables().begin(), resp.tables().end()};
+        }));
   }
   std::vector<proto::TableMeta> metas;
   for (uint32_t r = 0; r < n; ++r) {
@@ -267,11 +266,11 @@ QueryResult FlockCoordinator::ExecuteTransferSql(
 }
 
 void FlockCoordinator::ShutdownAll() {
-  for (uint32_t r = 0; r < stubs_.size(); ++r) {
+  for (const auto& stub : stubs_) {
     grpc::ClientContext ctx;
     proto::ShutdownRequest req;
     proto::ShutdownResponse resp;
-    stubs_[r]->Shutdown(&ctx, req, &resp);
+    stub->Shutdown(&ctx, req, &resp);
   }
 }
 

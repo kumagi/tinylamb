@@ -247,7 +247,7 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
     const size_t v = std::max(s0, s1);
     const slot_t u_slot = (u == s0) ? *slot_s0 : *slot_s1;
     const slot_t v_slot = (u == s0) ? *slot_s1 : *slot_s0;
-    RptGraphEdge& ge = grouped[PairKey{u, v}];
+    RptGraphEdge& ge = grouped[PairKey{.a = u, .b = v}];
     if (ge.key_types.empty()) {
       ge.u = u;
       ge.v = v;

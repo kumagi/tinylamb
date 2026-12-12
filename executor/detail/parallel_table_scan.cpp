@@ -4307,12 +4307,14 @@ bool TryParallelTableScan(
             return true;
           };
 
-          for (size_t bi = idx_begin; bi < idx_end; ++bi) {
+          for (size_t block_index = idx_begin; block_index < idx_end;
+               ++block_index) {
             if (abort_tlcs.load(std::memory_order_relaxed)) {
               return;
             }
-            const uint32_t b = has_zm_filters ? candidate_blocks[bi]
-                                              : static_cast<uint32_t>(bi);
+            const uint32_t b = has_zm_filters
+                                   ? candidate_blocks[block_index]
+                                   : static_cast<uint32_t>(block_index);
             const bool all_match_peek =
                 integer_peeks.empty() ||
                 clean_tlcs->BlockAllRowsMatchPeek(b, integer_peeks);
@@ -6409,12 +6411,10 @@ bool TryParallelTableScan(
                     dst_col.encoding == ColumnarColumn::Encoding::kConstant;
                 const bool is_flat =
                     dst_col.encoding == ColumnarColumn::Encoding::kFlat;
-                if (!is_flat && !is_owned_dict && !is_constant) {
-                  chunk_borrows_transient = true;
-                } else if (pending_keep_has_varchar &&
-                           (dst_col.type == ValueType::kVarChar ||
-                            dst_col.type == ValueType::kBytes) &&
-                           !is_owned_dict) {
+                if ((!is_flat && !is_owned_dict && !is_constant) ||
+                    (pending_keep_has_varchar && !is_owned_dict &&
+                     (dst_col.type == ValueType::kVarChar ||
+                      dst_col.type == ValueType::kBytes))) {
                   chunk_borrows_transient = true;
                 }
               }
@@ -6785,12 +6785,10 @@ bool TryParallelTableScan(
                         dst_col.encoding == ColumnarColumn::Encoding::kConstant;
                     const bool is_flat =
                         dst_col.encoding == ColumnarColumn::Encoding::kFlat;
-                    if (!is_flat && !is_owned_dict && !is_constant) {
-                      chunk_borrows_transient = true;
-                    } else if (active_keep_has_varchar &&
-                               (dst_col.type == ValueType::kVarChar ||
-                                dst_col.type == ValueType::kBytes) &&
-                               !is_owned_dict) {
+                    if ((!is_flat && !is_owned_dict && !is_constant) ||
+                        (active_keep_has_varchar && !is_owned_dict &&
+                         (dst_col.type == ValueType::kVarChar ||
+                          dst_col.type == ValueType::kBytes))) {
                       chunk_borrows_transient = true;
                     }
                   }
@@ -7175,12 +7173,10 @@ bool TryParallelTableScan(
                     dst_col.encoding == ColumnarColumn::Encoding::kConstant;
                 const bool is_flat =
                     dst_col.encoding == ColumnarColumn::Encoding::kFlat;
-                if (!is_flat && !is_owned_dict && !is_constant) {
-                  chunk_borrows_transient = true;
-                } else if (active_keep_has_varchar &&
-                           (dst_col.type == ValueType::kVarChar ||
-                            dst_col.type == ValueType::kBytes) &&
-                           !is_owned_dict) {
+                if ((!is_flat && !is_owned_dict && !is_constant) ||
+                    (active_keep_has_varchar && !is_owned_dict &&
+                     (dst_col.type == ValueType::kVarChar ||
+                      dst_col.type == ValueType::kBytes))) {
                   chunk_borrows_transient = true;
                 }
               }
@@ -7529,6 +7525,9 @@ bool TryParallelTableScan(
                   lstable_store->MaterializeBlockView(bi, active_scratch.get());
               if (mat_blk == nullptr) {
                 abort_columnar_scan.store(true, std::memory_order_relaxed);
+                if (active_scratch->memory_limited) {
+                  break;
+                }
                 const auto& gbudget = ProcessMemoryBudget::Global();
                 const std::string detail =
                     " (total=" + std::to_string(gbudget.TotalUsed()) + "/" +
@@ -7538,16 +7537,9 @@ bool TryParallelTableScan(
                     " bi=" + std::to_string(bi) +
                     " cols=" + std::to_string(columnar_schema.ColumnCount()) +
                     ")";
-                const Status mat_err =
-                    gbudget.UnderMemoryPressure()
-                        ? StatusError(StatusCode::kMemoryLimitExceeded,
-                                      "lazy columnar block materialization "
-                                      "exceeded memory budget" +
-                                          detail)
-                        : StatusError(StatusCode::kIOError,
-                                      "lazy columnar block materialization "
-                                      "failed" +
-                                          detail);
+                const Status mat_err = StatusError(
+                    StatusCode::kIOError,
+                    "lazy columnar block materialization failed" + detail);
                 std::scoped_lock lock(error_mu);
                 if (error != nullptr && *error == Status::kSuccess) {
                   *error = mat_err;
@@ -8839,6 +8831,18 @@ bool TryParallelTableScan(
       *error = std::move(status);
     }
   };
+  if (abort_columnar_scan.load(std::memory_order_relaxed)) {
+    // Nothing has been merged yet. Drop all worker buffers before ScanSource
+    // retries via the streaming iterator. Preserve real decode, expression
+    // and spill errors instead of silently replaying a failed operation.
+    for (const auto& shard : shards) {
+      record_error(shard.GetStatus());
+    }
+    for (const auto& deferred : deferred_rows) {
+      record_error(deferred.GetStatus());
+    }
+    return false;
+  }
   if (use_columnar_sink) {
     auto merged = std::make_shared<ColumnarTable>();
     if (lstable_store != nullptr) {

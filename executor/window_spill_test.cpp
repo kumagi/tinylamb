@@ -715,7 +715,7 @@ TEST_F(WindowSpillTest, OocWindowSinkChargesInMemoryOutputColumnsAndSpills) {
     win->args = {ColumnValueExp("s")};
     win->partition_by = {ColumnValueExp("p")};
     win->order_by = {{ColumnValueExp("o"), true, false}};
-    outputs.push_back({"w" + std::to_string(i), std::move(win)});
+    outputs.emplace_back("w" + std::to_string(i), std::move(win));
     out_cols.emplace_back("w" + std::to_string(i), ValueType::kVarChar);
   }
   Schema out_schema("w_out", std::move(out_cols));
@@ -767,7 +767,8 @@ TEST_F(WindowSpillTest, SkewedPartitionEvaluatesGroupsOffsetAndExcludeFrames) {
   // 5 peer groups: k in {10, 20, 30, 40, 50}, 3 rows per peer group (15 rows).
   for (int64_t g = 1; g <= 5; ++g) {
     for (int64_t r = 1; r <= 3; ++r) {
-      rows.emplace_back(std::vector<Value>{Value(g * 10), Value(g * 100 + r)});
+      rows.emplace_back(
+          std::vector<Value>{Value(g * 10), Value((g * 100) + r)});
     }
   }
 
@@ -778,10 +779,10 @@ TEST_F(WindowSpillTest, SkewedPartitionEvaluatesGroupsOffsetAndExcludeFrames) {
     win->order_by = {{ColumnValueExp("k"), true, false}};
     win->has_frame = true;
     win->frame_unit = WindowFrameUnit::kGroups;
-    win->frame_start = {WindowFrameBoundType::kOffsetPreceding,
-                        ConstantValueExp(Value(int64_t{1}))};
-    win->frame_end = {WindowFrameBoundType::kOffsetFollowing,
-                      ConstantValueExp(Value(int64_t{1}))};
+    win->frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                        .offset = ConstantValueExp(Value(int64_t{1}))};
+    win->frame_end = {.type = WindowFrameBoundType::kOffsetFollowing,
+                      .offset = ConstantValueExp(Value(int64_t{1}))};
     win->exclusion = excl;
     return win;
   };

@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
@@ -16,6 +15,7 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
@@ -103,6 +103,7 @@ TEST(ZippyTopKAggTest, MicrobenchmarkSkewed1MRowsVsFullHashAgg) {
   constexpr size_t kTopK = 10;
   std::vector<int64_t> keys(kRows);
   std::vector<int64_t> vals(kRows);
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20240401);
   for (size_t i = 0; i < kRows; ++i) {
     const uint64_t r = rng() % 1000;
@@ -169,6 +170,7 @@ TEST(ZippyTopKAggTest, EndToEndSqlTlcsParityAndActivation) {
     auto ctx = db->BeginContext();
     ASSERT_TRUE(db->CreateTable(ctx, schema).HasValue());
     Table tbl = db->GetTable(ctx, "events").MoveValue();
+    // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
     std::mt19937_64 rng(777);
     for (int i = 0; i < 40000; ++i) {
       int64_t k = 0;
@@ -219,16 +221,16 @@ TEST(ZippyTopKAggTest, EndToEndSqlTlcsParityAndActivation) {
       "SELECT k, COUNT(*) AS c FROM events GROUP BY k ORDER BY c DESC, k ASC "
       "LIMIT 10";
 
-  ::unsetenv("TINYLAMB_DISABLE_ZIPPY_TOPK");
+  ScopedEnvVar zippy("TINYLAMB_DISABLE_ZIPPY_TOPK", nullptr);
   ResetZippyTopKActivationsForTest();
   const auto sum_zippy = run_sql(q_sum, /*force_relational=*/true);
   const auto cnt_zippy = run_sql(q_cnt, /*force_relational=*/true);
   EXPECT_GE(ZippyTopKActivationsForTest(), 2U);
 
-  ::setenv("TINYLAMB_DISABLE_ZIPPY_TOPK", "1", 1);
+  zippy.Set("1");
   const auto sum_base = run_sql(q_sum, /*force_relational=*/true);
   const auto cnt_base = run_sql(q_cnt, /*force_relational=*/true);
-  ::unsetenv("TINYLAMB_DISABLE_ZIPPY_TOPK");
+  zippy.Set(nullptr);
   const auto sum_default = run_sql(q_sum, /*force_relational=*/false);
   const auto cnt_default = run_sql(q_cnt, /*force_relational=*/false);
 

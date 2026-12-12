@@ -415,15 +415,14 @@ void CountStatementTablesImpl(  // NOLINT(misc-no-recursion)
         CountExpressionTables(part, counts, visible_ctes);
       }
     }
-    if (source.vector_search.has_value()) {
-      if (source.table.empty() && !source.vector_search->table.empty() &&
-          !visible_ctes.contains(source.vector_search->table)) {
-        ++(*counts)[source.vector_search->table];
+    if (const auto& search = source.vector_search; search.has_value()) {
+      if (source.table.empty() && !search->table.empty() &&
+          !visible_ctes.contains(search->table)) {
+        ++(*counts)[search->table];
       }
-      CountExpressionTables(source.vector_search->query, counts, visible_ctes);
-      CountExpressionTables(source.vector_search->top_k, counts, visible_ctes);
-      CountExpressionTables(source.vector_search->ef_search, counts,
-                            visible_ctes);
+      CountExpressionTables(search->query, counts, visible_ctes);
+      CountExpressionTables(search->top_k, counts, visible_ctes);
+      CountExpressionTables(search->ef_search, counts, visible_ctes);
     }
   }
   CountExpressionTables(statement.WhereClause(), counts, visible_ctes);
@@ -5936,14 +5935,14 @@ void CollectStatementTableRefs(const SelectStatement& statement,
         CollectExpressionTableRefs(part, local, names);
       }
     }
-    if (source.vector_search.has_value()) {
-      if (source.table.empty() && !source.vector_search->table.empty() &&
-          !local.contains(source.vector_search->table)) {
-        names->insert(source.vector_search->table);
+    if (const auto& search = source.vector_search; search.has_value()) {
+      if (source.table.empty() && !search->table.empty() &&
+          !local.contains(search->table)) {
+        names->insert(search->table);
       }
-      CollectExpressionTableRefs(source.vector_search->query, local, names);
-      CollectExpressionTableRefs(source.vector_search->top_k, local, names);
-      CollectExpressionTableRefs(source.vector_search->ef_search, local, names);
+      CollectExpressionTableRefs(search->query, local, names);
+      CollectExpressionTableRefs(search->top_k, local, names);
+      CollectExpressionTableRefs(search->ef_search, local, names);
     }
   }
   CollectExpressionTableRefs(statement.WhereClause(), local, names);

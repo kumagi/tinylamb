@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -211,18 +212,13 @@ bool IsPgTypeAliasFollowup(std::string_view sql, size_t pos) {
     word.push_back(
         static_cast<char>(std::toupper(static_cast<unsigned char>(sql[k]))));
   }
-  static constexpr std::string_view kNonAliasKeywords[] = {
+  static constexpr auto kNonAliasKeywords = std::to_array<std::string_view>({
       "WHERE",  "ORDER",     "GROUP",  "HAVING",  "LIMIT", "OFFSET",
       "UNION",  "INTERSECT", "EXCEPT", "JOIN",    "INNER", "LEFT",
       "RIGHT",  "FULL",      "CROSS",  "NATURAL", "ON",    "USING",
       "WINDOW", "QUALIFY",   "FOR",    "FETCH",   "SET",   "VALUES",
-  };
-  for (const std::string_view kw : kNonAliasKeywords) {
-    if (word == kw) {
-      return false;
-    }
-  }
-  return true;
+  });
+  return std::ranges::find(kNonAliasKeywords, word) == kNonAliasKeywords.end();
 }
 
 std::optional<std::string> RewritePgCatalogQueries(std::string_view sql) {
@@ -665,9 +661,9 @@ std::optional<std::string_view> ExtractTopLevelSelectListSlice(
   i += 6;
   const size_t start = i;
   int paren_depth = 0;
-  static constexpr std::string_view kTerminators[] = {
-      "FROM",  "WHERE", "GROUP", "HAVING",    "QUALIFY", "WINDOW", "ORDER",
-      "LIMIT", "FETCH", "UNION", "INTERSECT", "EXCEPT",  "INTO",   "FOR"};
+  static constexpr auto kTerminators = std::to_array<std::string_view>(
+      {"FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER",
+       "LIMIT", "FETCH", "UNION", "INTERSECT", "EXCEPT", "INTO", "FOR"});
   while (i < sql.size()) {
     const char ch = sql[i];
     if (ch == '\'' || ch == '"' || ch == '`') {
@@ -726,9 +722,9 @@ bool HasBooleanExpressionSqlHint(std::string_view sql) {
   const std::optional<std::string_view> select_slice =
       ExtractTopLevelSelectListSlice(sql);
   const std::string_view scan = select_slice.value_or(sql);
-  static constexpr std::string_view kKeywords[] = {
-      "TRUE", "FALSE", "BOOL", "BOOLEAN", "NOT",     "AND",   "OR",
-      "IS",   "IN",    "LIKE", "ILIKE",   "BETWEEN", "EXISTS"};
+  static constexpr auto kKeywords = std::to_array<std::string_view>(
+      {"TRUE", "FALSE", "BOOL", "BOOLEAN", "NOT", "AND", "OR", "IS", "IN",
+       "LIKE", "ILIKE", "BETWEEN", "EXISTS"});
   size_t i = 0;
   while (i < scan.size()) {
     const char ch = scan[i];
@@ -898,11 +894,11 @@ std::vector<uint32_t> ExtractBareParamSelectColumnOids(
     size_t param_idx = 0;
     while (i < item.size() &&
            std::isdigit(static_cast<unsigned char>(item[i])) != 0) {
-      const size_t digit = static_cast<size_t>(item[i] - '0');
+      const auto digit = static_cast<size_t>(item[i] - '0');
       if (param_idx > param_types.size()) {
         return 0;
       }
-      param_idx = param_idx * 10 + digit;
+      param_idx = (param_idx * 10) + digit;
       ++i;
     }
     if (i == digits_start || param_idx == 0 || param_idx > param_types.size()) {
@@ -1022,11 +1018,15 @@ class ShardedFingerprintCache {
 };
 
 ShardedFingerprintCache<std::vector<uint8_t>>& BoolMaskCache() {
+  // Process-lifetime cache used by server threads.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* cache = new ShardedFingerprintCache<std::vector<uint8_t>>();
   return *cache;
 }
 
 ShardedFingerprintCache<std::vector<std::string>>& ResultColumnNameCache() {
+  // Process-lifetime cache used by server threads.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* cache = new ShardedFingerprintCache<std::vector<std::string>>();
   return *cache;
 }
@@ -1055,28 +1055,19 @@ bool ExpressionDependsOnLiteral(const Expression& expr) {
     default:
       break;
   }
-  for (const Expression& child : ExpressionChildren(expr)) {
-    if (ExpressionDependsOnLiteral(child)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(ExpressionChildren(expr),
+                             ExpressionDependsOnLiteral);
 }
 
 bool SelectNamesDependOnLiterals(const SelectStatement& select) {
-  for (const NamedExpression& item : select.SelectList()) {
-    if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
-        item.expression->AsColumnValue().GetColumnName().name == "*") {
-      return true;
-    }
-    if (!item.name.empty()) {
-      continue;
-    }
-    if (ExpressionDependsOnLiteral(item.expression)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(
+      select.SelectList(), [](const NamedExpression& item) {
+        return (item.expression &&
+                item.expression->Type() == TypeTag::kColumnValue &&
+                item.expression->AsColumnValue().GetColumnName().name == "*") ||
+               (item.name.empty() &&
+                ExpressionDependsOnLiteral(item.expression));
+      });
 }
 
 void AnnotateBooleanColumnsFromSql(std::string_view sql,
@@ -2276,6 +2267,8 @@ class PostgresServer::
             try {
               WriteClient(fd);
             } catch (const std::bad_alloc&) {
+              CloseClient(fd);
+              continue;
             }
           }
           alive = false;
@@ -2589,15 +2582,8 @@ class PostgresServer::
     // The socket owner retains one empty worker shell between requests.
     // Its transaction/cache have already moved back before it is recycled.
     std::unique_ptr<Client> worker_shell;
-    // When a read is offloaded to a worker, last_activity stops advancing
-    // until the completion returns. Track the offload time separately so a
-    // hung worker cannot pin the fd (and its buffers) past idle_timeout:
-    // in-flight connections are swept on the same timeout measured from
-    // here. ProcessReadCompletions drops completions for an unknown client
-    // id, so closing is safe.
     std::chrono::steady_clock::time_point connected_at{
         std::chrono::steady_clock::now()};
-    std::chrono::steady_clock::time_point read_started_at{};
     std::chrono::steady_clock::time_point last_activity{
         std::chrono::steady_clock::now()};
     lsn_t reply_durability_target{0};
@@ -2886,11 +2872,15 @@ class PostgresServer::
     const std::string_view visit_sql =
         parsed.source_sql.empty() ? sql : std::string_view(parsed.source_sql);
     auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
-    if (!visited.HasValue() || visited.Value() == nullptr ||
-        visited.Value()->Type() != StatementType::kSelect) {
+    if (!visited.HasValue()) {
       return;
     }
-    const auto& select = static_cast<const SelectStatement&>(*visited.Value());
+    const auto* select_stmt =
+        dynamic_cast<const SelectStatement*>(visited.Value().get());
+    if (select_stmt == nullptr) {
+      return;
+    }
+    const auto& select = *select_stmt;
     const bool has_star = std::ranges::any_of(
         select.SelectList(), [](const NamedExpression& item) {
           return item.expression &&
@@ -2945,11 +2935,25 @@ class PostgresServer::
       try {
         const ValueType inferred =
             TypeTagToValueType(expr->ResultType(input_schema).GetType());
+        // A CTE or derived column can be missing from this base-table
+        // schema. COALESCE(amount, 0) and arithmetic on it can then infer
+        // INT64 from the literal alone. Let the result sample resolve
+        // those cases. Retain fixed types such as CAST and COUNT.
+        if (inferred == ValueType::kInt64 &&
+            (expr->Type() == TypeTag::kFunctionCallExp ||
+             expr->Type() == TypeTag::kBinaryExp) &&
+            std::ranges::any_of(
+                expr->TouchedColumns(), [&](const ColumnName& cn) {
+                  return cn.name != "*" && input_schema.Offset(cn) < 0;
+                })) {
+          continue;
+        }
         if (inferred != ValueType::kNull) {
           (*column_types)[i] = inferred;
         }
       } catch (const std::exception&) {
         // Leave as kNull (text fallback) if static typing cannot resolve.
+        continue;
       }
     }
   }
@@ -3104,10 +3108,12 @@ class PostgresServer::
                 parsed.source_sql.empty() ? sql
                                           : std::string_view(parsed.source_sql);
             auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
-            if (visited.HasValue() && visited.Value() != nullptr &&
-                visited.Value()->Type() == StatementType::kSelect) {
-              const auto& select =
-                  static_cast<const SelectStatement&>(*visited.Value());
+            const auto* select_stmt =
+                visited.HasValue() ? dynamic_cast<const SelectStatement*>(
+                                         visited.Value().get())
+                                   : nullptr;
+            if (select_stmt != nullptr) {
+              const auto& select = *select_stmt;
               ExpandSelectListNamesFromAst(select, {}, &ast_names);
               if (!ast_names.empty() && !SelectNamesDependOnLiterals(select)) {
                 ResultColumnNameCache().Store(fingerprint, ast_names);
@@ -3208,10 +3214,12 @@ class PostgresServer::
               parsed.source_sql.empty() ? sql
                                         : std::string_view(parsed.source_sql);
           auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
-          if (visited.HasValue() && visited.Value() != nullptr &&
-              visited.Value()->Type() == StatementType::kSelect) {
-            const auto& select =
-                static_cast<const SelectStatement&>(*visited.Value());
+          const auto* select_stmt =
+              visited.HasValue()
+                  ? dynamic_cast<const SelectStatement*>(visited.Value().get())
+                  : nullptr;
+          if (select_stmt != nullptr) {
+            const auto& select = *select_stmt;
             std::unordered_set<std::string> known_unqualified;
             std::unordered_set<std::string> known_qualified;
             bool all_sources_known = !select.Sources().empty();
@@ -3226,7 +3234,9 @@ class PostgresServer::
                   const std::string lower = AsciiToLower(cn);
                   known_unqualified.insert(lower);
                   if (!rel.empty()) {
-                    known_qualified.insert(rel + "." + lower);
+                    std::string qualified = rel;
+                    qualified.append(".").append(lower);
+                    known_qualified.insert(std::move(qualified));
                   }
                 }
               } else if (!src.table.empty() &&
@@ -3240,7 +3250,9 @@ class PostgresServer::
                     const std::string lower = AsciiToLower(col.Name().name);
                     known_unqualified.insert(lower);
                     if (!rel.empty()) {
-                      known_qualified.insert(rel + "." + lower);
+                      std::string qualified = rel;
+                      qualified.append(".").append(lower);
+                      known_qualified.insert(std::move(qualified));
                     }
                   }
                 } else {
@@ -3417,33 +3429,13 @@ class PostgresServer::
         CloseClient(fd);
         continue;
       }
-      if (!check_idle) {
-        ++it;  // NOLINT(cppcoreguidelines-pro-type-member-init)
-        continue;
-      }
-      // A hung worker must not pin the connection forever, so an in-flight
-      // read is swept on the same timeout measured from the offload time
-      // (read_started_at is stamped once at enqueue; P2462: there is no
-      // worker progress heartbeat to honor, so a non-streaming statement
-      // that legitimately runs longer than idle_timeout is cut as well --
-      // the earlier "exempt while the worker is making progress" wording
-      // overstated the guarantee). Streams do make progress on the event
-      // loop: PumpActiveStream refreshes last_activity per chunk. The
-      // orphaned completion is dropped by the client-id check when it
-      // eventually arrives.
-      // last_activity is refreshed on every successful write (WriteClient)
-      // as well as on receive/Queue, so a slow-but-progressing reader keeps
-      // getting a full idle_timeout and its CommandComplete/ReadyForQuery
-      // is not cut off mid-send. Anchoring on output_pending_at instead
-      // measured from the moment the reply was queued and disconnected slow
-      // readers whose query had already succeeded. A peer that never reads
-      // generates no writes and is still bounded by idle_timeout.
-      const auto idle_since = client.last_activity;
-      const bool idle =
-          client.read_query_in_flight
-              ? now - client.read_started_at > options_.idle_timeout
-              : now - idle_since > options_.idle_timeout;
-      if (idle) {
+      // A running statement or a pending durability barrier can legitimately
+      // produce no socket traffic for hours. Only an explicit statement
+      // timeout or cancellation should limit execution. Once a reply is
+      // queued, Queue and successful writes refresh the idle clock, so a
+      // peer that stops draining its results is still subject to the sweep.
+      if (check_idle && !client.read_query_in_flight &&
+          now - client.last_activity > options_.idle_timeout) {
         const platform::SocketFd fd = it->first;
         ++it;
         SendBestEffortFatal(fd, "terminating connection due to idle timeout",
@@ -6729,7 +6721,7 @@ class PostgresServer::
     const size_t cols = chunk.ColumnCount();
     const size_t limit = std::min(row_count, chunk.Size());
     if (cols == 0 || limit == 0) {
-      return Row();
+      return {};
     }
     std::vector<Value> sample_vals;
     sample_vals.reserve(cols);
@@ -7209,7 +7201,6 @@ class PostgresServer::
       };
       pending_worker_tasks_.fetch_add(1);
       client.read_query_in_flight = true;
-      client.read_started_at = std::chrono::steady_clock::now();
       durability_tasks_.push_back(std::move(completion));
     }
     durability_ready_.notify_one();
@@ -7855,9 +7846,10 @@ class PostgresServer::
         }
         if (!analyze_spans.empty()) {
           std::string out(sql);
-          for (auto it = analyze_spans.rbegin(); it != analyze_spans.rend();
-               ++it) {
-            out.replace(it->first, it->second - it->first, "ANALYZE FALSE");
+          for (auto& analyze_span : std::ranges::reverse_view(analyze_spans)) {
+            out.replace(analyze_span.first,
+                        analyze_span.second - analyze_span.first,
+                        "ANALYZE FALSE");
           }
           return out;
         }
@@ -8439,7 +8431,6 @@ class PostgresServer::
   void ScheduleReadQuery(Client& client,
                          const std::vector<pgwire::SqlStatement>& statements) {
     client.read_query_in_flight = true;
-    client.read_started_at = std::chrono::steady_clock::now();
     if (read_workers_.empty()) {
       std::string response;
       std::unique_ptr<ActiveSelectStream> stream;
@@ -8516,7 +8507,6 @@ class PostgresServer::
         std::exchange(client.open_block_has_ddl, false);
     session->plan_cache = std::move(client.plan_cache);
     client.read_query_in_flight = true;
-    client.read_started_at = std::chrono::steady_clock::now();
     task.session = std::move(session);
     task.cancel_socket = client.reply_socket;
     if (client.output.empty() && !client.output_overflow) {

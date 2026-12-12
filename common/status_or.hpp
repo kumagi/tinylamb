@@ -77,7 +77,7 @@
 // temporary StatusOr so large values (Table, Row, TableStatistics, ...) are
 // not copied. Use only when `value` is never mutated afterwards.
 #define TINYLAMB_ASSIGN_OR_ASSERT_FAIL_CONST_IMPL(tmp, type, value, expr) \
-  auto(tmp) = expr;                                                       \
+  const StatusOr<type> tmp = expr;                                        \
   TINYLAMB_STATUS_OR_ASSERT_EQ((tmp).GetStatus(), Status::kSuccess);      \
   const type& value((tmp).Value())
 

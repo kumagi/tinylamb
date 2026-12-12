@@ -78,11 +78,12 @@ def main():
     subprocess.run(command + [str(src), '-o', str(wasm)], check=True)
     subprocess.run(['wasm2wat', '--enable-threads', '--enable-memory64', str(wasm), '-o', str(out / 'kernels.wat')], check=True)
     lib = C.CDLL(str(native))
-    for name in names:
-        fn = getattr(lib, name)
-        fn.argtypes = [C.c_uint64] * 4
+    for fn in (lib.filter_sum, lib.packed_sum):
+        fn.argtypes = [C.c_void_p, C.c_uint64, C.c_int64, C.c_uint64]
         fn.restype = C.c_int64
-    lib.initialize.argtypes = [C.c_uint64] * 5
+    lib.probe_aggregate.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_void_p]
+    lib.probe_aggregate.restype = C.c_int64
+    lib.initialize.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_uint64, C.c_void_p]
     lib.initialize.restype = None
     config = W.Config()
     config.wasm_memory64 = True

@@ -234,7 +234,7 @@ std::vector<ColumnOrigin> CollectComponent(
           lo.type != ro.type) {
         continue;
       }
-      const PairKey pk{lo.leaf_idx, ro.leaf_idx};
+      const PairKey pk{.a = lo.leaf_idx, .b = ro.leaf_idx};
       auto& ge = grouped[pk];
       if (ge.types.empty()) {
         ge.u = lo.leaf_idx;
@@ -269,24 +269,40 @@ std::vector<ColumnOrigin> CollectComponent(
 
   // Opaque boundary nodes: recurse into their children as separate components.
   if (const auto* agg = dynamic_cast<const AggregationPlan*>(node.get())) {
-    if (agg->Child()) nested_roots->push_back(agg->Child());
+    if (agg->Child()) {
+      nested_roots->push_back(agg->Child());
+    }
   } else if (const auto* sort = dynamic_cast<const SortPlan*>(node.get())) {
-    if (sort->Child()) nested_roots->push_back(sort->Child());
+    if (sort->Child()) {
+      nested_roots->push_back(sort->Child());
+    }
   } else if (const auto* topn = dynamic_cast<const TopNPlan*>(node.get())) {
-    if (topn->Child()) nested_roots->push_back(topn->Child());
+    if (topn->Child()) {
+      nested_roots->push_back(topn->Child());
+    }
   } else if (const auto* lim = dynamic_cast<const LimitPlan*>(node.get())) {
-    if (lim->Src()) nested_roots->push_back(lim->Src());
+    if (lim->Src()) {
+      nested_roots->push_back(lim->Src());
+    }
   } else if (const auto* dist = dynamic_cast<const DistinctPlan*>(node.get())) {
-    if (dist->Child()) nested_roots->push_back(dist->Child());
+    if (dist->Child()) {
+      nested_roots->push_back(dist->Child());
+    }
   } else if (const auto* sdist =
                  dynamic_cast<const SortDistinctPlan*>(node.get())) {
-    if (sdist->Child()) nested_roots->push_back(sdist->Child());
+    if (sdist->Child()) {
+      nested_roots->push_back(sdist->Child());
+    }
   } else if (const auto* win = dynamic_cast<const WindowPlan*>(node.get())) {
-    if (win->GetSource()) nested_roots->push_back(win->GetSource());
+    if (win->GetSource()) {
+      nested_roots->push_back(win->GetSource());
+    }
   } else if (const auto* setop =
                  dynamic_cast<const SetOperationPlan*>(node.get())) {
     for (const Plan& ch : setop->Children()) {
-      if (ch) nested_roots->push_back(ch);
+      if (ch) {
+        nested_roots->push_back(ch);
+      }
     }
   }
   return origins;
@@ -304,14 +320,14 @@ void EmitTransferEdgesForComponent(const JoinComponent& comp,
     // Semi reduction already scans the probe key domain. Repeating the
     // scan cannot benefit another join in a two-table component.
     const auto* join = comp.edges.front().join_plan;
-    if (join && join->PrefersSemiReduction()) {
+    if ((join != nullptr) && join->PrefersSemiReduction()) {
       return;
     }
     // A small inner hash join checks the exact key set during probing.
     // When both sides are tiny, avoid publishing another filter to the
     // scan and keep all probe statistics with that single lookup.
     constexpr size_t kSmallJoinRows = 64;
-    if (join && join->Kind() == JoinKind::kInner &&
+    if ((join != nullptr) && join->Kind() == JoinKind::kInner &&
         std::ranges::all_of(comp.leaves, [](const LeafInfo& leaf) {
           return leaf.est_rows > 0 && leaf.est_rows <= kSmallJoinRows;
         })) {

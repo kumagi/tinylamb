@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -35,32 +36,33 @@ namespace tinylamb {
 namespace {
 
 std::vector<std::string> MakeRealisticStringDataset(size_t n) {
-  static constexpr const char* kPrefixes[] = {
+  static constexpr auto kPrefixes = std::to_array<std::string_view>({
       "service.analytics.v2/region-us-east/",
       "service.catalog.v2/region-eu-west/",
       "service.telemetry.v3/region-ap-northeast/",
       "service.inventory.v1/region-us-west/",
-  };
-  static constexpr const char* kSegments[] = {
+  });
+  static constexpr auto kSegments = std::to_array<std::string_view>({
       "products/electronics/item-",
       "events/clickstream/session-",
       "reports/quarterly/summary-",
       "accounts/profiles/member-",
-  };
-  static constexpr const char* kSuffixes[] = {
+  });
+  static constexpr auto kSuffixes = std::to_array<std::string_view>({
       ";format=json;encoding=utf8",
       ";locale=en_US;currency=USD",
       ";cache=public;max_age=3600",
       ";source=mobile_app;version=4.2",
-  };
+  });
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(20250804ULL);
   std::vector<std::string> out;
   out.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    std::string s = kPrefixes[rng() % 4];
-    s += kSegments[rng() % 4];
+    std::string s(kPrefixes[rng() % kPrefixes.size()]);
+    s += kSegments[rng() % kSegments.size()];
     s += std::to_string(100000 + (rng() % 900000));
-    s += kSuffixes[rng() % 4];
+    s += kSuffixes[rng() % kSuffixes.size()];
     out.push_back(std::move(s));
   }
   return out;
@@ -132,6 +134,7 @@ TEST(OnPair16CompressionTest, MicrobenchmarkCompressionDecodeAndRandomAccess) {
   col.DecodeAll(&decoded_buf, &decoded_offs);
   auto t2 = std::chrono::steady_clock::now();
 
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
   std::mt19937_64 rng(99);
   std::vector<size_t> rand_idx(20000);
   for (auto& idx : rand_idx) {
@@ -235,7 +238,7 @@ TEST(OnPair16Test, TlcsWireRoundTripNullsLengthsAndSelectedRows) {
 
   std::vector<uint8_t> wire;
   ASSERT_TRUE(TryEncodeOnPair16VarChar(concat, ends, nulls.data(), kN, &wire));
-  EXPECT_LT(wire.size(), concat.size() + (kN * 4U));
+  EXPECT_LT(wire.size(), concat.size() + (size_t{kN} * 4U));
 
   std::vector<uint8_t> dec_bytes;
   std::vector<uint32_t> dec_ends;

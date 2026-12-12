@@ -17,6 +17,7 @@
 #include "index/hnsw_index.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -32,9 +33,8 @@ namespace {
 
 template <typename T>
 void AppendPod(std::string* dst, T v) {
-  char buf[sizeof(T)];
-  std::memcpy(buf, &v, sizeof(T));
-  dst->append(buf, sizeof(T));
+  const auto bytes = std::bit_cast<std::array<char, sizeof(T)>>(v);
+  dst->append(bytes.data(), bytes.size());
 }
 
 template <typename T>
@@ -42,17 +42,18 @@ bool ReadPod(std::string_view* src, T* out) noexcept {
   if (src->size() < sizeof(T)) {
     return false;
   }
-  std::memcpy(out, src->data(), sizeof(T));
+  const std::string_view bytes = src->substr(0, sizeof(T));
+  std::memcpy(out, bytes.data(), bytes.size());
   src->remove_prefix(sizeof(T));
   return true;
 }
 
 bool IsZeroVector(std::span<const float> v) noexcept {
-  float norm_sq = 0.0f;
+  float norm_sq = 0.0F;
   for (const float x : v) {
     norm_sq += x * x;
   }
-  return norm_sq == 0.0f;
+  return norm_sq == 0.0F;
 }
 
 }  // namespace
@@ -74,7 +75,7 @@ std::vector<std::pair<double, uint32_t>> HnswIndex::SearchLayer(
     VisitedTable* visited, HnswSearchStats* stats) const {
   // Min-heap of candidates to explore (closest first).
   using Pair = std::pair<double, uint32_t>;
-  std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> candidates;
+  std::priority_queue<Pair, std::vector<Pair>, std::greater<>> candidates;
   // Max-heap of current best results (farthest on top for O(1) eviction).
   std::priority_queue<Pair> results;
 
@@ -201,7 +202,7 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
   idx->dim_ = dim;
   idx->params_ = params;
 
-  const size_t m_max = static_cast<size_t>(params.m);
+  const auto m_max = static_cast<size_t>(params.m);
   const size_t m_max0 = static_cast<size_t>(params.m) * 2;
   const double level_mult = 1.0 / std::log(static_cast<double>(params.m));
   const size_t ef_c = std::max<size_t>(params.ef_construction, params.m);
@@ -359,7 +360,7 @@ Status HnswIndex::Search(std::string_view query_payload, size_t k,
   }
 
   // Expand beam width up to 4x if visibility filtering discards too many nodes.
-  size_t ef = std::max<size_t>({k, ef_search, params_.ef_search});
+  auto ef = std::max<size_t>({k, ef_search, params_.ef_search});
   const size_t max_ef =
       std::min(nodes_.size(), std::max<size_t>(ef * 4, k * 4));
   std::vector<HnswHit> visible_hits;
@@ -443,8 +444,8 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
     return StatusError(StatusCode::kCorrupt, "HNSW entry_point out of range");
   }
   const size_t min_node_bytes = sizeof(page_id_t) + sizeof(slot_t) +
-                                static_cast<size_t>(dim) * sizeof(float) +
-                                2 * sizeof(uint32_t);
+                                (static_cast<size_t>(dim) * sizeof(float)) +
+                                (2 * sizeof(uint32_t));
   if (static_cast<size_t>(count) > data.size() / min_node_bytes) {
     return StatusError(StatusCode::kCorrupt,
                        "HNSW node count exceeds remaining bytes");

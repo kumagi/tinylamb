@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -17,6 +18,9 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb {
+namespace relational_detail {
+struct Relation;
+}
 
 // Set operations use SQL equality rather than Value::operator==.  In
 // particular, all NaN values belong to one DISTINCT/GROUP key, while the
@@ -69,6 +73,16 @@ class SetOperationExecutor : public ExecutorBase {
                        SetOperationKind operation)
       : sources_(std::move(sources)), operation_(operation) {}
 
+  // Consume both relational inputs without copying them into ConstantExecutors.
+  static Status FoldRelations(relational_detail::Relation& left,
+                              relational_detail::Relation& right,
+                              SetOperationKind operation,
+                              relational_detail::Relation& result);
+
+  static Status FoldRelations(std::span<relational_detail::Relation*> inputs,
+                              SetOperationKind operation,
+                              relational_detail::Relation& result);
+
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
   void Dump(std::ostream& output, int indent) const override;
@@ -79,7 +93,9 @@ class SetOperationExecutor : public ExecutorBase {
     RowPosition position;
   };
 
-  Status Materialize();
+  Status Materialize(std::span<relational_detail::Relation*> inputs = {});
+  Status LoadNextPartition();
+  Status UnionPartitions(relational_detail::Relation& result);
   void AppendAll(const std::vector<Positioned>& source);
   void AppendIntersection(const std::vector<std::vector<Positioned>>& rows,
                           bool all);
@@ -92,6 +108,8 @@ class SetOperationExecutor : public ExecutorBase {
   std::vector<Positioned> output_;
   size_t output_offset_{0};
   bool materialized_{false};
+  size_t next_partition_{0};
+  bool needs_coercion_{false};
   std::vector<std::vector<SpillFile>> spill_sources_;
   std::vector<ValueType> spill_common_types_;
   std::optional<size_t> spill_width_;

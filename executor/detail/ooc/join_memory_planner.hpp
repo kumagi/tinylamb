@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/status_or.hpp"
+
 namespace tinylamb {
 
 // Saving Private Hash Join (Kuiper, Groß, Boncz, Mühleisen — PVLDB 2025).
@@ -82,11 +84,10 @@ class AdaptiveExternalHashJoin {
   // Hash Join), packs as many radix partitions as fit into RAM for Initial
   // Probe and batches remaining partitions; when `false` (naive GRACE),
   // spills all partitions first and processes one partition at a time.
-  [[nodiscard]] static Stats Execute(const std::vector<PairRow>& build_rows,
-                                     const std::vector<PairRow>& probe_rows,
-                                     size_t memory_budget_bytes,
-                                     size_t num_partitions = 32,
-                                     bool adaptive_packing = true);
+  [[nodiscard]] static StatusOr<Stats> Execute(
+      const std::vector<PairRow>& build_rows,
+      const std::vector<PairRow>& probe_rows, size_t memory_budget_bytes,
+      size_t num_partitions = 32, bool adaptive_packing = true);
 };
 
 }  // namespace tinylamb

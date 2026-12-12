@@ -44,6 +44,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/fused_grouped_join.hpp"
+#include "executor/detail/join_driver_filter.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_rpt_transfer.hpp"
@@ -117,28 +118,37 @@ void PruneDisjunctiveFact(TransactionContext& context, const CteMap& ctes,
            p.expression->Type() == TypeTag::kBinaryExp &&
            p.expression->AsBinaryExpression().Op() == BinaryOperation::kOr;
   });
-  if (it == predicates.end() || !Relation::HasAmpleMemoryBudget()) return;
+  if (it == predicates.end() || !Relation::HasAmpleMemoryBudget()) {
+    return;
+  }
   const auto& disjunction = it->expression->AsBinaryExpression();
   Expression prefix_expr = disjunction.Left();
   Expression membership = disjunction.Right();
-  if (prefix_expr->Type() == TypeTag::kQueryExp)
+  if (prefix_expr->Type() == TypeTag::kQueryExp) {
     std::swap(prefix_expr, membership);
-  if (membership->Type() != TypeTag::kQueryExp) return;
+  }
+  if (membership->Type() != TypeTag::kQueryExp) {
+    return;
+  }
   const auto& query = membership->AsQueryExpression();
   if (!query.Query() || !query.Test() ||
       query.Test()->Type() != TypeTag::kColumnValue ||
       query.Mode() != QuantifierMode::kIn || query.Negated() ||
-      StatementContainsVolatileFunction(*query.Query()))
+      StatementContainsVolatileFunction(*query.Query())) {
     return;
+  }
   const Schema schema = ConcatRelationSchemas(inputs);
   auto prefix = TryCompilePrefixIn(prefix_expr, schema);
-  if (!prefix) return;
+  if (!prefix) {
+    return;
+  }
   const auto probe =
       LocalColumnOffset(schema, query.Test()->AsColumnValue().GetColumnName());
   if (!probe || schema.GetColumn(*probe).Type() != ValueType::kVarChar ||
       schema.GetColumn(*probe).GetCollation() != 0 ||
-      schema.GetColumn(prefix->column).GetCollation() != 0)
+      schema.GetColumn(prefix->column).GetCollation() != 0) {
     return;
+  }
   struct Slot {
     size_t rel;
     size_t col;
@@ -148,10 +158,12 @@ void PruneDisjunctiveFact(TransactionContext& context, const CteMap& ctes,
     while (i < inputs.size() && offset >= inputs[i].schema.ColumnCount()) {
       offset -= inputs[i++].schema.ColumnCount();
     }
-    return Slot{i, offset};
+    return Slot{.rel = i, .col = offset};
   };
   const Slot a = locate(prefix->column), b = locate(*probe);
-  if (a.rel == b.rel) return;
+  if (a.rel == b.rel) {
+    return;
+  }
   struct Edge {
     Slot from;
     Slot to;
@@ -159,45 +171,63 @@ void PruneDisjunctiveFact(TransactionContext& context, const CteMap& ctes,
   std::vector<Edge> edges;
   for (const auto& p : predicates) {
     if (!p.resolved || p.contains_query || p.sources.size() != 2 ||
-        !IsColumnEqualityPredicate(p.expression))
+        !IsColumnEqualityPredicate(p.expression)) {
       continue;
+    }
     const auto& eq = p.expression->AsBinaryExpression();
-    if (eq.Op() != BinaryOperation::kEquals) continue;
+    if (eq.Op() != BinaryOperation::kEquals) {
+      continue;
+    }
     auto l =
         LocalColumnOffset(schema, eq.Left()->AsColumnValue().GetColumnName());
     auto r =
         LocalColumnOffset(schema, eq.Right()->AsColumnValue().GetColumnName());
     if (!l || !r || schema.GetColumn(*l).Type() != ValueType::kInt64 ||
         schema.GetColumn(*r).Type() != ValueType::kInt64 ||
-        schema.GetColumn(*l).IsUnsigned() || schema.GetColumn(*r).IsUnsigned())
+        schema.GetColumn(*l).IsUnsigned() ||
+        schema.GetColumn(*r).IsUnsigned()) {
       continue;
+    }
     const auto x = locate(*l), y = locate(*r);
     if (x.rel == y.rel || !inputs[x.rel].HasColumnarOnly() ||
-        !inputs[y.rel].HasColumnarOnly())
+        !inputs[y.rel].HasColumnarOnly()) {
       continue;
+    }
     edges.push_back({x, y});
     edges.push_back({y, x});
   }
   // The prefix may be on a snowflake dimension one hop further away.
   for (const auto& right : edges) {
-    if (right.from.rel != b.rel || right.to.rel == a.rel) continue;
+    if (right.from.rel != b.rel || right.to.rel == a.rel) {
+      continue;
+    }
     auto& fact = inputs[right.to.rel];
-    if (fact.TotalRows() < 1024 || fact.schema.ColumnCount() > 32) continue;
+    if (fact.TotalRows() < 1024 || fact.schema.ColumnCount() > 32) {
+      continue;
+    }
     for (const auto& left : edges) {
-      if (left.from.rel != a.rel || left.to.rel == b.rel) continue;
+      if (left.from.rel != a.rel || left.to.rel == b.rel) {
+        continue;
+      }
       const Edge* bridge = nullptr;
       if (left.to.rel != right.to.rel) {
         auto e = std::ranges::find_if(edges, [&](const Edge& edge) {
           return edge.from.rel == left.to.rel && edge.to.rel == right.to.rel;
         });
-        if (e == edges.end()) continue;
+        if (e == edges.end()) {
+          continue;
+        }
         bridge = &*e;
       }
       const FilterCompileEnv env{.context = &context, .ctes = &ctes};
       auto filter = CompileScanFilter({membership}, schema, &env);
-      if (filter.prebuilt_membership.size() != 1) return;
+      if (filter.prebuilt_membership.size() != 1) {
+        return;
+      }
       auto& members = filter.prebuilt_membership.front();
-      if (!members.string_values || members.negated) return;
+      if (!members.string_values || members.negated) {
+        return;
+      }
       // Keep the scan filter's non-binary and special-value comparison.
       members.column = 0;
       Row probe_row;
@@ -208,11 +238,13 @@ void PruneDisjunctiveFact(TransactionContext& context, const CteMap& ctes,
                                FlatIntSet& keys) {
         for (const auto& chunk : inputs[key.rel].columnar->chunks) {
           for (size_t r = 0; r < chunk.rows; ++r) {
-            int64_t k;
+            int64_t k = 0;
             if (match(chunk.columns[col], r) &&
                 chunk.columns[key.col].TryReadNonNullInt(r, &k)) {
               keys.Insert(k);
-              if (keys.Size() > cap) return false;
+              if (keys.Size() > cap) {
+                return false;
+              }
             }
           }
         }
@@ -232,28 +264,32 @@ void PruneDisjunctiveFact(TransactionContext& context, const CteMap& ctes,
                 c.WriteValueInto(r, &probe_row.values_.front());
                 return MatchPrebuiltMembership(probe_row, members);
               },
-              second))
+              second)) {
         return;
-      if (bridge && !collect(
-                        bridge->from, left.to.col,
-                        [&](const ColumnarColumn& c, size_t r) {
-                          int64_t k;
-                          return c.TryReadNonNullInt(r, &k) &&
-                                 first.Contains(k);
-                        },
-                        via))
+      }
+      if ((bridge != nullptr) && !collect(
+                                     bridge->from, left.to.col,
+                                     [&](const ColumnarColumn& c, size_t r) {
+                                       int64_t k = 0;
+                                       return c.TryReadNonNullInt(r, &k) &&
+                                              first.Contains(k);
+                                     },
+                                     via)) {
         return;
-      const auto& keys = bridge ? via : first;
-      const auto fk = bridge ? bridge->to : left.to;
+      }
+      const auto& keys = (bridge != nullptr) ? via : first;
+      const auto fk = (bridge != nullptr) ? bridge->to : left.to;
       std::vector<Row> selected;
       for (const auto& chunk : fact.columnar->chunks) {
         for (size_t r = 0; r < chunk.rows; ++r) {
-          int64_t k;
+          int64_t k = 0;
           if ((chunk.columns[fk.col].TryReadNonNullInt(r, &k) &&
                keys.Contains(k)) ||
               (chunk.columns[right.to.col].TryReadNonNullInt(r, &k) &&
                second.Contains(k))) {
-            if (selected.size() >= std::min(cap, fact.TotalRows() / 4)) return;
+            if (selected.size() >= std::min(cap, fact.TotalRows() / 4)) {
+              return;
+            }
             chunk.MaterializeRowInto(r, &selected.emplace_back());
           }
         }
@@ -2167,22 +2203,17 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     };
     // For 3..6-table (2..5-dim + 1-fact) fused grouped star queries where one
     // large base fact (>= 65536 rows) dominates the other small dimensions
-    // (<= 250k unfiltered or <= 2.5M filtered, and <= fact / 4), always load
-    // the small dimensions BEFORE the fact table so
+    // (<= kMaxSmallDimRows unfiltered or <= 2.5M filtered, and <= fact / 4),
+    // always load the small dimensions BEFORE the fact table so
     // `TrySmallDimStarDirectTlcsAggregate` can run a zero-materialization
     // 1-pass compressed-domain LLVM JIT aggregate directly over the fact's
     // `.tlcs` file (even when the fact has local predicates like DS_INV or when
     // dimensions lack explicit PRIMARY KEY constraints like DS_Q07).
     auto has_only_neighbour = [&](size_t node, size_t target) -> bool {
-      if (filter_neighbours[node].empty()) {
-        return false;
-      }
-      for (size_t nb : filter_neighbours[node]) {
-        if (nb != target) {
-          return false;
-        }
-      }
-      return true;
+      const auto& neighbours = filter_neighbours[node];
+      return !neighbours.empty() &&
+             std::ranges::all_of(neighbours,
+                                 [&](size_t nb) { return nb == target; });
     };
     const auto has_known_rows = [&](size_t rel_idx) -> bool {
       return estimated_rows[rel_idx] > 0 &&
@@ -2210,7 +2241,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         }
         if (known_large_star_fact && has_known_rows(other)) {
           const size_t dim_cap =
-              local_predicates[other].empty() ? 250000U : 2500000U;
+              local_predicates[other].empty() ? kMaxSmallDimRows : 2500000U;
           if (estimated_rows[other] > dim_cap ||
               estimated_rows[other] * 4 > estimated_rows[index]) {
             all_others_small_dim = false;
@@ -2498,9 +2529,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       return it->second;
     }
     CachedDriverFilter& entry = it->second;
-    RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-    builder.Reserve(relations[drel].TotalRows());
-    if (relations[drel].FinishSpill() != Status::kSuccess) {
+    JoinDriverFilterBuilder builder;
+    if (!builder.Reserve(relations[drel].TotalRows()) ||
+        relations[drel].FinishSpill() != Status::kSuccess) {
       return entry;
     }
     const auto observe_val = [&](int64_t iv) { builder.Observe(iv); };
@@ -2585,11 +2616,10 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         }
       });
     }
-    if (iteration != Status::kSuccess || builder.empty() ||
-        builder.overflowed()) {
+    if (iteration != Status::kSuccess) {
       return entry;
     }
-    entry.filter = builder.Build(false, 65536);
+    entry.filter = builder.Finish();
     if (entry.filter == nullptr || entry.filter->empty() ||
         entry.filter->Has(RuntimeFilterKind::kRejectAll)) {
       entry.filter.reset();
@@ -5501,7 +5531,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         (plain_inner_sources || all_inner_equi_sources) && !selects_star &&
         *where_fully_applied && outer == nullptr && ctes.empty() &&
         base_sources[idx] && !deferred_derived[idx] &&
-        !ReusesBaseRelation(context, statement.Sources()[idx]) &&
+        (fusion->group_keys.size() <= 1 ||
+         !ReusesBaseRelation(context, statement.Sources()[idx])) &&
         post_load_exists_predicates[idx].empty() &&
         !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
         !fusion->rollup_count_distribution && !fusion->anti_unmatched_only) {
@@ -5881,7 +5912,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     propagate_small_domain(idx);
   }
 
-  if (plain_inner_sources && !outer && !deferred_probe_rel &&
+  if (plain_inner_sources && (outer == nullptr) && !deferred_probe_rel &&
       !*where_fully_applied && relations.size() >= 3 && !has_nested_join &&
       std::ranges::all_of(base_sources, [](bool base) { return base; }) &&
       !StatementContainsVolatileFunction(statement)) {

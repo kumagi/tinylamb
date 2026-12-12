@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -66,7 +67,7 @@ std::vector<uint64_t> GenerateZipfianStream(size_t num_events,
   for (size_t i = 0; i < num_events; ++i) {
     double u = dist(rng);
     auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
-    size_t idx = static_cast<size_t>(std::distance(cdf.begin(), it));
+    auto idx = static_cast<size_t>(std::distance(cdf.begin(), it));
     if (idx >= num_distinct) {
       idx = num_distinct - 1;
     }
@@ -119,7 +120,7 @@ TEST(SublimeSketchTest, NoUnderestimationAndExactHeavyHitters) {
     uint64_t actual = exact_top[i].second;
     uint64_t est = sketch.Estimate(k);
     // Relative error on top-10 heavy hitters should be tiny (< 5%).
-    EXPECT_LE(est - actual, actual / 20 + 10)
+    EXPECT_LE(est - actual, (actual / 20) + 10)
         << "rank=" << i << " actual=" << actual << " est=" << est;
   }
 
@@ -134,7 +135,7 @@ TEST(SublimeSketchTest, MicrobenchmarkZipfianAccuracyAndThroughput) {
   constexpr size_t kNumDistinct = 50000;
   constexpr size_t kBudgetBytes = 32768;  // 32 KiB equal memory budget
 
-  const double alphas[] = {1.1, 1.3, 1.5};
+  constexpr std::array alphas = {1.1, 1.3, 1.5};
 
   for (double alpha : alphas) {
     auto stream = GenerateZipfianStream(kNumEvents, kNumDistinct, alpha,
@@ -241,7 +242,8 @@ TEST(SublimeSketchTest, MicrobenchmarkZipfianAccuracyAndThroughput) {
         sub_query_ms, sub_mae, static_cast<unsigned long long>(sub_p99),
         static_cast<unsigned long long>(sub_max),
         cms_mae / std::max(sub_mae, 1e-9),
-        static_cast<double>(cms_p99) / std::max<double>(sub_p99, 1.0),
+        static_cast<double>(cms_p99) /
+            static_cast<double>(std::max(sub_p99, uint64_t{1})),
         cms_update_ms / sublime_update_ms, cms_query_ms / sub_query_ms);
 
     // Sublime should dramatically reduce error at equal memory budget.

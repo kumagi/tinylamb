@@ -33,14 +33,17 @@ TEST(FusedCsvParserTest, ParallelRawImportKeepsQuotesCrAndTrailingEmptyFields) {
                                 .raw_fields = true,
                                 .max_fields = 4};
   std::string data;
-  for (int i = 0; i < 3000; ++i) data += "1|\"a\r|\n";
+  for (int i = 0; i < 3000; ++i) {
+    data += "1|\"a\r|\n";
+  }
 
   const auto count = FusedCsvParser::ParseFused<int>(
       data, options, [] { return 0; },
       [](int& n, const CsvRowView& row) {
         if (row.Size() == 3 && row[0] == "1" && row[1] == "\"a\r" &&
-            row[2].empty())
+            row[2].empty()) {
           ++n;
+        }
       },
       [](int& n, int part) { n += part; });
 
@@ -62,6 +65,7 @@ TEST(FusedCsvParserTest, CorrectnessQuotedEscapedAndMultiline) {
   opts.num_threads = 1;
   FusedCsvParser::ParseSequential(csv, opts, [&](const CsvRowView& r) {
     std::vector<std::string> out;
+    out.reserve(r.Size());
     for (std::size_t i = 0; i < r.Size(); ++i) {
       out.emplace_back(r[i]);
     }
@@ -80,7 +84,7 @@ TEST(FusedCsvParserTest, ParallelParityWithQuoteBoundaryMisprediction) {
   // Construct a CSV > 128 KiB containing multi-line quoted records and escaped
   // quotes so that parallel chunk boundaries deliberately land inside quotes.
   std::string csv = "id,category,comment,amount\n";
-  csv.reserve(256 * 1024);
+  csv.reserve(std::size_t{256} * 1024);
   for (int i = 0; i < 4000; ++i) {
     csv += std::to_string(i);
     csv += ",cat_";
@@ -120,7 +124,7 @@ TEST(FusedCsvParserTest, ParallelParityWithQuoteBoundaryMisprediction) {
   CsvParseOptions seq_opts;
   seq_opts.has_header = true;
   seq_opts.num_threads = 1;
-  const AggState seq = FusedCsvParser::ParseFused<AggState>(
+  const auto seq = FusedCsvParser::ParseFused<AggState>(
       csv, seq_opts, []() { return AggState{}; }, consume, MergeAgg);
 
   for (std::size_t threads : {2U, 4U, 8U}) {
@@ -128,7 +132,7 @@ TEST(FusedCsvParserTest, ParallelParityWithQuoteBoundaryMisprediction) {
     par_opts.has_header = true;
     par_opts.num_threads = threads;
     par_opts.min_parallel_bytes = 8192;
-    const AggState par = FusedCsvParser::ParseFused<AggState>(
+    const auto par = FusedCsvParser::ParseFused<AggState>(
         csv, par_opts, []() { return AggState{}; }, consume, MergeAgg);
     EXPECT_EQ(par.count, seq.count) << "threads=" << threads;
     EXPECT_EQ(par.sum_id, seq.sum_id) << "threads=" << threads;
@@ -140,7 +144,7 @@ TEST(FusedCsvParserTest, ParallelParityWithQuoteBoundaryMisprediction) {
 TEST(FusedCsvParserTest, MicrobenchmarkFusedParallelVsSequential) {
   // ~32 MB multi-column CSV (roughly 500,000 rows).
   std::string csv = "order_id,cust_id,region,qty,price,discount,comment\n";
-  csv.reserve(34 * 1024 * 1024);
+  csv.reserve(std::size_t{34} * 1024 * 1024);
   for (int i = 0; i < 500000; ++i) {
     csv += std::to_string(i);
     csv += ',';
@@ -180,9 +184,9 @@ TEST(FusedCsvParserTest, MicrobenchmarkFusedParallelVsSequential) {
   par_opts.num_threads = 0;  // hardware_concurrency
 
   // Warmup
-  const AggState warm_seq = FusedCsvParser::ParseFused<AggState>(
+  const auto warm_seq = FusedCsvParser::ParseFused<AggState>(
       csv, seq_opts, []() { return AggState{}; }, consume, MergeAgg);
-  const AggState warm_par = FusedCsvParser::ParseFused<AggState>(
+  const auto warm_par = FusedCsvParser::ParseFused<AggState>(
       csv, par_opts, []() { return AggState{}; }, consume, MergeAgg);
   ASSERT_EQ(warm_seq.count, warm_par.count);
   ASSERT_EQ(warm_seq.sum_id, warm_par.sum_id);
@@ -193,14 +197,14 @@ TEST(FusedCsvParserTest, MicrobenchmarkFusedParallelVsSequential) {
   double par_ms = 0.0;
   for (int r = 0; r < kRuns; ++r) {
     const auto t0 = std::chrono::steady_clock::now();
-    const AggState s = FusedCsvParser::ParseFused<AggState>(
+    const auto s = FusedCsvParser::ParseFused<AggState>(
         csv, seq_opts, []() { return AggState{}; }, consume, MergeAgg);
     const auto t1 = std::chrono::steady_clock::now();
     seq_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     ASSERT_EQ(s.count, warm_seq.count);
 
     const auto t2 = std::chrono::steady_clock::now();
-    const AggState p = FusedCsvParser::ParseFused<AggState>(
+    const auto p = FusedCsvParser::ParseFused<AggState>(
         csv, par_opts, []() { return AggState{}; }, consume, MergeAgg);
     const auto t3 = std::chrono::steady_clock::now();
     par_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();

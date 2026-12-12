@@ -93,7 +93,7 @@ StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload);
 // multiplicative amplification when a single Bind parameter is referenced many
 // times (e.g. `SELECT $1,$1,...` with a large parameter). Passing
 // max_output_bytes = 0 disables the cap (unlimited).
-inline constexpr size_t kMaxBoundSqlBytes = 32U * 1024U * 1024U;
+inline constexpr size_t kMaxBoundSqlBytes = size_t{32} * 1024 * 1024;
 
 StatusOr<std::string> BindSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,

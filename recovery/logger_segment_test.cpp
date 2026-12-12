@@ -533,7 +533,7 @@ TEST_F(LoggerSegmentTest, LegacyRollRejectsExistingNonEmptyFutureSegment) {
     const Status durable = logger->WaitForDurable(next_or.Value());
     EXPECT_NE(durable, Status::kSuccess);
   }
-  (void)logger->Finish();
+  EXPECT_NE(logger->Finish(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

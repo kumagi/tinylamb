@@ -28,6 +28,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/test_util.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -43,7 +44,7 @@ std::string MakeSharedPrefixKey(uint64_t tenant, uint64_t bucket,
 }
 
 TEST(DivaRangeFilterTest, ZeroFalseNegativesBulkAndDynamicInsertDelete) {
-  std::mt19937_64 rng(2025);
+  auto rng = SeededTestRng<std::mt19937_64>(2025);
   std::set<std::string> ground_truth;
   std::vector<std::string> initial_keys;
   initial_keys.reserve(4000);
@@ -74,8 +75,8 @@ TEST(DivaRangeFilterTest, ZeroFalseNegativesBulkAndDynamicInsertDelete) {
   // Dynamic inserts (triggering block splits) + deletes.
   std::vector<std::string> inserted;
   for (size_t i = 0; i < 2000; ++i) {
-    std::string k =
-        MakeSharedPrefixKey(rng() % 20, rng() % 10, (rng() % 20000) * 50 + 25);
+    std::string k = MakeSharedPrefixKey(rng() % 20, rng() % 10,
+                                        ((rng() % 20000) * 50) + 25);
     if (ground_truth.insert(k).second) {
       diva.Insert(k);
       inserted.push_back(std::move(k));
@@ -99,7 +100,7 @@ TEST(DivaRangeFilterTest, ZeroFalseNegativesBulkAndDynamicInsertDelete) {
   for (size_t q = 0; q < 5000; ++q) {
     const uint64_t tenant = rng() % 20;
     const uint64_t bucket = rng() % 10;
-    const uint64_t base = (rng() % 20000) * 50 + 1;
+    const uint64_t base = ((rng() % 20000) * 50) + 1;
     const std::string lo = MakeSharedPrefixKey(tenant, bucket, base);
     const std::string hi = MakeSharedPrefixKey(tenant, bucket, base + 20);
     const auto it = ground_truth.lower_bound(lo);
@@ -128,7 +129,7 @@ TEST(DivaRangeFilterTest, MicrobenchmarkEmptyRangePruningVsFullKeySearch) {
 
   // Build 200k sorted variable-length shared-prefix keys (like LSM SSTable
   // string keys with ~42 bytes average length).
-  std::mt19937_64 rng(999);
+  auto rng = SeededTestRng<std::mt19937_64>(999);
   std::vector<std::string> sorted_keys;
   sorted_keys.reserve(kNumKeys);
   size_t raw_key_bytes = 0;
@@ -151,7 +152,7 @@ TEST(DivaRangeFilterTest, MicrobenchmarkEmptyRangePruningVsFullKeySearch) {
   for (size_t q = 0; q < kNumQueries; ++q) {
     const uint64_t tenant = rng() % 100;
     const uint64_t bucket = rng() % 10;
-    const uint64_t gap_seq = (rng() % 199) * 1000 + 100 + (rng() % 700);
+    const uint64_t gap_seq = ((rng() % 199) * 1000) + 100 + (rng() % 700);
     queries.emplace_back(MakeSharedPrefixKey(tenant, bucket, gap_seq),
                          MakeSharedPrefixKey(tenant, bucket, gap_seq + 15));
   }

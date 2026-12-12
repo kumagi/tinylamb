@@ -440,7 +440,7 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
   }
 
   for (size_t dim_si = 0; dim_si < rels.size(); ++dim_si) {
-    if (rels[dim_si].est_rows > 250000 ||
+    if (rels[dim_si].est_rows > kMaxRuntimeUniqueRows ||
         rels[dim_si].est_rows * 2 >= max_est) {
       continue;
     }
@@ -1219,7 +1219,7 @@ bool EliminateUnreferencedPkInOneSelect(
 
     bool dropped_one = false;
     for (size_t dim_si = 0; dim_si < srcs.size(); ++dim_si) {
-      if (!srcs[dim_si].is_base || srcs[dim_si].est_rows > 250000) {
+      if (!srcs[dim_si].is_base) {
         continue;
       }
       size_t dim_pred_cnt = 0;

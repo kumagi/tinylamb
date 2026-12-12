@@ -20,6 +20,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/detail/columnar_table.hpp"
+#include "executor/detail/join_driver_filter.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
@@ -66,6 +67,53 @@ Schema MakeTestSchema() {
                             Column(ColumnName("code"), ValueType::kVarChar),
                             Column(ColumnName("alt_id"), ValueType::kInt64),
                         });
+}
+
+TEST(ScanFilterTest, LargeJoinDriverStreamsEveryKeyAndRetainsItsReservation) {
+  constexpr size_t rows = RuntimeFilterBuilder::kMaxJoinTrackedKeys + 1;
+  auto& budget = QueryMemoryBudget::Global();
+  const auto before = budget.Used();
+  const std::vector<int64_t> batch{INT64_MIN, -97, -97, 42, 999999};
+  std::shared_ptr<const RuntimeFilterGroup> filter;
+
+  {
+    relational_detail::JoinDriverFilterBuilder builder;
+    ASSERT_TRUE(builder.Reserve(rows));
+    builder.Observe(batch);
+    builder.ObserveNull();
+    builder.Observe(INT64_MAX);
+    filter = builder.Finish();
+    EXPECT_TRUE(builder.saw_null());
+  }
+
+  ASSERT_NE(filter, nullptr);
+  EXPECT_TRUE(filter->IsInlineBlockedBloom());
+  EXPECT_EQ(filter->ExactKeys(), nullptr);
+  EXPECT_GT(budget.Used(), before);
+  for (const auto key : batch) {
+    EXPECT_FALSE(filter->Reject(key));
+  }
+  EXPECT_FALSE(filter->Reject(INT64_MAX));
+  size_t rejected = 0;
+  for (int64_t key = 100; key < 200; ++key) {
+    rejected += static_cast<size_t>(filter->Reject(key));
+  }
+  EXPECT_GT(rejected, 90U);
+  filter.reset();
+  EXPECT_EQ(budget.Used(), before);
+}
+
+TEST(ScanFilterTest, LargeJoinDriverCanDeclineWhenMemoryIsTight) {
+  relational_detail::JoinDriverFilterBuilder builder;
+  const auto before = QueryMemoryBudget::Global().Used();
+
+  ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(1);
+  const bool reserved =
+      builder.Reserve(RuntimeFilterBuilder::kMaxJoinTrackedKeys + 1);
+  ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(0);
+
+  EXPECT_FALSE(reserved);
+  EXPECT_EQ(QueryMemoryBudget::Global().Used(), before);
 }
 
 TEST(FlatIntSetAuditTest, RejectsOutOfRangeDenseWrites) {

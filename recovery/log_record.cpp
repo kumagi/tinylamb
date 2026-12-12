@@ -391,8 +391,6 @@ size_t LogRecord::Size() const {
       payload = sizeof(page_id_t) + 4 + key.size() + 4 + undo_data.size();
       break;
     case LogType::kLsmPutBatch:
-      payload = sizeof(page_id_t) + 4 + key.size() + 4 + redo_data.size();
-      break;
     case LogType::kValueChunk:
       payload = sizeof(page_id_t) + 4 + key.size() + 4 + redo_data.size();
       break;
@@ -475,10 +473,6 @@ void LogRecord::SerializeTo(std::string* dst) const {
       WriteString32(buf, &off, undo_data);
       break;
     case LogType::kLsmPutBatch:
-      off += SerializePID(buf + off, pid);
-      WriteString32(buf, &off, key);
-      WriteString32(buf, &off, redo_data);
-      break;
     case LogType::kValueChunk:
       off += SerializePID(buf + off, pid);
       WriteString32(buf, &off, key);

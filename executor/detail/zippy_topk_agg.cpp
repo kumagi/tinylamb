@@ -60,7 +60,7 @@ void ZippyTopKAggregator::AddColdHash(uint64_t h, int64_t val) noexcept {
   cold_used_ = true;
   const size_t bucket = static_cast<size_t>(h >> 16) & kColdMask;
   int64_t next = 0;
-  if (__builtin_expect(!CheckedAddNonNeg(cold_upper_[bucket], val, &next), 0)) {
+  if (!CheckedAddNonNeg(cold_upper_[bucket], val, &next)) [[unlikely]] {
     invalid_ = true;
     return;
   }
@@ -68,7 +68,7 @@ void ZippyTopKAggregator::AddColdHash(uint64_t h, int64_t val) noexcept {
 }
 
 void ZippyTopKAggregator::AddCount(int64_t key) noexcept {
-  if (__builtin_expect(key == kEmptyKey, 0)) {
+  if (key == kEmptyKey) [[unlikely]] {
     has_min_key_ = true;
     min_key_has_val_ = true;
     ++min_key_agg_;
@@ -125,7 +125,7 @@ void ZippyTopKAggregator::AddCountBatch(const int64_t* keys,
   int64_t* __restrict cold = cold_upper_.data();
   for (; i < n; ++i) {
     const int64_t key = keys[i];
-    if (__builtin_expect(key == kEmptyKey, 0)) {
+    if (key == kEmptyKey) [[unlikely]] {
       has_min_key_ = true;
       min_key_has_val_ = true;
       ++min_key_agg_;
@@ -142,14 +142,14 @@ void ZippyTopKAggregator::AddCountBatch(const int64_t* keys,
 }
 
 void ZippyTopKAggregator::AddSum(int64_t key, int64_t val) noexcept {
-  if (__builtin_expect(invalid_ || val < 0, 0)) {
+  if (invalid_ || val < 0) [[unlikely]] {
     invalid_ = true;
     return;
   }
-  if (__builtin_expect(key == kEmptyKey, 0)) {
+  if (key == kEmptyKey) [[unlikely]] {
     has_min_key_ = true;
     int64_t next = 0;
-    if (__builtin_expect(__builtin_add_overflow(min_key_agg_, val, &next), 0)) {
+    if (__builtin_add_overflow(min_key_agg_, val, &next)) [[unlikely]] {
       invalid_ = true;
       return;
     }
@@ -162,8 +162,7 @@ void ZippyTopKAggregator::AddSum(int64_t key, int64_t val) noexcept {
   if (hot_[s0].key == key || hot_[s0 + 1].key == key) {
     const size_t slot = (hot_[s0].key == key) ? s0 : (s0 + 1);
     int64_t next = 0;
-    if (__builtin_expect(__builtin_add_overflow(hot_[slot].agg, val, &next),
-                         0)) {
+    if (__builtin_add_overflow(hot_[slot].agg, val, &next)) [[unlikely]] {
       invalid_ = true;
       return;
     }
@@ -197,7 +196,7 @@ void ZippyTopKAggregator::AddNullValKey(int64_t key) noexcept {
     return;
   }
   saw_null_val_ = true;
-  if (__builtin_expect(key == kEmptyKey, 0)) {
+  if (key == kEmptyKey) [[unlikely]] {
     has_min_key_ = true;
     return;
   }
@@ -224,13 +223,13 @@ void ZippyTopKAggregator::AddNullValKey(int64_t key) noexcept {
 }
 
 void ZippyTopKAggregator::AddNullKeySum(int64_t val) noexcept {
-  if (__builtin_expect(invalid_ || val < 0, 0)) {
+  if (invalid_ || val < 0) [[unlikely]] {
     invalid_ = true;
     return;
   }
   has_null_key_ = true;
   int64_t next = 0;
-  if (__builtin_expect(__builtin_add_overflow(null_key_agg_, val, &next), 0)) {
+  if (__builtin_add_overflow(null_key_agg_, val, &next)) [[unlikely]] {
     invalid_ = true;
     return;
   }
@@ -276,7 +275,7 @@ void ZippyTopKAggregator::AddSumBatch(const int64_t* keys, const int64_t* vals,
   for (; i < n; ++i) {
     const int64_t key = keys[i];
     const int64_t val = vals[i];
-    if (__builtin_expect(key == kEmptyKey, 0)) {
+    if (key == kEmptyKey) [[unlikely]] {
       AddSum(key, val);
       if (invalid_) {
         return;
@@ -289,7 +288,7 @@ void ZippyTopKAggregator::AddSumBatch(const int64_t* keys, const int64_t* vals,
     int64_t* target = &cold[b];
     target = (hot[s0].key == key) ? &hot[s0].agg : target;
     target = (hot[s0 + 1].key == key) ? &hot[s0 + 1].agg : target;
-    const uint64_t uval = static_cast<uint64_t>(val);
+    const auto uval = static_cast<uint64_t>(val);
     const uint64_t next_u = static_cast<uint64_t>(*target) + uval;
     *target = static_cast<int64_t>(next_u);
     sign_or |= uval | next_u;

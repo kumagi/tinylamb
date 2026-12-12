@@ -836,6 +836,9 @@ function(tinylamb_link_layer_group target visibility)
         if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
             target_link_libraries(${target} ${visibility} "${TINYLAMB_ZSTD_LIBRARY}")
         endif()
+        if(TINYLAMB_ENABLE_RE2 AND TINYLAMB_RE2_INCLUDE_DIR AND TINYLAMB_RE2_LIBRARY)
+            target_link_libraries(${target} ${visibility} "${TINYLAMB_RE2_LIBRARY}")
+        endif()
     elseif(APPLE)
     # ld64 rescans static archives on its own and rejects --start-group.
         target_link_libraries(${target} ${visibility}

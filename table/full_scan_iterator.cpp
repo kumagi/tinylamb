@@ -36,6 +36,7 @@
 #endif
 
 #include "common/constants.hpp"
+#include "common/scope_exit.hpp"
 #include "common/serdes.hpp"
 #include "common/status_or.hpp"
 #include "iterator_base.hpp"
@@ -127,6 +128,15 @@ bool PhysicalReadEligible(const Transaction& txn, const Page& page) {
   return txn.IsReadOnly() && !txn.HasPageVersionChains(page.PageID());
 }
 
+// A non-locking scan in a write-capable transaction (e.g. an extended
+// query portal) may stream an immutable TLCS block until its first write.
+// As in TryInitLSTableScan, reject chains and own writes. Unlike a regular row
+// page, a stub must be hydrated under the exclusive latch before mutation.
+bool CanStreamStub(const Transaction& txn, const Page& page) {
+  return (txn.IsReadOnly() || txn.WriteSetEmpty()) &&
+         !txn.HasPageVersionChains(page.PageID());
+}
+
 }  // namespace
 
 struct FullScanIterator::StubBlockCache {
@@ -134,6 +144,8 @@ struct FullScanIterator::StubBlockCache {
   TlcsFile::DecodedBlock delta;
   std::vector<TlcsFile::DecodedColumnChunk> free_chunks;
   std::vector<slot_t> col_chunk_idx;
+  std::vector<slot_t> output_columns;
+  bool output_ready{false};
   std::vector<uint8_t> io_scratch;
   bool has_sparse_cols{false};
 };
@@ -497,12 +509,7 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
     // the latch. Re-pinning invalidates this verdict before any newer image
     // is read. A cached false verdict only keeps the ordinary MVCC resolver.
     bool is_stub = (*page_)->body.row_page.IsColumnarStub();
-    // P356/426: a stub carries the current TLCS image with no version
-    // chains, so it may only serve transactions entitled to a physical read
-    // (PhysicalReadEligible below).  Locking (DML) scans hydrate always; a
-    // pinned/read-version scan of a chained or mutating transaction hydrates
-    // too instead of answering with rows that "became newer".
-    if (is_stub && (lock_rows_ || !PhysicalReadEligible(*txn_, **page_))) {
+    if (is_stub && (lock_rows_ || !CanStreamStub(*txn_, **page_))) {
       const page_id_t pid = pos_.page_id;
       page_.reset();
       const Status h = table_->EnsurePageHydratedIfStub(*txn_, pid);
@@ -744,10 +751,7 @@ void FullScanIterator::SeekVisibleRow() {
   // Release any pinned PageRef latch before returning control to the caller so
   // an idle scan cursor never holds a page content latch while an upper layer
   // acquires an index read guard or triggers memory reclaim (#39157).
-  struct LatchGuard {
-    FullScanIterator* self;
-    ~LatchGuard() { self->DropPageLatch(); }
-  } release_latch{this};
+  const ScopeExit release_latch([this] { DropPageLatch(); });
   while (pos_.IsValid()) {
     if (!lock_rows_ && stub_block_idx_ == LSTableStore::kInvalidBlockIndex &&
         page_ != nullptr && (*page_)->body.row_page.IsColumnarStub()) {
@@ -1126,10 +1130,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
   // Keep page_ pinned across rows within a single batch for throughput, but
   // always release it before returning so callers never acquire an
   // IndexReadGuard or trigger reclaim while holding a PageRef latch (#39157).
-  struct LatchGuard {
-    FullScanIterator* self;
-    ~LatchGuard() { self->DropPageLatch(); }
-  } release_latch{this};
+  const ScopeExit release_latch([this] { DropPageLatch(); });
   size_t count = 0;
   while (count < max_rows) {
     if (!pos_.IsValid()) {
@@ -2551,7 +2552,7 @@ bool FullScanIterator::TryEnterStubPage() {
       !(*page_)->body.row_page.IsColumnarStub()) {
     return false;
   }
-  if (!PhysicalReadEligible(*txn_, **page_)) {
+  if (!CanStreamStub(*txn_, **page_)) {
     return false;
   }
   if (projection_.has_value() && RowPlan() == nullptr) {
@@ -2729,6 +2730,7 @@ bool FullScanIterator::EnsureStubBlockColumns(
     }
     stub_cache_->block.block_index = block_idx;
     stub_cache_->block.pid = pid;
+    stub_cache_->output_ready = false;
     stub_cache_->block.row_count = rc.Value();
     stub_cache_->block.column_ids.clear();
     for (auto& ch : stub_cache_->block.columns) {
@@ -3327,27 +3329,35 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
     stub_row_materialized_ = true;
     return;
   }
-  const Schema& schema = table_->GetSchema();
-  std::vector<slot_t> cols;
-  if (projection_.has_value()) {
-    cols = *projection_;
-  } else {
-    cols.resize(schema.ColumnCount());
-    for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
-      cols[c] = c;
-    }
+  // Projection is fixed for the iterator. Resolve it once per block so a
+  // streaming scan does not allocate two column lists for every output row.
+  if (stub_cache_ == nullptr) {
+    stub_cache_ = std::make_unique<StubBlockCache>();
   }
-  const std::span<const uint32_t> surviving_rows =
-      (stub_matches_computed_ && !stub_match_rows_.empty() &&
-       stub_match_rows_.size() < stub_block_row_count_)
-          ? std::span<const uint32_t>(stub_match_rows_)
-          : std::span<const uint32_t>{};
-  if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id, cols,
-                              surviving_rows)) {
-    pos_.page_id = ~0ULL;
-    current_row_.Clear();
-    stub_row_materialized_ = true;
-    return;
+  auto& cols = stub_cache_->output_columns;
+  if (!stub_cache_->output_ready || stub_cache_->block.pid != pos_.page_id ||
+      stub_cache_->block.block_index != stub_block_idx_) {
+    if (projection_.has_value()) {
+      cols = *projection_;
+    } else {
+      cols.resize(table_->GetSchema().ColumnCount());
+      for (size_t c = 0; c < cols.size(); ++c) {
+        cols[c] = static_cast<slot_t>(c);
+      }
+    }
+    const std::span<const uint32_t> surviving_rows =
+        (stub_matches_computed_ && !stub_match_rows_.empty() &&
+         stub_match_rows_.size() < stub_block_row_count_)
+            ? std::span<const uint32_t>(stub_match_rows_)
+            : std::span<const uint32_t>{};
+    if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id, cols,
+                                surviving_rows)) {
+      pos_.page_id = ~0ULL;
+      current_row_.Clear();
+      stub_row_materialized_ = true;
+      return;
+    }
+    stub_cache_->output_ready = true;
   }
   const uint32_t r = pos_.slot;
   current_row_.values_.resize(cols.size());

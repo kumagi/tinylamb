@@ -1278,11 +1278,8 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
             return true;
           }
           if (lm->first == rm->first) {
-            if (lm->first == ValueType::kVarChar && lm->second != 0 &&
-                rm->second != 0 && lm->second != rm->second) {
-              return false;
-            }
-            return true;
+            return lm->first != ValueType::kVarChar || lm->second == 0 ||
+                   rm->second == 0 || lm->second == rm->second;
           }
           return (lm->first == ValueType::kInt64 ||
                   lm->first == ValueType::kDouble) &&

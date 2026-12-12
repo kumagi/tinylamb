@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "common/scope_exit.hpp"
+
 namespace distcomp {
 
 struct JobResult {
@@ -65,23 +67,15 @@ class JobDedupCache {
       return entry->response;
     }
 
-    struct InFlightCleanup {
-      JobDedupCache* cache;
-      uint64_t id;
-      std::shared_ptr<InFlightEntry> entry;
-      bool committed = false;
-      ~InFlightCleanup() {
-        if (!committed) {
-          {
-            std::scoped_lock lk(cache->mu_);
-            entry->has_response = false;
-            entry->done = true;
-            cache->in_flight_.erase(id);
-          }
-          entry->cv.notify_all();
-        }
+    tinylamb::ScopeExit cleanup([&] {
+      {
+        std::scoped_lock lk(mu_);
+        entry->has_response = false;
+        entry->done = true;
+        in_flight_.erase(job_id);
       }
-    } cleanup{this, job_id, entry, false};
+      entry->cv.notify_all();
+    });
 
     std::optional<JobResult> result = execute_fn();
     if (!result.has_value()) {
@@ -97,7 +91,7 @@ class JobDedupCache {
       if (result->cacheable) {
         InsertCompletedLocked(job_id, result->response);
       }
-      cleanup.committed = true;
+      cleanup.Release();
     }
     entry->cv.notify_all();
     return std::move(result->response);

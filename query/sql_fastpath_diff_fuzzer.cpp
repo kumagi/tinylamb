@@ -65,6 +65,10 @@ struct ScopedEnv {
       platform::UnsetEnv(name);
     }
   }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+  ScopedEnv(ScopedEnv&&) = delete;
+  ScopedEnv& operator=(ScopedEnv&&) = delete;
   ~ScopedEnv() {
     if (had_) {
       platform::SetEnv(name_, prev_.c_str());
@@ -181,14 +185,15 @@ bool ExecDdlOrDml(Database& db, const std::string& sql) {
     }
     return ctx.PreCommit() == Status::kSuccess;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "[SQL-FASTPATH-DIFF SETUP EXCEPTION] %s\nSQL: %s\n",
-                 e.what(), sql.c_str());
+    (void)std::fprintf(stderr,
+                       "[SQL-FASTPATH-DIFF SETUP EXCEPTION] %s\nSQL: %s\n",
+                       e.what(), sql.c_str());
     std::ignore = ctx.Abort();
     return false;
   } catch (...) {
-    std::fprintf(stderr,
-                 "[SQL-FASTPATH-DIFF SETUP EXCEPTION] unknown\nSQL: %s\n",
-                 sql.c_str());
+    (void)std::fprintf(stderr,
+                       "[SQL-FASTPATH-DIFF SETUP EXCEPTION] unknown\nSQL: %s\n",
+                       sql.c_str());
     std::ignore = ctx.Abort();
     return false;
   }
@@ -315,8 +320,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   ScopedDb db_fast("fastpath_diff_fast");
   ScopedDb db_ref("fastpath_diff_ref");
   auto fail_setup = [&](const char* stage, const std::string& detail) {
-    std::fprintf(stderr, "[SQL-FASTPATH-DIFF SETUP FAILURE] %s: %s\n", stage,
-                 detail.c_str());
+    (void)std::fprintf(stderr, "[SQL-FASTPATH-DIFF SETUP FAILURE] %s: %s\n",
+                       stage, detail.c_str());
     db_fast.Cleanup();
     db_ref.Cleanup();
     std::abort();
@@ -355,10 +360,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       }
       sql += make_tuple(i);
     }
-    if (!ExecDdlOrDml(*db_fast, sql) || !ExecDdlOrDml(*db_ref, sql)) {
-      return false;
-    }
-    return true;
+    return ExecDdlOrDml(*db_fast, sql) && ExecDdlOrDml(*db_ref, sql);
   };
 
   const int nfact = fdp.ConsumeIntegralInRange<int>(1, 40);
@@ -401,7 +403,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     ExecOut ref_out = RunQuery(*db_ref, sql, /*legacy_fallback=*/true,
                                /*sort_rows=*/!ordered);
     if (!fast_out.ok || !ref_out.ok || fast_out.rows != ref_out.rows) {
-      std::fprintf(
+      (void)std::fprintf(
           stderr,
           "[SQL-FASTPATH-DIFF MISMATCH]\nSQL: %s\n"
           "fast.ok=%d (rows=%zu err=%s)\nref.ok=%d (rows=%zu err=%s)\n",

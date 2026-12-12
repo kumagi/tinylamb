@@ -43,8 +43,8 @@ class LsmIndexIterator {
                    std::string_view begin = "", std::string_view end = "",
                    bool ascending = true);
   ~LsmIndexIterator();
-  LsmIndexIterator(LsmIndexIterator&&) noexcept;
-  LsmIndexIterator& operator=(LsmIndexIterator&&) noexcept;
+  LsmIndexIterator(LsmIndexIterator&& /*other*/) noexcept;
+  LsmIndexIterator& operator=(LsmIndexIterator&& /*other*/) noexcept;
 
   // A cursor error is sticky: once status_ is set, buffered entries are stale
   // and Key()/Value() report no key/value. Do not keep advertising the iterator

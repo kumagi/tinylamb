@@ -727,7 +727,7 @@ struct BitReader {
   BitReader(const char* ptr, const char* e = nullptr) : p(ptr), end(e) {}
   int get1() {
     if (bits == 0) {
-      if (end != nullptr && p >= end) {
+      if (p == nullptr || (end != nullptr && p >= end)) {
         return 0;
       }
       bitbuf = static_cast<uint8_t>(*p++);

@@ -103,15 +103,15 @@ class OnPair16Encoder {
   std::pair<uint16_t, uint8_t> MatchLongest(const char* data,
                                             size_t rem) const noexcept;
 
-  static inline uint64_t LoadUpTo8(const char* p, size_t len) noexcept {
+  static uint64_t LoadUpTo8(std::string_view bytes) noexcept {
     uint64_t w = 0;
-    for (size_t i = 0; i < len; ++i) {
-      w |= static_cast<uint64_t>(static_cast<uint8_t>(p[i])) << (i * 8U);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      w |= static_cast<uint64_t>(static_cast<uint8_t>(bytes[i])) << (i * 8U);
     }
     return w;
   }
 
-  static inline uint64_t PackShortKey(uint64_t word, size_t len) noexcept {
+  static uint64_t PackShortKey(uint64_t word, size_t len) noexcept {
     // Mix length (2..8) into hash key to distinguish zero-byte suffixes.
     return word ^ (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ULL);
   }

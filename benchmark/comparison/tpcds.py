@@ -179,6 +179,11 @@ def prepare(directory, scale, threads):
 
 def arrow_response(client, sql, column_type=None):
     ms, rows, schema = client.sample(sql)
+    numeric = {i for i, field in enumerate(schema)
+               if (field.metadata or {}).get(b"ADBC:postgresql:typname") == b"numeric"}
+    if numeric:
+        rows = [tuple(Decimal(value) if i in numeric and isinstance(value, str) else value
+                      for i, value in enumerate(row)) for row in rows]
     response = {'ms': ms, 'rows': normalize(rows)}
     if column_type is not None:
         response['meta'] = [{'name': field.name, 'type': column_type(field.type)}
@@ -361,26 +366,40 @@ def compare(a, b):
 
     # Augmenting-path bipartite matching on remaining float-tolerant rows so
     # greedy order cannot reject a valid matching.
+    # Rows must agree on dimensions whose values are compared exactly. Use
+    # those dimensions to avoid a dense candidate graph on large results.
+    exact_types = (bool, int, str, bytes, type(None))
+    inexact_columns = {i for rows in (rem_a, rem_b_list) for row in rows
+                       for i, cell in enumerate(row) if type(cell) not in exact_types}
+
+    def dimensions(row):
+        return len(row), tuple((type(cell), cell) for i, cell in enumerate(row)
+                               if i not in inexact_columns)
+
+    candidates = {}
+    for j, row in enumerate(rem_b_list):
+        candidates.setdefault(dimensions(row), []).append(j)
+
     n = len(rem_a)
     adj = [
-        [j for j, other in enumerate(rem_b_list)
-         if len(row) == len(other) and all(cell_equal(x, y) for x, y in zip(row, other))]
+        [j for j in candidates.get(dimensions(row), ())
+         if all(cell_equal(x, y) for x, y in zip(row, rem_b_list[j]))]
         for row in rem_a
     ]
     match_b = [-1] * n
 
     def augment(u, seen):
         for v in adj[u]:
-            if seen[v]:
+            if v in seen:
                 continue
-            seen[v] = True
+            seen.add(v)
             if match_b[v] == -1 or augment(match_b[v], seen):
                 match_b[v] = u
                 return True
         return False
 
     for u in range(n):
-        if not augment(u, [False] * n):
+        if not augment(u, set()):
             return f'unmatched row {rem_a[u]!r}'
     return None
 

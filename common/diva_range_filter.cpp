@@ -17,6 +17,7 @@
 #include "common/diva_range_filter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -30,12 +31,9 @@ namespace tinylamb {
 DivaRangeFilter::DivaRangeFilter() : DivaRangeFilter(Options{}) {}
 
 DivaRangeFilter::DivaRangeFilter(Options options) : options_(options) {
-  if (options_.target_block_size < 4) {
-    options_.target_block_size = 4;
-  }
-  if (options_.max_block_size < options_.target_block_size * 2) {
-    options_.max_block_size = options_.target_block_size * 2;
-  }
+  options_.target_block_size = std::max<size_t>(options_.target_block_size, 4);
+  options_.max_block_size =
+      std::max(options_.max_block_size, options_.target_block_size * 2);
   pivots_.emplace_back();  // "" = -infinity
   blocks_.emplace_back();
 }
@@ -247,13 +245,13 @@ void DivaRangeFilter::SplitBlock(size_t block_idx) {
   if (blk.lcp_len > pivots_[block_idx].size()) {
     return;
   }
-  const uint8_t bytes[4] = {
+  const std::array<uint8_t, 4> bytes = {
       static_cast<uint8_t>((mid_inf >> 24) & 0xFFU),
       static_cast<uint8_t>((mid_inf >> 16) & 0xFFU),
       static_cast<uint8_t>((mid_inf >> 8) & 0xFFU),
       static_cast<uint8_t>(mid_inf & 0xFFU),
   };
-  size_t len = 4;
+  size_t len = bytes.size();
   while (len > 1 && bytes[len - 1] == 0) {
     --len;
   }

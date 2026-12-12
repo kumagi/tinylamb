@@ -1838,9 +1838,8 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
         return true;
       }
       const double got_d = got_num.ToDouble();
-      const double scale =
-          std::max(std::max(std::fabs(got_d), std::fabs(parsed_d)),
-                   std::numeric_limits<double>::min());
+      const double scale = std::max({std::fabs(got_d), std::fabs(parsed_d),
+                                     std::numeric_limits<double>::min()});
       if (std::fabs(got_d - parsed_d) <=
           8.0 * std::numeric_limits<double>::epsilon() * scale) {
         return true;

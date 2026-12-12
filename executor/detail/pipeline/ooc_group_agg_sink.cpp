@@ -2161,21 +2161,20 @@ OocGroupAggSink::~OocGroupAggSink() {
 
 bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
   try {
-    for (const AggregateExpression* agg : aggregates_) {
-      if (agg == nullptr) {
-        continue;
-      }
-      if (agg->GetType() == AggregationType::kAnyValue) {
-        return false;
-      }
-      const auto shape = relational_detail::AggregateAccumulator::AnalyzeShape(
-          agg, &input_schema_);
-      relational_detail::AggregateAccumulator probe(agg, shape);
-      if (!probe.CanSerializePartial()) {
-        return false;
-      }
-    }
-    return true;
+    return std::ranges::all_of(
+        aggregates_, [&](const AggregateExpression* agg) {
+          if (agg == nullptr) {
+            return true;
+          }
+          if (agg->GetType() == AggregationType::kAnyValue) {
+            return false;
+          }
+          const auto shape =
+              relational_detail::AggregateAccumulator::AnalyzeShape(
+                  agg, &input_schema_);
+          relational_detail::AggregateAccumulator probe(agg, shape);
+          return probe.CanSerializePartial();
+        });
   } catch (...) {
     return false;
   }

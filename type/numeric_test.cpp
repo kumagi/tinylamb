@@ -42,8 +42,12 @@ Numeric128 MustParse(std::string_view text,
 std::string BytesFromHex(std::string_view hex) {
   std::string out;
   auto nibble = [](char c) -> uint8_t {
-    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
-    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+    if (c >= '0' && c <= '9') {
+      return static_cast<uint8_t>(c - '0');
+    }
+    if (c >= 'a' && c <= 'f') {
+      return static_cast<uint8_t>(c - 'a' + 10);
+    }
     return static_cast<uint8_t>(c - 'A' + 10);
   };
   for (size_t i = 0; i < hex.size();) {

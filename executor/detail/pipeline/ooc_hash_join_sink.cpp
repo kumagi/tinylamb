@@ -960,10 +960,10 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
     const size_t w_refill =
         per_worker_budget > 0
             ? std::min<size_t>(
-                  QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                  std::min<size_t>(
-                      per_worker_budget,
-                      std::max<size_t>(4096, per_worker_budget / 4)))
+                  {QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+
+                   per_worker_budget,
+                   std::max<size_t>(4096, per_worker_budget / 4)})
             : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
     workers_.resize(worker_count_);
     for (WorkerState& w : workers_) {
@@ -1234,6 +1234,14 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
   struct WorkerSegmentsGuard {
     SpillStore* store{nullptr};
     std::vector<std::vector<OocBuildSpillBucket>>* buckets{nullptr};
+    WorkerSegmentsGuard(
+        SpillStore& spill_store,
+        std::vector<std::vector<OocBuildSpillBucket>>& worker_buckets)
+        : store(&spill_store), buckets(&worker_buckets) {}
+    WorkerSegmentsGuard(const WorkerSegmentsGuard&) = delete;
+    WorkerSegmentsGuard& operator=(const WorkerSegmentsGuard&) = delete;
+    WorkerSegmentsGuard(WorkerSegmentsGuard&&) = delete;
+    WorkerSegmentsGuard& operator=(WorkerSegmentsGuard&&) = delete;
     ~WorkerSegmentsGuard() {
       if (store == nullptr || buckets == nullptr) {
         return;
@@ -1247,7 +1255,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
         }
       }
     }
-  } guard{&ctx->spill_store, &worker_buckets};
+  } guard(ctx->spill_store, worker_buckets);
 
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     WorkerState& w = workers_[wi];
@@ -1309,8 +1317,8 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       continue;
     }
     SpillSegmentWriter merged_writer(&ctx->spill_store, io_buf);
-    for (size_t wi = 0; wi < worker_buckets.size(); ++wi) {
-      OocBuildSpillBucket& wb = worker_buckets[wi][b];
+    for (auto& worker_bucket : worker_buckets) {
+      OocBuildSpillBucket& wb = worker_bucket[b];
       if (wb.row_count == 0 || wb.segment_id == kInvalidSpillSegmentId) {
         continue;
       }
@@ -4071,6 +4079,11 @@ void OocAdaptiveHashProbeSource::DumpExplain(std::ostream& out,
 // --- OocFusedHashProbeAggSink ---
 
 struct OocFusedHashProbeAggSink::SpilledGraceState {
+  SpilledGraceState() = default;
+  SpilledGraceState(const SpilledGraceState&) = delete;
+  SpilledGraceState& operator=(const SpilledGraceState&) = delete;
+  SpilledGraceState(SpilledGraceState&&) = delete;
+  SpilledGraceState& operator=(SpilledGraceState&&) = delete;
   SpillStore* spill_store{nullptr};
   SpillStore::LifetimeTokenHandle spill_store_alive;
   std::vector<std::unique_ptr<SpillSegmentWriter>> p_writers;
@@ -4127,12 +4140,9 @@ bool OocFusedHashProbeAggSink::SupportsParallelConsume() const noexcept {
       relational_detail::ContainsQuery(join_ctx_->spec.residual_predicate)) {
     return false;
   }
-  for (const auto& op : post_join_ops_) {
-    if (op == nullptr || !op->IsParallelSafe()) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(post_join_ops_, [](const auto& op) {
+    return op != nullptr && op->IsParallelSafe();
+  });
 }
 
 Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
@@ -4209,8 +4219,8 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
       }
       const int off =
           agg_in.Offset(ae->Child()->AsColumnValue().GetColumnName());
-      if (off < 0 || static_cast<size_t>(off) >= left_cols_count ||
-          static_cast<size_t>(off) > std::numeric_limits<slot_t>::max()) {
+      if (off < 0 || std::cmp_greater_equal(off, left_cols_count) ||
+          std::cmp_greater(off, std::numeric_limits<slot_t>::max())) {
         all_fast = false;
         break;
       }
@@ -4725,7 +4735,7 @@ Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* /*ctx*/,
       join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
   QueryMemoryGrant::LocalBatchCache* cache_ptr =
       grant_cache_.has_value() ? &*grant_cache_ : nullptr;
-  WorkerState* w = &workers_[0];
+  WorkerState* w = workers_.data();
 
   for (size_t r = 0; r < input.Size(); ++r) {
     Row row = input.RowAt(r);
@@ -4783,6 +4793,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
             : store(s), segs(sg) {}
         ProbeSegGuard(const ProbeSegGuard&) = delete;
         ProbeSegGuard& operator=(const ProbeSegGuard&) = delete;
+        ProbeSegGuard(ProbeSegGuard&&) = delete;
+        ProbeSegGuard& operator=(ProbeSegGuard&&) = delete;
         ~ProbeSegGuard() {
           if (!committed && store != nullptr && segs != nullptr) {
             for (SpillSegmentId seg : *segs) {
@@ -4871,7 +4883,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
     grace_probe.grant_cache_ = std::move(grant_cache_);
     grant_cache_.reset();
 
-    WorkerState* w = &workers_[0];
+    WorkerState* w = workers_.data();
     while (true) {
       w->joined_scratch.Reset();
       ASSIGN_OR_RETURN(

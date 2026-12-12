@@ -3237,8 +3237,7 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
             nulls += static_cast<uint64_t>(__builtin_popcount(nbits[b]));
           }
           if ((rc & 7U) != 0U) {
-            const uint8_t mask =
-                static_cast<uint8_t>(0xFFU << (8U - (rc & 7U)));
+            const auto mask = static_cast<uint8_t>(0xFFU << (8U - (rc & 7U)));
             nulls += static_cast<uint64_t>(
                 __builtin_popcount(nbits[full_bytes] & mask));
           }

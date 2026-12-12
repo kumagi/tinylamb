@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +29,7 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -88,7 +91,7 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
                             Column("ts", ValueType::kInt64),
                             Column("v", ValueType::kInt64),
                             Column("d", ValueType::kDouble)});
-  std::mt19937_64 rng(12345);
+  auto rng = SeededTestRng<std::mt19937_64>(12345);
   std::vector<Row> rows;
   rows.reserve(2048);
   for (size_t i = 0; i < 2048; ++i) {
@@ -141,7 +144,7 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
       const Value& a = coeval_out[w][r];
       const Value& b = legacy_out[w][r];
       ASSERT_EQ(a.type, b.type) << "w=" << w << " r=" << r;
-      if (a.type == ValueType::kDouble) {
+      if (a.type == ValueType::kDouble && specs[w]->function != "CUME_DIST") {
         EXPECT_NEAR(a.value.double_value, b.value.double_value, 1e-12)
             << "w=" << w << " r=" << r;
       } else {
@@ -180,7 +183,7 @@ TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
   const Schema schema("bench", {Column("g", ValueType::kInt64),
                                 Column("ts", ValueType::kInt64),
                                 Column("v", ValueType::kInt64)});
-  std::mt19937_64 rng(777);
+  auto rng = SeededTestRng<std::mt19937_64>(777);
   std::vector<Row> rows;
   rows.reserve(kNumRows);
   for (size_t i = 0; i < kNumRows; ++i) {
@@ -225,29 +228,27 @@ TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
     }
   }
 
-  constexpr int kIters = 3;
-  auto t0 = std::chrono::steady_clock::now();
-  for (int it = 0; it < kIters; ++it) {
-    ASSERT_EQ(relational_detail::ComputeWindowColumns(
-                  *context_, ptrs, rows, schema, nullptr, {}, &legacy_out,
-                  false),
-              Status::kSuccess);
+  // Alternate order so a burst of concurrent CTest work cannot affect
+  // just one implementation. Compare medians to limit scheduling noise.
+  constexpr size_t kIters = 5;
+  std::array<double, kIters> legacy_times{};
+  std::array<double, kIters> coeval_times{};
+  for (size_t it = 0; it < kIters; ++it) {
+    for (bool coeval : {it % 2 == 0, it % 2 != 0}) {
+      auto& output = coeval ? coeval_out : legacy_out;
+      const auto start = std::chrono::steady_clock::now();
+      const Status st = relational_detail::ComputeWindowColumns(
+          *context_, ptrs, rows, schema, nullptr, {}, &output, coeval);
+      const auto elapsed = std::chrono::steady_clock::now() - start;
+      ASSERT_EQ(st, Status::kSuccess);
+      (coeval ? coeval_times : legacy_times)[it] =
+          std::chrono::duration<double, std::milli>(elapsed).count();
+    }
   }
-  auto t1 = std::chrono::steady_clock::now();
-
-  auto t2 = std::chrono::steady_clock::now();
-  for (int it = 0; it < kIters; ++it) {
-    ASSERT_EQ(relational_detail::ComputeWindowColumns(
-                  *context_, ptrs, rows, schema, nullptr, {}, &coeval_out,
-                  true),
-              Status::kSuccess);
-  }
-  auto t3 = std::chrono::steady_clock::now();
-
-  const double legacy_ms =
-      std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
-  const double coeval_ms =
-      std::chrono::duration<double, std::milli>(t3 - t2).count() / kIters;
+  std::ranges::sort(legacy_times);
+  std::ranges::sort(coeval_times);
+  const double legacy_ms = legacy_times[kIters / 2];
+  const double coeval_ms = coeval_times[kIters / 2];
   std::cout << "[BENCH WindowCoEval] rows=" << kNumRows
             << " partitions=" << kNumPartitions << " windows=" << ptrs.size()
             << " legacy=" << legacy_ms << "ms coeval=" << coeval_ms

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <new>
 #include <ostream>
 #include <string>
 #include <typeinfo>
@@ -46,13 +47,20 @@ namespace {
 constexpr size_t kFastInMinListSize = 4;
 constexpr uint64_t kMaxDenseBitsetSpan = 65535ULL;
 
-std::atomic<bool> g_fast_in_disabled{[]() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_IN");
-  return env != nullptr && env[0] != '\0' && env[0] != '0';
-}()};
+std::atomic<bool>& FastInDisabledFlag() noexcept {
+  static std::atomic<bool> disabled{[]() noexcept {
+    try {
+      const char* env = platform::GetEnv("TINYLAMB_DISABLE_FAST_IN");
+      return env != nullptr && env[0] != '\0' && env[0] != '0';
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+  }()};
+  return disabled;
+}
 
 [[nodiscard]] inline uint64_t MixInt64(int64_t v) noexcept {
-  uint64_t x = static_cast<uint64_t>(v);
+  auto x = static_cast<uint64_t>(v);
   x ^= x >> 33U;
   x *= 0xff51afd7ed558ccdULL;
   x ^= x >> 33U;
@@ -280,7 +288,7 @@ InExpression::InExpression(Expression child, std::vector<Expression> list)
 
 std::optional<Value> InExpression::TryFastProbe(
     const Value& test) const noexcept {
-  if (g_fast_in_disabled.load(std::memory_order_relaxed) ||
+  if (FastInDisabledFlag().load(std::memory_order_relaxed) ||
       !compiled_.ValidForSize(list_.size())) {
     return std::nullopt;
   }
@@ -288,7 +296,7 @@ std::optional<Value> InExpression::TryFastProbe(
 }
 
 void InExpression::SetFastInDisabledForTest(bool disabled) noexcept {
-  g_fast_in_disabled.store(disabled, std::memory_order_relaxed);
+  FastInDisabledFlag().store(disabled, std::memory_order_relaxed);
 }
 
 std::unordered_set<ColumnName> InExpression::TouchedColumns() const {

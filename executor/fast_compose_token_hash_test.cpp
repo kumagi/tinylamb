@@ -11,6 +11,7 @@
 
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/detail/columnar_join.hpp"
 #include "executor/detail/columnar_table.hpp"
@@ -27,30 +28,6 @@
 
 namespace tinylamb {
 namespace {
-
-class ScopedEnvFlag {
- public:
-  ScopedEnvFlag(const char* name, const char* value) : name_(name) {
-    const char* prev = ::tinylamb::platform::GetEnv(name_);
-    if (prev != nullptr) {
-      had_prev_ = true;
-      prev_ = prev;
-    }
-    ::tinylamb::platform::SetEnv(name_, value, 1);
-  }
-  ~ScopedEnvFlag() {
-    if (had_prev_) {
-      ::tinylamb::platform::SetEnv(name_, prev_.c_str(), 1);
-    } else {
-      ::tinylamb::platform::UnsetEnv(name_);
-    }
-  }
-
- private:
-  const char* name_;
-  bool had_prev_{false};
-  std::string prev_;
-};
 
 TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
   Schema schema("t", {Column("a", ValueType::kInt64),
@@ -86,8 +63,8 @@ TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
 
   auto t0 = std::chrono::steady_clock::now();
   for (int64_t k = 0; k < 20; ++k) {
-    const int64_t c1 = 100 + k * 25;
-    const int64_t c2 = 50 + k * 15;
+    const int64_t c1 = 100 + (k * 25);
+    const int64_t c2 = 50 + (k * 15);
     Expression expr = BinaryExpressionExp(
         BinaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
                             BinaryOperation::kGreaterThanEquals,
@@ -97,9 +74,13 @@ TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
                             BinaryOperation::kLessThan,
                             ConstantValueExp(Value(c2))));
     auto bc = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(bc.has_value());
+    if (!bc.has_value()) {
+      FAIL() << "Predicate compilation failed";
+    }
     auto jit = JitBranchlessProgram::Compile(*bc, schema);
-    ASSERT_TRUE(jit.has_value());
+    if (!jit.has_value()) {
+      FAIL() << "Predicate compilation failed";
+    }
     ASSERT_TRUE(jit->Filter(inputs, kRows, keep.data()));
 
     size_t matched = 0;
@@ -120,10 +101,10 @@ TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
   // a brand new LLVM module).
   auto t2 = std::chrono::steady_clock::now();
   {
-    ScopedEnvFlag disable("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
     for (int64_t k = 0; k < 20; ++k) {
-      const int64_t c1 = 100 + k * 25;
-      const int64_t c2 = 50 + k * 15;
+      const int64_t c1 = 100 + (k * 25);
+      const int64_t c2 = 50 + (k * 15);
       Expression expr = BinaryExpressionExp(
           BinaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
                               BinaryOperation::kGreaterThanEquals,
@@ -133,9 +114,13 @@ TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
                               BinaryOperation::kLessThan,
                               ConstantValueExp(Value(c2))));
       auto bc = BytecodeCompiler::Compile(expr, schema);
-      ASSERT_TRUE(bc.has_value());
+      if (!bc.has_value()) {
+        FAIL() << "Predicate compilation failed";
+      }
       auto jit = JitBranchlessProgram::Compile(*bc, schema);
-      ASSERT_TRUE(jit.has_value());
+      if (!jit.has_value()) {
+        FAIL() << "Predicate compilation failed";
+      }
     }
   }
   auto t3 = std::chrono::steady_clock::now();
@@ -231,7 +216,7 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
   size_t same_off = 0;
   size_t cross_off = 0;
   {
-    ScopedEnvFlag disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
     same_off = run_join(1024, 4096, true);
     cross_off = run_join(1024, 4096, false);
   }
@@ -293,7 +278,7 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
   const size_t warm_on = run_bench();
   size_t warm_off = 0;
   {
-    ScopedEnvFlag disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
     warm_off = run_bench();
   }
   EXPECT_EQ(warm_on, warm_off);
@@ -305,7 +290,7 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
   }
   auto t1 = std::chrono::steady_clock::now();
   {
-    ScopedEnvFlag disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
     for (int i = 0; i < kIters; ++i) {
       EXPECT_EQ(run_bench(), warm_off);
     }
@@ -320,7 +305,7 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
             << "TokenHash=" << on_ms << "ms vs StringHash=" << off_ms
             << "ms (" << (off_ms / std::max(0.001, on_ms)) << "x speedup)\n";
 
-  (void)ctx.Abort();
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   db->DeleteAll();
 }
 

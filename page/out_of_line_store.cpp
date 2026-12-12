@@ -19,6 +19,8 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
@@ -35,15 +37,13 @@ namespace tinylamb {
 namespace {
 
 void AppendU32(std::string* dst, uint32_t v) {
-  char buf[sizeof(uint32_t)];
-  std::memcpy(buf, &v, sizeof(v));
-  dst->append(buf, sizeof(v));
+  const auto bytes = std::bit_cast<std::array<char, sizeof(v)>>(v);
+  dst->append(bytes.data(), bytes.size());
 }
 
 void AppendU64(std::string* dst, uint64_t v) {
-  char buf[sizeof(uint64_t)];
-  std::memcpy(buf, &v, sizeof(v));
-  dst->append(buf, sizeof(v));
+  const auto bytes = std::bit_cast<std::array<char, sizeof(v)>>(v);
+  dst->append(bytes.data(), bytes.size());
 }
 
 bool ReadU32(std::string_view* src, uint32_t* out) noexcept {
@@ -205,6 +205,8 @@ struct ScopedFd {
   }
   ScopedFd(const ScopedFd&) = delete;
   ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&&) = delete;
+  ScopedFd& operator=(ScopedFd&&) = delete;
 };
 
 struct DeferredUnlinkRegistry {
@@ -214,6 +216,8 @@ struct DeferredUnlinkRegistry {
 };
 
 DeferredUnlinkRegistry& GetDeferredUnlinkRegistry() {
+  // Stores with static storage duration can still unlink during shutdown.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* registry = new DeferredUnlinkRegistry();
   return *registry;
 }
@@ -242,6 +246,8 @@ struct OutOfLineStore::PendingSpillFile {
       : fd(f), store_pending_spill_bytes(std::move(counter)) {}
   PendingSpillFile(const PendingSpillFile&) = delete;
   PendingSpillFile& operator=(const PendingSpillFile&) = delete;
+  PendingSpillFile(PendingSpillFile&&) = delete;
+  PendingSpillFile& operator=(PendingSpillFile&&) = delete;
   ~PendingSpillFile() {
     if (fd >= 0) {
       platform::ReleaseFile(fd);
@@ -259,7 +265,7 @@ struct OutOfLineStore::PendingSpillFile {
 
   std::mutex append_mu;
   Status Append(std::string_view data, uint64_t* out_offset) {
-    std::lock_guard<std::mutex> lock(append_mu);
+    std::scoped_lock lock(append_mu);
     if (fd < 0) {
       return StatusError(StatusCode::kIOError,
                          "pending out-of-line spill file is not open");
@@ -276,7 +282,7 @@ struct OutOfLineStore::PendingSpillFile {
                          "out-of-line value");
     }
     const uint64_t write_offset = next_offset;
-    constexpr size_t kSliceBytes = 64 * 1024;
+    constexpr size_t kSliceBytes = size_t{64} * 1024;
     size_t pos = 0;
     while (pos < data.size()) {
       if (budget.ConsumeInjectedSpillIoFailure()) {
@@ -333,7 +339,7 @@ OutOfLineStore::OutOfLineStore(std::string db_name)
 
 OutOfLineStore::~OutOfLineStore() {
   auto& reg = GetDeferredUnlinkRegistry();
-  std::lock_guard<std::mutex> lock(reg.mu);
+  std::scoped_lock lock(reg.mu);
   reg.pending.erase(this);
 }
 
@@ -393,7 +399,7 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
     return StatusError(StatusCode::kInvalidArgument,
                        "out-of-line chunk size must be positive");
   }
-  const uint32_t chunk_count =
+  const auto chunk_count =
       static_cast<uint32_t>((payload.size() + chunk_size - 1) / chunk_size);
   const uint32_t whole_crc = Crc32cOf(payload.data(), payload.size());
   MemValueEntry entry;
@@ -421,7 +427,7 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
   } else {
     std::shared_ptr<PendingSpillFile> spill_file;
     {
-      std::lock_guard<std::mutex> lock(dir_mu_);
+      std::scoped_lock lock(dir_mu_);
       if (const auto it = pending_spill_by_txn_.find(txn_id);
           it != pending_spill_by_txn_.end()) {
         spill_file = it->second;
@@ -430,7 +436,7 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
     if (spill_file == nullptr) {
       ASSIGN_OR_RETURN(std::shared_ptr<PendingSpillFile>, opened,
                        OpenPendingSpillFile());
-      std::lock_guard<std::mutex> lock(dir_mu_);
+      std::scoped_lock lock(dir_mu_);
       auto [it, inserted] =
           pending_spill_by_txn_.emplace(txn_id, std::move(opened));
       spill_file = it->second;
@@ -453,7 +459,7 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
   auto entry_sp = std::make_shared<MemValueEntry>(std::move(entry));
   OutOfLineValueId id;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     id = GenerateUniqueIdLocked();
     pending_by_txn_[txn_id].emplace(id, std::move(entry_sp));
   }
@@ -470,7 +476,7 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
 void OutOfLineStore::CommitTxn(txn_id_t txn_id) {
   std::shared_ptr<PendingSpillFile> dropped_spill;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     if (const auto sit = pending_spill_by_txn_.find(txn_id);
         sit != pending_spill_by_txn_.end()) {
       dropped_spill = std::move(sit->second);
@@ -492,7 +498,7 @@ void OutOfLineStore::CommitTxn(txn_id_t txn_id) {
 }
 
 uint64_t OutOfLineStore::CurrentCommitEpoch() const {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   return commit_epoch_;
 }
 
@@ -502,7 +508,7 @@ void OutOfLineStore::AbortTxn(txn_id_t txn_id) {
       dropped;
   std::shared_ptr<PendingSpillFile> dropped_spill;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     if (const auto sit = pending_spill_by_txn_.find(txn_id);
         sit != pending_spill_by_txn_.end()) {
       dropped_spill = std::move(sit->second);
@@ -517,7 +523,7 @@ void OutOfLineStore::AbortTxn(txn_id_t txn_id) {
 }
 
 std::shared_ptr<const OutOfLineGenerationPin> OutOfLineStore::AcquirePin() {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   auto pin = std::make_shared<OutOfLineGenerationPin>();
   pin->segment_ids.reserve(segments_.size());
   for (const auto& [seg_id, meta] : segments_) {
@@ -533,7 +539,7 @@ std::shared_ptr<const OutOfLineGenerationPin> OutOfLineStore::AcquirePin() {
 
 StatusOr<uint64_t> OutOfLineStore::LogicalLength(
     txn_id_t txn_id, const OutOfLineValueId& id) const {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   if (txn_id != 0) {
     if (const auto tit = pending_by_txn_.find(txn_id);
         tit != pending_by_txn_.end()) {
@@ -623,7 +629,7 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
   std::shared_ptr<const MemValueEntry> mem_snap;
   std::vector<std::pair<uint32_t, ChunkLoc>> disk_chunks;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     if (txn_id != 0) {
       if (const auto tit = pending_by_txn_.find(txn_id);
           tit != pending_by_txn_.end()) {
@@ -654,8 +660,8 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
       }
       total_length = disk.total_length;
       chunk_size = disk.chunk_size;
-      const uint32_t first_chunk = static_cast<uint32_t>(offset / chunk_size);
-      const uint32_t last_chunk =
+      const auto first_chunk = static_cast<uint32_t>(offset / chunk_size);
+      const auto last_chunk =
           static_cast<uint32_t>((offset + count - 1) / chunk_size);
       if (last_chunk >= disk.chunks.size()) {
         return StatusError(StatusCode::kCorrupt,
@@ -676,9 +682,9 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
     if (count == 0) {
       return std::string();
     }
-    const uint32_t first_chunk =
+    const auto first_chunk =
         static_cast<uint32_t>(offset / mem_snap->chunk_size);
-    const uint32_t last_chunk =
+    const auto last_chunk =
         static_cast<uint32_t>((offset + count - 1) / mem_snap->chunk_size);
     if (last_chunk >= mem_snap->chunks.size()) {
       return StatusError(StatusCode::kCorrupt,
@@ -715,7 +721,7 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
         }
         chunk_view = mc.data;
       }
-      const size_t in_chunk = static_cast<size_t>(cur % mem_snap->chunk_size);
+      const auto in_chunk = static_cast<size_t>(cur % mem_snap->chunk_size);
       if (in_chunk > chunk_view.size()) {
         return StatusError(StatusCode::kCorrupt,
                            "out-of-line chunk shorter than offset");
@@ -738,7 +744,7 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
   std::string chunk_buf;
   for (const auto& [chunk_no, loc] : disk_chunks) {
     RETURN_IF_FAIL(ReadChunkFromDisk(id, chunk_no, loc, &chunk_buf));
-    const size_t in_chunk = static_cast<size_t>(cur % chunk_size);
+    const auto in_chunk = static_cast<size_t>(cur % chunk_size);
     if (in_chunk > chunk_buf.size()) {
       return StatusError(StatusCode::kCorrupt,
                          "out-of-line chunk shorter than offset");
@@ -764,7 +770,7 @@ StatusOr<std::string> OutOfLineStore::ReadFull(txn_id_t txn_id,
 
 bool OutOfLineStore::HasCommittedValue(const OutOfLineValueId& id,
                                        uint64_t expected_length) const {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
     return mit->second->total_length == expected_length;
   }
@@ -777,7 +783,7 @@ bool OutOfLineStore::HasCommittedValue(const OutOfLineValueId& id,
 Status OutOfLineStore::VerifyAll() const {
   std::vector<std::pair<OutOfLineValueId, std::pair<uint64_t, uint32_t>>> items;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     items.reserve(committed_mem_.size() + committed_disk_.size());
     for (const auto& [id, e] : committed_mem_) {
       items.emplace_back(id, std::make_pair(e->total_length, e->whole_crc32c));
@@ -808,7 +814,7 @@ Status OutOfLineStore::StageRecoveryChunk(txn_id_t owner,
   uint32_t dup_crc = 0;
   bool verify_dup_spill = false;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     if (const auto oit = recovery_staging_.find(owner);
         oit != recovery_staging_.end()) {
       if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
@@ -870,7 +876,7 @@ Status OutOfLineStore::StageRecoveryChunk(txn_id_t owner,
       // Install or adopt the canonical spill_file under dir_mu_ BEFORE
       // appending so concurrent StageRecoveryChunk calls for the same
       // (owner, id) always append to the same file and never orphan offsets.
-      std::lock_guard<std::mutex> lock(dir_mu_);
+      std::scoped_lock lock(dir_mu_);
       auto& pending = recovery_staging_[owner][id];
       if (pending.spill_file == nullptr) {
         pending.spill_file = std::move(opened);
@@ -884,7 +890,7 @@ Status OutOfLineStore::StageRecoveryChunk(txn_id_t owner,
   }
 
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     auto& pending = recovery_staging_[owner][id];
     if (spill_file_to_store != nullptr && pending.spill_file == nullptr) {
       pending.spill_file = std::move(spill_file_to_store);
@@ -905,7 +911,7 @@ Status OutOfLineStore::SealRecoveryValue(
   // verification, CRC32C, and spill I/O run outside dir_mu_.
   RecoveryPending staged_pending;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     if (const auto dit = committed_disk_.find(id);
         dit != committed_disk_.end()) {
       const DiskValueEntry& existing = dit->second;
@@ -1047,7 +1053,7 @@ Status OutOfLineStore::SealRecoveryValue(
     entry.spill_file = std::move(staged_pending.spill_file);
   }
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     entry.commit_epoch = ++commit_epoch_;
     committed_mem_.emplace(
         id, std::make_shared<const MemValueEntry>(std::move(entry)));
@@ -1058,7 +1064,7 @@ Status OutOfLineStore::SealRecoveryValue(
 void OutOfLineStore::DiscardRecoveryStaging() {
   decltype(recovery_staging_) dropped;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     dropped = std::move(recovery_staging_);
     recovery_staging_.clear();
   }
@@ -1121,7 +1127,7 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
   frame_hasher.Update(header.data() + 4, header.size() - 4);
   Crc32c payload_hasher;
 
-  constexpr size_t kStreamBufBytes = 64 * 1024;
+  constexpr size_t kStreamBufBytes = size_t{64} * 1024;
   std::string buf(std::min<size_t>(kStreamBufBytes, payload_len), '\0');
   size_t copied = 0;
   while (copied < payload_len) {
@@ -1139,9 +1145,9 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
                        "spilled out-of-line chunk CRC32C mismatch on pack");
   }
   const uint32_t frame_crc = frame_hasher.Finalize();
-  char footer[kFrameFooterBytes];
-  std::memcpy(footer, &frame_crc, sizeof(frame_crc));
-  RETURN_IF_FAIL(WriteAllAt(sfd.fd, footer, sizeof(footer),
+  const auto footer =
+      std::bit_cast<std::array<char, kFrameFooterBytes>>(frame_crc);
+  RETURN_IF_FAIL(WriteAllAt(sfd.fd, footer.data(), footer.size(),
                             offset + kFrameHeaderBytes + payload_len));
   *out_crc = frame_crc;
   *out_frame_len = static_cast<uint32_t>(kFrameOverheadBytes + payload_len);
@@ -1149,14 +1155,14 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
 }
 
 Status OutOfLineStore::PackCommittedToSegments() {
-  std::lock_guard<std::mutex> pack_lock(pack_mu_);
+  std::scoped_lock pack_lock(pack_mu_);
   std::vector<std::pair<OutOfLineValueId, std::shared_ptr<const MemValueEntry>>>
       to_pack;
   uint64_t cur_seg = 0;
   uint64_t cur_offset = 0;
   uint64_t next_seg = 1;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     if (committed_mem_.empty()) {
       return Status::kSuccess;
     }
@@ -1188,7 +1194,7 @@ Status OutOfLineStore::PackCommittedToSegments() {
     if (it != updated_segments.end()) {
       return it->second;
     }
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     auto existing = segments_.find(seg_id);
     if (existing != segments_.end()) {
       return updated_segments.emplace(seg_id, existing->second).first->second;
@@ -1260,7 +1266,7 @@ Status OutOfLineStore::PackCommittedToSegments() {
   }
 
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     for (const auto& [seg_id, meta] : updated_segments) {
       segments_.insert_or_assign(seg_id, meta);
     }
@@ -1286,7 +1292,7 @@ Status OutOfLineStore::SerializeDirectory(std::string* out) const {
   std::vector<SegmentMeta> segs;
   std::vector<std::pair<OutOfLineValueId, DiskValueEntry>> disk_entries;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     next_seg = next_segment_id_;
     active_seg = active_segment_id_;
     segs.reserve(segments_.size());
@@ -1389,11 +1395,11 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     }
     int64_t file_size = 0;
     if (platform::FileSize(sfd.fd, &file_size) != 0 || file_size < 0 ||
-        file_size < static_cast<int64_t>(m.committed_end)) {
+        std::cmp_less(file_size, m.committed_end)) {
       return StatusError(StatusCode::kCorrupt,
                          "truncated blob segment file: " + path);
     }
-    if (file_size > static_cast<int64_t>(m.committed_end)) {
+    if (std::cmp_greater(file_size, m.committed_end)) {
       segments_to_truncate.emplace_back(path, m.committed_end);
     }
     if (!loaded_segs.emplace(m.segment_id, m).second) {
@@ -1445,7 +1451,7 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
       return StatusError(StatusCode::kCorrupt,
                          "invalid out-of-line value metadata");
     }
-    const uint64_t expected_chunks = (e.total_length - 1) / e.chunk_size + 1;
+    const uint64_t expected_chunks = ((e.total_length - 1) / e.chunk_size) + 1;
     if (expected_chunks != e.chunk_count) {
       return StatusError(StatusCode::kCorrupt,
                          "out-of-line value chunk_count mismatch");
@@ -1504,7 +1510,7 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     decltype(pending_spill_by_txn_) dropped_pending_spills;
     decltype(recovery_staging_) dropped_recovery;
     {
-      std::lock_guard<std::mutex> lock(dir_mu_);
+      std::scoped_lock lock(dir_mu_);
       next_segment_id_ = next_seg;
       active_segment_id_ = active_seg;
       segments_ = std::move(loaded_segs);
@@ -1539,7 +1545,7 @@ void OutOfLineStore::SweepOrphanSegments() {
   std::unordered_set<uint64_t> referenced_segs;
   std::unordered_set<uint64_t> pinned_segs;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     referenced_segs.reserve(segments_.size());
     for (const auto& [sid, meta] : segments_) {
       (void)meta;
@@ -1603,7 +1609,7 @@ void OutOfLineStore::ResetInMemory() {
     decltype(pending_spill_by_txn_) dropped_pending_spills;
     decltype(recovery_staging_) dropped_recovery;
     {
-      std::lock_guard<std::mutex> lock(dir_mu_);
+      std::scoped_lock lock(dir_mu_);
       next_segment_id_ = 1;
       active_segment_id_ = 0;
       commit_epoch_ = 0;
@@ -1620,7 +1626,7 @@ void OutOfLineStore::ResetInMemory() {
     }
   }
   auto& reg = GetDeferredUnlinkRegistry();
-  std::lock_guard<std::mutex> lock(reg.mu);
+  std::scoped_lock lock(reg.mu);
   reg.pending.erase(this);
 }
 
@@ -1649,7 +1655,7 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   // First pack any committed in-memory values so everything live is on disk.
   RETURN_IF_FAIL(PackCommittedToSegments());
 
-  std::lock_guard<std::mutex> pack_lock(pack_mu_);
+  std::scoped_lock pack_lock(pack_mu_);
   OutOfLineGcResult result;
 
   // Snapshot directory & pin state under dir_mu_.
@@ -1660,7 +1666,7 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   uint64_t active_seg = 0;
   uint64_t next_seg = 1;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     segs_snap = segments_;
     disk_snap = committed_disk_;
     pinned = CollectPinnedSegmentsLocked();
@@ -1730,12 +1736,12 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   // cross-multiplication so strict weak ordering holds for arbitrary 64-bit
   // byte counts (IEEE double loses precision above 2^53).
   std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
-    const unsigned __int128 lhs =
-        static_cast<unsigned __int128>(a.live_bytes) *
-        static_cast<unsigned __int128>(b.stored_bytes - b.live_bytes);
-    const unsigned __int128 rhs =
-        static_cast<unsigned __int128>(b.live_bytes) *
-        static_cast<unsigned __int128>(a.stored_bytes - a.live_bytes);
+    const __uint128_t lhs =
+        static_cast<__uint128_t>(a.live_bytes) *
+        static_cast<__uint128_t>(b.stored_bytes - b.live_bytes);
+    const __uint128_t rhs =
+        static_cast<__uint128_t>(b.live_bytes) *
+        static_cast<__uint128_t>(a.stored_bytes - a.live_bytes);
     if (lhs != rhs) {
       return lhs < rhs;
     }
@@ -1828,7 +1834,7 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   // Publish updated directory in memory (caller will now write & publish the
   // full checkpoint before unlinking `reclaimable_segment_ids`).
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     segments_ = std::move(segs_snap);
     committed_disk_ = std::move(disk_snap);
     active_segment_id_ = cur_seg;
@@ -1844,7 +1850,7 @@ void OutOfLineStore::UnlinkReclaimableSegments(
   std::unordered_set<uint64_t> active_segs;
   std::unordered_set<uint64_t> pinned_segs;
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
+    std::scoped_lock lock(dir_mu_);
     pinned_segs = CollectPinnedSegmentsLocked();
     for (const auto& [sid, meta] : segments_) {
       active_segs.insert(sid);
@@ -1854,7 +1860,7 @@ void OutOfLineStore::UnlinkReclaimableSegments(
                                          segment_ids.end());
   {
     auto& reg = GetDeferredUnlinkRegistry();
-    std::lock_guard<std::mutex> lock(reg.mu);
+    std::scoped_lock lock(reg.mu);
     if (const auto it = reg.pending.find(this); it != reg.pending.end()) {
       to_unlink.insert(it->second.begin(), it->second.end());
       reg.pending.erase(it);
@@ -1880,7 +1886,7 @@ void OutOfLineStore::UnlinkReclaimableSegments(
   }
   if (!retry_ids.empty()) {
     auto& reg = GetDeferredUnlinkRegistry();
-    std::lock_guard<std::mutex> lock(reg.mu);
+    std::scoped_lock lock(reg.mu);
     auto& pending = reg.pending[this];
     pending.insert(retry_ids.begin(), retry_ids.end());
   }
@@ -1912,17 +1918,17 @@ void OutOfLineStore::ResetIoStats() noexcept {
 }
 
 size_t OutOfLineStore::CommittedValueCount() const {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   return committed_disk_.size() + committed_mem_.size();
 }
 
 size_t OutOfLineStore::SegmentCount() const {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   return segments_.size();
 }
 
 std::vector<uint64_t> OutOfLineStore::ActiveSegmentIds() const {
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::scoped_lock lock(dir_mu_);
   std::vector<uint64_t> ids;
   ids.reserve(segments_.size());
   for (const auto& [sid, meta] : segments_) {

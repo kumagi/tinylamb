@@ -42,8 +42,8 @@ constexpr bool kOomInjectionEnabled = true;
   if (allocations_before_failure > 0) {
     --allocations_before_failure;
   }
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
-  // global operator new.
+  // The replacement global operator new must allocate without calling itself.
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
   if (void* result = std::malloc(bytes == 0 ? 1 : bytes)) {
     return result;
   }
@@ -51,8 +51,8 @@ constexpr bool kOomInjectionEnabled = true;
 }
 
 [[gnu::noinline]] void operator delete(void* ptr) noexcept {
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
-  // paired global delete.
+  // The replacement global operator delete pairs with the malloc above.
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
   std::free(ptr);
 }
 void operator delete(void* ptr, std::size_t /*unused*/) noexcept {

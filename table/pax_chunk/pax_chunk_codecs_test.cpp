@@ -720,6 +720,7 @@ TEST(PaxChunkCodecsTest, FastColumnSumExcludesNullsFromCount) {
     }
   }
   std::vector<Row> all_null;
+  all_null.reserve(11);
   for (int64_t i = 0; i < 11; ++i) {
     all_null.push_back(Row({Value(i), Value()}));
   }
@@ -2441,7 +2442,7 @@ TEST(PaxChunkCodecsTest, UnsignedColumnsRejectedBySignedPushdownKernels) {
   Column ucol("u", ValueType::kInt64);
   ucol.SetUnsigned(true);
   const Schema schema("u64_tbl", {Column("k", ValueType::kInt64), ucol});
-  const int64_t high_u64 = static_cast<int64_t>((uint64_t{1} << 63) + 5ULL);
+  const auto high_u64 = static_cast<int64_t>((uint64_t{1} << 63) + 5ULL);
   const auto run = fuzz::MakeRun(
       {Row({Value(1), Value(high_u64)}), Row({Value(2), Value(3)})}, schema);
   const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
@@ -2855,20 +2856,19 @@ TEST(PaxChunkCodecsTest, OptFsstCompressionAndRoundTrip) {
   constexpr size_t kRows = 4096;
   std::vector<Row> rows;
   rows.reserve(kRows);
-  static constexpr const char* kPrefixes[] = {
-      "/catalog/electronics/department/",
-      "/catalog/home-garden/department/",
-      "/analytics/queries/tpcds/report/",
-      "/assets/images/products/gallery/"};
-  static constexpr const char* kAdjs[] = {
-      "enterprise-grade", "high-efficiency", "ultra-compact", "water-resistant",
-      "multi-channel",    "precision-built", "zero-latency",  "next-generation"};
-  static constexpr const char* kNouns[] = {
+  static constexpr std::array kPrefixes{
+      "/catalog/electronics/department/", "/catalog/home-garden/department/",
+      "/analytics/queries/tpcds/report/", "/assets/images/products/gallery/"};
+  static constexpr std::array kAdjs{"enterprise-grade", "high-efficiency",
+                                    "ultra-compact",    "water-resistant",
+                                    "multi-channel",    "precision-built",
+                                    "zero-latency",     "next-generation"};
+  static constexpr std::array kNouns{
       "controller", "sensor-module", "workstation", "storage-array",
       "power-unit", "transceiver",   "processor",   "display-panel"};
   for (size_t i = 0; i < kRows; ++i) {
     std::string path = std::string(kPrefixes[i % 4]) + "item-" +
-                       std::to_string(100000 + (i * 37) % 90000) +
+                       std::to_string(100000 + ((i * 37) % 90000)) +
                        "/campaign_" + std::to_string(i % 19) + "_en_US";
     std::string desc = std::string("SKU-") + std::to_string(i) + ": " +
                        kAdjs[(i * 3) % 8] + " " + kNouns[(i * 5) % 8] +

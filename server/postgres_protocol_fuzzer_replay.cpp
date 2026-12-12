@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -58,9 +59,9 @@ int main(int argc, char** argv) {
     }
     std::string file_content;
     file_content.reserve(static_cast<size_t>(sz));
-    char buf[65536];
+    std::array<char, 65536> buf{};
     while (case_data) {
-      case_data.read(buf, sizeof(buf));
+      case_data.read(buf.data(), static_cast<std::streamsize>(buf.size()));
       const std::streamsize got = case_data.gcount();
       if (got > 0) {
         if (file_content.size() + static_cast<size_t>(got) >
@@ -68,7 +69,7 @@ int main(int argc, char** argv) {
           LOG(ERROR) << "replay file grew past limit: " << file.path();
           return 1;
         }
-        file_content.append(buf, static_cast<size_t>(got));
+        file_content.append(buf.data(), static_cast<size_t>(got));
       }
     }
     if (case_data.bad() || !case_data.eof()) {

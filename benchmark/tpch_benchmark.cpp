@@ -1030,6 +1030,13 @@ bool ValidateReusedDatabase(tinylamb::Database& database,
   }
   tinylamb::TransactionContext context = database.BeginReadOnlyContext();
   tinylamb::SqlEngine engine(database);
+  const auto abort_validation = [&] {
+    if (const auto status = context.Abort();
+        status != tinylamb::Status::kSuccess) {
+      error->append(". Rollback failed: ").append(tinylamb::ToString(status));
+    }
+    return false;
+  };
   for (size_t i = 0; i < Tables().size(); ++i) {
     const TableSpec& spec = Tables()[i];
     const std::string table_name(spec.name);
@@ -1041,11 +1048,7 @@ bool ValidateReusedDatabase(tinylamb::Database& database,
                "': " +
                (engine.LastError().empty() ? result.GetStatus().GetMessage()
                                            : engine.LastError());
-      static_cast<void>(
-          context
-              .Abort());  // NOLINT(bugprone-unused-return-value):
-                          // best-effort rollback preserves the primary error.
-      return false;
+      return abort_validation();
     }
     std::optional<int64_t> actual_rows;
     result.Value().ForEach([&](const tinylamb::Row& row) {
@@ -1057,33 +1060,21 @@ bool ValidateReusedDatabase(tinylamb::Database& database,
         status != tinylamb::Status::kSuccess) {
       *error = "reused database validation failed for table '" + table_name +
                "': " + status.GetMessage();
-      static_cast<void>(
-          context
-              .Abort());  // NOLINT(bugprone-unused-return-value):
-                          // best-effort rollback preserves the primary error.
-      return false;
+      return abort_validation();
     }
     if (!actual_rows.has_value() || *actual_rows < 0) {
       *error = "reused database validation failed for table '" + table_name +
                "': unexpected COUNT(*) result";
-      static_cast<void>(
-          context
-              .Abort());  // NOLINT(bugprone-unused-return-value):
-                          // best-effort rollback preserves the primary error.
-      return false;
+      return abort_validation();
     }
-    if (static_cast<uint64_t>(*actual_rows) != expected_row_counts[i]) {
+    if (std::cmp_not_equal(*actual_rows, expected_row_counts[i])) {
       std::ostringstream message;
       message << "reused database does not match scale_factor="
               << ScaleText(options.scale_factor) << ": table '" << table_name
               << "' has " << *actual_rows << " rows, expected "
               << expected_row_counts[i];
       *error = message.str();
-      static_cast<void>(
-          context
-              .Abort());  // NOLINT(bugprone-unused-return-value):
-                          // best-effort rollback preserves the primary error.
-      return false;
+      return abort_validation();
     }
   }
   if (context.PreCommit() != tinylamb::Status::kSuccess) {

@@ -931,6 +931,10 @@ class ClickHouseEngine(QueryEngine):
         self.http_port = getattr(args, "clickhouse_http_port", 28130)
         self.native_port = getattr(args, "clickhouse_native_port", 29007)
         self.root = Path(getattr(args, "clickhouse_root", None) or (work / "clickhouse"))
+        self.adbc_settings = {
+            "output_format_arrow_string_as_string": 1,
+            **getattr(args, "clickhouse_adbc_settings", {}),
+        }
         self.process = None
         self.log = None
 
@@ -1042,8 +1046,7 @@ class ClickHouseEngine(QueryEngine):
                       query={"database": "default"})
 
     def open_query_adbc(self):
-        return adbc_support.clickhouse(self.url, self.database, self.timeout,
-                                       output_format_arrow_string_as_string=1)
+        return adbc_support.clickhouse(self.url, self.database, self.timeout, **self.adbc_settings)
 
     def create_table(self, table):
         self._request(f"DROP TABLE IF EXISTS {self.database}.{table.name}")

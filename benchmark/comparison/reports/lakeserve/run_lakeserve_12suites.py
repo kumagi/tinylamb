@@ -121,19 +121,26 @@ def duck_cb_db(sf: float) -> Path:
 
 
 class LakeserveServer:
-    def __init__(self, data_dir: Path, http_port: int = HTTP_PORT, sc_port: int = SC_PORT):
+    def __init__(self, data_dir: Path, http_port: int = HTTP_PORT, sc_port: int = SC_PORT,
+                 *, pg_port=None, binary=None, threads=None, memory_bytes=24 << 30):
         self.data_dir = data_dir
         self.http_port = http_port
         self.sc_port = sc_port
+        self.pg_port = pg_port if pg_port is not None else (
+            PG_PORT if TRANSPORT == "adbc-lakeserve-pgwire" else None)
+        self.binary = binary if binary is not None else LS_BIN
+        self.threads = threads if threads is not None else THREADS
+        self.memory_bytes = memory_bytes
         self.proc = None
         self.log_f = None
         self.session = None
         self.arrow = None
 
     def open_query_adbc(self):
-        if TRANSPORT == "adbc-lakeserve-pgwire":
-            return adbc_support.postgresql(
-                f"postgresql://lakeserve@127.0.0.1:{PG_PORT}/default"
+        if self.pg_port is not None:
+            from adbc_support import postgresql
+            return postgresql(
+                f"postgresql://lakeserve@127.0.0.1:{self.pg_port}/default"
                 "?sslmode=disable&connect_timeout=5",
                 engine="lakeserve", timeout=300.0)
         return None
@@ -145,9 +152,9 @@ class LakeserveServer:
         cfg = self.data_dir / "lakeserve.toml"
         cfg.write_text(
             "[execution]\n"
-            f"default_parallelism = {THREADS}\n\n"
+            f"default_parallelism = {self.threads}\n\n"
             "[memory]\n"
-            "limit = 25769803776\n"
+            f"limit = {self.memory_bytes}\n"
             "reuse_fraction = 0\n\n"
             "[session.lakeserve.reuse]\n"
             "enabled = false\n"
@@ -155,14 +162,14 @@ class LakeserveServer:
         self.log_f = (self.data_dir / "server.log").open("w")
         try:
             command = [
-                str(LS_BIN), "start",
+                str(self.binary), "start",
                 "--config", str(cfg),
                 "--data-dir", str(self.data_dir),
                 "--address", f"127.0.0.1:{self.sc_port}",
                 "--http-address", f"127.0.0.1:{self.http_port}",
             ]
-            if TRANSPORT == "adbc-lakeserve-pgwire":
-                command.extend(["--pg-address", f"127.0.0.1:{PG_PORT}"])
+            if self.pg_port is not None:
+                command.extend(["--pg-address", f"127.0.0.1:{self.pg_port}"])
             self.proc = subprocess.Popen(
                 command,
                 stdout=self.log_f,
@@ -179,7 +186,7 @@ class LakeserveServer:
             else:
                 raise RuntimeError(f"Lakeserve failed to start; see {self.data_dir / 'server.log'}")
             self.arrow = self.open_query_adbc()
-            if TRANSPORT == "adbc-lakeserve-pgwire" and self.arrow is None:
+            if self.pg_port is not None and self.arrow is None:
                 raise RuntimeError("Install adbc-driver-postgresql from requirements-adbc.txt")
             return self
         except BaseException:
@@ -245,7 +252,7 @@ def export_duckdb_to_parquet(db_path: Path, pq_dir: Path) -> list[str]:
     return tables
 
 
-def adapt_sql_for_lakeserve(sql: str, suite: str = "") -> str:
+def adapt_sql_for_lakeserve(sql: str, suite: str = "", *, pgwire=False) -> str:
     s = sql.strip().rstrip(";")
     if suite == "tpcds":
         # Spark/Lakeserve uses backticks for quoted column aliases instead of double quotes
@@ -260,6 +267,12 @@ def adapt_sql_for_lakeserve(sql: str, suite: str = "") -> str:
         )
         if "GROUP BY M" in s and "DATE_TRUNC('MINUTE', EventTime)" in s:
             s = s.replace("GROUP BY M", "GROUP BY DATE_TRUNC('MINUTE', EventTime)")
+        if pgwire:
+            # Q29 starts with GoogleSQL literals, where a literal backslash
+            # is doubled. Use PostgreSQL literals and global replacement.
+            s = re.sub(r"(\bREGEXP_REPLACE\(Referer,\s*'(?:''|[^'])*',\s*'(?:''|[^'])*')\s*\)",
+                       lambda match: match.group(1).replace(r"\\", "\\") + ", 'g')",
+                       s, flags=re.IGNORECASE)
     return s
 
 
@@ -321,7 +334,7 @@ def _validate_expected_rows(rows: list, expected: list) -> str | None:
 
 
 def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int = 3, warmup: int = 1, timeout: float = 180.0, expected=None):
-    s = adapt_sql_for_lakeserve(sql, suite)
+    s = adapt_sql_for_lakeserve(sql, suite, pgwire=srv.arrow is not None)
     samples = []
     first_summary = None
     for rep in range(warmup + repeats):

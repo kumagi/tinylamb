@@ -110,7 +110,9 @@ Status ReadBlock(const InputRange& range, const Schema& schema,
   Status status = Status::kSuccess;
   FusedCsvParser::ParseSequential(
       range.text, options, [&](const CsvRowView& row) {
-        if (!status.ok()) return;
+        if (!status.ok()) {
+          return;
+        }
         for (size_t c = 0; c < block.columns.size(); ++c) {
           const bool last = c + 1 == block.columns.size();
           if (c >= row.Size() || (last && row.Size() != block.columns.size())) {

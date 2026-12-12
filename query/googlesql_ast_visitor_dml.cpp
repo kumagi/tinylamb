@@ -1275,7 +1275,7 @@ Status ParseColumnTypeParameters(const GoogleSqlAstNode& type_params,
           "VECTOR(n)");
     }
     ASSIGN_OR_RETURN(int64_t, dim, (ParseIntLiteral(*params[0])));
-    if (dim < 1 || dim > static_cast<int64_t>(kMaxVectorDimension)) {
+    if (dim < 1 || std::cmp_greater(dim, kMaxVectorDimension)) {
       return AstStatus("GoogleSQL AST: vector dimension out of range (1.." +
                        std::to_string(kMaxVectorDimension) + ")");
     }
@@ -1421,9 +1421,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
   } else if (type == "timestamp") {
     info = ColumnTypeInfo{.type = ValueType::kVarChar,
                           .text_domain = TextDomain::kTimestamp};
-  } else if (type == "bytes") {
-    info = ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
-  } else if (type == "vector") {
+  } else if (type == "bytes" || type == "vector") {
     info = ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
   } else if (type == "datetime" || type == "time" || type == "json") {
     info = ColumnTypeInfo{.type = ValueType::kVarChar, .is_unsigned = false};
@@ -1780,7 +1778,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
         }
       }
       if (column_default.has_value()) {
-        columns.back().SetDefaultValue(*column_default);
+        columns.back().SetDefaultValue(column_default);
       }
     }
     // Table-level PRIMARY KEY (k): a single-column key rides the same

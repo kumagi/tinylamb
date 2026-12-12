@@ -1188,7 +1188,8 @@ std::vector<TlcsSidecarTarget> CollectTlcsSidecars(
     if (fname.starts_with(bak_prefix) || fname.starts_with(tmp_prefix)) {
       std::string full_path = it->path().string();
       FileIdentity id = CaptureFileIdentity(full_path);
-      sidecars.push_back(TlcsSidecarTarget{std::move(full_path), id});
+      sidecars.push_back(
+          TlcsSidecarTarget{.path = std::move(full_path), .id = id});
     }
   }
   return sidecars;
@@ -1359,37 +1360,28 @@ bool Deserialize(std::string_view from, Deserializable* dst) {
 }
 
 bool Deserialize(std::string_view from, Table* dst) {
-  {
+  const auto decode = [&](bool legacy) {
     std::stringstream ss;
     ss.write(from.data(), static_cast<std::streamsize>(from.size()));
     ss.seekg(0);
     Decoder ext(ss);
     Table decoded;
     try {
-      ext >> decoded;
-      if (!ss.fail() && ext.AtEnd()) {
-        *dst = std::move(decoded);
-        return true;
+      if (legacy) {
+        DecodeLegacyTable(ext, decoded);
+      } else {
+        ext >> decoded;
       }
     } catch (const std::exception&) {
+      return false;
     }
-  }
-  {
-    std::stringstream ss;
-    ss.write(from.data(), static_cast<std::streamsize>(from.size()));
-    ss.seekg(0);
-    Decoder ext(ss);
-    Table decoded;
-    try {
-      DecodeLegacyTable(ext, decoded);
-      if (!ss.fail() && ext.AtEnd()) {
-        *dst = std::move(decoded);
-        return true;
-      }
-    } catch (const std::exception&) {
+    if (ss.fail() || !ext.AtEnd()) {
+      return false;
     }
-  }
-  return false;
+    *dst = std::move(decoded);
+    return true;
+  };
+  return decode(/*legacy=*/false) || decode(/*legacy=*/true);
 }
 
 constexpr uint64_t kStatisticsMetaMagic =
@@ -1485,8 +1477,9 @@ void Database::BindPendingIncarnation(
       if (existing_it != table_incarnations_.end()) {
         original = existing_it->second;
       }
-      restores.emplace(name_str, PendingIncarnationRestore{std::move(original),
-                                                           incarnation});
+      restores.emplace(
+          name_str, PendingIncarnationRestore{.original = std::move(original),
+                                              .latest = incarnation});
     } else {
       restore_it->second.latest = incarnation;
     }
@@ -1667,11 +1660,10 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
       if (!IsTempTablePhysicalName(AsciiToLower(schema.Name())) &&
           IsTempTablePhysicalName(
               AsciiToLower(parent_table_obj.GetSchema().Name()))) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "FOREIGN KEY on column " + child_name +
-                " of persistent table cannot reference temporary table " +
-                parent_table);
+        std::string message = "FOREIGN KEY on column " + child_name;
+        message += " of persistent table cannot reference temporary table ";
+        message += parent_table;
+        return StatusError(StatusCode::kInvalidArgument, message);
       }
       // DROP has already checked for referencing tables when it changes
       // the incarnation to drop-pending and releases catalog_mu_ to wait.
@@ -3069,6 +3061,7 @@ Status Database::CreateVectorIndex(TransactionContext& ctx,
             } catch (...) {
               // Cache publication is best-effort; VectorSearch rebuilds on
               // miss.
+              return;
             }
           }
         }
@@ -3113,17 +3106,23 @@ Status Database::DropIndex(TransactionContext& ctx, std::string_view index_name,
     const std::string canonical(tbl.GetSchema().Name());
     for (size_t i = 0; i < tbl.indexes_.size(); ++i) {
       if (EqualsIgnoreCase(tbl.indexes_[i].sc_.name_, index_name)) {
-        matches->push_back(Match{canonical, IndexKind::kRegular, i});
+        matches->push_back(Match{.table_canonical = canonical,
+                                 .kind = IndexKind::kRegular,
+                                 .offset = i});
       }
     }
     for (size_t i = 0; i < tbl.search_indexes_.size(); ++i) {
       if (EqualsIgnoreCase(tbl.search_indexes_[i].sc_.name_, index_name)) {
-        matches->push_back(Match{canonical, IndexKind::kSearch, i});
+        matches->push_back(Match{.table_canonical = canonical,
+                                 .kind = IndexKind::kSearch,
+                                 .offset = i});
       }
     }
     for (size_t i = 0; i < tbl.vector_indexes_.size(); ++i) {
       if (EqualsIgnoreCase(tbl.vector_indexes_[i].sc.name_, index_name)) {
-        matches->push_back(Match{canonical, IndexKind::kVector, i});
+        matches->push_back(Match{.table_canonical = canonical,
+                                 .kind = IndexKind::kVector,
+                                 .offset = i});
       }
     }
   };
@@ -3215,6 +3214,7 @@ Status Database::DropIndex(TransactionContext& ctx, std::string_view index_name,
           try {
             incarnation_->RemoveVectorIndexGraph(name_, has_remaining_);
           } catch (...) {
+            return;
           }
         }
       }
@@ -3447,7 +3447,7 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
     // callers.
     if (need_vsplit_probe) {
       const Schema& schema = table.GetSchema();
-      const uint64_t expected_lsn =
+      const auto expected_lsn =
           static_cast<uint64_t>(storage_->RecoveredWalEndLSN());
       bool has_vector_col = false;
       bool all_vsplit_fresh = true;
@@ -3871,14 +3871,14 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
       page_id_t pid = tbl->FirstPageId();
       while (pid != 0) {
         ASSIGN_OR_RETURN(PageRef, ref,
-                         storage_->pm_->GetPage(pid, /*read_only=*/true));
+                         storage_->pm_->GetPage(pid, /*shared=*/true));
         if (ref.IsNull()) {
           break;
         }
         const RowPage& rp = ref->body.row_page;
         if (!rp.IsColumnarStub()) {
           const PackedSlots& committed = rp.CommittedPacked();
-          for (slot_t s = 0; s < committed.size(); ++s) {
+          for (size_t s = 0; s < committed.size(); ++s) {
             if (committed.EmptySlot(s)) {
               continue;
             }
@@ -4218,18 +4218,21 @@ Status Database::ReconcileVersionMismatchedTlcsOnOpen() {
                                path + ": " + rm_ec.message());
       }
       TransactionContext rebuild_ctx = BeginContext();
-      const Status rebuild_st =
+      Status rebuild_st =
           CompactTableToTlcs(rebuild_ctx, cand.name, /*write_checkpoint=*/false,
                              /*refresh_statistics=*/false);
       if (rebuild_st == Status::kSuccess) {
         RETURN_IF_FAIL(rebuild_ctx.PreCommit());
-      } else if (rebuild_st == Status::kNotImplemented) {
-        // Table cannot be compacted to TLCS (e.g. search index present);
-        // the incompatible file is discarded and row pages remain intact.
-        static_cast<void>(rebuild_ctx.Abort());
       } else {
-        static_cast<void>(rebuild_ctx.Abort());
-        return rebuild_st;
+        // Unsupported tables retain their row pages after discarding TLCS.
+        Status abort_st = rebuild_ctx.Abort();
+        if (rebuild_st != Status::kNotImplemented) {
+          if (!abort_st.ok()) {
+            LOG(WARN) << "Failed to abort TLCS rebuild: " << abort_st;
+          }
+          return rebuild_st;
+        }
+        RETURN_IF_FAIL(abort_st);
       }
       continue;
     }

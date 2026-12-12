@@ -247,7 +247,7 @@ BlockedBloomRuntimeFilter::BuildFromKeys(std::span<const int64_t> keys,
                                          size_t distinct_keys) {
   const size_t nwords = WordsForKeys(distinct_keys);
   std::vector<uint64_t> blocks(nwords, 0);
-  const uint64_t mask = static_cast<uint64_t>(nwords - 1);
+  const auto mask = static_cast<uint64_t>(nwords - 1);
   for (const int64_t key : keys) {
     const uint64_t z = MixKey(key);
     blocks[(z >> 32U) & mask] |= WordMask(z);

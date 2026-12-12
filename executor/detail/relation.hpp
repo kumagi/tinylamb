@@ -36,6 +36,8 @@ struct SharedRowBuffer {
       : rows(std::move(rows_in)), reserved_bytes(reserved_bytes_in) {}
   SharedRowBuffer(const SharedRowBuffer&) = delete;
   SharedRowBuffer& operator=(const SharedRowBuffer&) = delete;
+  SharedRowBuffer(SharedRowBuffer&&) = delete;
+  SharedRowBuffer& operator=(SharedRowBuffer&&) = delete;
   ~SharedRowBuffer() noexcept;
 };
 

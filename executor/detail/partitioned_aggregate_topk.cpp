@@ -1599,7 +1599,7 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
   }
 
   const auto merge_begin = std::chrono::steady_clock::now();
-  const slot_t key_col = static_cast<slot_t>(km.phys_specs[0].full_col);
+  const auto key_col = static_cast<slot_t>(km.phys_specs[0].full_col);
   const slot_t val_col =
       is_sum ? static_cast<slot_t>(req.agg_specs[0].full_col) : key_col;
   std::vector<slot_t> decode_cols;

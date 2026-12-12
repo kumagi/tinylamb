@@ -352,6 +352,9 @@ void AppendSortExecutableValue(const Value& v, std::string* out) {
     }
     case ValueType::kNull:
       Fail("SortEncode", "Unexpected NULL in AppendSortExecutableValue");
+    case ValueType::kStruct:
+    case ValueType::kNumeric:
+      Fail("SortEncode", "Type outside the reference encoder's input domain");
   }
 }
 

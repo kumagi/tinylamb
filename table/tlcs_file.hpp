@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -388,6 +389,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] TlcsDictKind DictionaryKind(slot_t col) const noexcept {
     return col < dict_kinds_.size() ? dict_kinds_[col] : TlcsDictKind::kNone;
   }
+  // Optional exact proof over this immutable file. False means inconclusive.
+  [[nodiscard]] bool VerifyDenseIntKey(slot_t col, const Schema& schema,
+                                       const Transaction& txn) const;
+
   struct IntFrequencies {
     std::optional<int64_t> first_value;
     std::vector<uint64_t> counts;
@@ -743,6 +748,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable size_t encoded_cache_bytes_{0};
   mutable std::unordered_map<slot_t, std::shared_ptr<const IntFrequencies>>
       int_frequencies_;
+  mutable std::unordered_set<slot_t> verified_dense_keys_;
 
   mutable std::mutex varchar_bounds_mu_;
   mutable std::unordered_map<

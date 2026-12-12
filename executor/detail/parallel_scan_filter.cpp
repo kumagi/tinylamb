@@ -1401,10 +1401,14 @@ bool TryFilterColumnarTable(TransactionContext& context,
       if (!has_rf && filter.witnessed_null_prefix) {
         const auto& key = chunk.columns[*filter.witnessed_null_prefix];
         for (size_t r = 0; r < nrows; ++r) {
-          if (key.IsNull(r)) sel.push_back(static_cast<uint32_t>(r));
+          if (key.IsNull(r)) {
+            sel.push_back(static_cast<uint32_t>(r));
+          }
         }
         has_sel = true;
-        if (empty_now()) continue;
+        if (empty_now()) {
+          continue;
+        }
       }
       for (const SimpleComparePredicate& pred : filter.simple) {
         apply_simple_pred(w, chunk, pred, &scratch_row, &sel, &has_sel);
@@ -2218,20 +2222,26 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
               const Row& row = src_rows[i];
               if (runtime_filter != nullptr && runtime_filter->enabled()) {
                 const auto rejects = [&](const ScanRuntimeFilter& filter_key) {
-                  if (!filter_key.enabled() || filter_key.column >= row.Count())
+                  if (!filter_key.enabled() ||
+                      filter_key.column >= row.Count()) {
                     return false;
+                  }
                   const Value& key = row[filter_key.column];
                   if (!key.IsNull() &&
                       (key.type != filter_key.type ||
-                       !filter_key.Reject(key.value.int_value)))
+                       !filter_key.Reject(key.value.int_value))) {
                     return false;
+                  }
                   ++key_rejected;
-                  if (key.IsNull()) ++key_null_rejected;
+                  if (key.IsNull()) {
+                    ++key_null_rejected;
+                  }
                   return true;
                 };
                 if (rejects(*runtime_filter) ||
-                    std::ranges::any_of(runtime_filter->extra, rejects))
+                    std::ranges::any_of(runtime_filter->extra, rejects)) {
                   continue;
+                }
               }
               switch (
                   MatchScanFilterWorker(row, match_schema, filter, programs)) {

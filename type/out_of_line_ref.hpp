@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_OUT_OF_LINE_REF_HPP
 #define TINYLAMB_OUT_OF_LINE_REF_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -41,12 +42,7 @@ struct OutOfLineValueId {
   std::array<uint8_t, kByteSize> bytes{};
 
   [[nodiscard]] bool IsZero() const noexcept {
-    for (const uint8_t b : bytes) {
-      if (b != 0) {
-        return false;
-      }
-    }
-    return true;
+    return std::ranges::all_of(bytes, [](uint8_t byte) { return byte == 0; });
   }
 
   [[nodiscard]] std::string ToRawBytes() const {
@@ -63,7 +59,7 @@ struct OutOfLineValueId {
   }
 
   [[nodiscard]] std::string ToHex() const {
-    static constexpr char kHex[] = "0123456789abcdef";
+    static constexpr std::string_view kHex = "0123456789abcdef";
     std::string out(kByteSize * 2, '0');
     for (size_t i = 0; i < kByteSize; ++i) {
       out[i * 2] = kHex[(bytes[i] >> 4) & 0x0F];
@@ -150,6 +146,13 @@ class OutOfLineResolver {
   [[nodiscard]] virtual StatusOr<std::string> ReadRange(
       const OutOfLineValueId& id, uint64_t expected_length, uint64_t offset,
       uint64_t count) const = 0;
+
+ protected:
+  OutOfLineResolver() = default;
+  OutOfLineResolver(const OutOfLineResolver&) = default;
+  OutOfLineResolver& operator=(const OutOfLineResolver&) = default;
+  OutOfLineResolver(OutOfLineResolver&&) = default;
+  OutOfLineResolver& operator=(OutOfLineResolver&&) = default;
 };
 
 }  // namespace tinylamb

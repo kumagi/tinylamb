@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -101,14 +102,16 @@ int main(int argc, char** argv) {
     // EOF/stream state so I/O failures or silent truncation never pass green.
     std::string file_content;
     file_content.reserve(static_cast<size_t>(expected_size));
-    char buf[8192];
-    while (case_data.read(buf, sizeof(buf)) || case_data.gcount() > 0) {
+    std::array<char, 8192> buf{};
+    while (
+        case_data.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
+        case_data.gcount() > 0) {
       const auto n = static_cast<size_t>(case_data.gcount());
       if (file_content.size() + n > kMaxReplayFileBytes) {
         LOG(ERROR) << "replay file grew past size limit: " << file;
         return 1;
       }
-      file_content.append(buf, n);
+      file_content.append(buf.data(), n);
       if (case_data.eof()) {
         break;
       }

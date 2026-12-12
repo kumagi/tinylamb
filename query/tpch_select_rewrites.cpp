@@ -23,6 +23,7 @@
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -39,6 +40,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/select_rewrites.hpp"
+#include "query/select_rewrites_internal.hpp"
 #include "query/statement.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
@@ -392,7 +394,8 @@ bool ComparableEquijoinColumns(const Column& a, const Column& b) noexcept {
 // Enforces Trap 2a (`nullable_unique_left_elides_groupby_bug`): any NULL value
 // in the column unconditionally disqualifies uniqueness certification.
 bool IsColumnCertifiedUniqueNotNull(const Table& table, slot_t col_idx,
-                                    TransactionContext& ctx) {
+                                    TransactionContext& ctx,
+                                    bool verify_dense_key = false) {
   const Schema& schema = table.GetSchema();
   if (col_idx >= schema.ColumnCount()) {
     return false;
@@ -449,7 +452,16 @@ bool IsColumnCertifiedUniqueNotNull(const Table& table, slot_t col_idx,
       backing_tlcs->HasColumnSynopses() &&
       col_idx < backing_tlcs->ColumnSynopses().size()) {
     const auto& syn = backing_tlcs->ColumnSynopses()[col_idx];
-    return !syn.has_null && syn.is_unique_nonnull;
+    if (syn.has_null || syn.is_unique_nonnull || !verify_dense_key) {
+      return !syn.has_null && syn.is_unique_nonnull;
+    }
+    // The verification reads only the key of an immutable TLCS image.
+    // Recheck the table binding after the scan before relying on its proof.
+    return backing_tlcs->VerifyDenseIntKey(col_idx, schema, ctx.txn_) &&
+           !table.RowsRewrittenInPlace() &&
+           table.LayoutGeneration() == generation &&
+           table.GetBackingTlcsStore() == backing_tlcs &&
+           !ctx.txn_.HasAnyPageVersionChains();
   }
   // Avoid lazily scanning huge paged fact tables (> 4M rows) solely to probe
   // uniqueness; dimensions (`customer` 1.5M, `part` 2M, `supplier` 100K,
@@ -2276,7 +2288,8 @@ bool DeferUniqueDimAfterTopNOneSelect(
     const Column& c = rels[gr.rel_idx].schema.GetColumn(gr.slot);
     if ((c.Type() == ValueType::kInt64 || c.Type() == ValueType::kDate) &&
         !c.IsInterval() &&
-        IsColumnCertifiedUniqueNotNull(*rels[gr.rel_idx].table, gr.slot, ctx)) {
+        IsColumnCertifiedUniqueNotNull(*rels[gr.rel_idx].table, gr.slot, ctx,
+                                       /*verify_dense_key=*/true)) {
       auto& slots = unique_rel_pk[gr.rel_idx];
       if (std::ranges::find(slots, gr.slot) == slots.end()) {
         slots.push_back(gr.slot);
@@ -6665,6 +6678,110 @@ bool RewriteDisjunctiveLeftJoinCteKeyDomain(SelectStatement* stmt,
   for (auto& [wname, wbody] : saved) {
     stmt->AddWithQuery(std::move(wname), std::move(wbody));
   }
+
+  // When the first varying ORDER BY term is an integral intersection
+  // key, restricting all three inputs to a lower interval preserves whole
+  // groups and all their matching partners. No omitted row can sort before
+  // any returned row. The executor retries without the bound on underfill.
+  auto try_prefix = [&]() {
+    if (!stmt->HasLimit() || stmt->Limit() == 0 || stmt->Limit() > 4096 ||
+        stmt->Offset() > 1024 || stmt->WithTies() || stmt->HasDistinctOn() ||
+        stmt->Distinct() || stmt->Having() || stmt->Qualify() ||
+        !stmt->GroupBy().empty() || stmt->IsGroupAll() ||
+        stmt->WithQueries().size() != 4 ||
+        relational_detail::HasWindowFunctions(*stmt) ||
+        relational_detail::StatementContainsVolatileFunction(*stmt) ||
+        std::ranges::any_of(stmt->SelectList(), [](const auto& item) {
+          return ExprContainsAggregateNode(item.expression);
+        })) {
+      return;
+    }
+    size_t key = 2;
+    for (const auto& term : stmt->OrderBy()) {
+      if (!term.expression ||
+          term.expression->Type() != TypeTag::kColumnValue) {
+        return;
+      }
+      const auto& cn = term.expression->AsColumnValue().GetColumnName();
+      int rel = -1;
+      size_t slot = 0;
+      if (!resolve_outer_col(cn, &rel, &slot) || rel != 0) {
+        return;
+      }
+      // ORDER BY can reference a SELECT alias in preference to a source.
+      if (cn.schema.empty()) {
+        for (const auto& item : stmt->SelectList()) {
+          if (IdentifierEqualsCI(item.name, cn.name) &&
+              (!item.expression ||
+               item.expression->Type() != TypeTag::kColumnValue ||
+               item.expression->AsColumnValue().GetColumnName() != cn)) {
+            return;
+          }
+        }
+      }
+      if (const_l_filters.contains(slot)) {
+        continue;
+      }
+      if (!term.ascending) {
+        return;
+      }
+      key = non_const_l_slots[0] == slot   ? 0
+            : non_const_l_slots[1] == slot ? 1
+                                           : 2;
+      break;
+    }
+    if (key == 2) {
+      return;
+    }
+    const auto bound = ConstantValueExp(
+        Value(static_cast<int64_t>(16 * (stmt->Limit() + stmt->Offset()))));
+    auto restricted =
+        [&](const CteFactInfo& inf) -> std::shared_ptr<SelectStatement> {
+      auto tbl = ctx.GetTable(inf.fact_table);
+      if (!tbl.HasValue() || !tbl.Value()) {
+        return nullptr;
+      }
+      const auto& schema = tbl.Value()->GetSchema();
+      const auto col = FindColInSchema(schema, inf.key_cols[key].name);
+      if (!col) {
+        return nullptr;
+      }
+      const Column& meta = schema.GetColumn(*col);
+      if (meta.Type() != ValueType::kInt64 || meta.IsUnsigned() ||
+          meta.IsInterval()) {
+        return nullptr;
+      }
+      auto sub = make_key_sub(inf);
+      sub->SetWhereClause(BinaryExpressionExp(
+          sub->WhereClause(), BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp(inf.key_cols[key]),
+                              BinaryOperation::kLessThanEquals, bound)));
+      return sub;
+    };
+    auto keys = restricted(info_l);
+    auto a = restricted(info_r1);
+    auto b = restricted(info_r2);
+    if (!keys || !a || !b) {
+      return;
+    }
+    a->AddUnionAll(std::move(b));
+    keys->AddSetOperation(SetOperationKind::kIntersect, std::move(a));
+    auto trial = std::make_shared<SelectStatement>(*stmt);
+    trial->ClearWithQueries();
+    trial->AddWithQuery(active_cte_name, std::move(keys));
+    for (const auto& name : stmt->WithQueryOrder()) {
+      if (name == active_cte_name) {
+        continue;
+      }
+      const auto& body = *stmt->WithQueries().at(name);
+      if (body.Qualify() || relational_detail::HasWindowFunctions(body)) {
+        return;
+      }
+      trial->AddWithQuery(name, std::make_shared<SelectStatement>(body));
+    }
+    stmt->SetOrderedPrefixTrial(std::move(trial));
+  };
+  try_prefix();
   return true;
 }
 
@@ -8171,7 +8288,8 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
       }
       if (single_ok && only_src < nsrc &&
           metas[only_src].base_table != nullptr &&
-          metas[only_src].base_table->BackingColumnarRowCount() <= 250000) {
+          metas[only_src].base_table->BackingColumnarRowCount() <=
+              select_rewrite_detail::kMaxRuntimeUniqueRows) {
         dim_local_preds[only_src].push_back(c);
       }
     }
@@ -9039,9 +9157,9 @@ bool RewriteCorrelatedSelfAvgToWindow(SelectStatement* root,
     // never duplicates any fact row.
     const int pk_off = outer_tables[dim_oi]->GetSchema().Offset(
         ColumnName("", corr_dim_pk_col));
-    if (pk_off < 0 ||
-        !IsColumnCertifiedUniqueNotNull(*outer_tables[dim_oi],
-                                        static_cast<slot_t>(pk_off), ctx)) {
+    if (pk_off < 0 || !IsColumnCertifiedUniqueNotNull(
+                          *outer_tables[dim_oi], static_cast<slot_t>(pk_off),
+                          ctx, /*verify_dense_key=*/true)) {
       continue;
     }
 

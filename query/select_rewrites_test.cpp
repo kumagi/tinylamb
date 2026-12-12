@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -34,7 +35,7 @@
 namespace tinylamb {
 namespace {
 
-std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
+std::unique_ptr<SelectStatement> ParseSelect(std::string_view sql) {
   GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
   if (!parsed.ok) {
     return nullptr;
@@ -388,6 +389,34 @@ TEST_F(CorrelatedBucketRewriteTest, SelfAverageBecomesWindowOverMatchingRows) {
             (std::vector<Row>{Row({Value(1), Value(150)})}));
 }
 
+TEST_F(SelectRewritesTest, SelfAverageChecksUnorderedDenseDimensionKeys) {
+  for (const auto* sql :
+       {"CREATE TABLE dims (id INT64, minimum INT64)",
+        "INSERT INTO dims VALUES (3, 0), (1, 50), (2, 150)"}) {
+    auto result = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(result.HasValue());
+    result.Value().Drain();
+    ASSERT_SUCCESS(result.Value().GetStatus());
+  }
+  ASSERT_SUCCESS(ctx_->PreCommit());
+  ctx_.reset();
+  {
+    auto compact = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(compact, "dims"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+  auto stmt = ParseSelect(
+      "SELECT f.id FROM items f, dims d WHERE f.id = d.id AND "
+      "d.minimum < 100 AND f.price < "
+      "(SELECT AVG(s.price) FROM items s WHERE s.id = d.id)");
+  ASSERT_NE(stmt, nullptr);
+
+  const bool applied = RewriteCorrelatedSelfAvgToWindow(stmt.get(), *ctx_);
+
+  EXPECT_TRUE(applied);
+}
+
 TEST_F(CorrelatedBucketRewriteTest, SelfAverageKeepsDifferentlyFilteredInput) {
   auto stmt = ParseSelect(
       "SELECT f.id FROM items f, buckets d "
@@ -443,8 +472,7 @@ TEST_F(CorrelatedBucketRewriteTest, SharedBaseKeepsGroupKeyUsedByTheAggregate) {
       (std::vector<Row>{Row({Value(-3)}), Row({Value(-2)}), Row({Value(-1)})}));
 }
 
-TEST_F(SelectRewritesTest, LeftJoinKeyDomainRetainsEitherSideOfDisjunction) {
-  auto stmt = ParseSelect(R"sql(
+constexpr std::string_view kJoinedKeyQuery = R"sql(
     WITH
     l AS (
       SELECT f.id AS id, f.category AS category, d.category AS segment,
@@ -472,7 +500,10 @@ TEST_F(SelectRewritesTest, LeftJoinKeyDomainRetainsEitherSideOfDisjunction) {
     WHERE 10 = l.segment
       AND (COALESCE(r1.total, 0) > 0 OR r2.total IS NOT NULL)
     ORDER BY l.id
-  )sql");
+  )sql";
+
+TEST_F(SelectRewritesTest, LeftJoinKeyDomainRetainsEitherSideOfDisjunction) {
+  auto stmt = ParseSelect(kJoinedKeyQuery);
   ASSERT_NE(stmt, nullptr);
   const auto stats = ctx_->GetStats("items");
   ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
@@ -491,6 +522,39 @@ TEST_F(SelectRewritesTest, LeftJoinKeyDomainRetainsEitherSideOfDisjunction) {
       result.Value().rows,
       (std::vector<Row>{Row({Value(1), Value(100), Value(100), Value()}),
                         Row({Value(2), Value(200), Value(), Value(200)})}));
+}
+
+TEST_F(SelectRewritesTest, OrderedKeyPrefixRetriesWhenTooFewGroupsSurvive) {
+  auto inserted =
+      engine_->Execute(*ctx_, "INSERT INTO items VALUES (200, 10, 250, 'far')");
+  ASSERT_TRUE(inserted.HasValue());
+  inserted.Value().Drain();
+  ASSERT_SUCCESS(inserted.Value().GetStatus());
+  const auto stats = ctx_->GetStats("items");
+  ASSERT_TRUE(stats.HasValue());
+  ctx_->stats_.insert_or_assign(
+      "items",
+      std::make_shared<TableStatistics>(stats.Value()->ScaleToRows(100000)));
+  std::string sql(kJoinedKeyQuery);
+  sql.replace(sql.find("f.id = 2 "), 8, "f.id = 200");
+  for (const int limit : {1, 2}) {
+    auto stmt = ParseSelect(sql + " LIMIT " + std::to_string(limit));
+    ASSERT_NE(stmt, nullptr);
+
+    ASSERT_TRUE(RewriteDisjunctiveLeftJoinCteKeyDomain(stmt.get(), *ctx_));
+    ASSERT_NE(stmt->OrderedPrefixTrial(), nullptr);
+    auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
+    const auto& rows = result.Value().rows;
+    ASSERT_EQ(rows.size(), static_cast<size_t>(limit));
+    EXPECT_EQ(rows.front(), Row({Value(1), Value(100), Value(100), Value()}));
+    if (limit == 2) {
+      EXPECT_EQ(rows.back(),
+                Row({Value(200), Value(250), Value(), Value(250)}));
+    }
+  }
 }
 
 TEST_F(SelectRewritesTest, RewrittenBranchesRetainDifferentLocalCteBodies) {

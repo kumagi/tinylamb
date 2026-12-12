@@ -124,7 +124,7 @@ AlpParams FindBestParams(const double* tile, size_t count) noexcept {
       const size_t est_bytes =
           16 + fastlanes::TileByteSize(bw) + (est_exc * 10);
       if (est_bytes < best.est_bytes) {
-        best = AlpParams{e, f, est_bytes};
+        best = AlpParams{.e = e, .f = f, .est_bytes = est_bytes};
       }
     }
   }
@@ -155,7 +155,7 @@ EncodeStats EncodeDoubles(std::span<const double> values,
   EncodeStats stats;
   stats.raw_bytes = values.size() * sizeof(double);
   dst->clear();
-  dst->reserve(stats.raw_bytes / 2 + 64);
+  dst->reserve((stats.raw_bytes / 2) + 64);
 
   AppendPod(dst, kMagic);
   AppendPod(dst, static_cast<uint64_t>(values.size()));
@@ -442,7 +442,7 @@ bool DecodeDoubleBits(std::span<const uint8_t> src, size_t expected_count,
       const double constant =
           (f == 0) ? (static_cast<double>(min_val) / exp_div)
                    : ((static_cast<double>(min_val) * fac_mul) / exp_div);
-      const int64_t constant_bits = std::bit_cast<int64_t>(constant);
+      const auto constant_bits = std::bit_cast<int64_t>(constant);
       std::fill_n(dst_tile, count, constant_bits);
     } else {
       const size_t packed_bytes = fastlanes::TileByteSize(bw);

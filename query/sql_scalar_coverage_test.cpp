@@ -487,7 +487,7 @@ TEST_F(SqlScalarCoverageTest, ToJsonStringQuotesWideInt64) {
   ExpectValue("SELECT TO_JSON_STRING(-9007199254740993)",
               Value(std::string("\"-9007199254740993\"")));
   ExpectValue("SELECT TO_JSON_STRING(STRUCT(9007199254740993 AS wide))",
-              Value(std::string("{\"wide\":\"9007199254740993\"}")));
+              Value(std::string(R"({"wide":"9007199254740993"})")));
 }
 
 TEST_F(SqlScalarCoverageTest,

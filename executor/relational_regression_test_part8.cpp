@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/build_input_internal.hpp"
 #include "executor/detail/columnar_table.hpp"
@@ -824,8 +825,9 @@ TEST_F(RelationalRegressionTest, SparseStarPrunesBeforeExactProbes) {
   auto table = std::make_shared<ColumnarTable>();
   ColumnarChunk chunk;
   chunk.InitFromSchema(input[0].schema, 1024);
-  for (int i = 0; i < 1024; ++i)
+  for (int i = 0; i < 1024; ++i) {
     chunk.AppendRow(Row({i == 0 ? Value() : Value(i), Value(i)}));
+  }
   table->AppendChunk(std::move(chunk));
   input[0].columnar = std::move(table);
   std::vector<PredicateInfo> predicates;
@@ -850,10 +852,13 @@ TEST_F(RelationalRegressionTest, SparseStarPrunesBeforeExactProbes) {
       TryMaterializedStarJoin(input, {0, 0, 0}, predicates, statement, true);
 
   ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
-  ASSERT_TRUE(joined.Value().has_value());
-  EXPECT_LT(joined.Value()->join_comparisons, 512U);
-  EXPECT_EQ(joined.Value()->TotalRows(), 1U);
-  ASSERT_SUCCESS(joined.Value()->ForEachRow(
+  auto& relation = joined.Value();
+  if (!relation.has_value()) {
+    FAIL() << "Star join fell back";
+  }
+  EXPECT_LT(relation->join_comparisons, 512U);
+  EXPECT_EQ(relation->TotalRows(), 1U);
+  ASSERT_SUCCESS(relation->ForEachRow(
       [](const Row& row) { EXPECT_EQ(row[0], Value(1)); }));
 }
 
@@ -980,6 +985,147 @@ TEST_F(RelationalRegressionTest, PromoReturnThresholdCountsMatchesCanonical) {
   // merged ('SharedDesc', 'W1', 100): no_promo=1, promo=9, total=10
   EXPECT_EQ(fast_rows[0], Row({Value("SharedDesc"), Value("W1"), Value(100),
                                Value(1), Value(9), Value(10)}));
+}
+
+TEST_F(RelationalRegressionTest,
+       SpilledSumsRewindAfterOutgrowingTheGroupBudget) {
+  const std::string sql =
+      "SELECT k, SUM(v) AS s, COUNT(CASE WHEN k = 1 THEN 1 END), "
+      "SUM(CASE WHEN v = 1 THEN k END) FROM totals GROUP BY k ORDER BY k";
+  const auto parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
+                        GoogleSqlAstParser::Parse(parsed.ast));
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
+                        GoogleSqlAstVisitor::Visit(*ast, sql));
+  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
+  ASSERT_NE(select, nullptr);
+  auto reader = rs_->BeginReadOnlyContext();
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t op = budget.OpMemoryOverrideBytes();
+  const ScopeExit restore([&] { budget.SetTestOpMemoryBytes(op); });
+  for (const size_t grant : {8U << 20, 32U << 10}) {
+    budget.SetTestOpMemoryBytes(grant);
+    relational_detail::Relation input;
+    input.schema = Schema("totals", {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64)});
+    for (int i = 0; i < 2048; ++i) {
+      input.AddRow(Row({Value(i % 256), i % 256 == 0 ? Value() : Value(1)}));
+    }
+    input.EnsureSpill();
+    ASSERT_TRUE(input.HasSpill());
+
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, result,
+                          relational_detail::FinishQuery(
+                              reader, *select, std::move(input), nullptr, {}));
+
+    ASSERT_SUCCESS(result.EnsureRowsMaterialized());
+    ASSERT_EQ(result.rows.size(), 256U);
+    for (int i = 0; i < 256; ++i) {
+      EXPECT_EQ(result.rows[i],
+                Row({Value(i), i == 0 ? Value() : Value(8),
+                     Value(i == 1 ? 8 : 0), i == 0 ? Value() : Value(i * 8)}));
+    }
+  }
+}
+
+TEST_F(RelationalRegressionTest, ProductScanPreservesRangeNullsAndHaving) {
+  RelationalRun(*rs_,
+                "CREATE TABLE purchases (k INT64, n INT64, price DOUBLE)");
+  RelationalRun(*rs_, "CREATE TABLE zones (id INT64, region INT64)");
+  RelationalRun(*rs_, "INSERT INTO zones VALUES (1,7),(2,8),(3,7)");
+  {
+    auto ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                          ctx.GetTable("purchases"));
+    for (int i = 0; i < 20000; ++i) {
+      ASSERT_TRUE(
+          table
+              ->Insert(ctx.txn_, Row({Value(i % 4), Value(2),
+                                      i % 4 == 2 ? Value() : Value(0.5)}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, "purchases"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string sql =
+      "SELECT k, SUM(n * price) AS revenue FROM purchases "
+      "WHERE k >= 1 AND k <= 2 GROUP BY k HAVING SUM(n * price) > 4999.0";
+
+  const auto groups = RelationalRun(*rs_, sql);
+  const auto total = RelationalRun(
+      *rs_,
+      "SELECT SUM(COALESCE(n * price, 0.0)) FROM purchases, zones "
+      "WHERE k = id AND region = 7");
+  const auto counts = RelationalRun(
+      *rs_,
+      "SELECT k, region, COUNT(*) FROM purchases, zones WHERE k = id "
+      "GROUP BY k, region HAVING COUNT(*) > 4 ORDER BY k");
+
+  EXPECT_EQ(groups, (std::vector<Row>{Row({Value(1), Value(5000.0)})}));
+  EXPECT_EQ(total, (std::vector<Row>{Row({Value(10000.0)})}));
+  EXPECT_EQ(counts, (std::vector<Row>{Row({Value(1), Value(7), Value(5000)}),
+                                      Row({Value(2), Value(8), Value(5000)}),
+                                      Row({Value(3), Value(7), Value(5000)})}));
+}
+
+TEST_F(RelationalRegressionTest, YearlyMarginUsesBothKeysAndKeepsNullGroups) {
+  for (const auto* sql :
+       {"CREATE TABLE products (p INT64, enabled INT64)",
+        "CREATE TABLE vendors (v INT64, country INT64)",
+        "CREATE TABLE prices (product INT64, vendor INT64, cost DOUBLE)",
+        "CREATE TABLE regions (rid INT64, label STRING)",
+        "CREATE TABLE invoices (id INT64, issued DATE)",
+        "CREATE TABLE entries (k INT64, pid INT64, vid INT64, price DOUBLE, "
+        "discount DOUBLE, qty DOUBLE)",
+        "INSERT INTO products VALUES (1,1), (2,0)",
+        "INSERT INTO vendors VALUES (5,9), (7,9)",
+        "INSERT INTO prices VALUES (1,5,3.0), (1,7,1.0), (2,5,8.0)",
+        "INSERT INTO regions VALUES (9,'East')",
+        "INSERT INTO invoices VALUES (9,DATE '2005-01-01'), "
+        "(-2,DATE '2004-12-31')",
+        "INSERT INTO entries VALUES (9,1,5,20.0,0.5,2.0),"
+        "(-2,1,5,NULL,0.5,2.0), (9,1,7,10.0,0.0,1.0),"
+        "(9,2,5,90.0,0.0,1.0), (4,1,5,2.0,0.0,1.0)"}) {
+    RelationalRun(*rs_, sql);
+  }
+  for (const auto* table : {"invoices", "entries"}) {
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, table));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string sql =
+      "SELECT label AS place, EXTRACT(YEAR FROM issued) AS yr, "
+      "SUM(price * (1 - discount) - cost * qty) AS margin "
+      "FROM products, vendors, entries, prices, invoices, regions "
+      "WHERE v = vid AND product = pid AND vid = vendor AND p = pid "
+      "AND country = rid AND id = k AND enabled = 1 "
+      "GROUP BY label, EXTRACT(YEAR FROM issued) ORDER BY place, yr DESC";
+  const auto parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
+                        GoogleSqlAstParser::Parse(parsed.ast));
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
+                        GoogleSqlAstVisitor::Visit(*ast, sql));
+  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
+  ASSERT_NE(select, nullptr);
+  auto reader = rs_->BeginReadOnlyContext();
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<relational_detail::Relation>, result,
+      relational_detail::TryExecuteYearlyMargin(reader, *select, {}));
+
+  if (!result.has_value()) {
+    FAIL() << "Expected the yearly margin fast path to produce a relation";
+  }
+  ASSERT_SUCCESS(result->EnsureRowsMaterialized());
+  EXPECT_EQ(result->rows,
+            (std::vector<Row>{Row({Value("East"), Value(2005), Value(13.0)}),
+                              Row({Value("East"), Value(2004), Value()})}));
 }
 
 TEST_F(RelationalRegressionTest, MarketShareYearRoutesMatchesCanonical) {
@@ -1541,6 +1687,106 @@ TEST_F(RelationalRegressionTest, RebucketLeftJoinHistMatchesCanonical) {
     FAIL();
   }
   EXPECT_EQ(rebucketed->rows, canonical_rows);
+}
+
+TEST_F(RelationalRegressionTest,
+       PartitionedRevenueMergesUnorderedKeysAndDeclinesDuplicates) {
+  ScopedEnvVar route("TINYLAMB_GROUPED_ROUTE", "cascades");
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool old_spill = budget.AlwaysSpillEnabled();
+  const size_t old_op = budget.OpMemoryOverrideBytes();
+  const ScopeExit restore([&] {
+    budget.SetTestAlwaysSpill(old_spill);
+    budget.SetTestOpMemoryBytes(old_op);
+  });
+  RelationalRun(*rs_, "CREATE TABLE buyers (id INT64, segment STRING)");
+  RelationalRun(
+      *rs_,
+      "CREATE TABLE sales (oid INT64, buyer INT64, dt DATE, priority INT64)");
+  RelationalRun(*rs_,
+                "CREATE TABLE items (k INT64, shipped DATE, price DOUBLE, "
+                "discount DOUBLE)");
+  RelationalRun(*rs_, "INSERT INTO buyers VALUES (2,'B'), (-1,'A')");
+  RelationalRun(*rs_,
+                "INSERT INTO sales VALUES "
+                "(100,-1,DATE '1995-03-01',3), "
+                "(20,-1,DATE '1995-03-10',2), "
+                "(-5,-1,DATE '1995-03-02',1), "
+                "(10,2,DATE '1995-03-01',0)");
+  {
+    auto ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, items, ctx.GetTable("items"));
+    const auto day = Value::Date("1995-04-01");
+    for (int64_t i = 0; i < 40000; ++i) {
+      const int64_t key = i % 4 == 0   ? -5
+                          : i % 4 == 1 ? 100
+                          : i % 4 == 2 ? 20
+                                       : 10;
+      ASSERT_TRUE(
+          items
+              ->Insert(ctx.txn_,
+                       Row({Value(key), day,
+                            key == 20 ? Value() : Value(key == 100 ? 1.0 : 2.0),
+                            Value(0.5)}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  auto compact = [&](const char* name) {
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  };
+  for (const auto* name : {"buyers", "sales", "items"}) {
+    compact(name);
+  }
+  const std::string sql =
+      "SELECT k, SUM(price * (1 - discount)) AS revenue, dt, priority "
+      "FROM buyers, sales, items WHERE segment='A' AND id=buyer AND oid=k "
+      "AND dt < DATE '1995-03-15' AND shipped > DATE '1995-03-15' "
+      "GROUP BY k, dt, priority ORDER BY revenue DESC, dt LIMIT 3";
+  budget.SetTestAlwaysSpill(true);
+  budget.SetTestOpMemoryBytes(16U << 20);
+
+  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto rows = RelationalRun(*rs_, sql);
+
+  EXPECT_NE(profile.find("PartitionedRevenueTopN"), std::string::npos)
+      << profile;
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{-5}), Value(10000.0),
+                          Value::Date("1995-03-02"), Value(int64_t{1})}));
+  EXPECT_EQ(rows[1][1], Value(5000.0));
+  EXPECT_TRUE(rows[2][1].IsNull());
+
+  const auto temp_before = budget.TempBytesUsed();
+  {
+    auto ctx = rs_->BeginContext();
+    SqlEngine engine(*rs_);
+    ASSIGN_OR_ASSERT_FAIL(Executor, executor, engine.Prepare(ctx, sql));
+    budget.SetTestSpillIoFailCountdown(1);
+    Row row;
+    const bool emitted = executor->Next(&row, nullptr);
+    budget.SetTestSpillIoFailCountdown(0);
+
+    EXPECT_FALSE(emitted);
+    EXPECT_EQ(executor->GetStatus(), Status::kIOError);
+    executor.reset();
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+  EXPECT_EQ(budget.TempBytesUsed(), temp_before);
+
+  budget.SetTestOpMemoryBytes(1U << 20);
+  EXPECT_EQ(RelationalRun(*rs_, sql), rows);
+  budget.SetTestOpMemoryBytes(16U << 20);
+  RelationalRun(*rs_, "INSERT INTO sales VALUES (-5,-1,DATE '1995-03-02',1)");
+  compact("sales");
+
+  const auto duplicates = RelationalRun(*rs_, sql);
+
+  ASSERT_EQ(duplicates.size(), 3U);
+  EXPECT_EQ(duplicates[0][1], Value(20000.0));
+  EXPECT_EQ(duplicates[1], rows[1]);
 }
 
 TEST_F(RelationalRegressionTest, ContiguousRevenueRunsMatchesCanonical) {

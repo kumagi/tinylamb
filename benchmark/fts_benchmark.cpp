@@ -12,6 +12,7 @@
 // The corpus is deterministic, so runs of different builds are comparable.
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -23,11 +24,13 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/fulltext_analyzer.hpp"
+#include "common/platform/process.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
@@ -125,9 +128,8 @@ std::vector<tinylamb::Row> Run(tinylamb::SqlEngine& engine,
                                const std::string& sql) {
   auto prepared = engine.Prepare(ctx, sql);
   if (!prepared.HasValue()) {
-    std::cerr << "failed: " << sql.substr(0, 120) << ": "
-              << prepared.GetStatus().GetMessage() << "\n";
-    std::exit(1);
+    throw std::runtime_error("failed: " + sql.substr(0, 120) + ": " +
+                             prepared.GetStatus().GetMessage());
   }
   std::vector<tinylamb::Row> rows;
   tinylamb::Row row;
@@ -136,9 +138,8 @@ std::vector<tinylamb::Row> Run(tinylamb::SqlEngine& engine,
     row = tinylamb::Row();
   }
   if (prepared.Value()->GetStatus() != tinylamb::Status::kSuccess) {
-    std::cerr << "failed: " << sql.substr(0, 120) << ": "
-              << prepared.Value()->GetStatus().GetMessage() << "\n";
-    std::exit(1);
+    throw std::runtime_error("failed: " + sql.substr(0, 120) + ": " +
+                             prepared.Value()->GetStatus().GetMessage());
   }
   return rows;
 }
@@ -205,7 +206,7 @@ void PrintUsage(std::ostream& out) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -263,7 +264,7 @@ int main(int argc, char** argv) {
     }
   }
   if (!options.only.empty()) {
-    constexpr std::string_view kKnownLabels[] = {
+    constexpr std::array<std::string_view, 7> kKnownLabels = {
         "ascii-word", "absent", "1-char",    "2-char",
         "3-char",     "6-char", "2+2-terms",
     };
@@ -309,7 +310,7 @@ int main(int argc, char** argv) {
       std::string body = corpus.Body();
       postings += tinylamb::fulltext::BodyBigrams(body).size();
       body_bytes += body.size();
-      if (samples.size() < 64 && corpus.Uniform(options.rows / 64 + 1) == 0) {
+      if (samples.size() < 64 && corpus.Uniform((options.rows / 64) + 1) == 0) {
         samples.push_back(body);
       }
       sql += (i == 0 ? "(" : ", (") + std::to_string(next_id + i) + ", '" +
@@ -367,7 +368,9 @@ int main(int argc, char** argv) {
     const std::string a = SubTerm(corpus, body, 2);
     const std::string b = SubTerm(corpus, body, 2);
     if (!a.empty() && !b.empty()) {
-      queries.push_back({"2+2-terms", a + "\xE3\x80\x80" + b});
+      std::string term = a;
+      term.append("\xE3\x80\x80").append(b);
+      queries.push_back({"2+2-terms", std::move(term)});
     }
   }
 
@@ -375,7 +378,10 @@ int main(int argc, char** argv) {
     // Row statistics let a LIKE judge its candidate share of the table.
     tinylamb::TransactionContext ctx = database->BeginContext();
     Run(engine, ctx, "ANALYZE docs;");
-    (void)ctx.PreCommit();
+    if (const auto status = ctx.PreCommit();
+        status != tinylamb::Status::kSuccess) {
+      throw std::runtime_error(tinylamb::ToString(status));
+    }
   }
   std::cout << "label\tmatches\tindex_ms_p50\tscan_ms_p50\tspeedup\t"
                "postings\tcandidates\tposting_ms\tfetch_ms\tquery\n";
@@ -428,10 +434,13 @@ int main(int argc, char** argv) {
     };
     for (size_t r = 0; r < options.repeat; ++r) {
       for (const bool use_index : {true, false}) {
-        if (use_index) {
-          unsetenv("TINYLAMB_DISABLE_SEARCH_INDEX");
-        } else {
-          setenv("TINYLAMB_DISABLE_SEARCH_INDEX", "1", 1);
+        const int changed =
+            use_index
+                ? tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_SEARCH_INDEX")
+                : tinylamb::platform::SetEnv("TINYLAMB_DISABLE_SEARCH_INDEX",
+                                             "1");
+        if (changed != 0) {
+          throw std::runtime_error("could not set search index mode");
         }
         tinylamb::TransactionContext ctx = database->BeginContext();
         const auto begin = Clock::now();
@@ -459,10 +468,15 @@ int main(int argc, char** argv) {
                     << ")\n";
           return 1;
         }
-        (void)ctx.PreCommit();
+        if (const auto status = ctx.PreCommit();
+            status != tinylamb::Status::kSuccess) {
+          throw std::runtime_error(tinylamb::ToString(status));
+        }
       }
     }
-    unsetenv("TINYLAMB_DISABLE_SEARCH_INDEX");
+    if (tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_SEARCH_INDEX") != 0) {
+      throw std::runtime_error("could not enable the search index");
+    }
     const auto p50 = [](std::vector<double> v) {
       std::ranges::sort(v);
       return v[v.size() / 2];
@@ -481,7 +495,10 @@ int main(int argc, char** argv) {
           }
         }
       }
-      (void)ctx.PreCommit();
+      if (const auto status = ctx.PreCommit();
+          status != tinylamb::Status::kSuccess) {
+        throw std::runtime_error(tinylamb::ToString(status));
+      }
     }
     std::cout << query.label << "\t" << matches << "\t" << i50 << "\t" << s50
               << "\t" << s50 / i50 << "\t"
@@ -499,4 +516,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
 }

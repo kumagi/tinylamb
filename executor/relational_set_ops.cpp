@@ -2271,7 +2271,9 @@ bool HashAllChunksIntoPartitions(
         if (local) {
           bool inserted = false;
           local->FindOrInsert(ref, &inserted);
-          if (!inserted) continue;
+          if (!inserted) {
+            continue;
+          }
         }
         target_parts[ref.hash & part_mask].push_back(ref);
       }

@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -22,6 +23,8 @@
 #include <thread>
 #include <vector>
 
+#include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "job_cache.hpp"
 #include "protocol.hpp"
 
@@ -34,7 +37,7 @@ namespace fs = std::filesystem;
     if (!(cond)) {                                                   \
       std::cerr << "CHECK failed at " << __FILE__ << ":" << __LINE__ \
                 << ": " #cond "\n";                                  \
-      std::exit(1);                                                  \
+      throw std::runtime_error("check failed");                      \
     }                                                                \
   } while (0)
 
@@ -152,28 +155,28 @@ void TestLruEvictionByCountAndBytes() {
     });
   };
 
-  CHECK(*run(1, "12345678") == "12345678");
-  CHECK(*run(2, "abcdefgh") == "abcdefgh");
+  CHECK(run(1, "12345678") == "12345678");
+  CHECK(run(2, "abcdefgh") == "abcdefgh");
   CHECK(cache.CachedCount() == 2);
   CHECK(cache.CachedBytes() == 16);
 
   // Touch job 1 so job 2 becomes LRU.
-  CHECK(*run(1, "unused") == "12345678");
+  CHECK(run(1, "unused") == "12345678");
   CHECK(executions.load() == 2);
 
   // Inserting job 3 evicts job 2 (entry cap = 2).
-  CHECK(*run(3, "zzzzzzzz") == "zzzzzzzz");
+  CHECK(run(3, "zzzzzzzz") == "zzzzzzzz");
   CHECK(cache.CachedCount() == 2);
-  CHECK(*run(1, "unused") == "12345678");
+  CHECK(run(1, "unused") == "12345678");
   CHECK(executions.load() == 3);
 
   // Inserting a 15-byte entry evicts existing entries to stay within 20 bytes.
-  CHECK(*run(4, std::string(15, 'x')) == std::string(15, 'x'));
+  CHECK(run(4, std::string(15, 'x')) == std::string(15, 'x'));
   CHECK(cache.CachedCount() == 1);
   CHECK(cache.CachedBytes() == 15);
 
   // Oversized response (> max_bytes) is returned but not cached.
-  CHECK(*run(5, std::string(25, 'y')) == std::string(25, 'y'));
+  CHECK(run(5, std::string(25, 'y')) == std::string(25, 'y'));
   CHECK(cache.CachedCount() == 1);
   CHECK(cache.CachedBytes() == 15);
 }
@@ -316,13 +319,10 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   char* tmp_c = ::mkdtemp(tmp_tmpl.data());
   CHECK(tmp_c != nullptr);
   const fs::path tmp_dir(tmp_c);
-  struct TmpGuard {
-    fs::path dir;
-    ~TmpGuard() {
-      std::error_code ec;
-      fs::remove_all(dir, ec);
-    }
-  } tmp_guard{tmp_dir};
+  const tinylamb::ScopeExit tmp_guard([&] {
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+  });
 
   const fs::path script_path = tmp_dir / "fake_cc.sh";
   {
@@ -350,26 +350,31 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   }
   CHECK(::chmod(script_path.c_str(), 0755) == 0);
 
+  const auto previous_token =
+      tinylamb::platform::GetEnvString("DISTCOMP_TOKEN");
+  CHECK(tinylamb::platform::SetEnv("DISTCOMP_TOKEN", token.c_str()) == 0);
+  const tinylamb::ScopeExit restore_token([&] {
+    if (previous_token) {
+      tinylamb::platform::SetEnv("DISTCOMP_TOKEN", previous_token->c_str());
+    } else {
+      tinylamb::platform::UnsetEnv("DISTCOMP_TOKEN");
+    }
+  });
+  const std::string port_str = std::to_string(port);
   pid_t worker_pid = ::fork();
   CHECK(worker_pid >= 0);
   if (worker_pid == 0) {
     ::prctl(PR_SET_PDEATHSIG, SIGTERM);
-    ::setenv("DISTCOMP_TOKEN", token.c_str(), 1);
-    std::string port_str = std::to_string(port);
     ::execl(worker_bin.c_str(), worker_bin.c_str(), "--bind", "127.0.0.1",
             "--port", port_str.c_str(), nullptr);
     ::_exit(127);
   }
-  struct WorkerGuard {
-    pid_t pid;
-    ~WorkerGuard() {
-      if (pid > 0) {
-        ::kill(pid, SIGTERM);
-        int st = 0;
-        ::waitpid(pid, &st, 0);
-      }
+  tinylamb::ScopeExit worker_guard([&] {
+    ::kill(worker_pid, SIGTERM);
+    int st = 0;
+    while (::waitpid(worker_pid, &st, 0) < 0 && errno == EINTR) {
     }
-  } worker_guard{worker_pid};
+  });
 
   int fd1 = -1;
   for (int attempt = 0; attempt < 100; ++attempt) {
@@ -529,8 +534,8 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
 
   // 7. Mid-frame partial header + SIGTERM (#39687): worker must shut down
   // cleanly within 2 seconds instead of hanging in RecvFrame.
-  const uint8_t partial_hdr[2] = {0x00, 0x00};
-  CHECK(distcomp::WriteAll(fd9, partial_hdr, sizeof(partial_hdr)));
+  const std::array<uint8_t, 2> partial_hdr{};
+  CHECK(distcomp::WriteAll(fd9, partial_hdr.data(), partial_hdr.size()));
   ::kill(worker_pid, SIGTERM);
   bool reaped = false;
   for (int i = 0; i < 100; ++i) {
@@ -538,7 +543,7 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
     const pid_t w = ::waitpid(worker_pid, &st, WNOHANG);
     if (w == worker_pid) {
       reaped = true;
-      worker_guard.pid = -1;
+      worker_guard.Release();
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -549,8 +554,8 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  std::signal(SIGPIPE, SIG_IGN);
+int main(int argc, char** argv) try {
+  CHECK(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR);
   if (argc < 2) {
     std::cerr << "usage: " << argv[0]
               << " <path-to-distcomp_worker> | --unit-only\n";
@@ -568,4 +573,6 @@ int main(int argc, char** argv) {
   TestWorkerEndToEndDeduplication(argv[1]);
   std::cout << "distcomp_job_cache_test: ALL PASSED\n";
   return 0;
+} catch (const std::exception&) {
+  return 1;
 }

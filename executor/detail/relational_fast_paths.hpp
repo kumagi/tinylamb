@@ -46,6 +46,10 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes);
 
+StatusOr<std::optional<Relation>> TryExecuteYearlyMargin(
+    TransactionContext& context, const SelectStatement& stmt,
+    const CteMap& ctes);
+
 StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes);

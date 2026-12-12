@@ -188,8 +188,9 @@ class ColumnCollector {
   }
 
   void AddVarChar(std::string_view val) {
-    CHECK_MSG(type_ == ValueType::kVarChar || type_ == ValueType::kBytes,
-              "column statistics type mismatch");
+    if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
+      LOG(FATAL) << "column statistics type mismatch";
+    }
     ++non_null_count_;
     TrackOrderVarChar(val);
     const std::string_view prefix =
@@ -255,7 +256,9 @@ class ColumnCollector {
     result.most_common = values;
     if (sketch_) {
       for (auto& vf : result.most_common) {
-        if (vf.count < non_null_count_ / 256) continue;
+        if (vf.count < non_null_count_ / 256) {
+          continue;
+        }
         const auto estimated =
             sketch_->Estimate(static_cast<uint64_t>(vf.value.value.int_value));
         vf.count = std::min<uint64_t>(estimated, non_null_count_);
@@ -266,9 +269,7 @@ class ColumnCollector {
     for (const ValueFrequency& vf : result.most_common) {
       const auto c = static_cast<double>(vf.count);
       sum_sq += c * c;
-      if (c > max_deg) {
-        max_deg = c;
-      }
+      max_deg = std::max(c, max_deg);
     }
     result.degree_l2_norm = std::sqrt(sum_sq);
     result.degree_linf_norm = max_deg;
@@ -475,7 +476,9 @@ class ColumnCollector {
         sketch_->Update(static_cast<uint64_t>(value.value.int_value));
         // Saturated 16-bit tail counters spill into a per-key map. Bound
         // that spill on huge columns by reverting to the reservoir.
-        if (sketch_->MemoryBytes() > 36 * 1024) sketch_.reset();
+        if (sketch_->MemoryBytes() > size_t{36} * 1024) {
+          sketch_.reset();
+        }
       }
     }
     if (sample_.size() < kStatSampleSize) {
@@ -887,12 +890,9 @@ bool ParseQueryVectorArg(std::string_view arg, uint16_t expected_dim,
       return false;
     }
     uint16_t decoded_dim = 0;
-    if (DecodeVectorPayload(payload, &decoded_dim, out_vec) !=
-            Status::kSuccess ||
-        decoded_dim != expected_dim) {
-      return false;
-    }
-    return true;
+    return DecodeVectorPayload(payload, &decoded_dim, out_vec) ==
+               Status::kSuccess &&
+           decoded_dim == expected_dim;
   };
 
   arg = TrimAsciiWhitespace(arg);
@@ -1465,8 +1465,8 @@ double ColumnStats::DegreeL2Norm() const {
   // Conservative fallback from MCVs + remaining mass when constructed without
   // direct Lp measurement (e.g. legacy catalog decode).
   double sum_sq = 0.0;
-  double rem_mass = static_cast<double>(non_null_count_);
-  double rem_ndv = static_cast<double>(distinct_count_);
+  auto rem_mass = static_cast<double>(non_null_count_);
+  auto rem_ndv = static_cast<double>(distinct_count_);
   for (const ValueFrequency& vf : most_common_values_) {
     const double c = std::min(rem_mass, static_cast<double>(vf.count));
     sum_sq += c * c;

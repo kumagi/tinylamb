@@ -58,6 +58,11 @@ struct ScopedLsmEnv {
     prefix = (dir / "db").string();
   }
 
+  ScopedLsmEnv(const ScopedLsmEnv&) = delete;
+  ScopedLsmEnv& operator=(const ScopedLsmEnv&) = delete;
+  ScopedLsmEnv(ScopedLsmEnv&&) = delete;
+  ScopedLsmEnv& operator=(ScopedLsmEnv&&) = delete;
+
   ~ScopedLsmEnv() {
     tm.reset();
     rm.reset();
@@ -109,7 +114,7 @@ std::string MakeKey(FuzzedDataProvider& fdp) {
     return s;
   }
   if (kind == 3) {
-    return std::string(1, static_cast<char>(fdp.ConsumeIntegral<uint8_t>()));
+    return {static_cast<char>(fdp.ConsumeIntegral<uint8_t>())};
   }
   return fdp.ConsumeRandomLengthString(32);
 }
@@ -355,8 +360,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       }
       std::ignore = env.logger->WaitForDurable(env.logger->BufferedLSN());
       if (!env.Reopen()) {
-        std::fprintf(stderr,
-                     "lsm_index_fuzzer: Reopen() failed on crash recovery\n");
+        (void)std::fprintf(
+            stderr, "lsm_index_fuzzer: Reopen() failed on crash recovery\n");
         std::abort();
       }
       Transaction verify_txn = env.tm->Begin();

@@ -598,22 +598,17 @@ bool ContainsEvaluatedStaticallyMismatchedComparison(const Expression& exp,
                                                         schema)) {
       return true;
     }
-    for (const Expression& item : in.list_) {
+    return std::ranges::any_of(in.list_, [&](const Expression& item) {
       if (!item) {
-        continue;
+        return false;
       }
       if (item->Type() == TypeTag::kConstantValue &&
           item->AsConstantValue().GetValue().IsNull()) {
-        continue;  // NULL items never reach the membership comparison.
+        return false;  // NULL items never reach the membership comparison.
       }
-      if (!TypesComparable(in.child_, item, schema)) {
-        return true;
-      }
-      if (ContainsEvaluatedStaticallyMismatchedComparison(item, row, schema)) {
-        return true;
-      }
-    }
-    return false;
+      return !TypesComparable(in.child_, item, schema) ||
+             ContainsEvaluatedStaticallyMismatchedComparison(item, row, schema);
+    });
   }
   if (exp->Type() == TypeTag::kBinaryExp) {
     const auto& binary = exp->AsBinaryExpression();

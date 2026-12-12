@@ -3082,7 +3082,9 @@ TEST(CascadesTest, NegativeLocalCostCustomAlternativeIsNotPruned) {
       },
       RuleContext{});
 
-  ASSERT_TRUE(best.has_value());
+  if (!best.has_value()) {
+    FAIL() << "Expected a winning sort plan";
+  }
   EXPECT_EQ(best->plan.get(), win_plan.get());
   EXPECT_DOUBLE_EQ(best->cost, 90.0);
 }
@@ -3125,9 +3127,9 @@ TEST(CascadesTest, TopNLimitHintPreservesOffsetUnderOuterCap) {
 TEST(CascadesTest, DeriveLogicalPropertiesPropagatesSortTopNWindowEmptyAndEc) {
   Memo memo;
   const Schema schema(
-      "t", {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey),
-                   false),
-            Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+      "t",
+      {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey), 0U),
+       Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
   memo.SetTableSchemas({{"t", schema}});
   const GroupId scan = memo.Build({"t"});
 

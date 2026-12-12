@@ -2226,11 +2226,11 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
           }
           if (const GoogleSqlAstNode* list_node =
                   metadata->Child("ExpressionList")) {
-            for (const auto& child : list_node->children) {
-              if (child->kind != "Identifier") {
+            for (const auto& column : list_node->children) {
+              if (column->kind != "Identifier") {
                 continue;
               }
-              ASSIGN_OR_RETURN(std::string, col_name, (Identifier(*child)));
+              ASSIGN_OR_RETURN(std::string, col_name, (Identifier(*column)));
               match.columns.push_back(std::move(col_name));
             }
           }

@@ -418,9 +418,9 @@ RecoveryManager::ReadAtResult RecoveryManager::ReadAtDetailed(
           .status = done == 0 ? ReadAtStatus::kEof : ReadAtStatus::kTruncated};
     }
     auto fd = SegmentFdFor(absolute);
-    size_t offset =
+    auto offset =
         static_cast<size_t>(absolute % static_cast<lsn_t>(segment_size_));
-    size_t want = std::min<size_t>(
+    auto want = std::min<size_t>(
         {len - done, segment_size_ - offset,
          static_cast<size_t>(std::min<lsn_t>(
              logical_end - absolute, std::numeric_limits<size_t>::max()))});
@@ -431,8 +431,8 @@ RecoveryManager::ReadAtResult RecoveryManager::ReadAtDetailed(
       auto base_fd = SegmentFdFor(0);
       int64_t base_size = 0;
       if (base_fd && platform::FileSize(base_fd->fd, &base_size) == 0 &&
-          base_size > static_cast<int64_t>(segment_size_) &&
-          static_cast<lsn_t>(base_size) > absolute) {
+          std::cmp_greater(base_size, segment_size_) &&
+          std::cmp_greater(base_size, absolute)) {
         fd = std::move(base_fd);
         offset = static_cast<size_t>(absolute);
         want = std::min<size_t>(
@@ -876,7 +876,7 @@ RecoveryManager::DiscardedTailSummary RecoveryManager::ScanDiscardedTail(
     if (cursor + read.bytes >= on_disk || segment_size_ == 0) {
       break;
     }
-    const lsn_t seg =
+    const auto seg =
         static_cast<lsn_t>(Logger::SegmentIndex(cursor, segment_size_));
     if (seg == std::numeric_limits<lsn_t>::max() ||
         segment_size_ > std::numeric_limits<lsn_t>::max() / (seg + 1)) {

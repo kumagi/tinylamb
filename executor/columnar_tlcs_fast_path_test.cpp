@@ -20,11 +20,13 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "common/memory_budget.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -34,6 +36,7 @@
 #include "executor/detail/columnar_tlcs_internal.hpp"
 #include "executor/detail/engine_decisions.hpp"
 #include "executor/detail/partitioned_aggregate_internal.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/typed_stream_aggregate_partitioned.hpp"
@@ -46,6 +49,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/pax_jit.hpp"
 #include "page/row_page.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
@@ -56,6 +60,7 @@
 #include "plan/topn_plan.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "table/lstable_bridge.hpp"
 #include "table/rematch_storage_codecs.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/gc_wakeup.hpp"
@@ -555,6 +560,144 @@ class SparseTlcsGroupsTest : public TlcsRowsTest {
   std::vector<Row> rows_;
 };
 
+TEST_F(TlcsRowsTest, LazyScanDiscardsPartialOutputOnReservationFailure) {
+  const ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  const Schema schema("streamed", {Column("id", ValueType::kInt64)});
+  constexpr int64_t kRows = 2 * int64_t{RowPage::kMaxColumnarRows};
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(i * 7 % 8191)});
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  table.Value()->SetLSTableStore(nullptr);
+  (void)table.Value()->EvictIdleColumnarHeadroom(size_t{1} << 40);
+  const auto store =
+      GetOrBuildLSTableStore(context.txn_, *table.Value(), true, nullptr, true);
+  ASSERT_NE(store, nullptr);
+  ASSERT_TRUE(store->is_block_lazy);
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto previous = budget.ColumnarPoolLimit();
+  const ScopeExit restore([&] {
+    budget.SetTestMemoryFailCountdown(0);
+    budget.SetColumnarPoolLimitForTest(previous);
+  });
+  budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed() + 64);
+  relational_detail::Relation result;
+  Status error = Status::kSuccess;
+  const auto scan = [&] {
+    return relational_detail::TryParallelTableScan(
+        context, *table.Value(), nullptr, nullptr, ValueType::kNull,
+        std::nullopt, false, nullptr, schema, nullptr, {}, &result, &error,
+        nullptr, true);
+  };
+  budget.SetTestMemoryFailCountdown(2);
+
+  const bool handled = scan();
+
+  ASSERT_SUCCESS(error);
+  EXPECT_FALSE(handled);
+  EXPECT_EQ(result.TotalRows(), 0U);
+  ASSERT_TRUE(scan());
+  ASSERT_SUCCESS(error);
+  ASSERT_SUCCESS(result.EnsureRowsMaterialized());
+  EXPECT_EQ(result.rows, rows);
+}
+
+TEST_F(TlcsRowsTest, CountHavingRechecksColdAndCachedCaptureBuckets) {
+  const Schema schema("links", {Column("url", ValueType::kVarChar)});
+  // Eight blocks enable the capture kernel. The count threshold can admit
+  // more than 1024 groups, but only two actually pass it.
+  constexpr int total = (7 * RowPage::kMaxColumnarRows) + 1;
+  std::vector<Row> rows;
+  rows.reserve(total);
+  for (int i = 0; i < total; ++i) {
+    std::string url = i < 101   ? "https://www.a/test"
+                      : i < 221 ? "https://b/test"
+                      : i < 321 ? "https://c/test"
+                                : std::format("https://host{}/test", i);
+    rows.emplace_back(std::vector<Value>{Value(std::move(url))});
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto url = ColumnValueExp("url");
+  const auto key = FunctionCallExp(
+      "regexp_replace",
+      {url, ConstantValueExp(Value(R"(^https?://(?:www\.)?([^/]+)/[\s\S]*$)")),
+       ConstantValueExp(Value(R"(\1)"))});
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto having = BinaryExpressionExp(count, BinaryOperation::kGreaterThan,
+                                          ConstantValueExp(Value(100)));
+  SelectStatement statement({{"host", key}, {"n", count}}, {"links"}, nullptr);
+  statement.SetGroupBy({key});
+  statement.SetHaving(having);
+  const auto skip_b =
+      BinaryExpressionExp(url, BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value("https://b/test")));
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool previous = budget.AlwaysSpillEnabled();
+  const ScopeExit restore([&] { budget.SetTestAlwaysSpill(previous); });
+  budget.SetTestAlwaysSpill(true);
+
+  for (int pass = 0; pass < 3; ++pass) {
+    std::vector<Expression> predicates;
+    if (pass == 0) {
+      predicates.push_back(skip_b);
+    }
+    auto result =
+        RunTlcsFold(context, statement, *table.Value(), schema,
+                    {&count->AsAggregateExpression()}, predicates, having);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    auto& relation = result.Value();
+    if (!relation.has_value()) {
+      FAIL() << "TLCS grouping did not produce a result";
+    }
+    ASSERT_SUCCESS(relation->EnsureRowsMaterialized());
+    std::vector<Row> expected{Row({Value("a"), Value(101)})};
+    if (pass != 0) {
+      expected.emplace_back(std::vector<Value>{Value("b"), Value(120)});
+    }
+    EXPECT_TRUE(std::ranges::is_permutation(relation->rows, expected));
+  }
+}
+
+TEST_F(SparseTlcsGroupsTest, ForcedSpillRetainsColumnarGrouping) {
+  auto context = database_->BeginContext();
+  const auto table = context.GetTable(schema_.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto key = ColumnValueExp("k");
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto having = BinaryExpressionExp(count, BinaryOperation::kGreaterThan,
+                                          ConstantValueExp(Value(192)));
+  SelectStatement statement({{"k", key}, {"n", count}}, {"sparse_groups"},
+                            nullptr);
+  statement.SetGroupBy({key});
+  statement.SetHaving(having);
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool previous = budget.AlwaysSpillEnabled();
+  const ScopeExit restore([&] { budget.SetTestAlwaysSpill(previous); });
+  budget.SetTestAlwaysSpill(true);
+
+  auto result = RunTlcsFold(context, statement, *table.Value(), schema_,
+                            {&count->AsAggregateExpression()}, {}, having);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  auto& relation = result.Value();
+  if (!relation.has_value()) {
+    FAIL() << "TLCS grouping did not produce a result";
+  }
+  ASSERT_SUCCESS(relation->EnsureRowsMaterialized());
+  const std::vector<Row> expected{Row({Value(-500000), Value(384)}),
+                                  Row({Value(17), Value(288)})};
+  EXPECT_TRUE(std::ranges::is_permutation(relation->rows, expected));
+}
+
 TEST_F(SparseTlcsGroupsTest, CountTopNOrdersNullsKeysAndCounts) {
   auto context = database_->BeginReadOnlyContext();
   const auto table = context.GetTable(schema_.Name());
@@ -667,8 +810,8 @@ TEST_F(TlcsRowsTest, ByteLengthRunsStopAtFilteredRowsAndGroupChanges) {
                                       Column("s", ValueType::kVarChar),
                                       Column("keep", ValueType::kInt64)});
   std::vector<Row> rows;
-  int64_t bytes[2]{};
-  int64_t counts[2]{};
+  std::array<int64_t, 2> bytes{};
+  std::array<int64_t, 2> counts{};
   for (int i = 0; i < 8192; ++i) {
     const int group = (i / 300) % 2;
     const bool keep = i % 17 != 0;
@@ -703,15 +846,17 @@ TEST_F(TlcsRowsTest, ByteLengthRunsStopAtFilteredRowsAndGroupChanges) {
       {&avg->AsAggregateExpression(), &n->AsAggregateExpression()}, {pred});
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  ASSERT_EQ(result.Value()->rows.size(), 2U);
+  auto& relation = result.Value();
+  if (!relation.has_value()) {
+    FAIL() << "The TLCS aggregate fell back";
+  }
+  ASSERT_SUCCESS(relation->EnsureRowsMaterialized());
+  ASSERT_EQ(relation->rows.size(), 2U);
   for (int i = 0; i < 2; ++i) {
-    EXPECT_EQ(result.Value()->rows[i],
-              Row({Value(i * 1000000),
-                   Value(static_cast<double>(bytes[i]) /
-                         static_cast<double>(counts[i])),
-                   Value(counts[i])}));
+    EXPECT_EQ(relation->rows[i], Row({Value(i * 1000000),
+                                      Value(static_cast<double>(bytes[i]) /
+                                            static_cast<double>(counts[i])),
+                                      Value(counts[i])}));
   }
 }
 
@@ -1115,6 +1260,42 @@ std::vector<Row> RunSql(SqlEngine* engine, TransactionContext* ctx,
   }
   EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess) << sql;
   return rows;
+}
+
+TEST_F(TlcsRowsTest, SqlLikeRunsOnCompressedFsstWithNullableStrings) {
+  const ScopedEnvVar paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  const ScopedEnvVar scheme("TINYLAMB_FORCE_SCHEME", "FSST");
+  std::vector<Row> rows;
+  for (int i = 0; i < 4096; ++i) {
+    auto text = std::string("catalog/") + std::to_string(i) +
+                (((i % 2) != 0) ? "/red" : "/blue");
+    rows.emplace_back(Row({i % 4 == 0 ? Value() : Value(std::move(text))}));
+  }
+  Load(Schema("items", {Column("name", ValueType::kVarChar)}), rows);
+  auto ctx = database_->BeginReadOnlyContext();
+  SqlEngine engine(*database_);
+  const std::string sql =
+      "SELECT COUNT(*) FROM items WHERE name LIKE '%catalog%blue%'";
+
+  const auto result = RunSql(&engine, &ctx, sql);
+  const auto explain = RunSql(&engine, &ctx, "EXPLAIN ANALYZE " + sql);
+
+  EXPECT_EQ(result, std::vector<Row>{Row({Value(1024)})});
+  EXPECT_EQ(RunSql(&engine, &ctx,
+                   "SELECT COUNT(*) FROM items WHERE name LIKE '%red'"),
+            std::vector<Row>{Row({Value(2048)})});
+  EXPECT_EQ(RunSql(&engine, &ctx,
+                   "SELECT COUNT(*) FROM items WHERE name LIKE 'catalog%'"),
+            std::vector<Row>{Row({Value(3072)})});
+  if (PaxCompressedJit::IsAvailable()) {
+    std::ostringstream profile;
+    for (const Row& line : explain) {
+      profile << line;
+    }
+    EXPECT_NE(profile.str().find("dictionary_aggregations=1"),
+              std::string::npos)
+        << profile.str();
+  }
 }
 
 TEST(ColumnarTlcsFastPathTest, HavingComparisonErrorPropagates) {
@@ -6663,7 +6844,7 @@ TEST(ColumnarTlcsFastPathTest, DenseFastPathsDoNotDoubleApplyOffset) {
     auto table = db->GetTable(context, "dense_off").MoveValue();
     for (int64_t i = 0; i < 600; ++i) {
       const int64_t g = i % 6;
-      const int64_t u = g * 10 + ((i / 6) % (g + 1));
+      const int64_t u = (g * 10) + ((i / 6) % (g + 1));
       ASSERT_TRUE(
           table
               .Insert(context.txn_,
@@ -7011,9 +7192,8 @@ TEST(ColumnarTlcsFastPathTest,
                            ? Value()
                            : Value(kDictVals[static_cast<size_t>(i % 5)]);
       const Value vc(int64_t{42});
-      const Value vd = (i % 23 == 0)
-                           ? Value()
-                           : Value(int64_t{(i % 7 == 0) ? 0 : (i - 2000)});
+      const Value vd =
+          (i % 23 == 0) ? Value() : Value(((i % 7 == 0) ? 0 : (i - 2000)));
       ASSERT_TRUE(table.Insert(context.txn_, Row({va, vb, vc, vd})).HasValue());
     }
     ASSERT_EQ(context.PreCommit(), Status::kSuccess);

@@ -21,8 +21,9 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <utility>
 
-#if defined(__ARM_NEON)
+#ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
 
@@ -30,7 +31,7 @@ namespace tinylamb {
 
 namespace {
 
-constexpr uint8_t kMagic[4] = {'F', 'L', 'S', '4'};
+constexpr std::array<uint8_t, 4> kMagic{'F', 'L', 'S', '4'};
 constexpr size_t kStepsPerVector = kFastLanesVectorSize / kFastLanesLanes;  // 64
 
 inline void AppendU32(std::vector<uint8_t>* out, uint32_t v) {
@@ -77,9 +78,9 @@ void PackVector16Lane(const uint32_t* deltas, uint8_t bw, uint32_t* dst) {
   for (size_t step = 0; step < kStepsPerVector; ++step) {
     const size_t bit_pos = step * bw;
     const size_t word_idx = bit_pos >> 5;
-    const unsigned bit_off = static_cast<unsigned>(bit_pos & 31U);
-    const uint32_t* src_row = deltas + step * kFastLanesLanes;
-    uint32_t* dst_w0 = dst + word_idx * kFastLanesLanes;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint32_t* src_row = deltas + (step * kFastLanesLanes);
+    uint32_t* dst_w0 = dst + (word_idx * kFastLanesLanes);
     if (bit_off + bw <= 32U) {
       for (size_t l = 0; l < kFastLanesLanes; ++l) {
         dst_w0[l] |= (src_row[l] & mask) << bit_off;
@@ -108,7 +109,7 @@ void UnpackVector16LaneU32(const uint32_t* src, uint8_t bw, uint32_t* out) {
     return;
   }
   const uint32_t mask = (uint32_t{1} << bw) - 1U;
-#if defined(__ARM_NEON)
+#ifdef __ARM_NEON
   const uint32x4_t vmask = vdupq_n_u32(mask);
   for (size_t step = 0; step < kStepsPerVector; ++step) {
     const size_t bit_pos = step * bw;
@@ -139,9 +140,9 @@ void UnpackVector16LaneU32(const uint32_t* src, uint8_t bw, uint32_t* out) {
   for (size_t step = 0; step < kStepsPerVector; ++step) {
     const size_t bit_pos = step * bw;
     const size_t word_idx = bit_pos >> 5;
-    const unsigned bit_off = static_cast<unsigned>(bit_pos & 31U);
-    const uint32_t* w0 = src + word_idx * kFastLanesLanes;
-    uint32_t* dst = out + step * kFastLanesLanes;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint32_t* w0 = src + (word_idx * kFastLanesLanes);
+    uint32_t* dst = out + (step * kFastLanesLanes);
     if (bit_off + bw <= 32U) {
       for (size_t l = 0; l < kFastLanesLanes; ++l) {
         dst[l] = (w0[l] >> bit_off) & mask;
@@ -166,7 +167,7 @@ void UnpackVector16LaneI64(const uint32_t* src, uint8_t bw, int64_t base,
   }
   alignas(64) std::array<uint32_t, kFastLanesVectorSize> tmp{};
   UnpackVector16LaneU32(src, bw, tmp.data());
-#if defined(__ARM_NEON)
+#ifdef __ARM_NEON
   const uint64x2_t vbase = vdupq_n_u64(static_cast<uint64_t>(base));
   size_t i = 0;
   for (; i + 4 <= valid_count; i += 4) {
@@ -203,14 +204,14 @@ inline int64_t UnpackSingle16LaneI64(const uint32_t* src, uint8_t bw,
   const size_t lane = local_idx & 15U;
   const size_t bit_pos = step * bw;
   const size_t word_idx = bit_pos >> 5;
-  const unsigned bit_off = static_cast<unsigned>(bit_pos & 31U);
+  const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
   const uint32_t mask = (uint32_t{1} << bw) - 1U;
   uint32_t delta = 0;
-  const uint32_t w0 = src[word_idx * kFastLanesLanes + lane];
+  const uint32_t w0 = src[(word_idx * kFastLanesLanes) + lane];
   if (bit_off + bw <= 32U) {
     delta = (w0 >> bit_off) & mask;
   } else {
-    const uint32_t w1 = src[(word_idx + 1) * kFastLanesLanes + lane];
+    const uint32_t w1 = src[((word_idx + 1) * kFastLanesLanes) + lane];
     delta = ((w0 >> bit_off) | (w1 << (32U - bit_off))) & mask;
   }
   return static_cast<int64_t>(static_cast<uint64_t>(base) +
@@ -235,7 +236,7 @@ bool TryEncodeFastLanesForInt64(const int64_t* values, const uint8_t* nulls,
     }
   }
 
-  out->insert(out->end(), std::begin(kMagic), std::end(kMagic));
+  out->insert(out->end(), kMagic.begin(), kMagic.end());
   AppendU32(out, static_cast<uint32_t>(count));
   out->push_back(has_nulls ? uint8_t{1} : uint8_t{0});
   if (has_nulls) {
@@ -324,7 +325,7 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
   }
   const uint8_t* p = encoded.data();
   const uint8_t* end = p + encoded.size();
-  if (std::memcmp(p, kMagic, 4) != 0) {
+  if (std::memcmp(p, kMagic.data(), kMagic.size()) != 0) {
     return false;
   }
   p += 4;
@@ -337,7 +338,7 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
   const uint8_t* null_bm = nullptr;
   if (has_nulls) {
     const size_t bm_bytes = (count + 7U) / 8U;
-    if (static_cast<size_t>(end - p) < bm_bytes) {
+    if (std::cmp_less(end - p, bm_bytes)) {
       return false;
     }
     null_bm = p;
@@ -376,7 +377,7 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
         return false;
       }
       const size_t bytes = static_cast<size_t>(bw) * 128U;
-      if (static_cast<size_t>(end - p) < bytes) {
+      if (std::cmp_less(end - p, bytes)) {
         return false;
       }
       const size_t start = v * kFastLanesVectorSize;
@@ -414,7 +415,7 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
       return false;
     }
     const size_t bytes = static_cast<size_t>(slices[v].bw) * 128U;
-    if (static_cast<size_t>(end - p) < bytes) {
+    if (std::cmp_less(end - p, bytes)) {
       return false;
     }
     slices[v].data = p;
@@ -468,7 +469,7 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
   }
   const uint8_t* p = encoded.data();
   const uint8_t* end = p + encoded.size();
-  if (std::memcmp(p, kMagic, 4) != 0) {
+  if (std::memcmp(p, kMagic.data(), kMagic.size()) != 0) {
     return false;
   }
   p += 4;
@@ -481,7 +482,7 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
   const uint8_t* null_bm = nullptr;
   if (has_nulls) {
     const size_t bm_bytes = (count + 7U) / 8U;
-    if (static_cast<size_t>(end - p) < bm_bytes) {
+    if (std::cmp_less(end - p, bm_bytes)) {
       return false;
     }
     null_bm = p;
@@ -511,7 +512,7 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
       return false;
     }
     const size_t bytes = static_cast<size_t>(bw) * 128U;
-    if (static_cast<size_t>(end - p) < bytes) {
+    if (std::cmp_less(end - p, bytes)) {
       return false;
     }
     const uint8_t* vec_ptr = p;
@@ -545,7 +546,7 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
       continue;
     }
 
-    const uint32_t u_lo = static_cast<uint32_t>(lo_rel);
+    const auto u_lo = static_cast<uint32_t>(lo_rel);
     const uint32_t u_hi = static_cast<uint32_t>(
         std::min<uint64_t>(hi_rel, std::numeric_limits<uint32_t>::max()));
     aligned_words.resize(static_cast<size_t>(bw) * 32U);
@@ -575,7 +576,7 @@ void PackSequentialFor32(const uint32_t* deltas, size_t count, uint8_t bw,
   for (size_t i = 0; i < count; ++i) {
     const size_t bit_pos = i * bw;
     const size_t w = bit_pos >> 5;
-    const unsigned off = static_cast<unsigned>(bit_pos & 31U);
+    const auto off = static_cast<unsigned>(bit_pos & 31U);
     const uint32_t v = deltas[i] & mask;
     (*out)[w] |= v << off;
     if (off + bw > 32U) {
@@ -594,7 +595,7 @@ void UnpackSequentialFor32(const uint32_t* packed, size_t count, uint8_t bw,
   for (size_t i = 0; i < count; ++i) {
     const size_t bit_pos = i * bw;
     const size_t w = bit_pos >> 5;
-    const unsigned off = static_cast<unsigned>(bit_pos & 31U);
+    const auto off = static_cast<unsigned>(bit_pos & 31U);
     uint32_t d = packed[w] >> off;
     if (off + bw > 32U) {
       d |= packed[w + 1U] << (32U - off);

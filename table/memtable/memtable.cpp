@@ -29,6 +29,7 @@
 #include "common/exception_status.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/endian.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/version.hpp"
 #include "table/memtable/skiplist.hpp"
@@ -472,7 +473,8 @@ Status MemTable::Sync(std::vector<char>* blob_out,
                       std::vector<uint32_t>* row_run_out,
                       size_t* generation_out,
                       std::vector<uint8_t>* deleted_out) try {
-  if (!blob_out || !key_run_out || !row_run_out || !generation_out) {
+  if ((blob_out == nullptr) || (key_run_out == nullptr) ||
+      (row_run_out == nullptr) || (generation_out == nullptr)) {
     return StatusError(
         StatusCode::kInvalidArgument,
         "MemTable::Sync requires blob, key, row and generation outputs");
@@ -493,14 +495,10 @@ Status MemTable::Sync(std::vector<char>* blob_out,
   // One drain across all shards at a time; concurrent Sync waits for the
   // current flush to finish entirely (matches previous external contract).
   std::scoped_lock flush_lk(flush_mutex_);
-  struct SyncOwnerGuard {
-    std::atomic<std::thread::id>* owner;
-    ~SyncOwnerGuard() {
-      owner->store(std::thread::id{}, std::memory_order_release);
-    }
-  };
   sync_owner_thread_.store(self_tid, std::memory_order_release);
-  SyncOwnerGuard owner_guard{&sync_owner_thread_};
+  const ScopeExit owner_guard([this] {
+    sync_owner_thread_.store(std::thread::id{}, std::memory_order_release);
+  });
 
   // Phase 1: O(1)-per-shard critical sections seal every non-empty shard.
   // Writers only ever contend here, briefly, on their own shard.

@@ -27,6 +27,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/socket.hpp"
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/executor_base.hpp"
 #include "gtest/gtest.h"
@@ -3813,6 +3814,27 @@ TEST(PostgresServerTest, ExtendedQueryBinaryFormatEndToEnd) {
     EXPECT_EQ(pgwire::ReadUint32(data_rows[0], 2).Value(), 8U);
     EXPECT_EQ(pgwire::ReadUint32(data_rows[0], 14).Value(), 8U);
 
+    std::string cte_parse(1, '\0');
+    cte_parse +=
+        "WITH t AS (SELECT SUM(v) AS amount FROM ext_bin) "
+        "SELECT COALESCE(amount, 0) + COALESCE(amount, 0) AS cost FROM t";
+    cte_parse.push_back('\0');
+    pgwire::AppendUint16(&cte_parse, 0);
+    std::string cte_bind(6, '\0');
+    pgwire::AppendUint16(&cte_bind, 1);
+    pgwire::AppendUint16(&cte_bind, 1);
+
+    ASSERT_TRUE(SendAll(client, frame('P', cte_parse) + frame('B', cte_bind) +
+                                    frame('E', std::string(5, '\0')) +
+                                    frame('S', {})));
+    const std::string cte_reply = ReadUntilReady(client);
+
+    ASSERT_GT(cte_reply.size(), 32U);
+    ASSERT_EQ(cte_reply[10], 'T');
+    // RowDescription header, field count, "cost", relation OID and attnum.
+    EXPECT_EQ(pgwire::ReadUint32(cte_reply, 10 + 5 + 2 + 5 + 4 + 2).Value(),
+              701U);
+
     close(client);
     server.RequestStop();
     server_thread.join();
@@ -5512,14 +5534,16 @@ TEST(PostgresServerTest, BoolColumnsAndExpressionsUseBoolOidAndWireFormat) {
 
     const auto ext_rows = parse_data_rows(ext_reply);
     ASSERT_EQ(ext_rows.size(), 3U);
-    ASSERT_TRUE(ext_rows[0][0].has_value());
-    EXPECT_EQ(ext_rows[0][0]->size(), 8U);
+    for (const auto& row : ext_rows) {
+      ASSERT_EQ(row.size(), 2U);
+      const auto& id = row[0];
+      if (!id.has_value()) {
+        FAIL() << "Expected non-NULL binary result";
+      }
+      EXPECT_EQ(id->size(), 8U);
+    }
     EXPECT_EQ(ext_rows[0][1], std::string("\x01", 1));
-    ASSERT_TRUE(ext_rows[1][0].has_value());
-    EXPECT_EQ(ext_rows[1][0]->size(), 8U);
     EXPECT_EQ(ext_rows[1][1], std::string("\x00", 1));
-    ASSERT_TRUE(ext_rows[2][0].has_value());
-    EXPECT_EQ(ext_rows[2][0]->size(), 8U);
     EXPECT_FALSE(ext_rows[2][1].has_value());
 
     ASSERT_TRUE(SendAll(
@@ -5718,16 +5742,21 @@ TEST(PostgresServerTest, NumericColumnReturnsExactTextAndPgBinaryOid1700) {
 
     const auto ext_rows = parse_data_rows(ext_reply);
     ASSERT_EQ(ext_rows.size(), 2U);
-    ASSERT_TRUE(ext_rows[0][0].has_value());
-    ASSERT_TRUE(ext_rows[1][0].has_value());
-    const auto d0 = Numeric128::FromPgBinary(*ext_rows[0][0]);
-    const auto d1 = Numeric128::FromPgBinary(*ext_rows[1][0]);
+    ASSERT_EQ(ext_rows[0].size(), 1U);
+    ASSERT_EQ(ext_rows[1].size(), 1U);
+    const auto& first_numeric = ext_rows[0][0];
+    const auto& second_numeric = ext_rows[1][0];
+    if (!first_numeric.has_value() || !second_numeric.has_value()) {
+      FAIL() << "Expected non-NULL binary result";
+    }
+    const auto d0 = Numeric128::FromPgBinary(*first_numeric);
+    const auto d1 = Numeric128::FromPgBinary(*second_numeric);
     ASSERT_TRUE(d0.HasValue());
     ASSERT_TRUE(d1.HasValue());
     EXPECT_EQ(d0.Value().ToString(), "1.01");
     EXPECT_EQ(d1.Value().ToString(), "1.5");
     EXPECT_EQ(
-        *ext_rows[1][0],
+        *second_numeric,
         std::string("\x00\x02\x00\x00\x00\x00\x00\x02\x00\x01\x13\x88", 12));
 
     close(client);
@@ -5990,39 +6019,8 @@ TEST(PostgresServerTest,
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
-struct WriteIntentWaitEnvGuard {
-  std::string prev;
-  bool had_prev{false};
-
-  explicit WriteIntentWaitEnvGuard(const char* value) {
-    if (const char* existing = std::getenv("TINYLAMB_WRITE_INTENT_WAIT_MS");
-        existing != nullptr) {
-      had_prev = true;
-      prev = existing;
-    }
-    if (value != nullptr) {
-      ::setenv("TINYLAMB_WRITE_INTENT_WAIT_MS", value, 1);
-    } else {
-      ::unsetenv("TINYLAMB_WRITE_INTENT_WAIT_MS");
-    }
-  }
-
-  WriteIntentWaitEnvGuard(const WriteIntentWaitEnvGuard&) = delete;
-  WriteIntentWaitEnvGuard& operator=(const WriteIntentWaitEnvGuard&) = delete;
-  WriteIntentWaitEnvGuard(WriteIntentWaitEnvGuard&&) = delete;
-  WriteIntentWaitEnvGuard& operator=(WriteIntentWaitEnvGuard&&) = delete;
-
-  ~WriteIntentWaitEnvGuard() {
-    if (had_prev) {
-      ::setenv("TINYLAMB_WRITE_INTENT_WAIT_MS", prev.c_str(), 1);
-    } else {
-      ::unsetenv("TINYLAMB_WRITE_INTENT_WAIT_MS");
-    }
-  }
-};
-
 TEST(PostgresServerTest, WriteIntentWaitLimitRespectsEnvVar) {
-  WriteIntentWaitEnvGuard env_guard("300");
+  const ScopedEnvVar env_guard("TINYLAMB_WRITE_INTENT_WAIT_MS", "300");
   const std::string path = "postgres_server_wait_env_test-" + RandomString();
   {
     PostgresServerOptions options;
@@ -6075,7 +6073,7 @@ TEST(PostgresServerTest, WriteIntentWaitLimitRespectsEnvVar) {
 }
 
 TEST(PostgresServerTest, WriteIntentWaitDefaultMatchesLockTimeoutDoc) {
-  WriteIntentWaitEnvGuard env_guard(nullptr);
+  const ScopedEnvVar env_guard("TINYLAMB_WRITE_INTENT_WAIT_MS", nullptr);
   const std::string path =
       "postgres_server_wait_default_test-" + RandomString();
   {
@@ -6868,20 +6866,20 @@ TEST(PostgresServerTest, PreAuthSlowDripHitsAuthenticationTimeout) {
         }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(40));
-      char buf[512];
-      const ssize_t n = recv(slow_fd, buf, sizeof(buf), MSG_DONTWAIT);
+      std::array<char, 512> buf{};
+      const ssize_t n = recv(slow_fd, buf.data(), buf.size(), MSG_DONTWAIT);
       if (n > 0) {
-        fatal_reply.append(buf, static_cast<size_t>(n));
+        fatal_reply.append(buf.data(), static_cast<size_t>(n));
       } else if (n == 0) {
         closed = true;
       }
     }
     if (!closed) {
-      char buf[512];
+      std::array<char, 512> buf{};
       while (true) {
-        const ssize_t n = recv(slow_fd, buf, sizeof(buf), 0);
+        const ssize_t n = recv(slow_fd, buf.data(), buf.size(), 0);
         if (n > 0) {
-          fatal_reply.append(buf, static_cast<size_t>(n));
+          fatal_reply.append(buf.data(), static_cast<size_t>(n));
         } else {
           closed = true;
           break;

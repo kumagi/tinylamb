@@ -310,7 +310,7 @@ bool FsstLikeRegionMatcher::Bind(const FsstLikePattern& pattern,
     // VarcharRegionAtFsstFallback which skips codes > nsym.
     std::fill(row, row + 256, static_cast<uint8_t>(s));
     for (uint16_t c = 0; c < nsym; ++c) {
-      uint8_t cur = static_cast<uint8_t>(s);
+      auto cur = static_cast<uint8_t>(s);
       for (char ch : symbols_[c]) {
         cur = byte_trans[(static_cast<size_t>(cur) << 8) |
                          static_cast<uint8_t>(ch)];
@@ -323,28 +323,38 @@ bool FsstLikeRegionMatcher::Bind(const FsstLikePattern& pattern,
 }
 
 bool FsstLikeRegionMatcher::MatchMask(std::span<uint8_t> out) const {
-  if (!UsesCompressedDfa() || out.size() != row_count_) return false;
+  if (!UsesCompressedDfa() || out.size() != row_count_) {
+    return false;
+  }
   uint32_t pos = 0;
   for (uint32_t i = 0; i < row_count_; ++i) {
-    const char* offset = otable_ + static_cast<size_t>(i) * 4;
-    if (pax_detail::ReadBE32(offset) != pos) return false;
+    const char* offset = otable_ + (static_cast<size_t>(i) * 4);
+    if (pax_detail::ReadBE32(offset) != pos) {
+      return false;
+    }
     const uint32_t end =
         i + 1 < row_count_ ? pax_detail::ReadBE32(offset + 4) : stream_len_;
-    if (end < pos || end > stream_len_) return false;
+    if (end < pos || end > stream_len_) {
+      return false;
+    }
     uint8_t state = pattern_->StartState();
     while (pos < end) {
       const auto code = static_cast<uint8_t>(stream_[pos++]);
-      if (code > nsym_) return false;
+      if (code > nsym_) {
+        return false;
+      }
       const size_t base = static_cast<size_t>(state) << 8;
       if (code != 0) {
         state = sym_trans_[base | code];
       } else {
-        if (pos == end) return false;
+        if (pos == end) {
+          return false;
+        }
         state =
             pattern_->ByteTrans()[base | static_cast<uint8_t>(stream_[pos++])];
       }
     }
-    out[i] = pattern_->IsAccepting(state);
+    out[i] = static_cast<uint8_t>(pattern_->IsAccepting(state));
   }
   return true;
 }

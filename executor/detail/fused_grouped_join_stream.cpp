@@ -3775,8 +3775,9 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
           const bool gk1_has_null =
               n_keys == 2 && proj_has_null[gk_slots[1]] != 0;
           const bool blk_can_jit_pack =
-              use_jit_packed_dedup && deferred_left_probe->null_peeks.empty() &&
-              extra_rf_count == 0 && peek_all_pass &&
+              use_jit_packed_dedup && gk1_col != nullptr &&
+              deferred_left_probe->null_peeks.empty() && extra_rf_count == 0 &&
+              peek_all_pass &&
               (rf_col == nullptr ||
                (rf_has_dense && rf_hi >= rf_lo &&
                 (static_cast<uint64_t>(rf_hi) - static_cast<uint64_t>(rf_lo)) >>

@@ -238,14 +238,14 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   }
 
   if (need_spill) {
-    const Status transition = TransitionToSpill();
+    Status transition = TransitionToSpill();
     if (transition != Status::kSuccess) {
       if (grant_cache_ && extra_reserved > 0) {
         grant_cache_->Release(extra_reserved);
       }
       return transition;
     }
-    const Status spilled = SpillChunk(chunk);
+    Status spilled = SpillChunk(chunk);
     if (spilled != Status::kSuccess) {
       if (grant_cache_) {
         if (failure_status_ != Status::kSuccess) {

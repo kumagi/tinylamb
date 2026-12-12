@@ -5,6 +5,7 @@
 #include <limits>
 #include <optional>
 #include <queue>
+#include <ranges>
 #include <utility>
 
 namespace tinylamb {
@@ -104,8 +105,7 @@ RptGraphSolveResult SolveRptTransferGraph(
   std::vector<size_t> sole_fwd_pruning_child(n, kNoNode);
 
   size_t emitted_in_comp = 0;
-  for (auto it = bfs_order.rbegin(); it != bfs_order.rend(); ++it) {
-    const size_t u = *it;
+  for (unsigned long u : std::ranges::reverse_view(bfs_order)) {
     if (u == root || parent[u] == kNoNode) {
       continue;
     }
@@ -263,8 +263,7 @@ RptGraphSolveResult SolveRptTransferGraph(
   }
 
   // 6. Emit Forward edges bottom-up, then Backward edges top-down.
-  for (auto it = bfs_order.rbegin(); it != bfs_order.rend(); ++it) {
-    const size_t u = *it;
+  for (unsigned long u : std::ranges::reverse_view(bfs_order)) {
     if (fwd_edge_for_child[u].has_value()) {
       out.edges.push_back(std::move(*fwd_edge_for_child[u]));
       ++out.forward_edges;
@@ -312,7 +311,7 @@ class RptBlockedBloom {
     }
   }
 
-  [[nodiscard]] inline bool MayContain(uint64_t key) const noexcept {
+  [[nodiscard]] bool MayContain(uint64_t key) const noexcept {
     if (words_.empty()) {
       return false;
     }

@@ -148,8 +148,8 @@ TEST(VectorColumnStatisticsTest,
      DeserializeRejectsCorruptCountsNegativeRadiusAndOverflow) {
   std::string v1;
   std::string v2;
-  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0f, 0.0f}, &v1));
-  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0f, 1.0f}, &v2));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0F, 0.0F}, &v1));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0F, 1.0F}, &v2));
   std::vector<std::optional<std::string_view>> payloads = {v1, v2};
   ASSIGN_OR_ASSERT_FAIL(VectorColumnStatistics, stats,
                         VectorColumnStatistics::Build(2, payloads));
@@ -186,7 +186,7 @@ TEST(VectorColumnStatisticsTest,
   poisoned.total_rows = 10;
   poisoned.null_count = max_u64;
   poisoned.zero_count = 2;
-  const std::vector<float> q = {1.0f, 0.0f};
+  const std::vector<float> q = {1.0F, 0.0F};
   EXPECT_EQ(poisoned.EstimateCosineRangeSelectivity(q, 2.0), 0.0);
 
   // Forged 32-bit wrap payload: dim=2 (88B/centroid), ncentroids=(1<<29)+1,
@@ -213,16 +213,16 @@ TEST(VectorColumnStatisticsTest, BuildStreamsWithBoundedSampleAndExactCounts) {
   for (int i = 0; i < 60; ++i) {
     std::string s;
     ASSERT_SUCCESS(EncodeVectorPayload(
-        std::vector<float>{static_cast<float>(i + 1), 1.0f}, &s));
+        std::vector<float>{static_cast<float>(i + 1), 1.0F}, &s));
     encoded.push_back(std::move(s));
   }
   std::string zero_v;
-  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0f, 0.0f}, &zero_v));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0F, 0.0F}, &zero_v));
   std::vector<std::optional<std::string_view>> payloads;
-  payloads.push_back(std::nullopt);
-  payloads.push_back(zero_v);
+  payloads.emplace_back(std::nullopt);
+  payloads.emplace_back(zero_v);
   for (const std::string& s : encoded) {
-    payloads.push_back(s);
+    payloads.emplace_back(s);
   }
 
   ASSIGN_OR_ASSERT_FAIL(
@@ -281,11 +281,14 @@ TEST(StreamingStatsCollectorTest, MovedFromCollectorIsEmpty) {
   StreamingStatsCollector target(std::move(source));
 
   EXPECT_EQ(target.RowCount(), 1U);
+  // The moved-from collector retains an empty, usable state.
+  // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_EQ(source.RowCount(), 0U);
   EXPECT_TRUE(source.FinishStats().empty());
   source = std::move(target);
   EXPECT_EQ(source.RowCount(), 1U);
   EXPECT_EQ(target.RowCount(), 0U);
+  // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
 }
 
 TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {

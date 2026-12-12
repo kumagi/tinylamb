@@ -2031,6 +2031,109 @@ StatusOr<Relation> Project(TransactionContext& context,
   std::vector<SpillFile> agg_parts;
   bool used_partition_agg = false;
   size_t partitioned_input_rows = 0;
+  std::vector<std::shared_ptr<QueryMemoryCharge>> group_charges;
+  // An input may have spilled because it contains many repeated rows. For
+  // SUM and COUNT keep one state per group, reading existing spill files
+  // in order. Independent readers let us abandon an overfull hash table
+  // and rewind into the normal recursive partitioner without losing rows.
+  auto try_bounded_groups = [&]() -> StatusOr<bool> {
+    if (!input.HasSpill() || statement.GroupBy().empty() ||
+        aggregate_expressions.empty() || !ungrouped_slots.empty() ||
+        !std::ranges::all_of(group_key_columns,
+                             [](const auto& col) { return col.has_value(); })) {
+      return false;
+    }
+    // A pivot projects SUM/COUNT(CASE WHEN key = constant THEN value
+    // END). Replaying this restricted shape cannot repeat volatile work.
+    const auto simple_case = [&](const Expression& expr) {
+      if (!expr || expr->Type() != TypeTag::kCaseExp) {
+        return false;
+      }
+      const auto& branch = expr->AsCaseExpression();
+      if (branch.when_clauses_.size() != 1 || branch.else_clause_) {
+        return false;
+      }
+      const auto& [test, value] = branch.when_clauses_.front();
+      if (!test || test->Type() != TypeTag::kBinaryExp || !value ||
+          (!bind_group_column(value) &&
+           value->Type() != TypeTag::kConstantValue)) {
+        return false;
+      }
+      const auto& cmp = test->AsBinaryExpression();
+      return cmp.Op() == BinaryOperation::kEquals &&
+             bind_group_column(cmp.Left()) && cmp.Right() &&
+             cmp.Right()->Type() == TypeTag::kConstantValue;
+    };
+    for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
+      const auto& agg = *aggregate_expressions[i];
+      if ((!group_value_columns[i] && !simple_case(agg.Child())) ||
+          (agg.GetType() != AggregationType::kSum &&
+           agg.GetType() != AggregationType::kCount) ||
+          agg.Distinct() || agg.WhereFilter() || agg.HavingCondition() ||
+          !agg.InnerOrderBy().empty() || agg.InnerLimit() ||
+          agg.SecondaryArg() || !agg.ExtraArgs().empty() ||
+          !agg.TrailingArgs().empty() || agg.HasInnerGroupBy()) {
+        return false;
+      }
+    }
+    const size_t per_group =
+        256 + (2 * sizeof(GroupState)) +
+        ((input.schema.ColumnCount() + group_key_columns.size()) *
+         sizeof(Value)) +
+        (aggregate_expressions.size() * (sizeof(AggregateAccumulator) + 128));
+    const size_t op = ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
+    const size_t cap = std::min<size_t>(
+        op ? op : (256U << 20), QueryMemoryBudget::Global().Remaining() / 2);
+    const size_t max_groups = cap / per_group;
+    if (!max_groups) {
+      return false;
+    }
+    auto* runtime = context.execution_runtime();
+    const size_t start_rows = runtime ? runtime->aggregate_input_rows : 0;
+    const size_t start_updates = runtime ? runtime->aggregate_updates : 0;
+    GroupKeyMap offsets;
+    size_t reserved = 0;
+    bool retry = false;
+    RETURN_IF_FAIL(
+        input.ForEachRowBounded(input.TotalRows(), [&](const Row& row) {
+          if (groups.size() == reserved) {
+            const size_t chunk = std::min<size_t>(1024, max_groups - reserved);
+            auto charge =
+                chunk ? TryReserveQueryMemory(chunk * per_group) : nullptr;
+            if (!charge) {
+              retry = true;
+              return false;
+            }
+            group_charges.push_back(std::move(charge));
+            reserved += chunk;
+          }
+          // A representative retains the whole row. Only charge fixed-size
+          // cells here, including NULL. Use the normal path for variable data.
+          if (std::ranges::any_of(row.values_, [](const Value& cell) {
+                return !cell.IsNull() && cell.type != ValueType::kInt64 &&
+                       cell.type != ValueType::kDate &&
+                       cell.type != ValueType::kDouble;
+              })) {
+            retry = true;
+            return false;
+          }
+          agg_error = accumulate_row(row, &offsets, &groups, &aggregate_states);
+          return agg_error == Status::kSuccess;
+        }));
+    RETURN_IF_FAIL(agg_error);
+    if (retry) {
+      if (runtime) {
+        runtime->aggregate_input_rows = start_rows;
+        runtime->aggregate_updates = start_updates;
+      }
+      std::vector<GroupState>().swap(groups);
+      std::deque<AggregateAccumulator>().swap(aggregate_states);
+      group_charges.clear();
+      return false;
+    }
+    input.ResetContents();
+    return true;
+  };
   if (grouped) {
     RETURN_IF_FAIL(input.FinishSpill());
 
@@ -2038,7 +2141,8 @@ StatusOr<Relation> Project(TransactionContext& context,
         !statement.GroupBy().empty() &&
         (input.HasSpill() || !QueryMemoryBudget::Global().CanReserve(
                                  std::max<size_t>(1, input.TotalRows()) * 128));
-    if (partition_agg) {
+    ASSIGN_OR_RETURN(bool, accumulated, try_bounded_groups());
+    if (!accumulated && partition_agg) {
       used_partition_agg = true;
       agg_parts.resize(kSpillPartitions);
       Status iterated = input.ForEachRow([&](const Row& row) {
@@ -2067,7 +2171,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       // after output schema / HAVING / ORDER BY setup so each partition emits
       // and frees its hash table & accumulator states before the next runs.
       input.ResetContents();
-    } else {
+    } else if (!accumulated) {
       if (input.HasColumnarOnly() &&
           QueryMemoryBudget::Global().CanReserve(input.TotalRows() * 128)) {
         RETURN_IF_FAIL(input.EnsureRowsMaterialized());
@@ -5536,64 +5640,87 @@ std::optional<slot_t> WitnessNullGroupPrefix(TransactionContext& context,
                              return b.residual.empty() && b.simple.empty() &&
                                     !b.prebuilt_membership.empty();
                            }) ||
-      HasWindowFunctions(stmt) || StatementContainsVolatileFunction(stmt))
+      HasWindowFunctions(stmt) || StatementContainsVolatileFunction(stmt)) {
     return {};
+  }
   const auto& first = stmt.OrderBy().front();
-  if (!first.nulls_first.value_or(first.ascending)) return {};
+  if (!first.nulls_first.value_or(first.ascending)) {
+    return {};
+  }
   std::vector<slot_t> keys;
   for (size_t i = 0; i < stmt.GroupBy().size(); ++i) {
     const auto& key = stmt.GroupBy()[i];
     const auto& order = stmt.OrderBy()[i].expression;
     if (!key || !order || key->Type() != TypeTag::kColumnValue ||
-        order->Type() != TypeTag::kColumnValue)
+        order->Type() != TypeTag::kColumnValue) {
       return {};
+    }
     const auto& name = key->AsColumnValue().GetColumnName();
-    if (name != order->AsColumnValue().GetColumnName()) return {};
+    if (name != order->AsColumnValue().GetColumnName()) {
+      return {};
+    }
     const auto col = LocalColumnOffset(input.schema, name);
-    if (!col) return {};
+    if (!col) {
+      return {};
+    }
     const auto& field = input.schema.GetColumn(*col);
     if ((field.Type() != ValueType::kInt64 &&
          field.Type() != ValueType::kVarChar) ||
-        field.IsUnsigned() || field.IsInterval() || field.GetCollation() != 0)
+        field.IsUnsigned() || field.IsInterval() || field.GetCollation() != 0) {
       return {};
+    }
     keys.push_back(static_cast<slot_t>(*col));
   }
   // Reject computed outputs and alias shadowing: a discarded group must
   // neither raise an error nor change which key ORDER BY references.
   for (const auto& item : stmt.SelectList()) {
-    if (!item.expression) return {};
+    if (!item.expression) {
+      return {};
+    }
     if (item.expression->Type() == TypeTag::kColumnValue) {
       const auto& name = item.expression->AsColumnValue().GetColumnName();
-      if (!item.name.empty() && item.name != name.name) return {};
+      if (!item.name.empty() && item.name != name.name) {
+        return {};
+      }
       auto slot = LocalColumnOffset(input.schema, name);
-      if (!slot || std::ranges::find(keys, *slot) == keys.end()) return {};
+      if (!slot || std::ranges::find(keys, *slot) == keys.end()) {
+        return {};
+      }
       continue;
     }
-    if (item.expression->Type() != TypeTag::kAggregateExp) return {};
+    if (item.expression->Type() != TypeTag::kAggregateExp) {
+      return {};
+    }
     const auto& agg = item.expression->AsAggregateExpression();
     if (agg.Distinct() || agg.HasWhereFilter() || !agg.InnerOrderBy().empty() ||
         agg.Having() != AggregateHavingModifier::kNone || agg.InnerLimit() ||
         agg.HasInnerGroupBy() || agg.SecondaryArg() ||
-        !agg.ExtraArgs().empty() || !agg.TrailingArgs().empty())
+        !agg.ExtraArgs().empty() || !agg.TrailingArgs().empty()) {
       return {};
+    }
     for (const auto& order : stmt.OrderBy()) {
       if (!item.name.empty() &&
           AsciiToLower(item.name) ==
               AsciiToLower(
-                  order.expression->AsColumnValue().GetColumnName().name))
+                  order.expression->AsColumnValue().GetColumnName().name)) {
         return {};
+      }
     }
-    if (IsCountStar(agg)) continue;
+    if (IsCountStar(agg)) {
+      continue;
+    }
     if ((agg.GetType() != AggregationType::kMin &&
          agg.GetType() != AggregationType::kMax &&
          agg.GetType() != AggregationType::kAvg) ||
-        !agg.Child() || agg.Child()->Type() != TypeTag::kColumnValue)
+        !agg.Child() || agg.Child()->Type() != TypeTag::kColumnValue) {
       return {};
+    }
     auto col = LocalColumnOffset(input.schema,
                                  agg.Child()->AsColumnValue().GetColumnName());
     if (!col || std::ranges::find(keys, *col) == keys.end() ||
-        input.schema.GetColumn(*col).Type() != ValueType::kInt64)
+        input.schema.GetColumn(*col).Type() != ValueType::kInt64) {
       return {};
+    }
   }
   GroupKeyMap witnessed;
   Row row;
@@ -5601,18 +5728,29 @@ std::optional<slot_t> WitnessNullGroupPrefix(TransactionContext& context,
   Status error = Status::kSuccess;
   for (const auto& chunk : input.columnar->chunks) {
     for (size_t r = 0; r < chunk.rows; ++r) {
-      if (++sampled > 65536) return {};
-      if (!chunk.columns[keys.front()].IsNull(r)) continue;
+      if (++sampled > 65536) {
+        return {};
+      }
+      if (!chunk.columns[keys.front()].IsNull(r)) {
+        continue;
+      }
       chunk.MaterializeRowInto(r, &row);
       const bool passes = MatchScanFilter(row, input.schema, filter, nullptr,
                                           context, ctes, &error);
-      if (!error.ok()) return {};
-      if (!passes) continue;
+      if (!error.ok()) {
+        return {};
+      }
+      if (!passes) {
+        continue;
+      }
       Row key;
-      for (auto col : keys)
+      for (auto col : keys) {
         key.values_.push_back(CanonicalDistinctValue(row[col]));
+      }
       witnessed.emplace(std::move(key), 0);
-      if (witnessed.size() >= stmt.Limit()) return keys.front();
+      if (witnessed.size() >= stmt.Limit()) {
+        return keys.front();
+      }
     }
   }
   return {};
@@ -5660,7 +5798,7 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
             .input_relation = &input};
         compiled = relational_detail::CompileScanFilter(
             where_predicates, input.schema, &compile_env);
-        if (!outer && hidden_columns == 0) {
+        if ((outer == nullptr) && hidden_columns == 0) {
           compiled.witnessed_null_prefix =
               WitnessNullGroupPrefix(context, statement, input, compiled, ctes);
         }

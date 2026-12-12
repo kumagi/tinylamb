@@ -95,7 +95,8 @@ class ParachuteFingerprintColumn {
   [[nodiscard]] size_t RowCount() const noexcept { return row_count_; }
   [[nodiscard]] const ParachuteBinSpec& Spec() const noexcept { return spec_; }
   [[nodiscard]] size_t MemoryBytes() const noexcept {
-    return bits8_.size() * sizeof(uint8_t) + bits16_.size() * sizeof(uint16_t);
+    return (bits8_.size() * sizeof(uint8_t)) +
+           (bits16_.size() * sizeof(uint16_t));
   }
 
   [[nodiscard]] const std::vector<uint8_t>& Data8() const noexcept {

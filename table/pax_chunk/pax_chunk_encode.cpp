@@ -1714,7 +1714,8 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
   };
   constexpr size_t kMaxSymbols = 254;
 
-  const bool use_optfsst = std::getenv("TINYLAMB_DISABLE_OPTFSST") == nullptr;
+  const bool use_optfsst =
+      platform::GetEnv("TINYLAMB_DISABLE_OPTFSST") == nullptr;
 
   std::vector<Candidate> top;
   std::array<uint8_t, 256> code_len1{};

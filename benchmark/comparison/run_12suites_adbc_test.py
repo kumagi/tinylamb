@@ -1,0 +1,105 @@
+from pathlib import Path
+import json
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import cloud_bi_bench as cloud
+import run_12suites_adbc as runner
+import tpcds
+from reports.lakeserve import plot_12suites_adbc
+from reports.lakeserve.run_lakeserve_12suites import adapt_sql_for_lakeserve
+
+
+class StrictAdbcTest(unittest.TestCase):
+    def test_clickbench_regex_uses_postgres_literal_escaping_on_pgwire(self):
+        tiny = r"SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/[\\s\\S]*$', '\\1') FROM hits"
+
+        pgwire = adapt_sql_for_lakeserve(tiny, "clickbench", pgwire=True)
+        spark = adapt_sql_for_lakeserve(tiny, "clickbench")
+
+        self.assertEqual(pgwire,
+                         r"SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/[\s\S]*$', '\1', 'g') FROM hits")
+        self.assertEqual(spark, tiny)
+
+    def test_costbench_writer_uses_adbc_for_reads_and_writes(self):
+        calls = []
+        driver = SimpleNamespace(
+            sample=lambda sql: (1, [(2,)], None),
+            drain=lambda sql: calls.append(sql),
+            close=lambda: None,
+        )
+        engine = SimpleNamespace(name="clickhouse", open_query_adbc=lambda: driver)
+
+        with patch.object(cloud, "native_session", side_effect=AssertionError("native path")):
+            with cloud.session(engine, writing=True, require_adbc=True) as (query, write):
+                write("INSERT INTO tab VALUES (2)")
+                self.assertEqual(query("SELECT * FROM tab"), (1, [(2,)]))
+
+        self.assertEqual(calls, ["INSERT INTO tab VALUES (2)"])
+
+    def test_costbench_writer_rejects_missing_driver(self):
+        engine = SimpleNamespace(name="clickhouse", open_query_adbc=lambda: None)
+
+        with self.assertRaisesRegex(RuntimeError, "requires an ADBC connection"):
+            with cloud.session(engine, writing=True, require_adbc=True):
+                self.fail("missing ADBC driver was accepted")
+
+    def test_postgresql_numeric_is_normalized_by_type_metadata(self):
+        field = SimpleNamespace(metadata={b"ADBC:postgresql:typname": b"numeric"})
+        text_field = SimpleNamespace(metadata=None)
+        driver = SimpleNamespace(sample=lambda _: (1, [("2.50", "2.50"), (None, None)],
+                                                  [field, text_field]))
+
+        result = tpcds.arrow_response(driver, "SELECT n, label FROM sample")
+
+        self.assertEqual(result["rows"], [[2.5, "2.50"], [None, None]])
+
+    def test_common_totals_exclude_wrong_answers_but_keep_raw_samples(self):
+        records = [dict(engine=engine, query=query, transport=f"adbc-{engine}",
+                        median_ms=10, samples_ms=[10])
+                   for engine in runner.ENGINES for query in ("q1", "q2")]
+        records[-1]["validation_error"] = "unexpected row"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+
+            summary = runner.write_group(output, "tpch", 0.1, records)
+
+            self.assertEqual(summary["common"], 1)
+            self.assertEqual(summary["totals_seconds"], dict.fromkeys(runner.ENGINES, 0.01))
+            persisted = json.loads((output / "tpch-sf0_1.json").read_text())
+            self.assertEqual(persisted["records"], records)
+
+    def test_report_rejects_native_transport(self):
+        records = [dict(engine=engine, query="q1", transport="adbc", median_ms=10)
+                   for engine in runner.ENGINES]
+        for record in records[:-1]:
+            record["transport"] = f"adbc-{record['engine']}"
+        records[-1]["transport"] = "native"
+
+        with self.assertRaisesRegex(RuntimeError, "lakeserve used native"):
+            runner.write_group(Path("."), "tpch", 0.1, records)
+
+    def test_report_accepts_failures_without_samples(self):
+        records = [dict(engine=engine, query=query, transport=f"adbc-{engine}", median_ms=10)
+                   for engine in runner.ENGINES for query in ("q1", "q2")]
+        del records[-1]["median_ms"]
+        records[-1]["error"] = "query exceeded 300s"
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            group = runner.write_group(output, "tpch", 0.1, records)
+            runner.write_json(output / "summary.json", {
+                "transport": "adbc", "engines": runner.ENGINES, "suites": ["tpch"],
+                "scales": [0.1], "threads": 32, "timing": "execute through Arrow EOF",
+                "groups": [group],
+            })
+            point, = plot_12suites_adbc.read_results(output)["scalable"]["tpch"]
+
+        self.assertEqual((point["common_q"], point["total_q"]), (1, 2))
+        self.assertEqual(point["lakeserve_s"], 0.01)
+
+
+if __name__ == "__main__":
+    unittest.main()

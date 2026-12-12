@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 
 // setenv/unsetenv below are POSIX APIs that <cstdlib> does not declare.
 // NOLINTNEXTLINE(modernize-deprecated-headers)
@@ -556,28 +557,14 @@ TEST(SpillFileTest, OpenForWriteFailureLeavesSpillRetryableAfterRecovery) {
   std::filesystem::create_directories(tmp, ec);
   ASSERT_FALSE(ec) << ec.message();
 
-  const char* previous_temp = ::tinylamb::platform::GetEnv("TINYLAMB_TEMP");
-  const std::string saved_temp = previous_temp != nullptr ? previous_temp : "";
-  struct CleanupGuard {
-    std::filesystem::path dir;
-    bool had_value;
-    std::string saved;
-    ~CleanupGuard() {
-      std::error_code cleanup_ec;
-      std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
-                                   std::filesystem::perm_options::replace,
-                                   cleanup_ec);
-      if (had_value) {
-        ::tinylamb::platform::SetEnv("TINYLAMB_TEMP", saved.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv("TINYLAMB_TEMP");
-      }
-      std::filesystem::remove_all(dir, cleanup_ec);
-    }
-  } guard{
-      .dir = tmp, .had_value = previous_temp != nullptr, .saved = saved_temp};
-
-  ::tinylamb::platform::SetEnv("TINYLAMB_TEMP", tmp.c_str(), 1);
+  const ScopeExit cleanup([&] {
+    std::error_code cleanup_ec;
+    std::filesystem::permissions(tmp, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace,
+                                 cleanup_ec);
+    std::filesystem::remove_all(tmp, cleanup_ec);
+  });
+  const ScopedEnvVar temp_dir("TINYLAMB_TEMP", tmp.c_str());
   SpillFile spill;
   std::filesystem::permissions(
       tmp,

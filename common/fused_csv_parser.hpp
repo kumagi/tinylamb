@@ -19,7 +19,7 @@ struct CsvParseOptions {
   // 0 = auto (hardware_concurrency), 1 = single-threaded sequential.
   std::size_t num_threads = 0;
   // Minimum input size in bytes before enabling parallel chunked parsing.
-  std::size_t min_parallel_bytes = 64 * 1024;
+  std::size_t min_parallel_bytes = std::size_t{64} * 1024;
   // Raw delimited files use LF alone as a record boundary, with no quoting.
   bool raw_fields = false;
   // In raw mode retain at most this many views (zero means unlimited).
@@ -36,8 +36,8 @@ class CsvRowView {
   CsvRowView(const std::string_view* fields, std::size_t num_fields)
       : fields_(fields), num_fields_(num_fields) {}
 
-  std::size_t Size() const { return num_fields_; }
-  bool Empty() const { return num_fields_ == 0; }
+  [[nodiscard]] std::size_t Size() const { return num_fields_; }
+  [[nodiscard]] bool Empty() const { return num_fields_ == 0; }
   std::string_view operator[](std::size_t idx) const { return fields_[idx]; }
 
   // Fast locale-independent integer parser (avoids std::stoll overhead).

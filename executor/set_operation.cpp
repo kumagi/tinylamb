@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <ostream>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include "common/parallel_work.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/set_operation.hpp"
+#include "executor/detail/relation.hpp"
 #include "executor/distinct.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/query_memory.hpp"
@@ -552,12 +554,16 @@ Status SetOperationExecutor::MaterializePartitioned() {
       RETURN_IF_FAIL(partition.FinishWriting());
     }
   }
+  if (!needs_coercion_) {
+    return Status::kSuccess;
+  }
+  const size_t partitions = spill_sources_.front().size();
   // A value's physical type participates in Row's hash. Repartition after
   // determining the global common type so INT64 1 and DOUBLE 1.0 still meet
   // in UNION DISTINCT / INTERSECT partitions.
   std::vector<std::vector<SpillFile>> normalized(spill_sources_.size());
   for (auto& source : normalized) {
-    source.resize(kSetOperationPartitions);
+    source.resize(partitions);
   }
   for (size_t source = 0; source < spill_sources_.size(); ++source) {
     for (SpillFile& raw_partition : spill_sources_[source]) {
@@ -603,9 +609,9 @@ Status SetOperationExecutor::MaterializePartitioned() {
               "set operation value cannot be coerced to common type");
           return;
         }
-        if (Status append = normalized[source][SetOperationRowHash{}(row) %
-                                               kSetOperationPartitions]
-                                .Append(row);
+        if (Status append =
+                normalized[source][SetOperationRowHash{}(row) % partitions]
+                    .Append(row);
             append != Status::kSuccess && row_error == Status::kSuccess) {
           row_error = append;
         }
@@ -622,28 +628,30 @@ Status SetOperationExecutor::MaterializePartitioned() {
       RETURN_IF_FAIL(partition.FinishWriting());
     }
   }
-  output_.clear();
-  output_offset_ = 0;
-  std::vector<Positioned> accumulated;
-  accumulated.reserve(kSetOperationPartitions);
-  for (size_t partition = 0; partition < kSetOperationPartitions; ++partition) {
+  return Status::kSuccess;
+}
+
+// Keep only the current partition alive, including its output. Empty
+// intersections are not EOF: advance until there is output or no input.
+Status SetOperationExecutor::LoadNextPartition() {
+  while (!spill_sources_.empty() &&
+         next_partition_ < spill_sources_.front().size()) {
+    const size_t part = next_partition_++;
     std::vector<std::vector<Positioned>> rows(spill_sources_.size());
     for (size_t source = 0; source < spill_sources_.size(); ++source) {
-      ASSIGN_OR_RETURN(std::vector<Row>, spilled,
-                       (spill_sources_[source][partition].ReadAllRows()));
-      rows[source].reserve(spilled.size());
-      for (Row row : spilled) {
+      SpillFile file = std::move(spill_sources_[source][part]);
+      rows[source].reserve(file.Count());
+      RETURN_IF_FAIL(file.ForEachRow([&](Row& row) {
         rows[source].push_back(
-            Positioned{.row = std::move(row), .position = RowPosition()});
-      }
+            Positioned{.row = std::move(row), .position = {}});
+      }));
     }
     RETURN_IF_FAIL(MaterializeRows(std::move(rows)));
-    accumulated.insert(accumulated.end(),
-                       std::make_move_iterator(output_.begin()),
-                       std::make_move_iterator(output_.end()));
+    output_offset_ = 0;
+    if (!output_.empty()) {
+      break;
+    }
   }
-  output_ = std::move(accumulated);
-  output_offset_ = 0;
   return Status::kSuccess;
 }
 
@@ -732,10 +740,120 @@ void SetOperationExecutor::AppendExcept(
   }
 }
 
-Status SetOperationExecutor::Materialize() {
-  std::vector<std::vector<Positioned>> rows(sources_.size());
+Status SetOperationExecutor::FoldRelations(
+    relational_detail::Relation& left, relational_detail::Relation& right,
+    SetOperationKind operation, relational_detail::Relation& result) {
+  std::array inputs{&left, &right};
+  return FoldRelations(inputs, operation, result);
+}
+
+// With normalized spill partitions, all copies of a key are local to one
+// partition. Keep only the first copy and stream it to a worker-owned file.
+// Independent files avoid a shared cursor, lock, and serial output writer.
+Status SetOperationExecutor::UnionPartitions(
+    relational_detail::Relation& result) {
+  using relational_detail::Relation;
+  const size_t parts = spill_sources_.front().size();
+  size_t max_rows = 0;
+  for (size_t i = 0; i < parts; ++i) {
+    size_t n = 0;
+    for (const auto& src : spill_sources_) {
+      n += src[i].Count();
+    }
+    max_rows = std::max(max_rows, n);
+  }
+  const size_t row_size =
+      sizeof(Row) + 64 + (spill_width_.value_or(0) * sizeof(Value));
+  size_t workers = std::min<size_t>(ParallelWorkerCount(parts), 8);
+  const auto remaining = QueryMemoryBudget::Global().Remaining();
+  while (workers > 1 && max_rows > remaining / workers / row_size) {
+    workers /= 2;
+  }
+  std::vector<Relation> shards(workers);
+  std::vector<Status> status(workers, Status::kSuccess);
+  auto task = [&](size_t w) -> Status {
+    Relation& shard = shards[w];
+    for (size_t p = parts * w / workers; p < parts * (w + 1) / workers; ++p) {
+      std::deque<Row> keys;
+      SetOperationRowSet seen;
+      for (auto& source : spill_sources_) {
+        SpillFile file = std::move(source[p]);
+        RETURN_IF_FAIL(file.ForEachRow([&](Row& row) {
+          const uint64_t hash = SetOperationRowHash{}(row);
+          if (seen.contains(HashedRowRef{.row = &row, .hash = hash})) return;
+          keys.push_back(std::move(row));
+          seen.insert(HashedRowRef{.row = &keys.back(), .hash = hash});
+        }));
+      }
+      seen.clear();
+      for (Row& row : keys) {
+        shard.AddRow(std::move(row));
+      }
+      RETURN_IF_FAIL(shard.GetStatus());
+      if (!shard.HasSpill() && !shard.rows.empty()) {
+        shard.EnsureSpill();
+      }
+      RETURN_IF_FAIL(shard.GetStatus());
+    }
+    return shard.FinishSpill();
+  };
+  RETURN_IF_FAIL(
+      RunParallelTasks(workers, [&](size_t w) { status[w] = task(w); }));
+  for (const auto& st : status) {
+    RETURN_IF_FAIL(st);
+  }
+  RETURN_IF_FAIL(Relation::MergeShardsInto(shards, &result));
+  return result.FinishSpill();
+}
+
+Status SetOperationExecutor::FoldRelations(
+    std::span<relational_detail::Relation*> inputs, SetOperationKind operation,
+    relational_detail::Relation& result) {
+  if (inputs.empty()) {
+    return Status::kInvalidArgument;
+  }
+  try {
+    result.schema = inputs.front()->schema;
+    SetOperationExecutor op({}, operation);
+    RETURN_IF_FAIL(op.Materialize(inputs));
+    if (operation == SetOperationKind::kUnion && !op.spill_sources_.empty()) {
+      return op.UnionPartitions(result);
+    }
+    for (;;) {
+      for (auto& item : op.output_) {
+        result.AddRow(std::move(item.row));
+      }
+      RETURN_IF_FAIL(result.GetStatus());
+      op.output_.clear();
+      RETURN_IF_FAIL(op.LoadNextPartition());
+      if (op.output_.empty()) {
+        break;
+      }
+    }
+    RETURN_IF_FAIL(result.FinishSpill());
+    return result.GetStatus();
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  } catch (const std::exception& e) {
+    return StatusError(StatusCode::kRuntimeError, e.what());
+  }
+}
+
+Status SetOperationExecutor::Materialize(
+    std::span<relational_detail::Relation*> inputs) {
+  const size_t count = inputs.empty() ? sources_.size() : inputs.size();
+  std::vector<std::vector<Positioned>> rows(count);
   QueryMemoryCharge charge;
   bool spilling = false;
+  size_t partitions = kSetOperationPartitions;
+  size_t total_rows = 0;
+  for (auto* input : inputs) {
+    RETURN_IF_FAIL(input->FinishSpill());
+    total_rows += input->TotalRows();
+  }
+  while (partitions < 512 && total_rows / partitions > 200000) {
+    partitions *= 2;
+  }
   const auto observe_types = [&](const Row& row) -> Status {
     if (!spill_width_.has_value()) {
       spill_width_ = row.values_.size();
@@ -750,55 +868,63 @@ Status SetOperationExecutor::Materialize() {
       ASSIGN_OR_RETURN(ValueType, common,
                        (CommonSetValueType(spill_common_types_[column],
                                            row.values_[column].type)));
+      const auto old = spill_common_types_[column];
+      needs_coercion_ |= old != ValueType::kNull &&
+                         !row.values_[column].IsNull() &&
+                         old != row.values_[column].type;
       spill_common_types_[column] = common;
     }
     return Status::kSuccess;
   };
   auto begin_spill = [&]() -> Status {
     spilling = true;
-    spill_sources_.resize(sources_.size());
+    spill_sources_.resize(count);
     for (auto& source : spill_sources_) {
-      source.resize(kSetOperationPartitions);
+      source.resize(partitions);
     }
     for (size_t source = 0; source < rows.size(); ++source) {
       for (const Positioned& item : rows[source]) {
-        RETURN_IF_FAIL(spill_sources_[source][SetOperationRowHash{}(item.row) %
-                                              kSetOperationPartitions]
-                           .Append(item.row));
+        RETURN_IF_FAIL(
+            spill_sources_[source][SetOperationRowHash{}(item.row) % partitions]
+                .Append(item.row));
       }
       std::vector<Positioned>{}.swap(rows[source]);
     }
     charge.ReleaseAll();
     return Status::kSuccess;
   };
-  for (size_t source = 0; source < sources_.size(); ++source) {
-    DataChunk batch;
-    while (sources_[source]->NextBatch(&batch) != 0) {
-      for (size_t i = 0; i < batch.Size(); ++i) {
-        Row row = batch.RowAt(i);
-        RowPosition position = batch.PositionAt(i);
-        RETURN_IF_FAIL(observe_types(row));
-        // UNION ALL does not need deduplication, but its input rows are
-        // materialized in `rows` just like every other set operation, so it
-        // must obey the same query memory budget. Exempting it let a large
-        // UNION ALL bypass the OOC limit entirely.
-        if (!spilling &&
-            !QueryMemoryBudget::Global().CanReserve(EstimateRowBytes(row))) {
-          RETURN_IF_FAIL(begin_spill());
-        }
-        if (spilling) {
-          RETURN_IF_FAIL(spill_sources_[source][SetOperationRowHash{}(row) %
-                                                kSetOperationPartitions]
-                             .Append(row));
-        } else {
-          charge.Add(EstimateRowBytes(row));
-          rows[source].push_back(
-              Positioned{.row = std::move(row), .position = position});
+  if (std::ranges::any_of(
+          inputs, [](const auto* input) { return input->HasSpill(); })) {
+    RETURN_IF_FAIL(begin_spill());
+  }
+  for (size_t source = 0; source < count; ++source) {
+    const auto consume = [&](const Row& row, RowPosition position) -> Status {
+      RETURN_IF_FAIL(observe_types(row));
+      if (!spilling && !charge.TryAdd(EstimateRowBytes(row))) {
+        RETURN_IF_FAIL(begin_spill());
+      }
+      if (spilling) {
+        return spill_sources_[source][SetOperationRowHash{}(row) % partitions]
+            .Append(row);
+      }
+      rows[source].push_back(Positioned{.row = row, .position = position});
+      return Status::kSuccess;
+    };
+    if (!inputs.empty()) {
+      Status status = Status::kSuccess;
+      RETURN_IF_FAIL(inputs[source]->ForEachRow([&](const Row& row) {
+        if (status == Status::kSuccess) status = consume(row, {});
+      }));
+      RETURN_IF_FAIL(status);
+      inputs[source]->ResetContents();
+    } else {
+      DataChunk batch;
+      while (sources_[source]->NextBatch(&batch) != 0) {
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          RETURN_IF_FAIL(consume(batch.RowAt(i), batch.PositionAt(i)));
         }
       }
-    }
-    if (auto st = sources_[source]->GetStatus(); st != Status::kSuccess) {
-      return st;
+      RETURN_IF_FAIL(sources_[source]->GetStatus());
     }
   }
   if (spilling) {
@@ -816,27 +942,35 @@ size_t SetOperationExecutor::NextBatch(DataChunk* destination,
   if (max_rows == 0 || !ok()) {
     return 0;
   }
-  if (!materialized_) {
-    materialized_ = true;
-    Status st = Status::kSuccess;
-    try {
+  Status st = Status::kSuccess;
+  try {
+    if (!materialized_) {
       st = Materialize();
-    } catch (const std::bad_alloc&) {
-      st = Status::kMemoryLimitExceeded;
-    } catch (const std::exception& e) {
-      st = StatusError(StatusCode::kRuntimeError, e.what());
     }
-    if (st != Status::kSuccess) {
-      decltype(output_){}.swap(output_);
-      output_offset_ = 0;
-      spill_sources_.clear();
-      FailWith(st);
-      return 0;
+    while (st == Status::kSuccess && destination->Size() < max_rows) {
+      if (output_offset_ == output_.size()) {
+        output_.clear();
+        output_offset_ = 0;
+        st = LoadNextPartition();
+        if (st != Status::kSuccess || output_.empty()) {
+          break;
+        }
+      }
+      Positioned& item = output_[output_offset_++];
+      destination->Append(std::move(item.row), item.position);
     }
+  } catch (const std::bad_alloc&) {
+    st = Status::kMemoryLimitExceeded;
+  } catch (const std::exception& e) {
+    st = StatusError(StatusCode::kRuntimeError, e.what());
   }
-  while (destination->Size() < max_rows && output_offset_ < output_.size()) {
-    Positioned& item = output_[output_offset_++];
-    destination->Append(std::move(item.row), item.position);
+  if (st != Status::kSuccess) {
+    destination->Reset();
+    decltype(output_){}.swap(output_);
+    output_offset_ = 0;
+    spill_sources_.clear();
+    FailWith(st);
+    return 0;
   }
   return destination->Size();
 }

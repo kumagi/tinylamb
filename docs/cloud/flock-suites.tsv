@@ -1,0 +1,267 @@
+suite	case	strategy	evo_x2_map_rows	strobo_map_rows	result_rows
+tpch	Q1	tpch	4	4	4
+tpch	Q2	tpch	100	100	100
+tpch	Q3	tpch	10	10	10
+tpch	Q4	tpch	5	5	5
+tpch	Q5	tpch	5	5	5
+tpch	Q6	tpch	1	1	1
+tpch	Q7	tpch	4	4	4
+tpch	Q8	tpch	5	5	5
+tpch	Q9	tpch	175	175	175
+tpch	Q10	tpch	20	20	20
+tpch	Q11	tpch	15040	17234	741
+tpch	Q12	tpch	2	2	2
+tpch	Q13	tpch	42	40	42
+tpch	Q14	tpch	1	1	1
+tpch	Q15	tpch	10000	10000	1
+tpch	Q16	tpch	15377	15375	18331
+tpch	Q17	tpch	1	1	1
+tpch	Q18	tpch	30	27	57
+tpch	Q19	tpch	1	1	1
+tpch	Q20	tpch	83	81	164
+tpch	Q21	tpch	419	419	100
+tpch	Q22	tpch	7	7	7
+ds	Q1	partitioned-scan	36525	36524	100
+ds	Q2	partitioned-scan	71829	71828	2513
+ds	Q3	partitioned-scan	144232	144232	15
+ds	Q4	partitioned-scan	144232	144232	1
+ds	Q5	partitioned-scan	144232	144232	100
+ds	Q6	partitioned-scan	144232	144232	12
+ds	Q7	partitioned-scan	144232	144232	100
+ds	Q8	partitioned-scan	144232	144232	0
+ds	Q9	partitioned-scan	144232	144232	1
+ds	Q10	partitioned-scan	144232	144232	2
+ds	Q11	partitioned-scan	144232	144232	6
+ds	Q12	partitioned-scan	36525	36524	100
+ds	Q13	partitioned-scan	144232	144232	1
+ds	Q14	partitioned-scan	144232	144232	100
+ds	Q15	partitioned-scan	71829	71828	33
+ds	Q16	partitioned-scan	71829	71828	1
+ds	Q17	partitioned-scan	144232	144232	1
+ds	Q18	partitioned-scan	96040	96040	100
+ds	Q19	partitioned-scan	144232	144232	10
+ds	Q20	partitioned-scan	71829	71828	100
+ds	Q21	partitioned-scan	117450	117450	32
+ds	Q22	partitioned-scan	117450	117450	100
+ds	Q23	partitioned-scan	144232	144232	1
+ds	Q24	partitioned-scan	144232	144232	0
+ds	Q25	partitioned-scan	144232	144232	0
+ds	Q26	partitioned-scan	96040	96040	100
+ds	Q27	partitioned-scan	144232	144232	100
+ds	Q28	partitioned-scan	144232	144232	1
+ds	Q29	partitioned-scan	144232	144232	1
+ds	Q30	partitioned-scan	36525	36524	21
+ds	Q31	partitioned-scan	144232	144232	3
+ds	Q32	partitioned-scan	71829	71828	1
+ds	Q33	partitioned-scan	144232	144232	100
+ds	Q34	partitioned-scan	144232	144232	51
+ds	Q35	partitioned-scan	144232	144232	100
+ds	Q36	partitioned-scan	144232	144232	100
+ds	Q37	partitioned-scan	117450	117450	0
+ds	Q38	partitioned-scan	144232	144232	1
+ds	Q39	partitioned-scan	117450	117450	5
+ds	Q40	partitioned-scan	71829	71828	44
+ds	Q41	partitioned-scan	900	900	0
+ds	Q42	partitioned-scan	144232	144232	4
+ds	Q43	partitioned-scan	144232	144232	1
+ds	Q44	partitioned-scan	144232	144232	0
+ds	Q45	partitioned-scan	36525	36524	24
+ds	Q46	partitioned-scan	144232	144232	100
+ds	Q47	partitioned-scan	144232	144232	100
+ds	Q48	partitioned-scan	144232	144232	1
+ds	Q49	partitioned-scan	144232	144232	6
+ds	Q50	partitioned-scan	144232	144232	1
+ds	Q51	partitioned-scan	144232	144232	100
+ds	Q52	partitioned-scan	144232	144232	11
+ds	Q53	partitioned-scan	144232	144232	100
+ds	Q54	partitioned-scan	144232	144232	0
+ds	Q55	partitioned-scan	144232	144232	20
+ds	Q56	partitioned-scan	144232	144232	37
+ds	Q57	partitioned-scan	71829	71828	100
+ds	Q58	partitioned-scan	144232	144232	0
+ds	Q59	partitioned-scan	144232	144232	100
+ds	Q60	partitioned-scan	144232	144232	100
+ds	Q61	partitioned-scan	144232	144232	1
+ds	Q62	partitioned-scan	36525	36524	6
+ds	Q63	partitioned-scan	144232	144232	100
+ds	Q64	partitioned-scan	144232	144232	0
+ds	Q65	partitioned-scan	144232	144232	0
+ds	Q66	partitioned-scan	71829	71828	1
+ds	Q67	partitioned-scan	144232	144232	100
+ds	Q68	partitioned-scan	144232	144232	100
+ds	Q69	partitioned-scan	144232	144232	72
+ds	Q70	partitioned-scan	144232	144232	3
+ds	Q71	partitioned-scan	144232	144232	58
+ds	Q72	partitioned-scan	117450	117450	49
+ds	Q73	partitioned-scan	144232	144232	1
+ds	Q74	partitioned-scan	144232	144232	7
+ds	Q75	partitioned-scan	144232	144232	23
+ds	Q76	partitioned-scan	144232	144232	100
+ds	Q77	partitioned-scan	144232	144232	10
+ds	Q78	partitioned-scan	144232	144232	100
+ds	Q79	partitioned-scan	144232	144232	100
+ds	Q80	partitioned-scan	144232	144232	100
+ds	Q81	partitioned-scan	36525	36524	34
+ds	Q82	partitioned-scan	144232	144232	0
+ds	Q83	partitioned-scan	36525	36524	6
+ds	Q84	partitioned-scan	96040	96040	4
+ds	Q85	partitioned-scan	96040	96040	0
+ds	Q86	partitioned-scan	36525	36524	100
+ds	Q87	partitioned-scan	144232	144232	1
+ds	Q88	partitioned-scan	144232	144232	1
+ds	Q89	partitioned-scan	144232	144232	100
+ds	Q90	partitioned-scan	43200	43200	1
+ds	Q91	partitioned-scan	96040	96040	0
+ds	Q92	partitioned-scan	36525	36524	1
+ds	Q93	partitioned-scan	144232	144232	0
+ds	Q94	partitioned-scan	36525	36524	1
+ds	Q95	partitioned-scan	36525	36524	1
+ds	Q96	partitioned-scan	144232	144232	1
+ds	Q97	partitioned-scan	144232	144232	1
+ds	Q98	partitioned-scan	144232	144232	250
+ds	Q99	partitioned-scan	71829	71828	6
+cb	Q1	partial-aggregate	1	1	1
+cb	Q2	partial-aggregate	1	1	1
+cb	Q3	partitioned-scan	50000	50000	1
+cb	Q4	partitioned-scan	50000	50000	1
+cb	Q5	partitioned-scan	50000	50000	1
+cb	Q6	partitioned-scan	50000	50000	1
+cb	Q7	partial-aggregate	1	1	1
+cb	Q8	partial-aggregate	3	3	3
+cb	Q9	partitioned-scan	50000	50000	10
+cb	Q10	partitioned-scan	50000	50000	10
+cb	Q11	partitioned-scan	50000	50000	6
+cb	Q12	partitioned-scan	50000	50000	10
+cb	Q13	partial-aggregate	3624	3618	10
+cb	Q14	partitioned-scan	50000	50000	10
+cb	Q15	partial-aggregate	3774	3772	10
+cb	Q16	partial-aggregate	7176	7182	10
+cb	Q17	partial-aggregate	10290	10286	10
+cb	Q18	partial-aggregate	10290	10286	10
+cb	Q19	partitioned-scan	50000	50000	10
+cb	Q20	partitioned-scan	50000	50000	0
+cb	Q21	partial-aggregate	1	1	1
+cb	Q22	partial-aggregate	0	0	0
+cb	Q23	partitioned-scan	50000	50000	10
+cb	Q24	partitioned-scan	50000	50000	0
+cb	Q25	partitioned-scan	50000	50000	10
+cb	Q26	partitioned-scan	50000	50000	10
+cb	Q27	partitioned-scan	50000	50000	10
+cb	Q28	partitioned-scan	50000	50000	0
+cb	Q29	partitioned-scan	50000	50000	0
+cb	Q30	partitioned-scan	50000	50000	1
+cb	Q31	partitioned-scan	50000	50000	10
+cb	Q32	partitioned-scan	50000	50000	10
+cb	Q33	partitioned-scan	50000	50000	10
+cb	Q34	partial-aggregate	18111	18106	10
+cb	Q35	partitioned-scan	50000	50000	10
+cb	Q36	partitioned-scan	50000	50000	10
+cb	Q37	partial-aggregate	0	0	0
+cb	Q38	partial-aggregate	0	0	0
+cb	Q39	partial-aggregate	0	0	0
+cb	Q40	partitioned-scan	50000	50000	0
+cb	Q41	partial-aggregate	0	0	0
+cb	Q42	partial-aggregate	0	0	0
+cb	Q43	partitioned-scan	50000	50000	0
+job	J1	partitioned-scan	6000	6000	1
+job	J2	partial-join-aggregate	28	26	29
+job	J3	partitioned-scan	10000	10000	1
+job	J4	partial-join-aggregate	8	8	8
+job	J5	partial-join-aggregate	1	1	1
+stats_ceb	C1	partial-join-aggregate	2	2	2
+stats_ceb	C2	partial-join-aggregate	290	297	332
+stats_ceb	C3	partitioned-scan	2000	2000	2
+stats_ceb	C4	partitioned-scan	2000	2000	1
+stats_ceb	C5	partial-join-aggregate	36	36	36
+h2o	H1	partial-aggregate	400	400	400
+h2o	H2	partial-aggregate	7420	7484	12737
+h2o	H3	partial-aggregate	400	400	400
+h2o	H4	partitioned-scan	10000	10000	6176
+h2o	H5	partial-join-aggregate	400	400	400
+h2o	H6	partitioned-scan	10000	10000	1
+ldbc_snb	L1	partial-join-aggregate	10	10	10
+ldbc_snb	L2	partial-join-aggregate	1717	1709	2610
+ldbc_snb	L3	partitioned-scan	3000	3000	5
+ldbc_snb	L4	partitioned-scan	3000	3000	151
+ldbc_snb	L5	partitioned-scan	2000	2000	10
+bigbench	B1	partial-aggregate	1765	1769	1960
+bigbench	B2	partial-join-aggregate	5	5	5
+bigbench	B3	partial-join-aggregate	120	120	120
+bigbench	B4	partitioned-scan	7500	7500	1
+bigbench	B5	partitioned-scan	9000	9000	10
+mlb	MLB Q1	partitioned-scan	93297	93296	16
+mlb	MLB Q2	partitioned-scan	93297	93296	9
+mlb	MLB Q56	partitioned-scan	93297	93296	5
+mlb	MLB Q108	partial-aggregate	1	1	1
+mlb	MLB suffix CASE	partitioned-scan	93297	93296	32
+mlb	MLB grouped suffix	partitioned-scan	93297	93296	32
+pbench	32 branches	partitioned-scan	128	128	1
+pbench	128 branches	partitioned-scan	128	128	1
+pbench	256 branches	partitioned-scan	128	128	1
+pbench	256 factored	partitioned-scan	128	128	1
+iceberg	base	partial-join-aggregate	1	1	1
+iceberg	position	partitioned-scan	2304	2304	1
+iceberg	equality	partitioned-scan	2304	2304	1
+iceberg	both / part 0	partitioned-scan	2304	2304	1
+cost	refresh read 0	partial-aggregate	8	8	16
+cost	refresh read 1	partial-aggregate	8	8	16
+cost	reader 1/0	partial-aggregate	1	1	1
+cost	reader 1/1	partial-aggregate	1	1	1
+cost	reader 1/2	partial-aggregate	1	1	1
+cost	reader 1/3	partial-aggregate	1	1	1
+cost	refresh read 2	partial-aggregate	8	8	16
+cost	reader 2/0	partial-aggregate	1	1	1
+cost	reader 2/1	partial-aggregate	1	1	1
+cost	reader 2/2	partial-aggregate	1	1	1
+cost	reader 2/3	partial-aggregate	1	1	1
+cost	refresh read 3	partial-aggregate	8	8	16
+cost	reader 3/0	partial-aggregate	1	1	1
+cost	reader 3/1	partial-aggregate	1	1	1
+cost	reader 3/2	partial-aggregate	1	1	1
+cost	reader 3/3	partial-aggregate	1	1	1
+cost	refresh read 4	partial-aggregate	8	8	16
+cost	reader 4/0	partial-aggregate	1	1	1
+cost	reader 4/1	partial-aggregate	1	1	1
+cost	reader 4/2	partial-aggregate	1	1	1
+cost	reader 4/3	partial-aggregate	1	1	1
+cost	refresh read 5	partial-aggregate	8	8	16
+cost	reader 5/0	partial-aggregate	1	1	1
+cost	reader 5/1	partial-aggregate	1	1	1
+cost	reader 5/2	partial-aggregate	1	1	1
+cost	reader 5/3	partial-aggregate	1	1	1
+cost	refresh read 6	partial-aggregate	8	8	16
+cost	reader 6/0	partial-aggregate	1	1	1
+cost	reader 6/1	partial-aggregate	1	1	1
+cost	reader 6/2	partial-aggregate	1	1	1
+cost	reader 6/3	partial-aggregate	1	1	1
+cost	refresh read 7	partial-aggregate	8	8	16
+cost	reader 7/0	partial-aggregate	1	1	1
+cost	reader 7/1	partial-aggregate	1	1	1
+cost	reader 7/2	partial-aggregate	1	1	1
+cost	reader 7/3	partial-aggregate	1	1	1
+cost	refresh read 8	partial-aggregate	8	8	16
+cost	reader 8/0	partial-aggregate	1	1	1
+cost	reader 8/1	partial-aggregate	1	1	1
+cost	reader 8/2	partial-aggregate	1	1	1
+cost	reader 8/3	partial-aggregate	1	1	1
+cost	refresh read 9	partial-aggregate	8	8	16
+cost	reader 9/0	partial-aggregate	1	1	1
+cost	reader 9/1	partial-aggregate	1	1	1
+cost	reader 9/2	partial-aggregate	1	1	1
+cost	reader 9/3	partial-aggregate	1	1	1
+cost	refresh read 10	partial-aggregate	8	8	16
+cost	reader 10/0	partial-aggregate	1	1	1
+cost	reader 10/1	partial-aggregate	1	1	1
+cost	reader 10/2	partial-aggregate	1	1	1
+cost	reader 10/3	partial-aggregate	1	1	1
+cost	refresh read 11	partial-aggregate	8	8	16
+cost	reader 11/0	partial-aggregate	1	1	1
+cost	reader 11/1	partial-aggregate	1	1	1
+cost	reader 11/2	partial-aggregate	1	1	1
+cost	reader 11/3	partial-aggregate	1	1	1
+cost	refresh read 12	partial-aggregate	8	8	16
+cost	reader 12/0	partial-aggregate	1	1	1
+cost	reader 12/1	partial-aggregate	1	1	1
+cost	reader 12/2	partial-aggregate	1	1	1
+cost	reader 12/3	partial-aggregate	1	1	1
+cost	final	partitioned-scan	104	104	208

@@ -2751,8 +2751,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
           continue;
         }
         uint32_t len = 0;
-        for (uint32_t cur = static_cast<uint32_t>(b);
-             cur != kColumnarEmptyBucket; cur = next_in_bucket[cur]) {
+        for (auto cur = static_cast<uint32_t>(b); cur != kColumnarEmptyBucket;
+             cur = next_in_bucket[cur]) {
           ++len;
         }
         if (len >= kHeavyBucketMinLen) {
@@ -2762,8 +2762,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
           }
           heavy_csr_off[b] = static_cast<uint32_t>(heavy_csr_rows.size());
           heavy_csr_len[b] = len;
-          for (uint32_t cur = static_cast<uint32_t>(b);
-               cur != kColumnarEmptyBucket; cur = next_in_bucket[cur]) {
+          for (auto cur = static_cast<uint32_t>(b); cur != kColumnarEmptyBucket;
+               cur = next_in_bucket[cur]) {
             heavy_csr_rows.push_back(cur);
           }
         }

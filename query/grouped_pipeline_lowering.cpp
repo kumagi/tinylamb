@@ -23,6 +23,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/pipeline_lowering.hpp"
+#include "executor/relational_revenue_runs.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -364,7 +365,9 @@ class GroupedAggregateReportingSink final : public PipelineSink {
       PipelineContext* ctx, uint64_t row_count) override {
     return inner_->TryConsumeExactRowCount(ctx, row_count);
   }
-  std::string Describe() const override { return inner_->Describe(); }
+  [[nodiscard]] std::string Describe() const override {
+    return inner_->Describe();
+  }
   void Explain(std::ostream& out, int indent) const override {
     inner_->Explain(out, indent);
   }
@@ -814,6 +817,10 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   const size_t dop_tasks =
       raw_emit_rows == 0 ? 8 : std::max<size_t>(1, raw_emit_rows / 4096);
   graph.requested_dop = ParallelWorkerCount(dop_tasks);
+  if (select.Sources().size() == 3 && select.GroupBy().size() == 3 &&
+      select.HasLimit() && select.SelectList().size() == 4) {
+    relational_detail::PlanPartitionedRevenueTopN(ctx, select, graph);
+  }
   return std::optional<PipelineGraph>(std::move(graph));
 }
 

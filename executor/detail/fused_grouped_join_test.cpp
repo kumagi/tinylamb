@@ -14,11 +14,14 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/detail/columnar_table.hpp"
@@ -28,6 +31,7 @@
 #include "executor/detail/grouped_output_sink.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -168,6 +172,96 @@ class StreamGroupedJoinTest : public ::testing::TestWithParam<bool> {
        Column(ColumnName("d", "weight"), ValueType::kInt64)}};
 };
 
+TEST_P(StreamGroupedJoinTest, DeclinesRowExpansionBeyondQueryBudget) {
+  auto context = database_->BeginReadOnlyContext();
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t limit = budget.Limit();
+  const ScopeExit restore([&] { budget.ResetForTest(limit); });
+  budget.ResetForTest(1 << 20);
+  for (const size_t count : {1024U, 64U}) {
+    SCOPED_TRACE(count);
+    auto inputs = InputSchemas(JoinType::kInner);
+    inputs[1].schema =
+        Schema("d", {JoinColumn("d", "k", ValueType::kInt64),
+                     JoinColumn("d", "bucket", ValueType::kInt64),
+                     JoinColumn("d", "weight", ValueType::kInt64),
+                     JoinColumn("d", "label", ValueType::kVarChar)});
+    inputs[0].rows.emplace_back(std::vector<Value>{
+        Value(1), Value(2), Value("x"), Value(3), Value(4.0), Value(5.0)});
+    for (int64_t i = 0; std::cmp_less(i, count); ++i) {
+      inputs[1].rows.emplace_back(
+          std::vector<Value>{Value(i), Value(i), Value(7),
+                             Value(std::string(count == 64 ? 2048 : 0, 'x'))});
+    }
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&inputs[1]));
+    // Leave the same grant for the expansion in both cases. The narrow
+    // input exceeds it in row objects alone, the shorter one in text copies.
+    constexpr size_t grant = 128 << 10;
+    ASSERT_GT(budget.Remaining(), grant);
+    QueryMemoryCharge pressure(budget.Remaining() - grant);
+    auto statement = JoinStatement(JoinType::kInner);
+    const auto key = JoinCell("d", "bucket");
+    const auto sum =
+        AggregateExpressionExp(AggregationType::kSum, JoinCell("d", "weight"));
+    statement.SetSelectList({{"bucket", key}, {"total", sum}});
+    statement.SetGroupBy({key});
+    auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
+    const auto equality = statement.Sources()[1].join_condition;
+    const size_t before = budget.Used();
+
+    auto result = relational_detail::TryFusedGroupedJoin(
+        context, inputs[0], inputs[1], {equality}, JoinType::kInner, nullptr,
+        {}, &fusion);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    EXPECT_FALSE(result.Value().has_value());
+    EXPECT_EQ(budget.Used(), before);
+    EXPECT_TRUE(inputs[1].HasColumnarOnly());
+    EXPECT_EQ(inputs[1].TotalRows(), count);
+  }
+}
+
+TEST_P(StreamGroupedJoinTest, SpilledProbeDeclinesBeforeRetainingAllGroups) {
+  auto context = database_->BeginReadOnlyContext();
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t limit = budget.Limit();
+  const ScopeExit restore([&] { budget.ResetForTest(limit); });
+  budget.ResetForTest(128 << 10);
+  auto inputs = InputSchemas(JoinType::kInner);
+  auto& left = inputs[0];
+  left.EnsureSpill();
+  for (int64_t i = 0; i < 1024; ++i) {
+    left.AddRow(Row(
+        {Value(1), Value(i), Value("x"), Value(i), Value(4.0), Value(5.0)}));
+  }
+  ASSERT_SUCCESS(left.FinishSpill());
+  ASSERT_TRUE(left.HasSpill());
+  inputs[1].rows.emplace_back(std::vector<Value>{Value(1), Value(2), Value(7)});
+  auto statement = JoinStatement(JoinType::kInner);
+  const auto key = JoinCell("f", "v");
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, JoinCell("d", "weight"));
+  statement.SetSelectList({{"v", key}, {"total", sum}});
+  statement.SetGroupBy({key});
+  auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
+  const auto equality = statement.Sources()[1].join_condition;
+  const size_t before = budget.Used();
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, inputs[1], {equality}, JoinType::kInner, nullptr, {},
+      &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  EXPECT_FALSE(result.Value().has_value());
+  EXPECT_EQ(budget.Used(), before);
+  int64_t seen = 0;
+  ASSERT_SUCCESS(left.ForEachRow([&](const Row& row) {
+    EXPECT_EQ(row[1], Value(seen));
+    ++seen;
+  }));
+  EXPECT_EQ(seen, 1024);
+}
+
 TEST(FusedGroupedJoinTest, FullInt64DomainUsesSparseLookupForCountAndSum) {
   relational_detail::Relation left, right;
   left.schema = Schema("p", {JoinColumn("p", "k", ValueType::kInt64),
@@ -200,9 +294,12 @@ TEST(FusedGroupedJoinTest, FullInt64DomainUsesSparseLookupForCountAndSum) {
         &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows,
+    auto& relation = result.Value();
+    if (!relation.has_value()) {
+      FAIL() << "Grouped join did not fuse";
+    }
+    ASSERT_SUCCESS(relation->EnsureRowsMaterialized());
+    EXPECT_EQ(relation->rows,
               std::vector<Row>{Row({Value(7), Value(count ? 2 : 6)})});
   }
 }

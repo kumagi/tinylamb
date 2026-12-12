@@ -2128,7 +2128,7 @@ double JoinCardinality(
   // with the tightest per-key Holder-inequality upper bound across all equality
   // keys: min(L1_L * Linf_R, Linf_L * L1_R, L2_L * L2_R) + null_pairs.
   static const bool kLpBoundEnabled =
-      std::getenv("TINYLAMB_DISABLE_LPBOUND") == nullptr;
+      platform::GetEnv("TINYLAMB_DISABLE_LPBOUND") == nullptr;
   if (kLpBoundEnabled && !equalities.empty()) {
     double lp_upper = cross;
     for (size_t key = 0; key < equalities.size(); ++key) {

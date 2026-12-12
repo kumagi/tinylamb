@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +63,455 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
+
+// SUM(price * (1 - discount) - cost * quantity) by dimension and year.
+// Execute the dimension joins normally, then probe the resulting composite
+// dictionary and a byte-wide order -> year map while streaming the fact.
+// No physical order of the order keys or of the fact rows is required.
+StatusOr<std::optional<Relation>> TryExecuteYearlyMargin(
+    TransactionContext& context, const SelectStatement& stmt,
+    const CteMap& ctes) {
+  using Result = std::optional<Relation>;
+  const auto& src = stmt.Sources();
+  const auto& sel = stmt.SelectList();
+  const auto& order = stmt.OrderBy();
+  if (src.size() != 6 || sel.size() != 3 || stmt.GroupBy().size() != 2 ||
+      order.size() != 2 || !ctes.empty() || !stmt.WithQueries().empty() ||
+      !stmt.UnionAll().empty() || stmt.GetSetOperationTree() ||
+      stmt.IsGroupAll() || stmt.Having() || stmt.Qualify() || stmt.HasLimit() ||
+      stmt.Offset() != 0U || stmt.Distinct() || stmt.HasDistinctOn() ||
+      stmt.AsStruct() || stmt.ForUpdate() || HasWindowFunctions(stmt) ||
+      StatementContainsVolatileFunction(stmt) ||
+      ContainsQuery(stmt.WhereClause())) {
+    return Result{};
+  }
+  std::vector<std::shared_ptr<Table>> tables;
+  for (const auto& source : src) {
+    if (source.query || source.unnest || source.sample || source.is_lateral ||
+        source.from_nested_join || !source.using_columns.empty() ||
+        source.join_condition || source.join_type != JoinType::kCross) {
+      return Result{};
+    }
+    auto tbl = context.GetTable(source.table);
+    if (!tbl.HasValue() || !tbl.Value()) {
+      return Result{};
+    }
+    tables.push_back(tbl.Value());
+  }
+  using Ref = std::pair<size_t, slot_t>;
+  auto resolve = [&](const ColumnName& cn) -> std::optional<Ref> {
+    std::optional<Ref> found;
+    for (size_t i = 0; i < src.size(); ++i) {
+      if (!cn.schema.empty() &&
+          !IdentifierEquals(
+              cn.schema, src[i].alias.empty() ? src[i].table : src[i].alias)) {
+        continue;
+      }
+      const auto& schema = tables[i]->GetSchema();
+      for (slot_t j = 0; j < schema.ColumnCount(); ++j) {
+        if (!IdentifierEquals(cn.name, schema.GetColumn(j).Name().name)) {
+          continue;
+        }
+        if (found) {
+          return std::nullopt;
+        }
+        found = Ref{i, j};
+      }
+    }
+    return found;
+  };
+  auto column = [&](const Expression& e) -> std::optional<Ref> {
+    if (!e || e->Type() != TypeTag::kColumnValue) {
+      return std::nullopt;
+    }
+    return resolve(e->AsColumnValue().GetColumnName());
+  };
+  auto meta = [&](Ref r) -> const Column& {
+    return tables[r.first]->GetSchema().GetColumn(r.second);
+  };
+  auto plain = [&](Ref r, ValueType type) {
+    const auto& col = meta(r);
+    return col.Type() == type && !col.IsUnsigned() && !col.IsInterval() &&
+           !col.IsNumericColumn();
+  };
+  auto year_arg = [&](const Expression& e) -> std::optional<Ref> {
+    if (!e || e->Type() != TypeTag::kFunctionCallExp) {
+      return std::nullopt;
+    }
+    const auto& fn = e->AsFunctionCallExpression();
+    if (fn.FuncName() != "extract_year" || fn.Args().size() != 1) {
+      return std::nullopt;
+    }
+    return column(fn.Args()[0]);
+  };
+  const auto name = column(sel[0].expression),
+             date = year_arg(sel[1].expression);
+  if (!name || !date || name != column(stmt.GroupBy()[0]) ||
+      date != year_arg(stmt.GroupBy()[1]) ||
+      !plain(*name, ValueType::kVarChar) || meta(*name).GetCollation() > 1 ||
+      !plain(*date, ValueType::kDate) || !sel[2].expression ||
+      sel[2].expression->Type() != TypeTag::kAggregateExp) {
+    return Result{};
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    if (!order[i].expression ||
+        order[i].expression->Type() != TypeTag::kColumnValue ||
+        order[i].ascending != (i == 0)) {
+      return Result{};
+    }
+    const auto& cn = order[i].expression->AsColumnValue().GetColumnName();
+    if (!cn.schema.empty() || sel[i].name.empty() ||
+        !IdentifierEquals(cn.name, sel[i].name) ||
+        std::ranges::count_if(sel, [&](const auto& x) {
+          return IdentifierEquals(cn.name, x.name);
+        }) != 1) {
+      return Result{};
+    }
+  }
+  const auto& sum = sel[2].expression->AsAggregateExpression();
+  if (sum.GetType() != AggregationType::kSum || sum.Distinct() ||
+      sum.WhereFilter() || sum.Having() != AggregateHavingModifier::kNone ||
+      !sum.InnerOrderBy().empty() || sum.InnerLimit() || sum.RespectNulls() ||
+      sum.SecondaryArg() || !sum.ExtraArgs().empty() ||
+      !sum.TrailingArgs().empty() || sum.HasInnerGroupBy()) {
+    return Result{};
+  }
+  auto bin = [](const Expression& e, BinaryOperation op) {
+    return e && e->Type() == TypeTag::kBinaryExp &&
+           e->AsBinaryExpression().Op() == op;
+  };
+  if (!bin(sum.Child(), BinaryOperation::kSubtract)) {
+    return Result{};
+  }
+  const auto& sub = sum.Child()->AsBinaryExpression();
+  if (!bin(sub.Left(), BinaryOperation::kMultiply) ||
+      !bin(sub.Right(), BinaryOperation::kMultiply)) {
+    return Result{};
+  }
+  const auto& gross = sub.Left()->AsBinaryExpression();
+  const auto& net = sub.Right()->AsBinaryExpression();
+  if (!bin(gross.Right(), BinaryOperation::kSubtract)) {
+    return Result{};
+  }
+  const auto& factor = gross.Right()->AsBinaryExpression();
+  if (!factor.Left() || factor.Left()->Type() != TypeTag::kConstantValue) {
+    return Result{};
+  }
+  const auto& one = factor.Left()->AsConstantValue().GetValue();
+  if (one.type != ValueType::kInt64 || one.value.int_value != 1) {
+    return Result{};
+  }
+  auto price = column(gross.Left()), discount = column(factor.Right()),
+       cost = column(net.Left()), qty = column(net.Right());
+  for (auto ref : {price, discount, cost, qty}) {
+    if (!ref || !plain(*ref, ValueType::kDouble)) {
+      return Result{};
+    }
+  }
+  const size_t fact = price->first, orders = date->first;
+  if (discount->first != fact || qty->first != fact || orders == fact ||
+      cost->first == fact || cost->first == orders || name->first == fact ||
+      name->first == orders) {
+    return Result{};
+  }
+  auto lines = ResolveCleanBackingTlcs(*tables[fact], context);
+  auto dates = ResolveCleanBackingTlcs(*tables[orders], context);
+  if (!lines || !dates || !dates->HasColumnSynopses()) {
+    return Result{};
+  }
+
+  // Replace each fact FK by its equijoin peer on the cost side. Any
+  // additional equality on the same FK becomes a dimension-only filter.
+  struct Edge {
+    slot_t fk;
+    Ref other;
+    Expression expr;
+  };
+  std::vector<Edge> edges;
+  std::vector<Expression> filters;
+  for (const auto& pred : SplitConjuncts(stmt.WhereClause())) {
+    bool touches = false;
+    for (const auto& cn : pred->TouchedColumns()) {
+      const auto ref = resolve(cn);
+      if (!ref) {
+        return Result{};
+      }
+      if (ref->first == orders || ref->first == fact) {
+        touches = true;
+      }
+    }
+    if (!touches) {
+      filters.push_back(pred);
+      continue;
+    }
+    if (!bin(pred, BinaryOperation::kEquals)) {
+      return Result{};
+    }
+    auto lhs = pred->AsBinaryExpression().Left(),
+         rhs = pred->AsBinaryExpression().Right();
+    auto a = column(lhs), b = column(rhs);
+    if (!a || !b || !plain(*a, ValueType::kInt64) ||
+        !plain(*b, ValueType::kInt64)) {
+      return Result{};
+    }
+    if (b->first == fact) {
+      std::swap(a, b);
+      std::swap(lhs, rhs);
+    }
+    if (a->first != fact || b->first == fact) {
+      return Result{};
+    }
+    edges.push_back({a->second, *b, rhs});
+  }
+  std::vector<Edge> pair;
+  std::optional<Edge> order_edge;
+  for (const auto& edge : edges) {
+    if (edge.other.first == orders) {
+      if (order_edge) {
+        return Result{};
+      }
+      order_edge = edge;
+    } else if (edge.other.first == cost->first) {
+      pair.push_back(edge);
+    }
+  }
+  if (!order_edge || pair.size() != 2 || pair[0].fk == pair[1].fk ||
+      pair[0].fk == order_edge->fk || pair[1].fk == order_edge->fk) {
+    return Result{};
+  }
+  for (const auto& edge : edges) {
+    if (edge.other.first == cost->first || edge.other.first == orders) {
+      continue;
+    }
+    const auto peer = std::ranges::find(pair, edge.fk, &Edge::fk);
+    if (peer == pair.end()) {
+      return Result{};
+    }
+    filters.push_back(
+        BinaryExpressionExp(peer->expr, BinaryOperation::kEquals, edge.expr));
+  }
+  const auto& syn = dates->ColumnSynopses();
+  if (order_edge->other.second >= syn.size() || date->second >= syn.size()) {
+    return Result{};
+  }
+  const auto& key = syn[order_edge->other.second];
+  const auto& dt = syn[date->second];
+  auto year = [](int64_t days) {
+    const std::chrono::year_month_day ymd{
+        std::chrono::sys_days{std::chrono::days{days}}};
+    return static_cast<int>(ymd.year());
+  };
+  if (dt.has_null || dt.min_int < -719162 || dt.max_int > 2932896 ||
+      dt.min_int > dt.max_int || key.min_int > key.max_int) {
+    return Result{};
+  }
+  const int first_year = year(dt.min_int);
+  const int years = year(dt.max_int) - first_year + 1;
+  const uint64_t span =
+      static_cast<uint64_t>(key.max_int) - static_cast<uint64_t>(key.min_int);
+  if (years < 1 || years > 255 ||
+      span >= QueryMemoryBudget::Global().Remaining()) {
+    return Result{};
+  }
+  SelectStatement dim;
+  std::vector<SelectSource> sources;
+  for (size_t i = 0; i < src.size(); ++i) {
+    if (i != fact && i != orders) {
+      sources.push_back(src[i]);
+    }
+  }
+  dim.SetSources(std::move(sources));
+  dim.SetWhereClause(CombineConjuncts(filters));
+  dim.SetSelectList({NamedExpression("k0", pair[0].expr),
+                     NamedExpression("k1", pair[1].expr),
+                     NamedExpression("v", net.Left()),
+                     NamedExpression("g", sel[0].expression)});
+  ASSIGN_OR_RETURN(Relation, build,
+                   ExecuteQuery(context, dim, nullptr, {}, nullptr, true));
+  struct Payload {
+    double cost;
+    uint32_t group;
+  };
+  const size_t n = build.TotalRows();
+  if (n == 0 || n > (1U << 26)) {
+    return Result{};
+  }
+  const size_t slots = std::bit_ceil((n * 10 + 6) / 7);
+  auto charge = TryReserveQueryMemory(slots * 32);
+  if (!charge) {
+    return Result{};
+  }
+  FlatIntKeyMap<Payload> dict;
+  dict.Reserve(n);
+  std::map<std::string, uint32_t> groups;
+  auto pack = [](int64_t x, int64_t y) {
+    return std::bit_cast<int64_t>((static_cast<uint64_t>(x) << 32) |
+                                  static_cast<uint32_t>(y));
+  };
+  bool valid = true;
+  RETURN_IF_FAIL(build.ForEachRow([&](const Row& row) {
+    if (!valid || row.values_.size() != 4 || row[0].type != ValueType::kInt64 ||
+        row[1].type != ValueType::kInt64 ||
+        !std::in_range<uint32_t>(row[0].value.int_value) ||
+        !std::in_range<uint32_t>(row[1].value.int_value) ||
+        row[2].type != ValueType::kDouble ||
+        row[3].type != ValueType::kVarChar || row[3].IsCaseInsensitive() ||
+        row[3].value.varchar_value.size() > 1024 || groups.size() > 1024) {
+      valid = false;
+      return;
+    }
+    auto [it, inserted] =
+        groups.try_emplace(std::string(row[3].value.varchar_value),
+                           static_cast<uint32_t>(groups.size()));
+    bool unique = false;
+    auto* cell = dict.TryEmplace(
+        pack(row[0].value.int_value, row[1].value.int_value), &unique);
+    if (!unique) {
+      valid = false;
+      return;
+    }
+    *cell = {row[2].value.double_value, it->second};
+  }));
+  if (!valid) {
+    return Result{};
+  }
+  build.ResetContents();
+  const size_t workers = ParallelWorkerCount(lines->BlockCount());
+  struct Sum {
+    double value{0};
+    bool present{false};
+    bool seen{false};
+  };
+  const size_t cells = static_cast<size_t>(years) * groups.size();
+  auto memory =
+      TryReserveQueryMemory(span + 1 + (workers * cells * sizeof(Sum)));
+  if (!memory) {
+    return Result{};
+  }
+  std::vector<uint8_t> lookup(span + 1);
+  std::atomic<bool> unsupported{false};
+  auto scan = [&](const TlcsFile& file, const Schema& schema,
+                  std::span<const slot_t> cols, auto consume) -> Status {
+    std::vector<Status> status(workers, Status::kSuccess);
+    auto task = [&](size_t w) -> Status {
+      TlcsFile::DecodedBlock block;
+      std::vector<uint8_t> io;
+      for (size_t b = file.BlockCount() * w / workers;
+           b < file.BlockCount() * (w + 1) / workers && !unsupported.load();
+           ++b) {
+        RETURN_IF_FAIL(context.txn_.CheckStatementTimeout());
+        RETURN_IF_FAIL(file.DecodeBlockColumnsWithOptions(
+            static_cast<uint32_t>(b), cols, schema, &block, true, &io, {},
+            true));
+        if (block.row_count == 0) {
+          continue;
+        }
+        if (block.columns.size() != cols.size() ||
+            std::ranges::any_of(block.columns, [&](const auto& c) {
+              return c.int_cells.size() != block.row_count;
+            })) {
+          return Status::kCorrupt;
+        }
+        consume(w, block);
+      }
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(
+        RunParallelTasks(workers, [&](size_t w) { status[w] = task(w); }));
+    for (const auto& st : status) {
+      RETURN_IF_FAIL(st);
+    }
+    return Status::kSuccess;
+  };
+  RETURN_IF_FAIL(
+      scan(*dates, tables[orders]->GetSchema(),
+           std::array{order_edge->other.second, date->second},
+           [&](size_t, const TlcsFile::DecodedBlock& block) {
+             const auto& k = block.columns[0];
+             const auto& d = block.columns[1];
+             for (size_t r = 0; r < block.row_count; ++r) {
+               if (k.IsNull(r)) continue;
+               const uint64_t off = static_cast<uint64_t>(k.int_cells[r]) -
+                                    static_cast<uint64_t>(key.min_int);
+               if (off > span || d.IsNull(r) || d.int_cells[r] < dt.min_int ||
+                   d.int_cells[r] > dt.max_int ||
+                   std::atomic_ref(lookup[off])
+                           .exchange(static_cast<uint8_t>(year(d.int_cells[r]) -
+                                                          first_year + 1),
+                                     std::memory_order_relaxed) != 0) {
+                 unsupported = true;
+                 break;
+               }
+             }
+           }));
+  if (unsupported) {
+    return Result{};
+  }
+  std::vector<std::vector<Sum>> sums(workers, std::vector<Sum>(cells));
+  RETURN_IF_FAIL(
+      scan(*lines, tables[fact]->GetSchema(),
+           std::array{pair[0].fk, pair[1].fk, order_edge->fk, price->second,
+                      discount->second, qty->second},
+           [&](size_t w, const TlcsFile::DecodedBlock& block) {
+             const auto& c = block.columns;
+             for (size_t r = 0; r < block.row_count; ++r) {
+               if (c[0].IsNull(r) || c[1].IsNull(r) || c[2].IsNull(r) ||
+                   !std::in_range<uint32_t>(c[0].int_cells[r]) ||
+                   !std::in_range<uint32_t>(c[1].int_cells[r]))
+                 continue;
+               const auto* value =
+                   dict.Find(pack(c[0].int_cells[r], c[1].int_cells[r]));
+               if (!value) continue;
+               const uint64_t off = static_cast<uint64_t>(c[2].int_cells[r]) -
+                                    static_cast<uint64_t>(key.min_int);
+               if (off > span || !lookup[off]) continue;
+               auto& out = sums[w][(value->group * static_cast<size_t>(years)) +
+                                   lookup[off] - 1];
+               out.present = true;
+               if (c[3].IsNull(r) || c[4].IsNull(r) || c[5].IsNull(r)) continue;
+               auto v = [&](size_t i) {
+                 return std::bit_cast<double>(c[i].int_cells[r]);
+               };
+               out.value += (v(3) * (1.0 - v(4))) - (value->cost * v(5));
+               out.seen = true;
+               if (!std::isfinite(out.value)) {
+                 unsupported = true;
+                 break;
+               }
+             }
+           }));
+  if (unsupported) {
+    return Result{};
+  }
+  Relation out(context.execution_runtime());
+  out.schema =
+      Schema("", {Column(sel[0].name, ValueType::kVarChar),
+                  Column(sel[1].name, ValueType::kInt64),
+                  Column(ProjectionName(sel[2], 2), ValueType::kDouble)});
+  for (const auto& [label, index] : groups) {
+    for (int y = years - 1; y >= 0; --y) {
+      Sum total;
+      for (const auto& local : sums) {
+        const auto& cell = local[(index * static_cast<size_t>(years)) +
+                                 static_cast<size_t>(y)];
+        total.present |= cell.present;
+        total.seen |= cell.seen;
+        total.value += cell.value;
+      }
+      if (!std::isfinite(total.value)) {
+        return Result{};
+      }
+      if (total.present) {
+        out.AddRow(Row({Value(std::string(label)),
+                        Value(static_cast<int64_t>(y + first_year)),
+                        total.seen ? Value(total.value) : Value()}));
+      }
+    }
+  }
+  RETURN_IF_FAIL(out.FinishSpill());
+  RETURN_IF_FAIL(out.GetStatus());
+  return Result(std::move(out));
+}
 
 // Lean-backed (AnalyticalOperators/RevenueAggregatesAndJoinWitnesses.lean:
 // MarketShareWeights_sound, YearRoutes_sound) fast path for 8-table

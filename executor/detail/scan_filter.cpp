@@ -2748,8 +2748,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             }
           }
         }
-        const __int128 span =
-            static_cast<__int128>(max_k0) - static_cast<__int128>(min_k0) + 1;
+        const __int128_t span = static_cast<__int128_t>(max_k0) -
+                                static_cast<__int128_t>(min_k0) + 1;
         if (unique_1k && span > 0 && span <= 65536) {
           di.use_dense = true;
           di.dense_min = min_k0;
@@ -3844,7 +3844,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
                static_cast<uint32_t>(static_cast<int32_t>(v0.value.int_value)))
            << 32) |
           static_cast<uint32_t>(static_cast<int32_t>(v1.value.int_value));
-      const int64_t packed_key = std::bit_cast<int64_t>(packed);
+      const auto packed_key = std::bit_cast<int64_t>(packed);
       if (pair_set->Size() >= pair_reserve && !pair_set->Contains(packed_key)) {
         pair_ok = false;
         return;
@@ -3878,7 +3878,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
                      static_cast<uint32_t>(static_cast<int32_t>(k0)))
                  << 32) |
                 static_cast<uint32_t>(static_cast<int32_t>(k1));
-            const int64_t packed_key = std::bit_cast<int64_t>(packed);
+            const auto packed_key = std::bit_cast<int64_t>(packed);
             if (pair_set->Size() >= pair_reserve &&
                 !pair_set->Contains(packed_key)) {
               pair_ok = false;

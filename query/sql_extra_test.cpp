@@ -1550,7 +1550,7 @@ TEST_F(SqlUdfTest,
             } else {
               other_errors.fetch_add(1, std::memory_order_relaxed);
             }
-            txn.Abort();
+            EXPECT_EQ(txn.Abort(), Status::kSuccess);
             continue;
           }
           (void)res.Value().Drain();
@@ -1561,13 +1561,13 @@ TEST_F(SqlUdfTest,
             } else {
               other_errors.fetch_add(1, std::memory_order_relaxed);
             }
-            txn.Abort();
+            EXPECT_EQ(txn.Abort(), Status::kSuccess);
             continue;
           }
           const Status commit_st = txn.PreCommit();
           if (commit_st != Status::kSuccess) {
             other_errors.fetch_add(1, std::memory_order_relaxed);
-            txn.Abort();
+            EXPECT_EQ(txn.Abort(), Status::kSuccess);
             continue;
           }
           total_committed.fetch_add(1, std::memory_order_relaxed);
@@ -1589,7 +1589,7 @@ TEST_F(SqlUdfTest,
   ASSERT_EQ(rows.size(), static_cast<size_t>(kKeys));
   for (int i = 0; i < kKeys; ++i) {
     EXPECT_EQ(rows[i][0], Value(int64_t{i + 1}));
-    EXPECT_EQ(rows[i][1], Value(int64_t{kThreads * kItersPerKey}));
+    EXPECT_EQ(rows[i][1], Value(int64_t{kThreads} * kItersPerKey));
   }
 }
 
@@ -1637,7 +1637,7 @@ TEST_F(SqlUdfTest, OnConflictConcurrentInitialInsertDoNothingNoDuplicates) {
           } else {
             other_errors.fetch_add(1, std::memory_order_relaxed);
           }
-          txn.Abort();
+          EXPECT_EQ(txn.Abort(), Status::kSuccess);
           return;
         }
         const int64_t affected = res.Value().AffectedRows();
@@ -1648,13 +1648,13 @@ TEST_F(SqlUdfTest, OnConflictConcurrentInitialInsertDoNothingNoDuplicates) {
           } else {
             other_errors.fetch_add(1, std::memory_order_relaxed);
           }
-          txn.Abort();
+          EXPECT_EQ(txn.Abort(), Status::kSuccess);
           return;
         }
         const Status commit_st = txn.PreCommit();
         if (commit_st != Status::kSuccess) {
           other_errors.fetch_add(1, std::memory_order_relaxed);
-          txn.Abort();
+          EXPECT_EQ(txn.Abort(), Status::kSuccess);
           return;
         }
         key_inserted.fetch_add(affected, std::memory_order_relaxed);
@@ -1689,7 +1689,7 @@ TEST_F(SqlUdfTest, OnConflictConcurrentInitialInsertDoNothingNoDuplicates) {
   (void)nontarget_res.Value().Drain();
   EXPECT_EQ(nontarget_res.Value().GetStatus().GetCode(),
             StatusCode::kDuplicates);
-  nontarget_ctx.Abort();
+  EXPECT_EQ(nontarget_ctx.Abort(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

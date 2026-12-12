@@ -86,9 +86,7 @@ uint64_t CountMinSketch::Estimate(uint64_t key) const noexcept {
   for (size_t r = 0; r < depth_; ++r) {
     const size_t col = static_cast<size_t>(MixHash(key, kRowSeeds[r])) & mask_;
     const uint64_t val = counters_[(r * width_) + col];
-    if (val < best) {
-      best = val;
-    }
+    best = std::min(val, best);
   }
   return best;
 }
@@ -123,7 +121,7 @@ SublimeSketch::SublimeSketch(Options options) {
   const double frac = std::clamp(options.heavy_fraction, 0.05, 0.5);
   tail_depth_ = std::clamp<size_t>(options.tail_depth, 1, 4);
 
-  const size_t heavy_budget =
+  const auto heavy_budget =
       static_cast<size_t>(static_cast<double>(budget) * frac);
   const size_t num_sets =
       FloorPow2(std::max<size_t>(heavy_budget / sizeof(HeavySet), 4));
@@ -167,9 +165,8 @@ uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,
     const uint16_t v1 = tail_counters_[i1];
     const uint16_t v2 = tail_counters_[i2];
     const uint16_t v3 = tail_counters_[i3];
-    const uint16_t min_val = std::min(std::min(v0, v1), std::min(v2, v3));
-    if (min_val < kTailSat &&
-        delta < static_cast<uint64_t>(kTailSat - min_val)) {
+    const uint16_t min_val = std::min({v0, v1, v2, v3});
+    if (min_val < kTailSat && delta < uint64_t{kTailSat} - min_val) {
       const auto new_val = static_cast<uint16_t>(min_val + delta);
       tail_counters_[i0] = std::max(v0, new_val);
       tail_counters_[i1] = std::max(v1, new_val);
@@ -193,7 +190,7 @@ uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,
     idxs[r] = idx;
     min_val = std::min(min_val, tail_counters_[idx]);
   }
-  if (min_val < kTailSat && delta < static_cast<uint64_t>(kTailSat - min_val)) {
+  if (min_val < kTailSat && delta < uint64_t{kTailSat} - min_val) {
     const auto new_val = static_cast<uint16_t>(min_val + delta);
     for (size_t r = 0; r < tail_depth_; ++r) {
       tail_counters_[idxs[r]] = std::max(tail_counters_[idxs[r]], new_val);

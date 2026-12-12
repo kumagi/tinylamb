@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -550,7 +551,8 @@ inline bool DeserializeRoundTrips(const PaxChunk& src, const Schema& sc) {
     const auto& pa = a.pgm_segments[i];
     const auto& pb = b.pgm_segments[i];
     if (pa.key != pb.key || pa.pos != pb.pos ||
-        std::memcmp(&pa.slope, &pb.slope, sizeof(double)) != 0) {
+        std::bit_cast<uint64_t>(pa.slope) !=
+            std::bit_cast<uint64_t>(pb.slope)) {
       return false;
     }
   }
