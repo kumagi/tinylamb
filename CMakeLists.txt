@@ -783,6 +783,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
         executor/detail/rpt_transfer_graph.cpp
+        executor/detail/factorized_ftree.cpp
         executor/detail/vectorized_chunk_compactor.cpp
         plan/rpt_transfer_pass.cpp
         plan/limit_plan.cpp
@@ -1502,6 +1503,7 @@ add_simple_test(executor/detail/typed_stream_aggregate_test.cpp)
 add_simple_test(executor/detail/fused_grouped_join_test.cpp)
 add_simple_test(executor/detail/analytics_factorized_join_test.cpp)
 add_simple_test(executor/linear_chained_hash_table_test.cpp)
+add_simple_test(executor/factorized_ftree_test.cpp)
 add_simple_test(executor/vectorized_chunk_compactor_test.cpp)
 add_simple_test(executor/detail/execution_strategies_test.cpp)
 add_simple_test(executor/merge_append_test.cpp)
