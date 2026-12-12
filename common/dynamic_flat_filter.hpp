@@ -1,0 +1,101 @@
+/**
+ * Copyright 2026 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef TINYLAMB_COMMON_DYNAMIC_FLAT_FILTER_HPP
+#define TINYLAMB_COMMON_DYNAMIC_FLAT_FILTER_HPP
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace tinylamb {
+
+// Dynamic Flat Filter (DFF): A Unified Framework for Scalable and Stable
+// Fingerprint-Based Filters (Yang Du, Shankui Ji, He Huang, et al. — SIGMOD
+// 2026).
+//
+// Maintains a single flat array of cache-aligned 8-slot fingerprint buckets
+// (16 bytes/bucket, 4 buckets per 64B cache line) so every point query checks
+// a SINGLE flat bucket instead of probing a chain of sub-filters:
+// - Uses MSB prefix routing (`bucket = hash >> (64 - depth)`) combined with
+//   prefix-embedded fingerprints so doubling from 2^depth to 2^(depth+1)
+//   splits each bucket in place using ONLY stored fingerprints (no original
+//   keys required).
+// - Supports O(1) dynamic Insert, Delete, and Contains with 0% false negatives
+//   and bounded worst-case insertion latency (no cuckoo eviction cascades).
+class DynamicFlatFilter {
+ public:
+  static constexpr size_t kSlotsPerBucket = 8;
+  static constexpr uint8_t kMaxDoublings = 7;
+
+  explicit DynamicFlatFilter(size_t initial_expected_keys = 8192);
+
+  // Inserts `key`, dynamically doubling the flat bucket directory in place if
+  // load exceeds target utilization (without needing previously inserted keys).
+  void Insert(uint64_t key);
+
+  // Returns true if `key` may be present (0% false negatives).
+  [[nodiscard]] bool Contains(uint64_t key) const noexcept;
+
+  // Deletes one matching fingerprint for `key`. Returns true if removed.
+  bool Delete(uint64_t key) noexcept;
+
+  [[nodiscard]] size_t Size() const noexcept { return count_; }
+  [[nodiscard]] size_t BucketCount() const noexcept { return buckets_.size(); }
+  [[nodiscard]] size_t OverflowCount() const noexcept {
+    return overflow_.size();
+  }
+  [[nodiscard]] uint8_t Doublings() const noexcept { return doublings_; }
+
+ private:
+  struct alignas(16) Bucket {
+    std::array<uint16_t, kSlotsPerBucket> slots{};
+  };
+
+  static inline uint64_t Mix64(uint64_t x) noexcept {
+    x ^= 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  }
+
+  [[nodiscard]] inline size_t BucketIndex(uint64_t h) const noexcept {
+    return static_cast<size_t>(h >> (64U - depth_));
+  }
+
+  // Extracts the active fingerprint masked to the currently valid MSB bits
+  // plus bit 0 = 1 (occupied sentinel; 0 always means empty).
+  [[nodiscard]] inline uint16_t Fingerprint(uint64_t h) const noexcept {
+    const auto raw = static_cast<uint16_t>(h >> (48U - depth_));
+    return static_cast<uint16_t>((raw & valid_fp_mask_) | 1U);
+  }
+
+  void DoubleDirectory();
+
+  uint8_t depth_{10};
+  uint8_t doublings_{0};
+  uint16_t valid_fp_mask_{0xFFFFU};
+  size_t count_{0};
+  std::vector<Bucket> buckets_;
+  // Rare overflow stash for buckets that fill up after max doublings.
+  // Stores (bucket_idx, fp) pairs.
+  std::vector<std::pair<uint32_t, uint16_t>> overflow_;
+};
+
+}  // namespace tinylamb
+
+#endif  // TINYLAMB_COMMON_DYNAMIC_FLAT_FILTER_HPP
