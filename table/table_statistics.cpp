@@ -17,6 +17,7 @@
 #include "table/table_statistics.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -38,6 +39,7 @@
 #include "common/encoder.hpp"
 #include "common/platform/random.hpp"
 #include "common/sublime_sketch.hpp"
+#include "common/ultraloglog.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -238,7 +240,22 @@ class ColumnCollector {
     if (non_null_count_ > kStatSampleSize) {
       scale = static_cast<double>(non_null_count_) /
               static_cast<double>(sorted.size());
-      result.distinct_count = EstimateDistinct(values, sorted.size());
+      if (ull_.has_value()) {
+        const long double capped = std::clamp(
+            static_cast<long double>(ull_->Estimate()),
+            static_cast<long double>(values.size()),
+            static_cast<long double>(non_null_count_));
+        const auto llround_max =
+            static_cast<size_t>(std::numeric_limits<long long>::max());
+        result.distinct_count =
+            capped >= static_cast<long double>(
+                          std::numeric_limits<long long>::max())
+                ? std::min(non_null_count_, llround_max)
+                : static_cast<size_t>(std::llround(capped));
+        UltraLogLog::RecordNdvEstimate();
+      } else {
+        result.distinct_count = EstimateDistinct(values, sorted.size());
+      }
       for (ValueFrequency& frequency : values) {
         frequency.count = ScaleCount(frequency.count, scale);
       }
@@ -461,9 +478,62 @@ class ColumnCollector {
     }
   }
 
+  static bool SupportsUltraLogLog(ValueType type) noexcept {
+    switch (type) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kDouble:
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  static void FeedUltraLogLog(UltraLogLog& ull, const Value& value) noexcept {
+    switch (value.type) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+        ull.AddU64(static_cast<uint64_t>(value.value.int_value));
+        break;
+      case ValueType::kDouble: {
+        double d = value.value.double_value;
+        if (std::isnan(d)) {
+          ull.AddU64(0x7FF8000000000000ULL);
+        } else {
+          if (d == 0.0) d = 0.0;  // canonicalize -0.0
+          ull.AddU64(std::bit_cast<uint64_t>(d));
+        }
+        break;
+      }
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        ull.AddBytes(value.value.varchar_value);
+        break;
+      default:
+        break;
+    }
+  }
+
   // Reservoir sampling (Algorithm R): after the reservoir fills, the n-th
   // value replaces a uniformly chosen slot with probability S/n.
   void Sample(const Value& value) {
+    if (non_null_count_ > kStatSampleSize) {
+      if (non_null_count_ == kStatSampleSize + 1 && SupportsUltraLogLog(type_) &&
+          UltraLogLog::NdvEnabled()) {
+        // Seed UltraLogLog once from the still-exact reservoir before its
+        // first eviction (PVLDB'24 Ertl UltraLogLog: 1 KiB fixed budget,
+        // ~2.4% RSE across all cardinalities).
+        ull_.emplace(UltraLogLog::kDefaultPrecision);
+        for (const auto& v : sample_) {
+          FeedUltraLogLog(*ull_, v);
+        }
+      }
+      if (ull_.has_value()) {
+        FeedUltraLogLog(*ull_, value);
+      }
+    }
     if (type_ == ValueType::kInt64 && non_null_count_ > kStatSampleSize) {
       // Seed once from the still-exact reservoir before its first eviction.
       if (non_null_count_ == kStatSampleSize + 1) {
@@ -502,6 +572,7 @@ class ColumnCollector {
   size_t non_null_count_{0};
   std::vector<Value> sample_;
   std::optional<SublimeSketch> sketch_;
+  std::optional<UltraLogLog> ull_;
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
   // Physical-order adjacency tracking for the clustering correlation
