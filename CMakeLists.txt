@@ -435,6 +435,7 @@ tinylamb_add_layer(tinylamb_common
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
         common/dynamic_flat_filter.cpp
+        common/memento_filter.cpp
         common/sublime_sketch.cpp
         common/platform/cpu_affinity.cpp
         common/platform/range_selection.cpp
@@ -1417,6 +1418,7 @@ add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
 add_simple_test(common/string_util_test.cpp)
 add_simple_test(common/dynamic_flat_filter_test.cpp)
+add_simple_test(common/memento_filter_test.cpp)
 add_simple_test(common/sublime_sketch_test.cpp)
 add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(recovery/log_record_batch_test.cpp)
