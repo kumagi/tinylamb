@@ -512,6 +512,7 @@ tinylamb_add_layer(tinylamb_index
         index/index.cpp
         index/index_schema.cpp
         index/hnsw_index.cpp
+        index/diva_range_filter.cpp
         DEPENDS tinylamb::page)
 
 # Layer 5: table access (includes index_scan_iterator to avoid table<->index cycle).
@@ -1407,6 +1408,7 @@ add_simple_test(recovery/logger_segment_test.cpp)
 add_simple_test(recovery/recovery_manager_test.cpp)
 add_simple_test(recovery/checkpoint_manager_test.cpp)
 add_simple_test(index/lsm_index_test.cpp)
+add_simple_test(index/diva_range_filter_test.cpp)
 add_simple_test(table/table_test.cpp)
 add_simple_test(table/index_test.cpp)
 add_simple_test(table/full_scan_iterator_test.cpp)
