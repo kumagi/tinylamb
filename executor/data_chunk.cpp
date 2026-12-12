@@ -1827,6 +1827,52 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
   size_ += count;
 }
 
+void DataChunk::AppendChunk(const DataChunk& source) {
+  const size_t count = source.Size();
+  if (count == 0) {
+    return;
+  }
+  if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
+    std::vector<ValueType> types;
+    types.reserve(source.ColumnCount());
+    for (size_t i = 0; i < source.ColumnCount(); ++i) {
+      types.push_back(source.ColumnAt(i).Type());
+    }
+    Initialize(types);
+    column_names_ = source.column_names_;
+    for (size_t i = 0; i < source.ColumnCount(); ++i) {
+      columns_[i].SetAllowHeterogeneous(true);
+      if (source.ColumnAt(i).IsUnsigned()) {
+        columns_[i].SetUnsigned(true);
+      }
+    }
+    schema_fixed_ = false;
+    rebind_on_first_row_ = false;
+  }
+  if (ColumnCount() != source.ColumnCount()) {
+    CHECK_MSG(false, "data chunk width mismatch");
+  }
+  for (size_t c = 0; c < columns_.size(); ++c) {
+    const ColumnVector& column = source.ColumnAt(c);
+    columns_[c].AppendSlice(column, 0, count);
+    if (source.ZoneMapAt(c).Initialized()) {
+      zone_maps_[c].Merge(source.ZoneMapAt(c));
+    } else {
+      UpdateZoneMapRange(column, 0, count, &zone_maps_[c]);
+    }
+  }
+  if (count <= source.positions_.size()) {
+    positions_.insert(positions_.end(), source.positions_.begin(),
+                      source.positions_.begin() + static_cast<ptrdiff_t>(count));
+  } else {
+    positions_.reserve(positions_.size() + count);
+    for (size_t i = 0; i < count; ++i) {
+      positions_.push_back(source.PositionAt(i));
+    }
+  }
+  size_ += count;
+}
+
 void DataChunk::AppendGatherProjected(const DataChunk& source,
                                       const uint32_t* selection, size_t count,
                                       std::span<const size_t> projected_cols) {

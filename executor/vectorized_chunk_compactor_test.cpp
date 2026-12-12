@@ -21,8 +21,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <random>
+#include <string>
 #include <vector>
+
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 
 namespace tinylamb {
 namespace {
@@ -193,6 +198,169 @@ TEST(VectorizedChunkCompactorTest,
       phys_ms / log_ms);
 
   EXPECT_LT(log_ms, phys_ms);
+}
+
+class SyntheticBatchSource final : public PipelineSource {
+ public:
+  SyntheticBatchSource(size_t num_batches, size_t rows_per_batch)
+      : num_batches_(num_batches), rows_per_batch_(rows_per_batch) {}
+
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+                           size_t /*max_rows*/) override {
+    if (emitted_ >= num_batches_) {
+      return false;
+    }
+    out->Initialize({ValueType::kInt64, ValueType::kInt64}, rows_per_batch_);
+    const int64_t base = static_cast<int64_t>(emitted_ * rows_per_batch_);
+    std::vector<int64_t> ks(rows_per_batch_);
+    std::vector<int64_t> vs(rows_per_batch_);
+    for (size_t i = 0; i < rows_per_batch_; ++i) {
+      ks[i] = base + static_cast<int64_t>(i);
+      vs[i] = (ks[i] % 97) + 1;
+    }
+    out->ColumnAt(0).AppendIntBatch(ValueType::kInt64, false, ks.data(),
+                                    nullptr, rows_per_batch_,
+                                    out->MutableZoneMapAt(0));
+    out->ColumnAt(1).AppendIntBatch(ValueType::kInt64, false, vs.data(),
+                                    nullptr, rows_per_batch_,
+                                    out->MutableZoneMapAt(1));
+    out->CommitBatchAppend(rows_per_batch_);
+    ++emitted_;
+    return true;
+  }
+
+  [[nodiscard]] std::string Describe() const override {
+    return "SyntheticBatchSource";
+  }
+
+ private:
+  size_t num_batches_{0};
+  size_t rows_per_batch_{0};
+  size_t emitted_{0};
+};
+
+class ModuloFilterOperator final : public PipelineOperator {
+ public:
+  explicit ModuloFilterOperator(int64_t mod) : mod_(mod) {}
+
+  Status Process(PipelineContext* /*ctx*/, const DataChunk& input,
+                 DataChunk* output, bool* /*exhausted*/) override {
+    std::vector<uint32_t> sel;
+    const auto& keys = input.ColumnAt(0).IntegerData();
+    for (size_t i = 0; i < input.Size(); ++i) {
+      if ((keys[i] % mod_) == 0) {
+        sel.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    output->Reset();
+    if (!sel.empty()) {
+      output->AppendGather(input, sel.data(), sel.size());
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] std::string Describe() const override {
+    return "ModuloFilterOperator";
+  }
+
+ private:
+  int64_t mod_{20};
+};
+
+class EmptyDoneSource final : public PipelineSource {
+ public:
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* /*out*/,
+                           size_t /*max_rows*/) override {
+    return false;
+  }
+  [[nodiscard]] std::string Describe() const override { return "EmptyDone"; }
+};
+
+class CountingSumSink final : public PipelineSink {
+ public:
+  Status Init(PipelineContext* /*ctx*/, size_t /*worker_count*/) override {
+    return Status::kSuccess;
+  }
+  Status Consume(PipelineContext* /*ctx*/, size_t /*worker_id*/,
+                 const DataChunk& input) override {
+    ++consume_calls;
+    total_rows += input.Size();
+    const auto& vs = input.ColumnAt(1).IntegerData();
+    for (size_t i = 0; i < input.Size(); ++i) {
+      total_sum += vs[i];
+    }
+    return Status::kSuccess;
+  }
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* /*ctx*/) override {
+    return std::make_shared<EmptyDoneSource>();
+  }
+  [[nodiscard]] std::string Describe() const override {
+    return "CountingSumSink";
+  }
+
+  size_t consume_calls{0};
+  size_t total_rows{0};
+  int64_t total_sum{0};
+};
+
+TEST(VectorizedChunkCompactorTest,
+     PipelineExecutorAdaptiveCompactionCoalescesSparseChunks) {
+  constexpr size_t kBatches = 40;
+  constexpr size_t kRowsPerBatch = 1024;
+  constexpr int64_t kMod = 20;
+
+  auto run_pipeline = [&](bool disable_compaction, size_t* consume_calls,
+                          size_t* total_rows, int64_t* total_sum,
+                          uint64_t* compacted_flushes) {
+    if (disable_compaction) {
+      ::setenv("TINYLAMB_DISABLE_CHUNK_COMPACTION", "1", 1);
+    } else {
+      ::unsetenv("TINYLAMB_DISABLE_CHUNK_COMPACTION");
+    }
+    PipelineExecutor::ResetCompactedFlushCountForTest();
+    auto sink = std::make_shared<CountingSumSink>();
+    PipelineGraph graph;
+    PipelineStage stage;
+    stage.id = 0;
+    stage.name = "sparse_filter_agg";
+    stage.source =
+        std::make_shared<SyntheticBatchSource>(kBatches, kRowsPerBatch);
+    stage.operators.push_back(std::make_shared<ModuloFilterOperator>(kMod));
+    stage.sink = sink;
+    graph.stages.push_back(std::move(stage));
+    graph.requested_dop = 1;
+
+    PipelineExecutor exec(nullptr, std::move(graph));
+    DataChunk out;
+    while (exec.NextBatch(&out) > 0) {
+    }
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    *consume_calls = sink->consume_calls;
+    *total_rows = sink->total_rows;
+    *total_sum = sink->total_sum;
+    *compacted_flushes = PipelineExecutor::CompactedFlushCountForTest();
+    ::unsetenv("TINYLAMB_DISABLE_CHUNK_COMPACTION");
+  };
+
+  size_t enabled_calls = 0, enabled_rows = 0;
+  int64_t enabled_sum = 0;
+  uint64_t enabled_flushes = 0;
+  run_pipeline(/*disable_compaction=*/false, &enabled_calls, &enabled_rows,
+               &enabled_sum, &enabled_flushes);
+
+  size_t disabled_calls = 0, disabled_rows = 0;
+  int64_t disabled_sum = 0;
+  uint64_t disabled_flushes = 0;
+  run_pipeline(/*disable_compaction=*/true, &disabled_calls, &disabled_rows,
+               &disabled_sum, &disabled_flushes);
+
+  EXPECT_EQ(enabled_rows, disabled_rows);
+  EXPECT_EQ(enabled_sum, disabled_sum);
+  EXPECT_EQ(disabled_calls, kBatches);
+  EXPECT_EQ(disabled_flushes, 0U);
+  EXPECT_GT(enabled_flushes, 0U);
+  EXPECT_LT(enabled_calls, disabled_calls / 2);
 }
 
 }  // namespace
