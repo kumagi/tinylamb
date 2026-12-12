@@ -74,8 +74,9 @@ ScanRuntimeFilter BuildScanBindingFromRptFilters(
   if (filters.empty()) {
     return binding;
   }
-  // Pick the most selective filter (smallest DistinctKeys) as primary, and
-  // attach up to 7 additional filters in `binding.extra`.
+  // RPT+ selectivity-ordered probing: prefer RejectAll, then lowest observed
+  // runtime pass rate (if already sampled), then smallest DistinctKeys.
+  // Skip filters already proven unselective and dynamically bypassed.
   std::vector<size_t> order(filters.size());
   for (size_t i = 0; i < filters.size(); ++i) {
     order[i] = i;
@@ -88,13 +89,18 @@ ScanRuntimeFilter BuildScanBindingFromRptFilters(
     if (ra != rb) {
       return ra > rb;
     }
+    const double pa = fa ? fa->ObservedPassRate() : -1.0;
+    const double pb = fb ? fb->ObservedPassRate() : -1.0;
+    if (pa >= 0.0 && pb >= 0.0 && pa != pb) {
+      return pa < pb;
+    }
     const size_t da = fa ? fa->DistinctKeys() : SIZE_MAX;
     const size_t db = fb ? fb->DistinctKeys() : SIZE_MAX;
     return da < db;
   });
   for (const size_t fi : order) {
     const RelationalRptFilter& rf = filters[fi];
-    if (!rf.group || rf.group->empty()) {
+    if (!rf.group || rf.group->empty() || rf.group->IsDynamicallyBypassed()) {
       continue;
     }
     const auto pit = std::ranges::find(proj, rf.full_col);
@@ -469,6 +475,10 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
         return result;
       }
       if (!group->empty()) {
+        if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_DYNAMIC") ==
+            nullptr) {
+          group->EnableDynamicBypass();
+        }
         result.filters_per_source[dst].push_back(RelationalRptFilter{
             .full_col = edge.dst_key_slots[k],
             .type = edge.key_types[k],
