@@ -32,6 +32,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/fused_grouped_join.hpp"
+#include "executor/detail/linear_chained_hash_table.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -59,6 +60,7 @@ constexpr size_t kMaxCollapsedAggs = 16;
 // parallel dense accumulator path without spilling to serial hash maps.
 constexpr size_t kMaxDenseKeySpan = 524288;
 constexpr uint32_t kAbsentSlot = std::numeric_limits<uint32_t>::max();
+std::atomic<uint64_t> g_lcht_factorized_join_hits{0};
 
 struct TransparentStringHash {
   using is_transparent = void;
@@ -1186,6 +1188,14 @@ bool IsEagerFallbackStatus(const Status& st) {
 
 }  // namespace
 
+uint64_t LinearChainedFactorizedJoinHitsForTest() noexcept {
+  return g_lcht_factorized_join_hits.load(std::memory_order_relaxed);
+}
+
+void ResetLinearChainedFactorizedJoinHitsForTest() noexcept {
+  g_lcht_factorized_join_hits.store(0, std::memory_order_relaxed);
+}
+
 StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     TransactionContext& context, const Relation& left, const Relation& right,
     const std::vector<EqualityKey>& equality_keys, JoinType join_type,
@@ -1424,6 +1434,276 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
 
   const bool is_int_join_key =
       (key_type == ValueType::kInt64 || key_type == ValueType::kDate);
+
+  // Adaptive Factorization Using Linear-Chained Hash Tables (CIDR 2025):
+  // For single-int64-payload INNER grouped joins with 0 or 1 int64/date probe
+  // group key, build a LinearChainedHashTable over the build side and
+  // adaptively choose lazy per-chain cached factorization (ShouldFactorize)
+  // versus collision-free flat chain traversal.
+  const bool lcht_enabled =
+      ::tinylamb::platform::GetEnv(
+          "TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION") == nullptr;
+  if (lcht_enabled && join_type == JoinType::kInner && is_int_join_key &&
+      build_rel.TotalRows() > 0 && n_build_aggs > 0 &&
+      fusion->group_keys.size() <= 1) {
+    bool lcht_eligible = true;
+    const size_t lcht_n_gkeys = fusion->group_keys.size();
+    slot_t lcht_gk_col = 0;
+    ValueType lcht_gk_type = ValueType::kInt64;
+    if (lcht_n_gkeys == 1) {
+      if (!direct_group_probe_cols[0].has_value()) {
+        lcht_eligible = false;
+      } else {
+        lcht_gk_col = *direct_group_probe_cols[0];
+        const Column& gk_col_meta = probe_rel.schema.GetColumn(lcht_gk_col);
+        lcht_gk_type = gk_col_meta.Type();
+        if ((lcht_gk_type != ValueType::kInt64 &&
+             lcht_gk_type != ValueType::kDate) ||
+            gk_col_meta.IsUnsigned() || gk_col_meta.IsInterval()) {
+          lcht_eligible = false;
+        }
+      }
+    }
+    for (const slot_t ai : probe_agg_indices) {
+      if (!fusion->count_star[ai]) {
+        lcht_eligible = false;
+        break;
+      }
+    }
+    slot_t lcht_build_val_col = 0;
+    if (lcht_eligible) {
+      lcht_build_val_col = agg_local_col[build_agg_indices[0]];
+      for (const slot_t ai : build_agg_indices) {
+        if (!agg_direct_col[ai] || agg_local_col[ai] != lcht_build_val_col ||
+            agg_kinds[ai] == SimpleAggKind::kAvg) {
+          lcht_eligible = false;
+          break;
+        }
+      }
+    }
+    if (lcht_eligible) {
+      const Column& bv_meta = build_rel.schema.GetColumn(lcht_build_val_col);
+      if (bv_meta.Type() != ValueType::kInt64 || bv_meta.IsUnsigned() ||
+          bv_meta.IsInterval()) {
+        lcht_eligible = false;
+      }
+    }
+
+    if (lcht_eligible) {
+      std::vector<uint64_t> lcht_keys;
+      std::vector<int64_t> lcht_vals;
+      lcht_keys.reserve(build_rel.TotalRows());
+      lcht_vals.reserve(build_rel.TotalRows());
+      const int64_t lcht_max_abs =
+          std::numeric_limits<int64_t>::max() /
+          static_cast<int64_t>(std::max<size_t>(1, build_rel.TotalRows()));
+      bool lcht_ok = true;
+      bool lcht_invalid = false;
+      ForEachRelationEntry(
+          build_rel,
+          [&](const ColumnarChunk* chunk, const Row* r, size_t ri) -> bool {
+            int64_t kv = 0;
+            if (!ReadIntKeyFromEntry(chunk, r, ri, build_key_col, key_type, &kv,
+                                     &lcht_invalid)) {
+              return !lcht_invalid;
+            }
+            int64_t pv = 0;
+            if (!ReadIntKeyFromEntry(chunk, r, ri, lcht_build_val_col,
+                                     ValueType::kInt64, &pv, &lcht_invalid)) {
+              lcht_ok = false;
+              return false;
+            }
+            if (pv == std::numeric_limits<int64_t>::min() ||
+                (pv < 0 ? -pv : pv) > lcht_max_abs) {
+              lcht_ok = false;
+              return false;
+            }
+            lcht_keys.push_back(static_cast<uint64_t>(kv));
+            lcht_vals.push_back(pv);
+            return true;
+          });
+
+      if (lcht_ok && !lcht_invalid && !lcht_keys.empty()) {
+        LinearChainedHashTable lcht;
+        lcht.Build(lcht_keys.data(), lcht_vals.data(), lcht_keys.size());
+        const bool lcht_use_factorized = lcht.ShouldFactorize(2.0);
+
+        const size_t lcht_n_aggs = agg_kinds.size();
+        const size_t lcht_probe_off = probe_is_left ? 0 : left_width;
+        const size_t lcht_build_off = probe_is_left ? left_width : 0;
+        std::vector<Row> lcht_rep_rows;
+        std::vector<std::vector<AggSlotState>> lcht_group_aggs;
+        FlatIntKeyMap<size_t> lcht_group_map;
+        std::optional<size_t> lcht_null_gid;
+        uint64_t lcht_comparisons = 0;
+
+        auto lcht_get_group =
+            [&](const ColumnarChunk* chunk, const Row* probe_row,
+                size_t ri) -> AggSlotState* {
+          if (lcht_n_gkeys == 0) {
+            if (lcht_group_aggs.empty()) {
+              lcht_rep_rows.emplace_back(
+                  std::vector<Value>(left_width + right_width));
+              lcht_group_aggs.emplace_back(lcht_n_aggs);
+            }
+            return lcht_group_aggs[0].data();
+          }
+          int64_t gk_val = 0;
+          if (!ReadIntKeyFromEntry(chunk, probe_row, ri, lcht_gk_col,
+                                   lcht_gk_type, &gk_val, &lcht_invalid)) {
+            if (lcht_invalid) {
+              return nullptr;
+            }
+            if (!lcht_null_gid.has_value()) {
+              lcht_null_gid = lcht_rep_rows.size();
+              lcht_rep_rows.emplace_back(
+                  std::vector<Value>(left_width + right_width));
+              lcht_group_aggs.emplace_back(lcht_n_aggs);
+            }
+            return lcht_group_aggs[*lcht_null_gid].data();
+          }
+          size_t gid = 0;
+          if (const size_t* found = lcht_group_map.Find(gk_val)) {
+            gid = *found;
+          } else {
+            gid = lcht_rep_rows.size();
+            *lcht_group_map.TryEmplace(gk_val) = gid;
+            Row rep(std::vector<Value>(left_width + right_width));
+            const Value v = lcht_gk_type == ValueType::kDate
+                                ? Value::DateFromDays(gk_val)
+                                : Value(gk_val);
+            rep.values_[lcht_probe_off + lcht_gk_col] = v;
+            if (lcht_gk_col == probe_key_col) {
+              rep.values_[lcht_build_off + build_key_col] = v;
+            }
+            lcht_rep_rows.push_back(std::move(rep));
+            lcht_group_aggs.emplace_back(lcht_n_aggs);
+          }
+          return lcht_group_aggs[gid].data();
+        };
+
+        ForEachRelationEntry(
+            probe_rel,
+            [&](const ColumnarChunk* chunk, const Row* probe_row,
+                size_t ri) -> bool {
+              int64_t pkv = 0;
+              if (!ReadIntKeyFromEntry(chunk, probe_row, ri, probe_key_col,
+                                       key_type, &pkv, &lcht_invalid)) {
+                return !lcht_invalid;
+              }
+              ++lcht_comparisons;
+              const auto ukey = static_cast<uint64_t>(pkv);
+              if (lcht_use_factorized) {
+                LinearChainedHashTable::ChainAggregate ca;
+                if (!lcht.ProbeFactorizedAgg(ukey, &ca)) {
+                  return true;
+                }
+                AggSlotState* dst = lcht_get_group(chunk, probe_row, ri);
+                if (dst == nullptr) {
+                  return false;
+                }
+                for (size_t ai = 0; ai < lcht_n_aggs; ++ai) {
+                  const SimpleAggKind kind = agg_kinds[ai];
+                  if (kind == SimpleAggKind::kCountStar ||
+                      kind == SimpleAggKind::kCount) {
+                    if (!AddCheckedCount(&dst[ai], ca.count)) {
+                      lcht_ok = false;
+                      return false;
+                    }
+                  } else if (kind == SimpleAggKind::kSum) {
+                    if (dst[ai].numeric_mode == 0) {
+                      dst[ai].numeric_mode = 1;
+                    } else if (dst[ai].numeric_mode != 1) {
+                      lcht_ok = false;
+                      return false;
+                    }
+                    dst[ai].sum_i128 += static_cast<platform::Int128>(ca.sum);
+                    if (ca.max_val > 0) {
+                      dst[ai].pos_i128 +=
+                          static_cast<platform::Int128>(ca.max_val) *
+                          static_cast<platform::Int128>(ca.count);
+                    }
+                    if (ca.min_val < 0) {
+                      dst[ai].neg_i128 +=
+                          static_cast<platform::Int128>(ca.min_val) *
+                          static_cast<platform::Int128>(ca.count);
+                    }
+                    if (!AddCheckedCount(&dst[ai], ca.count)) {
+                      lcht_ok = false;
+                      return false;
+                    }
+                  } else if (kind == SimpleAggKind::kMin) {
+                    if (!AddValueWithWeight(&dst[ai], kind, Value(ca.min_val),
+                                            1)) {
+                      lcht_ok = false;
+                      return false;
+                    }
+                  } else if (kind == SimpleAggKind::kMax) {
+                    if (!AddValueWithWeight(&dst[ai], kind, Value(ca.max_val),
+                                            1)) {
+                      lcht_ok = false;
+                      return false;
+                    }
+                  }
+                }
+              } else {
+                if (lcht.ChainLength(ukey) == 0) {
+                  return true;
+                }
+                AggSlotState* dst = lcht_get_group(chunk, probe_row, ri);
+                if (dst == nullptr) {
+                  return false;
+                }
+                lcht.ForEachMatch(ukey, [&](int64_t bv) {
+                  if (!lcht_ok) {
+                    return;
+                  }
+                  for (size_t ai = 0; ai < lcht_n_aggs; ++ai) {
+                    const SimpleAggKind kind = agg_kinds[ai];
+                    if (kind == SimpleAggKind::kCountStar ||
+                        kind == SimpleAggKind::kCount) {
+                      if (!AddCheckedCount(&dst[ai], 1)) {
+                        lcht_ok = false;
+                        return;
+                      }
+                    } else if (!AddValueWithWeight(&dst[ai], kind, Value(bv),
+                                                   1)) {
+                      lcht_ok = false;
+                      return;
+                    }
+                  }
+                });
+                if (!lcht_ok) {
+                  return false;
+                }
+              }
+              return true;
+            });
+
+        if (lcht_ok && !lcht_invalid) {
+          std::optional<Row> lcht_empty_rep;
+          if (lcht_n_gkeys == 0) {
+            lcht_empty_rep = Row(std::vector<Value>(left_width + right_width));
+          }
+          auto lcht_res_or = EmitGroupedProjectionRelation(
+              context, combined_schema, lcht_rep_rows, lcht_group_aggs,
+              agg_kinds, lcht_empty_rep, *fusion,
+              left.hash_joins + right.hash_joins + 1,
+              left.join_comparisons + right.join_comparisons + lcht_comparisons,
+              {&left, &right});
+          if (lcht_res_or.HasValue()) {
+            g_lcht_factorized_join_hits.fetch_add(1, std::memory_order_relaxed);
+            fusion->fired = true;
+            return std::optional<Relation>(lcht_res_or.MoveValue());
+          }
+          if (!IsEagerFallbackStatus(lcht_res_or.GetStatus())) {
+            return lcht_res_or.GetStatus();
+          }
+        }
+      }
+    }
+  }
+
   bool use_dense_int = false;
   int64_t dense_min = 0;
   std::vector<uint32_t> dense_slots;
