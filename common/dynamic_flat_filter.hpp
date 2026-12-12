@@ -60,6 +60,10 @@ class DynamicFlatFilter {
     return overflow_.size();
   }
   [[nodiscard]] uint8_t Doublings() const noexcept { return doublings_; }
+  [[nodiscard]] size_t MemoryBytes() const noexcept {
+    return sizeof(*this) + buckets_.capacity() * sizeof(Bucket) +
+           overflow_.capacity() * sizeof(std::pair<uint32_t, uint16_t>);
+  }
 
  private:
   struct alignas(16) Bucket {

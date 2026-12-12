@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/dynamic_flat_filter.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
@@ -63,6 +64,7 @@ enum class RuntimeFilterKind : uint8_t {
   kMinMax,
   kBloom,
   kRejectAll,
+  kDynamicFlat,
 };
 
 [[nodiscard]] const char* RuntimeFilterKindName(RuntimeFilterKind kind);
@@ -239,6 +241,33 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   bool disabled_{false};
 };
 
+// SIGMOD'26 Dynamic Flat Filter wrapper for streaming overflow builds.
+class DynamicFlatRuntimeFilter final : public RuntimeFilter {
+ public:
+  explicit DynamicFlatRuntimeFilter(
+      std::shared_ptr<const DynamicFlatFilter> dff)
+      : dff_(std::move(dff)) {}
+
+  [[nodiscard]] RuntimeFilterKind Kind() const override {
+    return RuntimeFilterKind::kDynamicFlat;
+  }
+  [[nodiscard]] bool Reject(int64_t key) const override {
+    return dff_ != nullptr && !dff_->Contains(static_cast<uint64_t>(key));
+  }
+  [[nodiscard]] size_t DistinctKeys() const override {
+    return dff_ != nullptr ? dff_->Size() : 0;
+  }
+  [[nodiscard]] size_t MemoryBytes() const override {
+    return sizeof(*this) + (dff_ != nullptr ? dff_->MemoryBytes() : 0);
+  }
+  [[nodiscard]] const DynamicFlatFilter* RawFilter() const noexcept {
+    return dff_.get();
+  }
+
+ private:
+  std::shared_ptr<const DynamicFlatFilter> dff_;
+};
+
 // The build side contributed no usable key at all, so no probe row can match.
 // (An inner equi-join against an all-NULL / empty build side is empty.)
 class RejectAllRuntimeFilter final : public RuntimeFilter {
@@ -345,6 +374,8 @@ class RuntimeFilterGroup final {
       const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
       rejected =
           (blocked_bloom_words_[(z >> 32U) & blocked_bloom_mask_] & m) != m;
+    } else if (dynamic_flat_filter_ != nullptr) {
+      rejected = !dynamic_flat_filter_->Contains(static_cast<uint64_t>(key));
     } else {
       for (const std::unique_ptr<RuntimeFilter>& part : parts_) {
         if (part->Reject(key)) {
@@ -511,6 +542,7 @@ class RuntimeFilterGroup final {
   const std::vector<int64_t>* exact_keys_{nullptr};
   const uint64_t* blocked_bloom_words_{nullptr};
   uint64_t blocked_bloom_mask_{0};
+  const DynamicFlatFilter* dynamic_flat_filter_{nullptr};
   int64_t lo_{0};
   int64_t hi_{0};
   bool has_bounds_{false};
@@ -648,6 +680,10 @@ class RuntimeFilterBuilder {
   explicit RuntimeFilterBuilder(size_t max_tracked_keys = kMaxTrackedKeys)
       : max_tracked_keys_(max_tracked_keys) {}
 
+  void EnableDynamicFlatOnOverflow(bool enable = true) noexcept {
+    enable_dynamic_flat_on_overflow_ = enable;
+  }
+
   void Observe(int64_t key);
   void Observe(std::span<const int64_t> keys);
   void Reserve(size_t count) {
@@ -681,6 +717,8 @@ class RuntimeFilterBuilder {
   bool saw_null_{false};
   bool overflowed_{false};
   bool has_key_{false};
+  bool enable_dynamic_flat_on_overflow_{false};
+  std::shared_ptr<DynamicFlatFilter> overflow_dff_;
   int64_t lo_{0};
   int64_t hi_{0};
 };
