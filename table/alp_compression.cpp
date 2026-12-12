@@ -375,4 +375,126 @@ bool DecodeDoubles(std::span<const uint8_t> src, std::vector<double>* out) {
   return pos == src.size();
 }
 
+EncodeStats EncodeDoubleBits(std::span<const int64_t> bits,
+                             std::vector<uint8_t>* dst) {
+  std::vector<double> vals(bits.size());
+  for (size_t i = 0; i < bits.size(); ++i) {
+    vals[i] = std::bit_cast<double>(bits[i]);
+  }
+  return EncodeDoubles(vals, dst);
+}
+
+bool DecodeDoubleBits(std::span<const uint8_t> src, size_t expected_count,
+                      int64_t* dst) {
+  size_t pos = 0;
+  uint32_t magic = 0;
+  uint64_t total_count = 0;
+  if (!ReadPod(src, &pos, &magic) || magic != kMagic ||
+      !ReadPod(src, &pos, &total_count) || total_count != expected_count) {
+    return false;
+  }
+
+  std::array<int64_t, fastlanes::kTileSize> decoded_ints{};
+
+  for (size_t offset = 0; offset < total_count;
+       offset += fastlanes::kTileSize) {
+    const size_t count =
+        std::min<size_t>(fastlanes::kTileSize, total_count - offset);
+    uint8_t mode = 0;
+    if (!ReadPod(src, &pos, &mode)) {
+      return false;
+    }
+
+    int64_t* dst_tile = dst + offset;
+
+    if (mode == kTileModeRaw) {
+      const size_t bytes = count * sizeof(int64_t);
+      if (pos + bytes > src.size()) {
+        return false;
+      }
+      std::memcpy(dst_tile, src.data() + pos, bytes);
+      pos += bytes;
+      continue;
+    }
+
+    if (mode != kTileModeAlp) {
+      return false;
+    }
+
+    uint8_t e = 0;
+    uint8_t f = 0;
+    uint8_t bw = 0;
+    int64_t min_val = 0;
+    uint16_t exc_count = 0;
+    if (!ReadPod(src, &pos, &e) || !ReadPod(src, &pos, &f) ||
+        !ReadPod(src, &pos, &bw) || !ReadPod(src, &pos, &min_val) ||
+        !ReadPod(src, &pos, &exc_count)) {
+      return false;
+    }
+    if (e > kMaxExponent || f > e || bw > 63 || exc_count > count) {
+      return false;
+    }
+
+    const double fac_mul = kExp10[f];
+    const double exp_div = kExp10[e];
+
+    if (bw == 0) {
+      const double constant =
+          (f == 0) ? (static_cast<double>(min_val) / exp_div)
+                   : ((static_cast<double>(min_val) * fac_mul) / exp_div);
+      const int64_t constant_bits = std::bit_cast<int64_t>(constant);
+      std::fill_n(dst_tile, count, constant_bits);
+    } else {
+      const size_t packed_bytes = fastlanes::TileByteSize(bw);
+      if (pos + packed_bytes > src.size()) {
+        return false;
+      }
+      fastlanes::UnpackTile1024ForI64(src.data() + pos, bw,
+                                      static_cast<uint64_t>(min_val), 1ULL,
+                                      decoded_ints.data());
+      pos += packed_bytes;
+      if (f == 0) {
+        for (size_t i = 0; i < count; ++i) {
+          dst_tile[i] = std::bit_cast<int64_t>(
+              static_cast<double>(decoded_ints[i]) / exp_div);
+        }
+      } else {
+        for (size_t i = 0; i < count; ++i) {
+          dst_tile[i] = std::bit_cast<int64_t>(
+              (static_cast<double>(decoded_ints[i]) * fac_mul) / exp_div);
+        }
+      }
+    }
+
+    if (exc_count > 0) {
+      const size_t pos_bytes =
+          static_cast<size_t>(exc_count) * sizeof(uint16_t);
+      const size_t val_bytes =
+          static_cast<size_t>(exc_count) * sizeof(uint64_t);
+      if (pos + pos_bytes + val_bytes > src.size()) {
+        return false;
+      }
+      const uint8_t* exc_pos_ptr = src.data() + pos;
+      const uint8_t* exc_val_ptr = src.data() + pos + pos_bytes;
+      pos += pos_bytes + val_bytes;
+      for (uint16_t k = 0; k < exc_count; ++k) {
+        uint16_t p = 0;
+        int64_t raw_b = 0;
+        std::memcpy(
+            &p, exc_pos_ptr + (static_cast<size_t>(k) * sizeof(uint16_t)),
+            sizeof(uint16_t));
+        std::memcpy(
+            &raw_b, exc_val_ptr + (static_cast<size_t>(k) * sizeof(int64_t)),
+            sizeof(int64_t));
+        if (p >= count) {
+          return false;
+        }
+        dst_tile[p] = raw_b;
+      }
+    }
+  }
+
+  return pos == src.size();
+}
+
 }  // namespace tinylamb::alp

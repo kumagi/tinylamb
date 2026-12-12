@@ -5287,5 +5287,127 @@ TEST(TlcsFileTest, BlockMatchesZoneMapsPrunesByExtraRuntimeFilters) {
   cleanup->DeleteAll();
 }
 
+TEST(TlcsFileTest, AlpDoubleEncodingCompactsScansAndPointReadsBitExact) {
+  for (const bool disable_pax : {false, true}) {
+    ScopedEnvVar pax_guard("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING",
+                           disable_pax ? "1" : "0");
+    const std::string prefix = "tlcs_alp_e2e_" + RandomString();
+    constexpr int64_t kRows = 4096;
+    std::vector<std::optional<double>> expected(kRows);
+    {
+      std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+      Schema sc("alp_t", {Column("id", ValueType::kInt64),
+                          Column("price", ValueType::kDouble)});
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "alp_t"));
+        for (int64_t i = 0; i < kRows; ++i) {
+          if (i % 137 == 0) {
+            expected[i] = std::nullopt;
+            ASSERT_SUCCESS(
+                tbl.Insert(ctx.txn_, Row({Value(i), Value()})).GetStatus());
+          } else if (i == 17) {
+            expected[i] = -0.0;
+            ASSERT_SUCCESS(
+                tbl.Insert(ctx.txn_, Row({Value(i), Value(-0.0)})).GetStatus());
+          } else if (i == 19) {
+            expected[i] = std::numeric_limits<double>::quiet_NaN();
+            ASSERT_SUCCESS(
+                tbl.Insert(
+                       ctx.txn_,
+                       Row({Value(i),
+                            Value(std::numeric_limits<double>::quiet_NaN())}))
+                    .GetStatus());
+          } else {
+            const uint64_t h =
+                (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL) ^
+                (static_cast<uint64_t>(i) >> 3U);
+            const double v = static_cast<double>(h % 100000ULL) * 0.01 - 250.0;
+            expected[i] = v;
+            ASSERT_SUCCESS(
+                tbl.Insert(ctx.txn_, Row({Value(i), Value(v)})).GetStatus());
+          }
+        }
+        ASSERT_SUCCESS(ctx.PreCommit());
+      }
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "alp_t"));
+        ASSERT_SUCCESS(ctx.PreCommit());
+      }
+    }
+
+    std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, "alp_t"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    ASSERT_GT(tlcs->BlockCount(), 0U);
+
+    size_t alp_blocks = 0;
+    for (uint32_t g = 0; g < tlcs->DirGroupCount(); ++g) {
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                            tlcs->GetDirGroup(g));
+      for (const auto& blk : dg->blocks) {
+        if (blk.columns[1].encoding == TlcsColumnEncoding::kAlpDouble) {
+          ++alp_blocks;
+        }
+      }
+    }
+    if (disable_pax) {
+      EXPECT_GT(alp_blocks, 0U);
+    }
+
+    // Full block decode + bit-exact IEEE-754 verification (including -0.0, NaN,
+    // NULL).
+    std::vector<uint8_t> seen(kRows, 0);
+    const Schema& sc = tbl.GetSchema();
+    const std::array<slot_t, 2> cols = {0, 1};
+    TlcsFile::DecodedBlock dblk;
+    for (uint32_t b = 0; b < tlcs->BlockCount(); ++b) {
+      ASSERT_SUCCESS(tlcs->DecodeBlockColumns(b, cols, sc, &dblk));
+      const auto& id_col = dblk.Column(0);
+      const auto& price_col = dblk.Column(1);
+      for (uint32_t r = 0; r < dblk.row_count; ++r) {
+        const int64_t id = id_col.int_cells[r];
+        ASSERT_GE(id, 0);
+        ASSERT_LT(id, kRows);
+        seen[id] = 1;
+        if (!expected[id].has_value()) {
+          EXPECT_TRUE(price_col.IsNull(r)) << "id=" << id;
+        } else {
+          ASSERT_FALSE(price_col.IsNull(r)) << "id=" << id;
+          const double got = std::bit_cast<double>(price_col.int_cells[r]);
+          if (std::isnan(*expected[id])) {
+            EXPECT_TRUE(std::isnan(got)) << "id=" << id;
+          } else {
+            EXPECT_EQ(std::bit_cast<uint64_t>(got),
+                      std::bit_cast<uint64_t>(*expected[id]))
+                << "id=" << id;
+          }
+        }
+      }
+      // Also exercise DecodeSingleRowByBlockIndex (point read path).
+      Row point_row;
+      ASSERT_SUCCESS(tlcs->DecodeSingleRowByBlockIndex(b, 0, sc, &point_row));
+      const int64_t pid = point_row[0].value.int_value;
+      if (!expected[pid].has_value()) {
+        EXPECT_TRUE(point_row[1].IsNull());
+      } else if (std::isnan(*expected[pid])) {
+        EXPECT_TRUE(std::isnan(point_row[1].value.double_value));
+      } else {
+        EXPECT_EQ(std::bit_cast<uint64_t>(point_row[1].value.double_value),
+                  std::bit_cast<uint64_t>(*expected[pid]));
+      }
+    }
+    for (int64_t i = 0; i < kRows; ++i) {
+      EXPECT_EQ(seen[i], 1U) << "missing row id=" << i;
+    }
+
+    reopened->DeleteAll();
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

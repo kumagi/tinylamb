@@ -50,10 +50,21 @@ struct EncodeStats {
 EncodeStats EncodeDoubles(std::span<const double> values,
                           std::vector<uint8_t>* dst);
 
+// Convenience overload accepting raw IEEE-754 double bit patterns stored in
+// `int64_t` (as used by TLCS / LSTable numeric column buffers).
+EncodeStats EncodeDoubleBits(std::span<const int64_t> bits,
+                             std::vector<uint8_t>* dst);
+
 // Decompresses a buffer produced by `EncodeDoubles` into `out`.
 // Returns false if the compressed buffer is truncated or malformed.
 [[nodiscard]] bool DecodeDoubles(std::span<const uint8_t> src,
                                  std::vector<double>* out);
+
+// Zero-allocation decode directly into a caller-provided `int64_t` buffer
+// holding IEEE-754 double bit patterns. Verifies that the stream contains
+// exactly `expected_count` values.
+[[nodiscard]] bool DecodeDoubleBits(std::span<const uint8_t> src,
+                                    size_t expected_count, int64_t* dst);
 
 }  // namespace tinylamb::alp
 
