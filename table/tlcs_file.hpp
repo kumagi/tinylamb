@@ -102,6 +102,9 @@ enum class TlcsColumnEncoding : uint8_t {
   // FastLanes 16-lane interleaved bit-packed FOR (1024-value SIMD tiles,
   // Afroozeh & Boncz, PVLDB 2025).
   kFastLanesFor = 16,
+  // FastLanes two-vector bit-packed RLE (1024-value tiles with O(1) gather,
+  // Afroozeh & Boncz, PVLDB 2023/2025).
+  kFastLanesRle = 17,
 };
 
 enum class TlcsDictKind : uint8_t {
