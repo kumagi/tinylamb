@@ -570,6 +570,47 @@ Status PipelineExecutor::Initialize() {
     }
   };
   ensure_init();
+
+  // Saving Private Hash Join (PVLDB 2025): when 2+ concurrent hash joins share
+  // a pipeline memory grant (and no explicit per-op override is forced),
+  // compute dynamic memory assignments A_1..A_N so smaller build sides stay
+  // fully resident and only the largest join(s) spill.
+  if (ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_MEMORY_PLANNER") ==
+          nullptr) {
+    std::vector<PipelineStage*> join_stages;
+    std::vector<JoinMemoryDemand> demands;
+    for (PipelineStage& stage : graph_.stages) {
+      if (stage.sink == nullptr) {
+        continue;
+      }
+      if (auto demand = stage.sink->ConcurrentJoinMemoryDemand();
+          demand.has_value()) {
+        join_stages.push_back(&stage);
+        demands.push_back(*demand);
+      }
+    }
+    if (join_stages.size() >= 2) {
+      size_t total_join_budget = 0;
+      if (!ctx_->grant.Unlimited()) {
+        total_join_budget = ctx_->grant.GrantedBytes();
+      } else {
+        const size_t pool_max =
+            ProcessMemoryBudget::Global().EffectivePoolMaxBytes(
+                MemoryPoolKind::kQuery);
+        total_join_budget = pool_max > 0 ? (pool_max / 4) : (size_t{64} << 20);
+      }
+      if (total_join_budget > 0) {
+        const JoinMemoryAllocation alloc =
+            AssignConcurrentJoinMemory(demands, total_join_budget);
+        for (size_t k = 0;
+             k < join_stages.size() && k < alloc.assigned_bytes.size(); ++k) {
+          join_stages[k]->sink->SetPlannedMemoryBudget(alloc.assigned_bytes[k]);
+        }
+      }
+    }
+  }
+
   for (size_t i = 0; i + 1 < graph_.stages.size(); ++i) {
     RETURN_IF_FAIL(ExecuteBlockingStage(&graph_.stages[i]));
   }

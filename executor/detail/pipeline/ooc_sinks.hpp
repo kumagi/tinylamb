@@ -497,6 +497,8 @@ struct OocHashJoinSpec {
   std::optional<slot_t> runtime_filter_probe_col;
   ValueType runtime_filter_probe_type{ValueType::kNull};
   std::vector<RuntimeFilterBinding> runtime_filter_bindings;
+  size_t estimated_build_bytes{0};
+  size_t estimated_probe_rows{1};
 };
 
 struct OocBuildSpillBucket {
@@ -540,6 +542,9 @@ struct OocHashJoinContext {
   // Spilled Grace Hash build buckets (`spilled`):
   size_t io_buf_bytes{16384};
   uint64_t total_build_bytes{0};
+  // Dynamic budget assigned by Saving Private Hash Join when 2+ joins share
+  // a pipeline memory grant (0 = fall back to ctx->OperatorBudgetBytes()).
+  size_t planned_budget_bytes{0};
 
   // Explain snapshots / weak handles for child rendering (never pin memory).
   std::weak_ptr<PipelineSource> build_source_weak;
@@ -643,6 +648,24 @@ class OocHashBuildSink final : public PipelineSink {
                  const DataChunk& input) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
+  [[nodiscard]] std::optional<JoinMemoryDemand> ConcurrentJoinMemoryDemand()
+      const noexcept override {
+    if (join_ctx_ == nullptr) {
+      return std::nullopt;
+    }
+    constexpr size_t kMinJoinBytes = size_t{64} << 10;
+    return JoinMemoryDemand{
+        .build_bytes =
+            std::max<size_t>(kMinJoinBytes, join_ctx_->spec.estimated_build_bytes),
+        .min_bytes = kMinJoinBytes,
+        .probe_weight = std::max<size_t>(1, join_ctx_->spec.estimated_probe_rows),
+    };
+  }
+  void SetPlannedMemoryBudget(size_t bytes) noexcept override {
+    if (join_ctx_ != nullptr) {
+      join_ctx_->planned_budget_bytes = bytes;
+    }
+  }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:

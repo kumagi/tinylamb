@@ -21,8 +21,15 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <random>
+#include <string>
 #include <vector>
+
+#include "common/test_util.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 
 namespace tinylamb {
 namespace {
@@ -139,6 +146,141 @@ TEST(JoinMemoryPlannerTest, MicrobenchmarkConcurrentExternalHashJoinPipeline) {
 
   EXPECT_LT(sphj_spilled * 3, grace_spilled);
   EXPECT_LT(sphj_ms, grace_ms);
+}
+
+TEST(JoinMemoryPlannerTest, PipelineExecutorAssignsDynamicJoinMemoryEndToEnd) {
+  // Build a real 2-join PipelineGraph (small build 128 KiB + large build 4 MiB)
+  // under a tight 1 MiB QueryMemoryGrant and verify PipelineExecutor invokes
+  // AssignConcurrentJoinMemory so the small build gets its full demand while
+  // the large build gets the remaining grant.
+  Schema left_sc("fact", {Column("k1", ValueType::kInt64),
+                          Column("k2", ValueType::kInt64),
+                          Column("v", ValueType::kInt64)});
+  Schema d1_sc("d1", {Column("k", ValueType::kInt64)});
+  Schema d2_sc("d2", {Column("k", ValueType::kInt64)});
+
+  auto make_chunk_source = [](const std::vector<Row>& rows, std::string name) {
+    DataChunk chunk;
+    for (const Row& r : rows) {
+      chunk.Append(r);
+    }
+    std::vector<DataChunk> chunks;
+    if (!chunk.Empty()) {
+      chunks.push_back(std::move(chunk));
+    }
+    return std::make_shared<ChunkVectorSource>(std::move(chunks),
+                                               std::move(name));
+  };
+
+  std::vector<Row> fact_rows;
+  for (int64_t i = 0; i < 400; ++i) {
+    fact_rows.emplace_back(std::vector<Value>{Value(i % 50), Value(i % 20),
+                                              Value(i)});
+  }
+  std::vector<Row> d1_rows;
+  for (int64_t k = 0; k < 20; ++k) {
+    d1_rows.emplace_back(std::vector<Value>{Value(k)});
+  }
+  std::vector<Row> d2_rows;
+  for (int64_t k = 0; k < 10; ++k) {
+    d2_rows.emplace_back(std::vector<Value>{Value(k)});
+  }
+
+  OocHashJoinSpec spec1;
+  spec1.left_cols = {0};
+  spec1.right_cols = {0};
+  spec1.left_schema = left_sc;
+  spec1.right_schema = d1_sc;
+  spec1.kind = JoinKind::kInner;
+  spec1.key_null_safe = {false};
+  spec1.build_left = false;
+  spec1.estimated_build_bytes = 4ULL << 20;  // Large build side (4 MiB)
+  spec1.estimated_probe_rows = 400000;
+
+  OocHashJoinSpec spec2;
+  spec2.left_cols = {1};
+  spec2.right_cols = {0};
+  spec2.left_schema = left_sc + d1_sc;
+  spec2.right_schema = d2_sc;
+  spec2.kind = JoinKind::kInner;
+  spec2.key_null_safe = {false};
+  spec2.build_left = false;
+  spec2.estimated_build_bytes = 128ULL << 10;  // Small build side (128 KiB)
+  spec2.estimated_probe_rows = 400000;
+
+  auto jctx1 = std::make_shared<OocHashJoinContext>(std::move(spec1));
+  auto jctx2 = std::make_shared<OocHashJoinContext>(std::move(spec2));
+  auto build1 = std::make_shared<OocHashBuildSink>(jctx1, "HashBuild1");
+  auto build2 = std::make_shared<OocHashBuildSink>(jctx2, "HashBuild2");
+
+  auto probe1 = std::make_shared<OocAdaptiveHashProbeSource>(
+      jctx1, make_chunk_source(fact_rows, "Fact"),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "HashJoin1");
+  auto probe2 = std::make_shared<OocAdaptiveHashProbeSource>(
+      jctx2, std::move(probe1),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "HashJoin2");
+
+  PipelineGraph graph;
+  graph.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "HashBuild1",
+      .source = make_chunk_source(d1_rows, "D1"),
+      .operators = {},
+      .sink = build1,
+      .output_binding = nullptr,
+  });
+  graph.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "HashBuild2",
+      .source = make_chunk_source(d2_rows, "D2"),
+      .operators = {},
+      .sink = build2,
+      .output_binding = nullptr,
+  });
+  graph.stages.push_back(PipelineStage{
+      .id = 2,
+      .name = "Probe",
+      .source = probe2,
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  graph.output_schema = left_sc + d1_sc + d2_sc;
+  graph.estimated_grant_bytes = 1ULL << 20;
+  graph.min_grant_bytes = 128ULL << 10;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(1ULL << 20, 128ULL << 10));
+  PipelineExecutor exec(/*txn=*/nullptr, std::move(graph), std::move(grant));
+
+  size_t total_rows = 0;
+  int64_t sum_v = 0;
+  DataChunk out;
+  while (exec.NextBatch(&out) > 0) {
+    for (size_t r = 0; r < out.Size(); ++r) {
+      ++total_rows;
+      sum_v += out.RowAt(r)[2].value.int_value;
+    }
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+
+  // Verify Saving Private Hash Join planned budgets were applied:
+  // Small join (128 KiB) fits 100%, large join gets the rest of the 1 MiB grant.
+  EXPECT_EQ(jctx2->planned_budget_bytes, 128ULL << 10);
+  EXPECT_EQ(jctx1->planned_budget_bytes, (1ULL << 20) - (128ULL << 10));
+
+  // Verify exact join output parity.
+  size_t exp_rows = 0;
+  int64_t exp_sum = 0;
+  for (int64_t i = 0; i < 400; ++i) {
+    if ((i % 50) < 20 && (i % 20) < 10) {
+      ++exp_rows;
+      exp_sum += i;
+    }
+  }
+  EXPECT_EQ(total_rows, exp_rows);
+  EXPECT_EQ(sum_v, exp_sum);
 }
 
 }  // namespace

@@ -2026,6 +2026,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                 spec.build_left ? prod->Left() : prod->Right();
             const Plan& probe_plan =
                 spec.build_left ? prod->Right() : prod->Left();
+            spec.estimated_build_bytes = EstimatePlanMemoryBytes(build_plan);
+            spec.estimated_probe_rows = std::max<size_t>(
+                1, probe_plan ? probe_plan->EmitRowCount() : 1);
 
             LoweredStream build_stream;
             RETURN_IF_FAIL(
@@ -2307,6 +2310,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
       const Plan& build_plan = spec.build_left ? prod->Left() : prod->Right();
       const Plan& probe_plan = spec.build_left ? prod->Right() : prod->Left();
+      spec.estimated_build_bytes = EstimatePlanMemoryBytes(build_plan);
+      spec.estimated_probe_rows =
+          std::max<size_t>(1, probe_plan ? probe_plan->EmitRowCount() : 1);
 
       const bool use_semi_reduction =
           spec.semi_reduction &&
@@ -2621,6 +2627,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         spec.residual_predicate = prod->ResidualNote();
         spec.residual_schema = spec.left_schema + spec.right_schema;
         spec.build_left = false;
+        spec.estimated_probe_rows = std::max<size_t>(
+            1, prod->Left() ? prod->Left()->EmitRowCount() : 1);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(
             LowerNode(prod->Left(), ctx, custom_hook, graph, &probe_stream));
