@@ -22,6 +22,8 @@ const char* RuntimeFilterKindName(RuntimeFilterKind kind) {
       return "bloom";
     case RuntimeFilterKind::kRejectAll:
       return "reject_all";
+    case RuntimeFilterKind::kDynamicFlat:
+      return "dynamic_flat";
   }
   return "unknown";
 }
@@ -260,6 +262,7 @@ RuntimeFilterGroup::RuntimeFilterGroup(
   std::erase(parts_, nullptr);
   size_t non_minmax_parts = 0;
   const BlockedBloomRuntimeFilter* single_blocked = nullptr;
+  const DynamicFlatRuntimeFilter* single_dff = nullptr;
   for (const auto& part : parts_) {
     switch (part->Kind()) {
       case RuntimeFilterKind::kRejectAll:
@@ -308,12 +311,23 @@ RuntimeFilterGroup::RuntimeFilterGroup(
         }
         break;
       }
+      case RuntimeFilterKind::kDynamicFlat: {
+        ++non_minmax_parts;
+        if (const auto* df =
+                dynamic_cast<const DynamicFlatRuntimeFilter*>(part.get());
+            df != nullptr && df->RawFilter() != nullptr) {
+          single_dff = df;
+        }
+        break;
+      }
     }
   }
   if (!reject_all_ && non_minmax_parts == 1 && single_blocked != nullptr) {
     blocked_bloom_words_ = single_blocked->Blocks().data();
     blocked_bloom_mask_ = single_blocked->BlockMask();
     blocked_bloom_only_ = true;
+  } else if (!reject_all_ && non_minmax_parts == 1 && single_dff != nullptr) {
+    dynamic_flat_filter_ = single_dff->RawFilter();
   }
   if (has_bounds_ && lo_ > hi_) {
     reject_all_ = true;
@@ -476,12 +490,17 @@ void RuntimeFilterBuilder::Observe(int64_t key) {
     hi_ = std::max(hi_, key);
   }
   if (overflowed_ || keys_.size() >= max_tracked_keys_) {
-    // Never truncate the key set: a filter that forgot a build key would prune
-    // a probe row that does match. Fall back to the range enclosure, which is
-    // still sound because lo_/hi_ cover every observed key. The key set stays
-    // empty once the cap was hit -- Build() ignores it anyway, and re-filling
-    // it would burn memory for nothing.
     overflowed_ = true;
+    if (enable_dynamic_flat_on_overflow_) {
+      if (!overflow_dff_) {
+        overflow_dff_ = std::make_shared<DynamicFlatFilter>(
+            std::max<size_t>(max_tracked_keys_, 4096));
+        for (const int64_t prev : keys_) {
+          overflow_dff_->Insert(static_cast<uint64_t>(prev));
+        }
+      }
+      overflow_dff_->Insert(static_cast<uint64_t>(key));
+    }
     if (!keys_.empty()) {
       keys_.clear();
       keys_.shrink_to_fit();
@@ -509,6 +528,18 @@ void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) {
   has_key_ = true;
   if (overflowed_ || keys.size() > max_tracked_keys_ - keys_.size()) {
     overflowed_ = true;
+    if (enable_dynamic_flat_on_overflow_) {
+      if (!overflow_dff_) {
+        overflow_dff_ = std::make_shared<DynamicFlatFilter>(
+            std::max<size_t>(max_tracked_keys_, 4096));
+        for (const int64_t prev : keys_) {
+          overflow_dff_->Insert(static_cast<uint64_t>(prev));
+        }
+      }
+      for (const int64_t k : keys) {
+        overflow_dff_->Insert(static_cast<uint64_t>(k));
+      }
+    }
     std::vector<int64_t>().swap(keys_);
     return;
   }
@@ -536,8 +567,11 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
   }
   std::vector<std::unique_ptr<RuntimeFilter>> parts;
   if (overflowed_) {
-    parts.push_back(
-        std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, keys_.size()));
+    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
+        lo_, hi_, overflow_dff_ ? overflow_dff_->Size() : keys_.size()));
+    if (overflow_dff_) {
+      parts.push_back(std::make_unique<DynamicFlatRuntimeFilter>(overflow_dff_));
+    }
     return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
   }
   if (lo_ <= hi_) {

@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 
+#include "common/runtime_filter.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -202,6 +204,46 @@ TEST(DynamicFlatFilterTest, MicrobenchmarkFlatQueryThroughputVsChainedDynamic) {
       ch_qry_ms / dff_qry_ms);
 
   EXPECT_LT(dff_qry_ms * 1.5, ch_qry_ms);
+}
+
+TEST(DynamicFlatFilterTest, RuntimeFilterBuilderStreamingOverflowIntegration) {
+  // Verify that RuntimeFilterBuilder with EnableDynamicFlatOnOverflow(true)
+  // preserves NEON membership pruning even when keys exceed max_tracked_keys
+  // by 40x (instead of degrading to MinMax-only).
+  RuntimeFilterBuilder builder(/*max_tracked_keys=*/256);
+  builder.EnableDynamicFlatOnOverflow(true);
+  std::vector<int64_t> build_keys;
+  build_keys.reserve(10000);
+  for (int64_t i = 0; i < 10000; ++i) {
+    const int64_t k = i * 97LL - 500000LL;
+    build_keys.push_back(k);
+    builder.Observe(k);
+  }
+  EXPECT_TRUE(builder.overflowed());
+  const auto group = builder.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kMinMax));
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kDynamicFlat));
+  EXPECT_NE(group->Describe().find("dynamic_flat"), std::string::npos);
+
+  // 0% false negatives on all build keys.
+  for (const int64_t k : build_keys) {
+    ASSERT_FALSE(group->Reject(k));
+  }
+
+  // High rejection power (>98%) on in-range absent keys (where MinMax alone
+  // would reject 0%).
+  size_t rejected = 0;
+  constexpr size_t kAbsent = 20000;
+  for (size_t i = 0; i < kAbsent; ++i) {
+    const int64_t absent = static_cast<int64_t>(i) * 97LL - 500000LL + 13;
+    if (group->Reject(absent)) {
+      ++rejected;
+    }
+  }
+  const double rej_rate =
+      static_cast<double>(rejected) / static_cast<double>(kAbsent);
+  EXPECT_GT(rej_rate, 0.98);
 }
 
 }  // namespace

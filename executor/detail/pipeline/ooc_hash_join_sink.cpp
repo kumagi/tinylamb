@@ -1615,6 +1615,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
 
   join_ctx_->hash_index.Init(join_ctx_->key_mode, join_ctx_->build_rows.size());
   RuntimeFilterBuilder rf_builder;
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
+      nullptr) {
+    rf_builder.EnableDynamicFlatOnOverflow(true);
+  }
   const std::vector<slot_t>& probe_cols =
       spec.build_left ? spec.right_cols : spec.left_cols;
   const bool rf_kind_ok =
@@ -1818,6 +1822,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         continue;
       }
       RuntimeFilterBuilder comp_builder;
+      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
+          nullptr) {
+        comp_builder.EnableDynamicFlatOnOverflow(true);
+      }
       comp_builder.Reserve(join_ctx_->build_rows.size());
       ValueType comp_type = ValueType::kNull;
       bool comp_compatible = true;

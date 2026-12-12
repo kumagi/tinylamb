@@ -464,6 +464,10 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
             static_cast<slot_t>(std::distance(src_proj_ptr->begin(), pit));
       }
       RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
+      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
+          nullptr) {
+        builder.EnableDynamicFlatOnOverflow(true);
+      }
       builder.Reserve(src_rows);
       ObserveRelationIntColumn(*src_rel_ptr, src_col, &builder);
       auto group = builder.Build(/*allow_reject_all=*/true);
