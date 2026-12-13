@@ -270,10 +270,14 @@ direct `ColumnarTlcsScanExecutor` fast path; grouped queries also route through
 (executor-side code includes it directly).
 
 **Layer libraries:** `tinylamb_core` is an INTERFACE aggregate over
-`tinylamb_common` → … → `tinylamb_executor` (see `CMakeLists.txt`). The
-layer map, ownership table, and include rules are documented in
-[`ARCHITECTURE.md`](ARCHITECTURE.md); dependency direction is enforced by
-`python3 scripts/check_layering.py`.
+`tinylamb_common` → … → `tinylamb_executor` (see `CMakeLists.txt`). Production
+`tinylamb_sql` excludes the 11 SQL fuzzer harnesses, which live in
+`tinylamb_fuzz_lib` (`tinylamb::fuzz_lib`, `EXCLUDE_FROM_ALL`) and link only
+into fuzzer and replay targets. The layer map, ownership table, include rules,
+and 8 governance merge gates are documented in
+[`ARCHITECTURE.md`](ARCHITECTURE.md); static gates are enforced by
+`check_layering.py`, `check_ooc_invariants.py`, `check_perf_antipatterns.py`,
+`check_code_budget.py`, `check_docs_links.py`, and `check_tlaplus.py`.
 
 **Docs index:** WAL/page format, lock order, recovery, checksum, durability, and
 Value storage notes are under `docs/`. See [`CONTRIBUTING.md`](CONTRIBUTING.md)

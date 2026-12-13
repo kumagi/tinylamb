@@ -89,7 +89,9 @@ ctest --test-dir build --output-on-failure -LE scale -j$(nproc)
 python3 scripts/check_layering.py          # must exit 0
 python3 scripts/check_ooc_invariants.py    # must exit 0
 python3 scripts/check_perf_antipatterns.py # must exit 0
+python3 scripts/check_code_budget.py       # must exit 0
 python3 scripts/check_docs_links.py        # must exit 0
+python3 scripts/check_tlaplus.py           # must exit 0
 ```
 
 - **Unit-test concurrency & duration contract**:
@@ -111,7 +113,7 @@ python3 scripts/check_docs_links.py        # must exit 0
   iteration — the disk-quota guard that keeps long sweeps from turning
   `Database::Create` failures into bogus crashes.
 
-- Filtered test run: `ctest --test-dir build --output-on-failure -LE scale -j$(nproc) -R 'Suite\.Case'` (always keep `-j`; avoid running full unsharded binaries serially). Most tests link `tinylamb::sql` + `tinylamb::test_util`; fuzz replay tests added via `add_replay_test` link `tinylamb::core` plus any explicit per-target libraries and do not use `tinylamb::test_util`.
+- Filtered test run: `ctest --test-dir build --output-on-failure -LE scale -j$(nproc) -R 'Suite\.Case'` (always keep `-j`; avoid running full unsharded binaries serially). Most tests link `tinylamb::sql` + `tinylamb::test_util`; SQL fuzzer tests/harnesses link `tinylamb::fuzz_lib` (`tinylamb_fuzz_lib`, `EXCLUDE_FROM_ALL`, split out of production `tinylamb_sql`); fuzz replay tests added via `add_replay_test` link `tinylamb::core` plus any explicit per-target libraries and do not use `tinylamb::test_util`.
 - Format: `clang-format -i` on touched `*.hpp`/`*.cpp`.
 - Unit test per bugfix/feature in the same layer dir (`*_test.cpp`).
 - In new tests, separate Arrange, Act, and Assert with blank lines. Omit
@@ -182,8 +184,11 @@ python3 scripts/check_docs_links.py        # must exit 0
 
 1. Read the target layer's `AGENTS.md`, then place new code in the lowest
    fitting layer and re-run `check_layering.py`, `check_ooc_invariants.py`,
-   `check_perf_antipatterns.py`, and `check_docs_links.py`
+   `check_perf_antipatterns.py`, `check_code_budget.py`, `check_docs_links.py`,
+   and `check_tlaplus.py`
    (and `python3 scripts/run_clang_tidy.py` when checking static analysis).
+   All 8 governance & merge gates are documented in
+   [`ARCHITECTURE.md`](ARCHITECTURE.md) §6.
 2. Preserve semantic equivalence (`expression/differential_test.cpp`).
 3. Check ADRs and design/plan records: [`docs/design.md`](docs/design.md),
    [`docs/review/`](docs/review/), [`docs/adr/`](docs/adr/),

@@ -879,6 +879,18 @@ add_library(tinylamb_sql
         query/select_grouped_rewrites.cpp
         query/tpch_select_rewrites.cpp
         query/join_reduction.cpp
+)
+add_library(tinylamb::sql ALIAS tinylamb_sql)
+target_compile_features(tinylamb_sql PUBLIC cxx_std_20)
+tinylamb_apply_options(tinylamb_sql)
+target_link_libraries(tinylamb_sql PUBLIC tinylamb::core)
+
+# SQL oracle/session/OOC fuzzer harnesses kept out of production tinylamb_sql
+# and out of default builds (EXCLUDE_FROM_ALL); only fuzzer executables,
+# maintenance tools, and fuzzer tests link tinylamb::fuzz_lib.
+add_library(tinylamb_fuzz_lib
+        STATIC
+        EXCLUDE_FROM_ALL
         query/sql_oracle_fuzzer.cpp
         query/sql_oracle_checks.cpp
         query/sql_join_fuzzer.cpp
@@ -891,10 +903,10 @@ add_library(tinylamb_sql
         query/griffin_fuzzer.cpp
         query/sql_diff_oracle_fuzzer.cpp
 )
-add_library(tinylamb::sql ALIAS tinylamb_sql)
-target_compile_features(tinylamb_sql PUBLIC cxx_std_20)
-tinylamb_apply_options(tinylamb_sql)
-target_link_libraries(tinylamb_sql PUBLIC tinylamb::core)
+add_library(tinylamb::fuzz_lib ALIAS tinylamb_fuzz_lib)
+target_compile_features(tinylamb_fuzz_lib PUBLIC cxx_std_20)
+tinylamb_apply_options(tinylamb_fuzz_lib)
+target_link_libraries(tinylamb_fuzz_lib PUBLIC tinylamb::sql)
 if(TINYLAMB_ENABLE_GOOGLESQL)
 # Runtime path embedded into the frontend. Defaults to the build-tree
 # copy; override it when cross-compiling and the target machine keeps the
@@ -1189,14 +1201,14 @@ target_link_libraries(tinylamb_ooc_baseline_measure PRIVATE tinylamb::sql)
 # capture, trace minimization); scripts/ooc_fuzz.py runs campaigns of it.
 add_executable(sql_ooc_fuzz EXCLUDE_FROM_ALL query/sql_ooc_fuzz_main.cpp)
 tinylamb_apply_options(sql_ooc_fuzz)
-target_link_libraries(sql_ooc_fuzz PRIVATE tinylamb::sql)
+target_link_libraries(sql_ooc_fuzz PRIVATE tinylamb::fuzz_lib)
 
 # Maintenance tool for refreshing stale committed session-fuzzer traces after
 # intentional MVCC semantic changes. Kept out of the default build.
 add_executable(sql_session_regression_refresh EXCLUDE_FROM_ALL
         tools/sql_session_regression_refresh.cpp)
 tinylamb_apply_options(sql_session_regression_refresh)
-target_link_libraries(sql_session_regression_refresh PRIVATE tinylamb::sql)
+target_link_libraries(sql_session_regression_refresh PRIVATE tinylamb::fuzz_lib)
 
 ########################################
 ## Bench
@@ -1613,11 +1625,11 @@ add_simple_test(query/sql_template_test.cpp)
 add_simple_test(query/sql_engine_tpcc_test.cpp)
 add_simple_test(query/sql_engine_tpch_test.cpp)
 add_simple_test(query/googlesql_compliance_test.cpp)
-add_simple_test(query/sql_oracle_fuzzer_test.cpp)
-add_simple_test(query/sql_join_fuzzer_test.cpp)
-add_simple_test(query/sql_aggregate_fuzzer_test.cpp)
-add_simple_test(query/sql_plan_cache_fuzzer_test.cpp)
-add_simple_test(query/sql_session_fuzzer_test.cpp)
+add_simple_test(query/sql_oracle_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
+add_simple_test(query/sql_join_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
+add_simple_test(query/sql_aggregate_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
+add_simple_test(query/sql_plan_cache_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
+add_simple_test(query/sql_session_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 # Changing the corpus regenerates the parameter list and reruns gtest discovery.
 set(_ooc_corpus "${CMAKE_CURRENT_SOURCE_DIR}/query/testdata/ooc_regressions")
 file(GLOB _ooc_files CONFIGURE_DEPENDS RELATIVE "${_ooc_corpus}" "${_ooc_corpus}/*.test")
@@ -1627,15 +1639,15 @@ endif()
 string(JOIN "\",\n    \"" _ooc_file_literals ${_ooc_files})
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/ooc_regression_files.hpp"
      CONTENT "constexpr char kOocCorpus[] = \"${_ooc_corpus}\";\nconstexpr const char* kOocRegressionFiles[] = {\n    \"${_ooc_file_literals}\"};\n")
-add_simple_test(query/sql_ooc_fuzzer_test.cpp)
+add_simple_test(query/sql_ooc_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 target_include_directories(sql_ooc_fuzzer_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 configure_file(cmake/ooc_test_scheduling.cmake ooc_test_scheduling.cmake COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
              "${CMAKE_CURRENT_BINARY_DIR}/ooc_test_scheduling.cmake")
-add_simple_test(query/expr_oracle_fuzzer_test.cpp)
-add_simple_test(query/sql_diff_oracle_fuzzer_test.cpp)
-add_simple_test(query/griffin_fuzzer_test.cpp)
+add_simple_test(query/expr_oracle_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
+add_simple_test(query/sql_diff_oracle_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
+add_simple_test(query/griffin_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(expression/expr_simplify_oracle_test.cpp)
 target_sources(googlesql_compliance_test PRIVATE
         query/googlesql_compliance_file.cpp)
@@ -1731,7 +1743,7 @@ add_simple_test(executor/detail/detail_direct_coverage_part3_test.cpp)
 add_simple_test(executor/detail/detail_direct_coverage_part4_test.cpp)
 add_simple_test(executor/detail/detail_direct_coverage_part5_test.cpp)
 add_simple_test(query/sql_feature_coverage_test.cpp)
-add_simple_test(query/query_direct_coverage_test.cpp)
+add_simple_test(query/query_direct_coverage_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(query/tpcds_query_test_part1.cpp
         TARGET tpcds_query_test
         SOURCES
@@ -1767,7 +1779,7 @@ add_executable(rule_fuzzer plan/rule_fuzzer.cpp)
 tinylamb_apply_options(rule_fuzzer)
 target_link_libraries(rule_fuzzer
         PRIVATE
-        tinylamb::sql
+        tinylamb::fuzz_lib
         tinylamb::test_util
         Threads::Threads
 )
@@ -1846,15 +1858,15 @@ add_fuzzer_test(executor/ooc_codec_runtime_filter_fuzzer.cpp)
 add_fuzzer_test(executor/ooc_pipeline_sinks_fuzzer.cpp)
 add_fuzzer_test(executor/window_eval_fuzzer.cpp)
 add_fuzzer_test(query/googlesql_ast_fuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_oracle_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_join_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_aggregate_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_plan_cache_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_session_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_ooc_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/expr_oracle_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/griffin_fuzzer_libfuzzer.cpp tinylamb::sql)
-add_fuzzer_test(query/sql_diff_oracle_fuzzer_libfuzzer.cpp tinylamb::sql)
+add_fuzzer_test(query/sql_oracle_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/sql_join_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/sql_aggregate_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/sql_plan_cache_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/sql_session_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/sql_ooc_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/expr_oracle_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/griffin_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
+add_fuzzer_test(query/sql_diff_oracle_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
 add_fuzzer_test(query/sql_fastpath_diff_fuzzer.cpp tinylamb::sql)
 endif()
 

@@ -572,6 +572,67 @@ class OocSpillLaneTest(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertEqual(json.loads(out_bad.read_text())["lanes"]["ooc_spill"]["status"], "validation_error")
 
+    def test_ooc_spill_queries_are_flat_and_large_fixture_validates_row_count(self):
+        for q_name, _, sql in rb.OOC_SPILL_QUERIES:
+            self.assertNotIn("FROM (", sql.upper(), f"{q_name} must not wrap in subquery")
+
+        script_no_res = rb._build_cli_session_script(
+            rb.OOC_SPILL_QUERIES[:1], warmup=0, repeats=1, include_results=False
+        )
+        self.assertNotIn("__RM_RES_BEGIN__", script_no_res)
+        self.assertIn("__RM_EA_BEGIN__", script_no_res)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            fake_cli = build_dir / "tinylamb"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import os, re, sys\n"
+                "sql = sys.stdin.read()\n"
+                "if 'CREATE TABLE' in sql:\n"
+                "    sys.exit(0)\n"
+                "op_cap = int(os.environ.get('TINYLAMB_OP_MEMORY_BYTES', '0'))\n"
+                "for stmt in sql.split(';'):\n"
+                "    s = stmt.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    m = re.search(r\"'(__RM_[^']+)'\", s)\n"
+                "    if m:\n"
+                "        print(f'[{m.group(1)}]')\n"
+                "    elif s.startswith('EXPLAIN ANALYZE'):\n"
+                "        rows = 20000 if op_cap == 0 else 19999\n"
+                "        spill = 0 if op_cap == 0 else 8388608\n"
+                "        print(f'[Pipeline: Stage 0 dop=4 spill_bytes={spill}B]')\n"
+                "        print('[Planning Time: 0.50 ms]')\n"
+                "        print(f'[Actual Rows: {rows}]')\n"
+                "        print('[Execution Time: 50.00 ms]')\n"
+                "        print(f'[OOC: op_peak={op_cap or 33554432}B spill_bytes={spill}B spill_ops=4 max_depth=1 skew_fallbacks=0 reclaim_calls=0]')\n"
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            out_rc_bad = root / "rc_bad.json"
+            rc = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "row-count-mismatch",
+                "--lanes", "ooc_spill",
+                "--ooc-spill-rows", "20000",
+                "--require-spill",
+                "--quick",
+                "--out", str(out_rc_bad),
+            ])
+
+            self.assertEqual(rc, 1)
+            rep = json.loads(out_rc_bad.read_text())
+            self.assertEqual(rep["lanes"]["ooc_spill"]["status"], "validation_error")
+            self.assertEqual(rep["lanes"]["ooc_spill"]["budgets"], list(rb.DEFAULT_OOC_SPILL_QUICK_BUDGETS))
+            self.assertTrue(
+                any("row count mismatch" in err for err in rep["lanes"]["ooc_spill"]["validation_errors"]),
+                rep["lanes"]["ooc_spill"]["validation_errors"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

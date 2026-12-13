@@ -60,7 +60,9 @@ tools                 tools/           (distcomp / regression utilities)
 (page+recovery+transaction) → `tinylamb_index` → `tinylamb_table` →
 `tinylamb_database` → `tinylamb_expression` → `tinylamb_executor`
 (plan + executor/detail + executor + `query/query_data.*`) → `tinylamb_sql` →
-`tinylamb_postgres_server`。
+`tinylamb_postgres_server`（およびテスト/ファザー専用の `tinylamb_fuzz_lib`
+(`tinylamb::fuzz_lib`, `EXCLUDE_FROM_ALL`): SQL ファザー 11 本を本番
+`tinylamb_sql` / `tinylamb` / `tinylamb_server` / ベンチマークから分離）。
 
 ## 2. 各層の代表ディレクトリ
 
@@ -136,4 +138,21 @@ $ python3 scripts/check_layering.py --allowlist my_edges.txt
   - `relational->executor=45`, `relational->sql=27`, `executor->sql=6` (V3': statement IR / relational helper 境界)
   - `plan->sql=14`, `plan->executor=2` (`plan/product_plan.cpp`, `plan/implementation_rules.cpp` → `executor/hash_join_mode.hpp`, V4)
   - `common->type=6`, `type->storage=1`, `index->table=4`, `table->expression=7`, `expression->executor=2`
-- **不変条件 lint:** out-of-core 契約は `python3 scripts/check_ooc_invariants.py` で併せて検査する（強制予約 `forced_reserve`・全行一括回収 `collect`・一括読込 `read_all_rows` の許可リスト監視に加え、`executor/detail/ooc/` および `executor/detail/pipeline/` 配下で予算語彙を持たずに `std::vector<Row>` / `std::vector<DataChunk>` / `DataChunk` 等をメンバ蓄積するファイルを検出する第 4 カテゴリ `grant_blind_rows` を検査。詳細は `scripts/check_ooc_invariants.py` 参照）。
+- **不変条件 lint:** out-of-core 契約は `python3 scripts/check_ooc_invariants.py` で併せて検査する（強制予約 `forced_reserve`・全行一括回収 `collect`・一括読込 `read_all_rows`・無条件課金 `charge_add` (`QueryMemoryCharge::Add(`) の許可リスト監視に加え、`executor/detail/ooc/` および `executor/detail/pipeline/` 配下で厳密な大文字小文字区別の予算語彙を持たずに `std::vector<Row>` / `std::vector<DataChunk>` / `DataChunk` 等をメンバ蓄積するファイルを検出する `grant_blind_rows` を検査。詳細は `scripts/check_ooc_invariants.py` 参照）。
+
+## 6. Governance & Merge Gates（再発防止 8 ゲート）
+
+大規模化・性能退行・仕様乖離を防ぐため、以下の 8 ゲートを CI / `AGENTS.md` で運用する。
+
+| # | ゲート | 機械的強制 / 運用手段 |
+| ---: | --- | --- |
+| 1 | **新高速パス・論文実装の E2E A/B ベンチゲート** | 合成マイクロベンチの壁時計 `EXPECT_LT` に依存せず、`scripts/roadmap_bench.py`（`sql_session`, `ooc_spill`, `tpcds`, `tpcc` 等）および `scripts/bench_gate.py` で幾何平均・中央値・勝率・ピーク RSS・`RSS - tracked`・スピル量の改善と退行なしを確認する。 |
+| 2 | **ADR-0006 凍結レガシーのコード予算ルール** | `python3 scripts/check_code_budget.py`（CI `run-ctest.yml` & `verify_all.sh`）で `executor/detail/fused_*.cpp`, `executor/detail/typed_stream_aggregate*.cpp`, `executor/relational_*.cpp`, `query/*_rewrites.cpp` のファイル単位行数を `phase2-complete` 上限以下に凍結する（削減のみ許容、`--strict-stale` / `--print-baseline` で引き締め）。 |
+| 3 | **混載コミット禁止（1 コミット 1 意図）** | `git bisect` 可能な小粒度コミットを維持し、無関係な大規模一括変更を混載しない。 |
+| 4 | **ホットパス禁止パターン lint** | `python3 scripts/check_perf_antipatterns.py`（自己参照 `X.reserve(X.size() + ...)`、生 `std::getenv(`、生 `std::thread`/`std::jthread`/`hardware_concurrency()`、本番内テストリテラル）および `python3 scripts/check_ooc_invariants.py`（`QueryMemoryCharge::Add(` 等）を CI で強制する。 |
+| 5 | **環境変数フラグのライフサイクル管理** | `TINYLAMB_*` 実行時環境変数は `docs/environment_variables.md` との同時更新を `check_perf_antipatterns.py` で必須化し、`=0`/`=false` を正しく解釈する共通ヘルパのみを使用する。不要な A/B フラグは整理・退役させる。 |
+| 6 | **アーキテクチャ対称性とフル機能 CI** | `.github/workflows/run-ctest.yml` の `full-features` ジョブで `LLVM JIT + Zstd + RE2 + jemalloc` をビルド・検証し、`tsan.yml` で並列スイート + `TINYLAMB_TSAN_DETECT_DEADLOCKS=ON` を実行する。新規 SIMD コードはポータブルまたは NEON/AVX2 対称実装を原則とする。 |
+| 7 | **ベンチマーク評価指標の是正** | 算術和だけでなく幾何平均・中央値・p90・勝率・最良 1 問除外（`benchmark/comparison/suite_metrics.py`, `scripts/roadmap_bench.py`）・1T→32T 並列効率・実スピル量（`ooc_spill` レーン）を標準指標とする。 |
+| 8 | **形式検証・ドキュメントの実コード接続監査** | `scripts/check_docs_links.py`（相対リンク・`build/` 参照・ループバック URL・`docs/` 未注記欠落パス検査）、`scripts/check_tlaplus.py` + `.github/workflows/tlaplus.yml`（全 `.tla`/`.cfg` 整合・SANY・TLC）、および `lean/` 対応ヘッダの未参照残存排除（本番 `.cpp` から未参照のブリッジヘッダを置かない）を必須化する。 |
+
+- **本番バイナリ分離**: SQL ファザー 11 本は `tinylamb_fuzz_lib`（`tinylamb::fuzz_lib`, `EXCLUDE_FROM_ALL`）へ分離済みであり、本番の `tinylamb_sql` / `tinylamb` / `tinylamb_server` / ベンチマークにはリンクされない。

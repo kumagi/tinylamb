@@ -46,6 +46,7 @@ from typing import Any, Callable, Mapping, Sequence
 DEFAULT_THREADS = (1, 4, 8, 16, 32)
 DEFAULT_OOC_BUDGETS = ("512M", "1G")
 DEFAULT_OOC_SPILL_BUDGETS = ("32M/8M", "64M/8M")
+DEFAULT_OOC_SPILL_QUICK_BUDGETS = ("8M/1M", "16M/2M")
 ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc", "jit")
 DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc")
 
@@ -446,43 +447,42 @@ SQL_MICRO_QUERIES: tuple[tuple[str, str, str], ...] = (
 
 OOC_QUERY_NAMES = ("groupby_high_card_full", "join_star_4way", "sort_window_topk")
 
-# Wide-payload queries specifically shaped to exceed tight operator budgets
-# (e.g. 32M query / 8M op on 500k rows) and exercise genuine disk spilling
-# across GroupBy, Hybrid Hash Join, External Sort/Window, and Distinct.
+# Flat (non-subquery-wrapped) queries that lower directly to the unified OOC
+# Pipeline operators (OocGroupAggSink, OocHashJoinSink, OocSortSink,
+# OocWindowSink, OocDistinctSink) with `legacy_source_ms=0` and exceed tight
+# operator budgets (e.g. 32M/8M on 500k rows, 8M/1M on 50k rows).
+# Avoid outer `SELECT COUNT(*) FROM (...)` wrappers here: those route through
+# `RelationalPlan(memo-selected)` and report `OOC: op_peak=0B spill_bytes=0B`.
 OOC_SPILL_QUERIES: tuple[tuple[str, str, str], ...] = (
     (
         "spill_groupby_high_card",
         "groupby",
-        "SELECT COUNT(*) AS n_groups, SUM(s1) AS total_s1, MAX(c) AS max_c "
-        "FROM ("
-        "  SELECT hi_key, payload, COUNT(*) AS c, SUM(val1) AS s1, SUM(val2) AS s2 "
-        "  FROM fact GROUP BY hi_key, payload"
-        ") g;",
+        "SELECT hi_key, payload, COUNT(*) AS c, SUM(val1) AS s1 "
+        "FROM fact GROUP BY hi_key, payload;",
     ),
     (
         "spill_hash_join_large",
         "join",
-        "SELECT COUNT(*) AS matched, SUM(a.val1 + b.val1) AS sum_v1, "
-        "SUM(LENGTH(a.payload) + LENGTH(b.payload)) AS sum_plen "
-        "FROM (SELECT id, hi_key, val1, payload FROM fact WHERE val1 < 5000) a "
-        "JOIN (SELECT id, hi_key, val1, payload FROM fact WHERE val1 < 7500) b "
-        "  ON a.id = b.id AND a.hi_key = b.hi_key;",
+        "SELECT a.hi_key, COUNT(*) AS c, SUM(a.val1 + b.val1) AS s "
+        "FROM fact a JOIN fact b ON a.id = b.id GROUP BY a.hi_key;",
     ),
     (
-        "spill_sort_window_full",
-        "sort_window",
-        "SELECT COUNT(*) AS n_rows, SUM(val1) AS sum_v1, SUM(LENGTH(payload)) AS sum_plen "
-        "FROM ("
-        "  SELECT id, val1, payload, "
-        "    ROW_NUMBER() OVER (PARTITION BY lo_key ORDER BY payload DESC, hi_key ASC, id ASC) AS rn "
-        "  FROM fact"
-        ") w WHERE MOD(rn, 1000) = 1;",
+        "spill_sort_full",
+        "sort",
+        "SELECT id, hi_key, val1, payload "
+        "FROM fact ORDER BY payload DESC, hi_key ASC, id ASC;",
+    ),
+    (
+        "spill_window_full",
+        "window",
+        "SELECT id, lo_key, val1, "
+        "ROW_NUMBER() OVER (PARTITION BY lo_key ORDER BY payload DESC, hi_key ASC, id ASC) AS rn "
+        "FROM fact;",
     ),
     (
         "spill_distinct_wide",
         "distinct",
-        "SELECT COUNT(*) AS n_distinct, SUM(val1) AS sum_v1, SUM(LENGTH(payload)) AS sum_plen "
-        "FROM (SELECT DISTINCT hi_key, val1, payload FROM fact) d;",
+        "SELECT DISTINCT hi_key, val1, payload FROM fact;",
     ),
 )
 
@@ -555,14 +555,17 @@ def _build_cli_session_script(
     queries: Sequence[tuple[str, str, str]],
     warmup: int,
     repeats: int,
+    *,
+    include_results: bool = True,
 ) -> str:
     """Build one multi-statement warm-session script for build/tinylamb."""
     lines = ["BEGIN READ ONLY;"]
     for q_name, _, sql in queries:
         stmt = sql.strip().rstrip(";")
-        lines.append(f"SELECT '__RM_RES_BEGIN__{q_name}__';")
-        lines.append(f"{stmt};")
-        lines.append(f"SELECT '__RM_RES_END__{q_name}__';")
+        if include_results:
+            lines.append(f"SELECT '__RM_RES_BEGIN__{q_name}__';")
+            lines.append(f"{stmt};")
+            lines.append(f"SELECT '__RM_RES_END__{q_name}__';")
         for rep in range(warmup + repeats):
             lines.append(f"SELECT '__RM_EA_BEGIN__{q_name}__{rep}__';")
             lines.append(f"EXPLAIN ANALYZE {stmt};")
@@ -1674,8 +1677,14 @@ def run_ooc_spill_lane(
             "load_wall_ms": load_run["wall_ms"],
         }
 
-    # Unconstrained ground-truth reference pass to validate spilled query answers.
-    ref_script = _build_cli_session_script(OOC_SPILL_QUERIES, warmup=0, repeats=1)
+    # Full row-digest validation is used for small fixtures (<= 10k rows) to
+    # avoid multi-hundred-MiB stdout dumps; larger fixtures validate exact
+    # `Actual Rows` counts against the unconstrained reference pass while
+    # draining all rows through `EXPLAIN ANALYZE`.
+    include_results = num_rows <= 10000
+    ref_script = _build_cli_session_script(
+        OOC_SPILL_QUERIES, warmup=0, repeats=1, include_results=include_results
+    )
     ref_run = run_process_measured(
         [str(tinylamb_bin), str(db_prefix)],
         stdin_text=ref_script,
@@ -1684,6 +1693,7 @@ def run_ooc_spill_lane(
         timeout_s=max(timeout_s, 600.0),
     )
     ref_digests: dict[str, str] = {}
+    ref_rows: dict[str, int] = {}
     if ref_run["returncode"] == 0 and not ref_run["timed_out"]:
         ref_parsed = parse_cli_session_output(
             ref_run["stdout"], OOC_SPILL_QUERIES, warmup=0, repeats=1
@@ -1691,9 +1701,14 @@ def run_ooc_spill_lane(
         for q_name, _, _ in OOC_SPILL_QUERIES:
             if ref_parsed[q_name]["digest"] is not None:
                 ref_digests[q_name] = ref_parsed[q_name]["digest"]
+            if ref_parsed[q_name]["actual_rows"] is not None:
+                ref_rows[q_name] = int(ref_parsed[q_name]["actual_rows"])
 
     session_script = _build_cli_session_script(
-        OOC_SPILL_QUERIES, warmup=warmup, repeats=repeats
+        OOC_SPILL_QUERIES,
+        warmup=warmup,
+        repeats=repeats,
+        include_results=include_results,
     )
     by_budget: dict[str, Any] = {}
     validation_errors: list[str] = []
@@ -1739,6 +1754,17 @@ def run_ooc_spill_lane(
                             f"{digest[:12]} != {ref_digests[q_name][:12]}"
                         )
                         validation_errors.append(f"{q_name}@{budget}: {q_err}")
+                elif (
+                    q_err is None
+                    and item["actual_rows"] is not None
+                    and q_name in ref_rows
+                    and int(item["actual_rows"]) != ref_rows[q_name]
+                ):
+                    q_err = (
+                        f"spilled row count mismatch vs unconstrained: "
+                        f"{item['actual_rows']} != {ref_rows[q_name]}"
+                    )
+                    validation_errors.append(f"{q_name}@{budget}: {q_err}")
                 samples = item["exec_samples_ms"]
                 telemetry = item["telemetry"]
                 if q_err is not None or not samples:
@@ -1782,10 +1808,12 @@ def run_ooc_spill_lane(
             (int(d.get("op_peak_bytes", 0)) for d in per_q_detail.values()),
             default=0,
         )
-        spill_verified = total_spill_bytes > 0
+        spill_verified = total_spill_bytes > 0 and max_op_peak_bytes > 0
         if require_spill and not spill_verified and session_error is None:
             validation_errors.append(
-                f"{budget}: expected spill_bytes > 0 under --require-spill, observed 0"
+                f"{budget}: expected spill_bytes > 0 and op_peak_bytes > 0 under "
+                f"--require-spill, observed spill_bytes={total_spill_bytes}, "
+                f"op_peak_bytes={max_op_peak_bytes}"
             )
 
         by_budget[budget] = {
@@ -2542,7 +2570,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         avail,
     )
     ooc_budgets = _parse_str_csv(args.ooc_budgets)
-    ooc_spill_budgets = _parse_str_csv(args.ooc_spill_budgets)
+    if args.ooc_spill_budgets is not None:
+        ooc_spill_budgets = _parse_str_csv(args.ooc_spill_budgets)
+    elif args.quick:
+        ooc_spill_budgets = list(DEFAULT_OOC_SPILL_QUICK_BUDGETS)
+    else:
+        ooc_spill_budgets = list(DEFAULT_OOC_SPILL_BUDGETS)
     tpcds_queries = _parse_str_csv(args.tpcds_queries) if args.tpcds_queries else []
 
     bins = {
@@ -2749,8 +2782,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Comma-separated memory budgets for ooc_sql/ooc_measure (e.g. 512M,1G,always-spill)")
     run_p.add_argument(
         "--ooc-spill-budgets",
-        default=",".join(DEFAULT_OOC_SPILL_BUDGETS),
-        help="Comma-separated tight query/op budgets for ooc_spill (e.g. 32M/8M,64M/8M,always-spill)",
+        default=None,
+        help="Comma-separated tight query/op budgets for ooc_spill (default: 32M/8M,64M/8M; --quick: 8M/1M,16M/2M)",
     )
     run_p.add_argument(
         "--ooc-spill-rows",

@@ -35,12 +35,17 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
 - `check_tlaplus.py` — static integrity lint + optional `--sany`/`--tlc`
   (`--fast`) runner for `tlaplus/` specs, `cfg/*.cfg`, and `tlaplus/run.sh`;
   `python3 scripts/check_tlaplus.py` must exit 0.
+- `check_code_budget.py` — ADR-0006 frozen legacy LOC ceiling guard over
+  `executor/detail/fused_*.cpp`, `executor/detail/typed_stream_aggregate*.cpp`,
+  `executor/relational_*.cpp`, and `query/*_rewrites.cpp` (baseline pinned to
+  `phase2-complete`); `python3 scripts/check_code_budget.py` must exit 0
+  (`--strict-stale` / `--print-baseline` assist paydown).
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory
   (`cmake -S ... -B ... -G Ninja`, `cmake --build`), then runs `ctest`,
   `check_layering.py`, `check_ooc_invariants.py`, `check_perf_antipatterns.py`,
-  and `check_docs_links.py`.
+  `check_docs_links.py`, `check_tlaplus.py`, and `check_code_budget.py`.
 - `clean_root_artifacts.py` — sweeps leftover `.db`/`.log`/benchmark
   artifacts (`--dry-run` supported); fuzzer crash/timeout inputs and
   `*-repro-*.test` files are removed only with `--fuzz-artifacts`; stale
