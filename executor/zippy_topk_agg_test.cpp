@@ -221,25 +221,196 @@ TEST(ZippyTopKAggTest, EndToEndSqlTlcsParityAndActivation) {
       "SELECT k, COUNT(*) AS c FROM events GROUP BY k ORDER BY c DESC, k ASC "
       "LIMIT 10";
 
-  ScopedEnvVar zippy("TINYLAMB_DISABLE_ZIPPY_TOPK", nullptr);
+  ScopedEnvVar disable_zippy("TINYLAMB_DISABLE_ZIPPY_TOPK", nullptr);
+  ScopedEnvVar enable_zippy("TINYLAMB_ENABLE_ZIPPY_TOPK", nullptr);
+
+  ResetZippyTopKActivationsForTest();
+  const auto sum_default_off = run_sql(q_sum, /*force_relational=*/true);
+  const auto cnt_default_off = run_sql(q_cnt, /*force_relational=*/true);
+  EXPECT_EQ(ZippyTopKActivationsForTest(), 0U);
+
+  enable_zippy.Set("1");
   ResetZippyTopKActivationsForTest();
   const auto sum_zippy = run_sql(q_sum, /*force_relational=*/true);
   const auto cnt_zippy = run_sql(q_cnt, /*force_relational=*/true);
   EXPECT_GE(ZippyTopKActivationsForTest(), 2U);
 
-  zippy.Set("1");
+  disable_zippy.Set("1");
+  ResetZippyTopKActivationsForTest();
   const auto sum_base = run_sql(q_sum, /*force_relational=*/true);
   const auto cnt_base = run_sql(q_cnt, /*force_relational=*/true);
-  zippy.Set(nullptr);
+  EXPECT_EQ(ZippyTopKActivationsForTest(), 0U);
+
+  disable_zippy.Set(nullptr);
+  enable_zippy.Set(nullptr);
   const auto sum_default = run_sql(q_sum, /*force_relational=*/false);
   const auto cnt_default = run_sql(q_cnt, /*force_relational=*/false);
 
   ASSERT_EQ(sum_zippy.size(), 10U);
+  EXPECT_EQ(sum_zippy, sum_default_off);
   EXPECT_EQ(sum_zippy, sum_base);
   EXPECT_EQ(sum_zippy, sum_default);
   ASSERT_EQ(cnt_zippy.size(), 10U);
+  EXPECT_EQ(cnt_zippy, cnt_default_off);
   EXPECT_EQ(cnt_zippy, cnt_base);
   EXPECT_EQ(cnt_zippy, cnt_default);
+
+  db->DeleteAll();
+}
+
+TEST(ZippyTopKAggTest, ColdZeroSumAndNullValCollisionsNeverDropGroups) {
+  auto pair_of = [](int64_t key) -> size_t {
+    uint64_t x = static_cast<uint64_t>(key) * 0x9e3779b97f4a7c15ULL;
+    x ^= (x >> 32U);
+    return static_cast<size_t>(x) & ZippyTopKAggregator::kHotPairMask;
+  };
+  std::unordered_map<size_t, std::vector<int64_t>> by_pair;
+  std::vector<int64_t> colliding;
+  for (int64_t k = 1; k < 100000; ++k) {
+    auto& bucket = by_pair[pair_of(k)];
+    bucket.push_back(k);
+    if (bucket.size() == 3) {
+      colliding = bucket;
+      break;
+    }
+  }
+  ASSERT_EQ(colliding.size(), 3U);
+  const int64_t k_small = colliding[0];
+  const int64_t k_mid = colliding[1];
+  const int64_t k_large = colliding[2];
+
+  // (a) (k_mid, NULL), (k_large, NULL) occupy the 2-way pair; (k_small, 0)
+  // goes cold with max_cold == 0. Top-1 must not return (k_mid, NULL).
+  ZippyTopKAggregator null_vs_zero;
+  null_vs_zero.AddNullValKey(k_mid);
+  null_vs_zero.AddNullValKey(k_large);
+  null_vs_zero.AddSum(k_small, 0);
+  std::vector<ZippyTopKAggregator::Entry> out;
+  EXPECT_FALSE(null_vs_zero.TryExtractExactTopK(1, &out));
+
+  // (b) (k_mid, 0), (k_large, 0) occupy the 2-way pair; (k_small, 0) goes cold
+  // with max_cold == 0 and would win ORDER BY SUM DESC, k ASC tie-break.
+  ZippyTopKAggregator tie_zero;
+  tie_zero.AddSum(k_mid, 0);
+  tie_zero.AddSum(k_large, 0);
+  tie_zero.AddSum(k_small, 0);
+  EXPECT_FALSE(tie_zero.TryExtractExactTopK(1, &out));
+  EXPECT_FALSE(tie_zero.TryExtractExactTopK(10, &out));
+
+  // (c) Three NULL-valued keys colliding in the same 2-way pair: the third
+  // key must set cold_used_ so LIMIT 10 falls back instead of dropping it.
+  ZippyTopKAggregator all_nulls;
+  all_nulls.AddNullValKey(k_mid);
+  all_nulls.AddNullValKey(k_large);
+  all_nulls.AddNullValKey(k_small);
+  EXPECT_FALSE(all_nulls.TryExtractExactTopK(10, &out));
+
+  // (d) Frozen hot table + AddNullValKey must also fall back when tau == 0.
+  ZippyTopKAggregator frozen_null;
+  int64_t next_key = 1;
+  while (!frozen_null.IsFrozen()) {
+    frozen_null.AddSum(next_key++, 0);
+  }
+  frozen_null.AddNullValKey(next_key + 100000);
+  EXPECT_FALSE(frozen_null.TryExtractExactTopK(10, &out));
+
+  // (e) When top-k hot groups strictly exceed max_cold == 0, certification
+  // still succeeds and returns the exact top-k positive groups.
+  ZippyTopKAggregator certified_above_zero;
+  certified_above_zero.AddNullValKey(k_mid);
+  certified_above_zero.AddNullValKey(k_large);
+  certified_above_zero.AddSum(k_small, 0);
+  int64_t pos_a = k_large + 1;
+  while (pair_of(pos_a) == pair_of(k_small)) {
+    ++pos_a;
+  }
+  int64_t pos_b = pos_a + 1;
+  while (pair_of(pos_b) == pair_of(k_small) ||
+         pair_of(pos_b) == pair_of(pos_a)) {
+    ++pos_b;
+  }
+  certified_above_zero.AddSum(pos_a, 100);
+  certified_above_zero.AddSum(pos_b, 50);
+  ASSERT_TRUE(certified_above_zero.TryExtractExactTopK(2, &out));
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].key, pos_a);
+  EXPECT_EQ(out[0].agg, 100);
+  EXPECT_EQ(out[1].key, pos_b);
+  EXPECT_EQ(out[1].agg, 50);
+}
+
+TEST(ZippyTopKAggTest, EndToEndSqlZeroSumAndNullColdKeyParity) {
+  auto pair_of = [](int64_t key) -> size_t {
+    uint64_t x = static_cast<uint64_t>(key) * 0x9e3779b97f4a7c15ULL;
+    x ^= (x >> 32U);
+    return static_cast<size_t>(x) & ZippyTopKAggregator::kHotPairMask;
+  };
+  std::unordered_map<size_t, std::vector<int64_t>> by_pair;
+  std::vector<int64_t> colliding;
+  for (int64_t k = 1; k < 100000; ++k) {
+    auto& bucket = by_pair[pair_of(k)];
+    bucket.push_back(k);
+    if (bucket.size() == 3) {
+      colliding = bucket;
+      break;
+    }
+  }
+  ASSERT_EQ(colliding.size(), 3U);
+
+  const std::string db_name = "zippy_zero_null_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, schema).HasValue());
+    Table tbl = db->GetTable(ctx, "t").MoveValue();
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row({Value(colliding[1]), Value()})).HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row({Value(colliding[2]), Value()})).HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row({Value(colliding[0]), Value(int64_t{0})}))
+            .HasValue());
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(ctx, "t"), Status::kSuccess);
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  auto run_sql = [&](const std::string& query) -> std::vector<Row> {
+    auto ctx = db->BeginReadOnlyContext();
+    SqlEngine engine(*db);
+    engine.SetForceRelationalFallback(true);
+    auto prepared = engine.Prepare(ctx, query);
+    EXPECT_TRUE(prepared.HasValue()) << engine.LastError();
+    if (!prepared.HasValue()) {
+      return {};
+    }
+    std::vector<Row> rows;
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      rows.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess);
+    return rows;
+  };
+
+  const std::string sql =
+      "SELECT k, SUM(v) AS s FROM t GROUP BY k ORDER BY s DESC NULLS LAST, "
+      "k ASC LIMIT 1";
+
+  ScopedEnvVar enable_zippy("TINYLAMB_ENABLE_ZIPPY_TOPK", "1");
+  const auto zippy_rows = run_sql(sql);
+  enable_zippy.Set(nullptr);
+  const auto base_rows = run_sql(sql);
+
+  ASSERT_EQ(zippy_rows.size(), 1U);
+  EXPECT_EQ(zippy_rows, base_rows);
+  EXPECT_EQ(zippy_rows[0], Row({Value(colliding[0]), Value(int64_t{0})}));
 
   db->DeleteAll();
 }

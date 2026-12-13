@@ -18,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1610,13 +1611,20 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   }
 
   // VLDB'26 Compressed-Token Direct Hashing: when a single-VARCHAR build key
-  // is dictionary-encoded with one shared dictionary across all build chunks,
-  // index directly by dictionary token code without hashing strings.
+  // and all non-empty probe chunks share the same dictionary, index directly
+  // by dictionary token code (in parallel when sharded) without hashing
+  // strings or falling back to a serial string-map double build.
   const LSTableColumnDictionary* build_shared_dict = nullptr;
   size_t build_dict_nd = 0;
   bool use_token_hash = false;
-  if (mode == KeyMode::kSingleVarChar &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TOKEN_HASH") == nullptr) {
+  std::shared_ptr<QueryMemoryCharge> token_heads_charge;
+  const bool token_hash_disabled = [] {
+    const char* env =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TOKEN_HASH");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
+  if (mode == KeyMode::kSingleVarChar && !token_hash_disabled) {
     const slot_t bcol_idx = build_cols[0];
     bool all_same_dict = true;
     for (const ColumnarChunk& ch : build_tbl->chunks) {
@@ -1638,8 +1646,31 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
       }
     }
     if (all_same_dict && build_shared_dict != nullptr && build_dict_nd > 0 &&
-        build_dict_nd <= 1048576) {
-      use_token_hash = true;
+        build_dict_nd <= 1048576 &&
+        build_dict_nd <= std::max<size_t>(n_build * 2, 4096)) {
+      bool any_shared_probe = false;
+      bool any_non_shared_probe = false;
+      const slot_t pcol_idx = probe_cols[0];
+      for (const ColumnarChunk& pch : probe_tbl->chunks) {
+        if (pch.rows == 0) {
+          continue;
+        }
+        const ColumnarColumn& pcol = pch.columns[pcol_idx];
+        if (pcol.encoding == ColumnarColumn::Encoding::kDictionary &&
+            pcol.dict == build_shared_dict) {
+          any_shared_probe = true;
+        } else {
+          any_non_shared_probe = true;
+          break;
+        }
+      }
+      if (any_shared_probe && !any_non_shared_probe) {
+        token_heads_charge =
+            TryReserveQueryMemory(build_dict_nd * sizeof(uint32_t));
+        if (token_heads_charge != nullptr) {
+          use_token_hash = true;
+        }
+      }
     }
   }
 
@@ -1657,7 +1688,6 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   static constexpr size_t kColumnarBuildShards = 64;
   const size_t build_workers =
       (!probe_disabled && max_w > 1 && mode != KeyMode::kEmptyNull &&
-       !use_token_hash &&
        ((mode == KeyMode::kEncoded && n_build >= 4096) || n_build >= 16384))
           ? std::min<size_t>(
                 {kParallelProbeMaxWorkers, max_w, (n_build + 2047) / 2048})
@@ -1673,7 +1703,6 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   FlatCompositeIntMap comp_map;
   FlatStringViewMap str_map;
   std::vector<uint32_t> token_heads;
-  bool token_str_fallback_ready = false;
   std::vector<FlatIntKeyMap<uint32_t>> int_shards;
   std::vector<FlatCompositeIntMap> comp_shards;
   std::vector<FlatStringViewMap> str_shards;
@@ -1943,65 +1972,95 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   } else if (use_token_hash) {
     token_heads.assign(build_dict_nd, kColumnarEmptyBucket);
     const slot_t bcol_idx = build_cols[0];
-    for (uint32_t bc = 0; bc < build_tbl->chunks.size(); ++bc) {
-      const ColumnarChunk& ch = build_tbl->chunks[bc];
-      const uint32_t base = chunk_base_bid[bc];
-      const auto rows = static_cast<uint32_t>(ch.rows);
-      const ColumnarColumn& col = ch.columns[bcol_idx];
-      for (uint32_t r = 0; r < rows; ++r) {
-        const uint32_t bid = base + r;
-        build_chunk_of[bid] = bc;
-        build_row_of[bid] = r;
-        const uint32_t code = col.DictCodeAt(r);
-        if (col.has_null &&
-            (code == ColumnarColumn::kNullDictCode || code >= build_dict_nd)) {
-          continue;
-        }
-        next_in_bucket[bid] = token_heads[code];
-        token_heads[code] = bid;
-      }
-    }
-    bool any_non_shared_probe = false;
-    const slot_t pcol_idx = probe_cols[0];
-    for (const ColumnarChunk& pch : probe_tbl->chunks) {
-      if (pch.rows == 0) {
-        continue;
-      }
-      const ColumnarColumn& pcol = pch.columns[pcol_idx];
-      if (pcol.encoding != ColumnarColumn::Encoding::kDictionary ||
-          pcol.dict != build_shared_dict) {
-        any_non_shared_probe = true;
-        break;
-      }
-    }
-    if (any_non_shared_probe) {
-      size_t active_entries = 0;
-      for (size_t d = 0; d < build_dict_nd; ++d) {
-        if (token_heads[d] != kColumnarEmptyBucket) {
-          ++active_entries;
-        }
-      }
-      str_map.Reserve(active_entries);
-      for (size_t d = 0; d < build_dict_nd; ++d) {
-        const uint32_t h_bid = token_heads[d];
-        if (h_bid == kColumnarEmptyBucket) {
-          continue;
-        }
-        bool ins = false;
-        uint32_t* slot_head =
-            str_map.TryEmplace(build_shared_dict->StringEntryAt(d), &ins);
-        if (ins) {
-          *slot_head = h_bid;
-        } else {
-          uint32_t tail = h_bid;
-          while (next_in_bucket[tail] != kColumnarEmptyBucket) {
-            tail = next_in_bucket[tail];
+    if (!sharded) {
+      for (uint32_t bc = 0; bc < build_tbl->chunks.size(); ++bc) {
+        const ColumnarChunk& ch = build_tbl->chunks[bc];
+        const uint32_t base = chunk_base_bid[bc];
+        const auto rows = static_cast<uint32_t>(ch.rows);
+        const ColumnarColumn& col = ch.columns[bcol_idx];
+        for (uint32_t r = 0; r < rows; ++r) {
+          const uint32_t bid = base + r;
+          build_chunk_of[bid] = bc;
+          build_row_of[bid] = r;
+          const uint32_t code = col.DictCodeAt(r);
+          if (code == ColumnarColumn::kNullDictCode || code >= build_dict_nd) {
+            continue;
           }
-          next_in_bucket[tail] = *slot_head;
-          *slot_head = h_bid;
+          next_in_bucket[bid] = token_heads[code];
+          token_heads[code] = bid;
         }
       }
-      token_str_fallback_ready = true;
+    } else {
+      struct TokenItem {
+        uint32_t code;
+        uint32_t bid;
+      };
+      std::vector<ChunkSliceTask> token_tasks;
+      constexpr uint32_t kBuildSliceRows = 4096;
+      for (uint32_t bc = 0; bc < build_tbl->chunks.size(); ++bc) {
+        const auto nrows = static_cast<uint32_t>(build_tbl->chunks[bc].rows);
+        for (uint32_t r0 = 0; r0 < nrows; r0 += kBuildSliceRows) {
+          token_tasks.push_back(
+              {.chunk_idx = bc,
+               .row_begin = r0,
+               .row_end = std::min<uint32_t>(nrows, r0 + kBuildSliceRows)});
+        }
+      }
+      // Power-of-two stride >= 16 uint32_t (64 bytes) guarantees each shard
+      // owns a cache-line-disjoint contiguous slice of `token_heads`.
+      const size_t stride = std::bit_ceil(std::max<size_t>(
+          16,
+          (build_dict_nd + kColumnarBuildShards - 1) / kColumnarBuildShards));
+      const unsigned shift = static_cast<unsigned>(std::countr_zero(stride));
+      const size_t num_token_shards = (build_dict_nd + stride - 1) / stride;
+      std::vector<std::vector<TokenItem>> buckets(build_workers *
+                                                  num_token_shards);
+      std::atomic<size_t> next_token_task{0};
+      RETURN_IF_FAIL(RunParallelTasks(build_workers, [&](size_t w) {
+        const size_t w_base = w * num_token_shards;
+        while (true) {
+          const size_t tid =
+              next_token_task.fetch_add(1, std::memory_order_relaxed);
+          if (tid >= token_tasks.size()) {
+            break;
+          }
+          const ChunkSliceTask task = token_tasks[tid];
+          const uint32_t bc = task.chunk_idx;
+          const ColumnarChunk& ch = build_tbl->chunks[bc];
+          const uint32_t base = chunk_base_bid[bc];
+          const ColumnarColumn& col = ch.columns[bcol_idx];
+          for (uint32_t r = task.row_begin; r < task.row_end; ++r) {
+            const uint32_t bid = base + r;
+            build_chunk_of[bid] = bc;
+            build_row_of[bid] = r;
+            const uint32_t code = col.DictCodeAt(r);
+            if (code == ColumnarColumn::kNullDictCode ||
+                code >= build_dict_nd) {
+              continue;
+            }
+            buckets[w_base + (static_cast<size_t>(code) >> shift)].push_back(
+                {code, bid});
+          }
+        }
+      }));
+      std::atomic<size_t> next_token_shard{0};
+      RETURN_IF_FAIL(RunParallelTasks(
+          std::min(build_workers, num_token_shards), [&](size_t) {
+            while (true) {
+              const size_t s =
+                  next_token_shard.fetch_add(1, std::memory_order_relaxed);
+              if (s >= num_token_shards) {
+                break;
+              }
+              for (size_t w = 0; w < build_workers; ++w) {
+                for (const TokenItem& it :
+                     buckets[(w * num_token_shards) + s]) {
+                  next_in_bucket[it.bid] = token_heads[it.code];
+                  token_heads[it.code] = it.bid;
+                }
+              }
+            }
+          }));
     }
   } else if (!sharded) {
     for (uint32_t bc = 0; bc < build_tbl->chunks.size(); ++bc) {
@@ -2117,8 +2176,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
           }
           for (size_t r = 0; r < ch.rows; ++r) {
             const uint32_t code = col.DictCodeAt(r);
-            if (col.has_null &&
-                (code == ColumnarColumn::kNullDictCode || code >= nd)) {
+            if (code == ColumnarColumn::kNullDictCode || code >= nd) {
               continue;
             }
             const uint32_t bid = base + static_cast<uint32_t>(r);
@@ -2404,8 +2462,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
               }
               for (uint32_t r = task.row_begin; r < task.row_end; ++r) {
                 const uint32_t code = col.DictCodeAt(r);
-                if (col.has_null &&
-                    (code == ColumnarColumn::kNullDictCode || code >= nd)) {
+                if (code == ColumnarColumn::kNullDictCode || code >= nd) {
                   continue;
                 }
                 const std::string_view sv = col.dict->StringEntryAt(code);
@@ -2491,7 +2548,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
                                                                             h);
   };
   auto find_str = [&](std::string_view sv) noexcept -> const uint32_t* {
-    if (token_str_fallback_ready || !sharded) {
+    if (!sharded) {
       return str_map.Find(sv);
     }
     const uint64_t h = FlatStringViewMap::HashSv(sv);
@@ -3059,8 +3116,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
             for (uint32_t r = task.row_begin; r < task.row_end; ++r) {
               const uint32_t code = pcol.DictCodeAt(r);
               const uint32_t head =
-                  (pcol.has_null &&
-                   (code == ColumnarColumn::kNullDictCode || code >= nd))
+                  (code == ColumnarColumn::kNullDictCode || code >= nd)
                       ? kColumnarEmptyBucket
                       : dict_heads[code];
               if (!handle_candidates(r, head)) {
@@ -3278,8 +3334,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
           for (uint32_t r = task.row_begin; r < task.row_end; ++r) {
             const uint32_t code = pcol.DictCodeAt(r);
             const uint32_t head =
-                (pcol.has_null && (code == ColumnarColumn::kNullDictCode ||
-                                   code >= build_dict_nd))
+                (code == ColumnarColumn::kNullDictCode || code >= build_dict_nd)
                     ? kColumnarEmptyBucket
                     : token_heads[code];
             if (!handle_candidates(r, head)) {
@@ -3315,8 +3370,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
             for (uint32_t r = task.row_begin; r < task.row_end; ++r) {
               const uint32_t code = pcol.DictCodeAt(r);
               const uint32_t head =
-                  (pcol.has_null &&
-                   (code == ColumnarColumn::kNullDictCode || code >= nd))
+                  (code == ColumnarColumn::kNullDictCode || code >= nd)
                       ? kColumnarEmptyBucket
                       : dict_heads[code];
               if (!handle_candidates(r, head)) {

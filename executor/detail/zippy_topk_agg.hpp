@@ -16,7 +16,7 @@ namespace tinylamb::relational_detail::partitioned_detail {
 // single integer/date group keys with monotone non-negative aggregates
 // (`COUNT(*)` or non-negative `SUM(INT64)`):
 //   - Direct-mapped hot table (`kHotSlots = 4096`, 16-byte interleaved
-//     `{key, agg}` slots = 64 KB) admits keys until `kHotCap` (2048) without
+//     `{key, agg}` slots = 64 KB) admits keys until `kHotCap` (1024) without
 //     ever evicting. Every admitted hot key holds its 100% exact aggregate.
 //   - Every non-admitted (cold) key accumulates into a fixed `kColdBuckets =
 //     2048` upper-bound sketch (`cold_upper_`, 16 KB). Because hot keys are
@@ -105,6 +105,12 @@ class ZippyTopKAggregator {
   bool null_key_has_val_{false};
   int64_t null_key_agg_{0};
 };
+
+// Opt-in gate: Zippy runs single-threaded over the full input and is disabled
+// by default so it does not preempt parallel Top-K paths. Enable with
+// `TINYLAMB_ENABLE_ZIPPY_TOPK=1` (overridden by
+// `TINYLAMB_DISABLE_ZIPPY_TOPK=1`).
+bool IsZippyTopKEnabled() noexcept;
 
 uint64_t ZippyTopKActivationsForTest() noexcept;
 void RecordZippyTopKActivation() noexcept;

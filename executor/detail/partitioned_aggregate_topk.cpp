@@ -1561,7 +1561,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
 
 StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
     const PartitionedColumnarAggRequest& req, const KeyProjectionMap& km) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ZIPPY_TOPK") != nullptr) {
+  if (!IsZippyTopKEnabled()) {
     return std::optional<Relation>{};
   }
   if (req.candidate_blocks.empty() || !req.preds.Empty() ||
@@ -1584,9 +1584,9 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
   if (!is_count && !is_sum) {
     return std::optional<Relation>{};
   }
-  if (is_sum && (req.order_bindings[0].order.NullsFirst() ||
-                 req.table_schema.GetColumn(req.agg_specs[0].full_col)
-                     .IsUnsigned())) {
+  if (is_sum &&
+      (req.order_bindings[0].order.NullsFirst() ||
+       req.table_schema.GetColumn(req.agg_specs[0].full_col).IsUnsigned())) {
     return std::optional<Relation>{};
   }
   if (req.stmt.Offset() >
@@ -1725,10 +1725,9 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
     }
     row.emit_vals.reserve(req.emit_bindings.size());
     for (const auto& eb : req.emit_bindings) {
-      ASSIGN_OR_RETURN(
-          Value, ev,
-          EvaluateBindingValue(eb, req.key_specs, full_keys.data(),
-                               finished_aggs, &cached_keys));
+      ASSIGN_OR_RETURN(Value, ev,
+                       EvaluateBindingValue(eb, req.key_specs, full_keys.data(),
+                                            finished_aggs, &cached_keys));
       row.emit_vals.push_back(std::move(ev));
     }
     PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));

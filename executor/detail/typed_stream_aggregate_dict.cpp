@@ -427,14 +427,13 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
       plan.aggregates.size() == 1 &&
       (slots[0] == SIZE_MAX ||
        plan.aggregates[0].aggregate->GetType() == AggregationType::kSum);
-  const bool zippy_ord_ok = !plan.order_items.empty() &&
-                            !plan.order_items[0].constant &&
-                            !plan.order_items[0].is_key &&
-                            plan.order_items[0].index == 0 &&
-                            !plan.order_ascending[0];
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ZIPPY_TOPK") == nullptr &&
-      filters.empty() && keys.size() == 1 && zippy_agg_ok && zippy_ord_ok &&
-      capacity >= 1 && capacity <= 256) {
+  const bool zippy_ord_ok =
+      !plan.order_items.empty() && !plan.order_items[0].constant &&
+      !plan.order_items[0].is_key && plan.order_items[0].index == 0 &&
+      !plan.order_ascending[0];
+  if (partitioned_detail::IsZippyTopKEnabled() && filters.empty() &&
+      keys.size() == 1 && zippy_agg_ok && zippy_ord_ok && capacity >= 1 &&
+      capacity <= 256) {
     const auto zippy_started = std::chrono::steady_clock::now();
     partitioned_detail::ZippyTopKAggregator zippy;
     if (slots[0] == SIZE_MAX) {
@@ -1205,7 +1204,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
       const size_t partition_min_domain =
           ParseDictPartitionMinDomain((env != nullptr) ? env : "");
       const uint8_t code_bytes =
-          is_narrow ? uint8_t{1} : static_cast<uint8_t>(dictionary.wide_code_bytes);
+          is_narrow ? uint8_t{1}
+                    : static_cast<uint8_t>(dictionary.wide_code_bytes);
       const bool packed = !is_narrow && (dictionary.packed_code_bits != 0);
       const bool has_num = !numeric_inputs.empty();
       const int64_t* vals_base = has_num ? numeric_inputs[0] : nullptr;
@@ -1221,7 +1221,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         if (code_bytes == 2) {
           auto* out16 = reinterpret_cast<uint16_t*>(scratch);
           for (uint32_t i = 0; i < n; ++i) {
-            out16[i] = static_cast<uint16_t>(dictionary.DictionaryCodeAt(pos + i));
+            out16[i] =
+                static_cast<uint16_t>(dictionary.DictionaryCodeAt(pos + i));
           }
         } else {
           auto* out32 = reinterpret_cast<uint32_t*>(scratch);
@@ -1234,19 +1235,20 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
       if (domain >= partition_min_domain && workers > 1) {
         // Large-domain 2-pass Radix Partitioning + L2-resident non-atomic
         // LLVM-JIT aggregation (eliminates L3 thrashing & atomic_ref RMW).
-        const uint32_t domain_bits =
-            std::max<uint32_t>(1U, static_cast<uint32_t>(std::bit_width(domain - 1)));
-        const uint32_t part_bits =
-            std::clamp<uint32_t>(domain_bits > 14U ? (domain_bits - 14U) : 4U,
-                                 4U, 8U);
+        const uint32_t domain_bits = std::max<uint32_t>(
+            1U, static_cast<uint32_t>(std::bit_width(domain - 1)));
+        const uint32_t part_bits = std::clamp<uint32_t>(
+            domain_bits > 14U ? (domain_bits - 14U) : 4U, 4U, 8U);
         const uint32_t num_parts = uint32_t{1} << part_bits;
         const uint32_t part_shift =
             domain_bits > part_bits ? (domain_bits - part_bits) : 0U;
         const uint32_t local_domain = uint32_t{1} << part_shift;
-        const uint8_t local_code_bytes = (part_shift <= 16U) ? uint8_t{2} : uint8_t{4};
+        const uint8_t local_code_bytes =
+            (part_shift <= 16U) ? uint8_t{2} : uint8_t{4};
 
         const size_t scatter_bytes =
-            (dict_rows * (local_code_bytes + (has_num ? sizeof(int64_t) : 0U))) +
+            (dict_rows *
+             (local_code_bytes + (has_num ? sizeof(int64_t) : 0U))) +
             (workers * static_cast<size_t>(local_domain) *
              sizeof(PaxCompressedJit::DictGroupAggSlot));
         if (QueryMemoryBudget::Global().CanReserve(scatter_bytes)) {
@@ -1372,8 +1374,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
                     failed.store(true, std::memory_order_relaxed);
                     break;
                   }
-                  const size_t global_base =
-                      static_cast<size_t>(p) << part_shift;
+                  const size_t global_base = static_cast<size_t>(p)
+                                             << part_shift;
                   const size_t max_lc = std::min<size_t>(
                       local_domain,
                       global_base < domain ? (domain - global_base) : 0U);
@@ -1399,7 +1401,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         }
       } else if (domain < partition_min_domain) {
         // Small/medium-domain direct AoS LLVM-JIT aggregation (avoids 2x
-        // PagedDomainAccumulator page-table indirections and branchy code loads).
+        // PagedDomainAccumulator page-table indirections and branchy code
+        // loads).
         const size_t direct_bytes =
             workers * domain * sizeof(PaxCompressedJit::DictGroupAggSlot);
         if (direct_bytes <= size_t{32} * 1024 * 1024 &&
@@ -4254,7 +4257,8 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
   }
   const auto& raw_branches = plan.filter_disjunctions[0];
   if (raw_branches.empty() ||
-      raw_branches.size() > PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches) {
+      raw_branches.size() >
+          PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches) {
     return std::optional<Relation>{};
   }
 
@@ -4344,8 +4348,8 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
       return std::optional<Relation>{};
     }
     const bool is_narrow = dict.active;
-    const bool is_wide =
-        !dict.active && (dict.wide_code_bytes == 2 || dict.wide_code_bytes == 4);
+    const bool is_wide = !dict.active && (dict.wide_code_bytes == 2 ||
+                                          dict.wide_code_bytes == 4);
     if (!is_narrow && !is_wide) {
       return std::optional<Relation>{};
     }
@@ -4357,9 +4361,8 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
     pb.dict = &dict;
     pb.code_bytes = is_narrow ? 1 : dict.wide_code_bytes;
     pb.packed = !is_narrow && (dict.packed_code_bits != 0);
-    pb.has_null_code =
-        full_col < store.column_has_null.size() &&
-        store.column_has_null[full_col] != 0;
+    pb.has_null_code = full_col < store.column_has_null.size() &&
+                       store.column_has_null[full_col] != 0;
     pb.null_code = is_narrow ? uint32_t{LSTableColumnDictionary::kNullCode}
                              : static_cast<uint32_t>(n_entries);
     pb.dict_size = static_cast<uint32_t>(n_entries);
@@ -4404,8 +4407,9 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
   if (store.total_rows > 0) {
     constexpr size_t kTileRows = 16384;
     const size_t workers = std::min<size_t>(
-        std::max<size_t>(1, ParallelWorkerCount(
-                                (store.total_rows + kTileRows - 1) / kTileRows)),
+        std::max<size_t>(
+            1, ParallelWorkerCount((store.total_rows + kTileRows - 1) /
+                                   kTileRows)),
         std::max<size_t>(1, (store.total_rows + kTileRows - 1) / kTileRows));
     std::vector<uint64_t> w_cnt(workers, 0);
     std::vector<uint64_t> w_vcnt(workers, 0);
@@ -4429,7 +4433,8 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
       uint64_t lc = 0;
       uint64_t lvc = 0;
       __int128_t ls = 0;
-      for (size_t pos = begin; pos < end && !failed.load(std::memory_order_relaxed);
+      for (size_t pos = begin;
+           pos < end && !failed.load(std::memory_order_relaxed);
            pos += kTileRows) {
         const uint32_t tile_n =
             static_cast<uint32_t>(std::min<size_t>(kTileRows, end - pos));
@@ -4447,15 +4452,13 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
           dst.bits = pb.bits.empty() ? nullptr : pb.bits.data();
           if (pb.packed) {
             if (pb.code_bytes == 2) {
-              auto* out16 =
-                  reinterpret_cast<uint16_t*>(unpack_bufs[bi].data());
+              auto* out16 = reinterpret_cast<uint16_t*>(unpack_bufs[bi].data());
               for (uint32_t i = 0; i < tile_n; ++i) {
                 out16[i] =
                     static_cast<uint16_t>(pb.dict->DictionaryCodeAt(pos + i));
               }
             } else {
-              auto* out32 =
-                  reinterpret_cast<uint32_t*>(unpack_bufs[bi].data());
+              auto* out32 = reinterpret_cast<uint32_t*>(unpack_bufs[bi].data());
               for (uint32_t i = 0; i < tile_n; ++i) {
                 out32[i] = pb.dict->DictionaryCodeAt(pos + i);
               }
@@ -4470,8 +4473,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
         if (sum_col_data != nullptr) {
           spec.val_encoding =
               PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64;
-          spec.val_ptr =
-              reinterpret_cast<const uint8_t*>(sum_col_data + pos);
+          spec.val_ptr = reinterpret_cast<const uint8_t*>(sum_col_data + pos);
           spec.sum_needs_i128 = false;
         } else {
           spec.val_encoding =
@@ -4479,7 +4481,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
         }
         PaxCompressedJit::DictDisjScalarAggResult tile_res{};
         if (!PaxCompressedJit::FusedDictDisjScalarAggChunk(tile_n, spec,
-                                                            &tile_res)) {
+                                                           &tile_res)) {
           failed.store(true, std::memory_order_relaxed);
           return;
         }

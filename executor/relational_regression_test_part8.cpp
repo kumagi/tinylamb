@@ -818,24 +818,30 @@ TEST_F(RelationalRegressionTest,
 
 TEST_F(RelationalRegressionTest, SparseStarPrunesBeforeExactProbes) {
   using namespace relational_detail;
-  std::vector<Relation> input(3);
-  input[0].schema =
-      Schema("f", {Column(ColumnName("f", "a"), ValueType::kInt64),
-                   Column(ColumnName("f", "b"), ValueType::kInt64)});
-  auto table = std::make_shared<ColumnarTable>();
-  ColumnarChunk chunk;
-  chunk.InitFromSchema(input[0].schema, 1024);
-  for (int i = 0; i < 1024; ++i) {
-    chunk.AppendRow(Row({i == 0 ? Value() : Value(i), Value(i)}));
-  }
-  table->AppendChunk(std::move(chunk));
-  input[0].columnar = std::move(table);
+  auto make_input = []() {
+    std::vector<Relation> input(3);
+    input[0].schema =
+        Schema("f", {Column(ColumnName("f", "a"), ValueType::kInt64),
+                     Column(ColumnName("f", "b"), ValueType::kInt64)});
+    auto table = std::make_shared<ColumnarTable>();
+    ColumnarChunk chunk;
+    chunk.InitFromSchema(input[0].schema, 1024);
+    for (int i = 0; i < 1024; ++i) {
+      chunk.AppendRow(Row({i == 0 ? Value() : Value(i), Value(i)}));
+    }
+    table->AppendChunk(std::move(chunk));
+    input[0].columnar = std::move(table);
+    for (size_t d = 1; d <= 2; ++d) {
+      const char* name = d == 1 ? "a" : "b";
+      input[d].schema =
+          Schema(name, {Column(ColumnName(name, "k"), ValueType::kInt64)});
+      input[d].rows = {Row({Value(1)}), Row({Value(-1000000)})};
+    }
+    return input;
+  };
   std::vector<PredicateInfo> predicates;
   for (size_t d = 1; d <= 2; ++d) {
     const char* name = d == 1 ? "a" : "b";
-    input[d].schema =
-        Schema(name, {Column(ColumnName(name, "k"), ValueType::kInt64)});
-    input[d].rows = {Row({Value(1)}), Row({Value(-1000000)})};
     PredicateInfo edge;
     edge.expression = BinaryExpressionExp(
         ColumnValueExp(ColumnName("f", name)), BinaryOperation::kEquals,
@@ -848,18 +854,51 @@ TEST_F(RelationalRegressionTest, SparseStarPrunesBeforeExactProbes) {
       {NamedExpression("a", ColumnValueExp(ColumnName("f", "a")))}, {},
       nullptr);
 
-  auto joined =
-      TryMaterializedStarJoin(input, {0, 0, 0}, predicates, statement, true);
+  {
+    const ScopedEnvVar unset_enable("TINYLAMB_ENABLE_PARACHUTE_FILTER",
+                                    nullptr);
+    const ScopedEnvVar unset_disable("TINYLAMB_DISABLE_PARACHUTE_FILTER",
+                                     nullptr);
+    auto input = make_input();
+    auto joined =
+        TryMaterializedStarJoin(input, {0, 0, 0}, predicates, statement, true);
 
-  ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
-  auto& relation = joined.Value();
-  if (!relation.has_value()) {
-    FAIL() << "Star join fell back";
+    ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
+    ASSERT_TRUE(joined.Value().has_value());
+    EXPECT_GE(joined.Value()->join_comparisons, 512U);
+    EXPECT_EQ(joined.Value()->TotalRows(), 1U);
+    ASSERT_SUCCESS(joined.Value()->ForEachRow(
+        [](const Row& row) { EXPECT_EQ(row[0], Value(1)); }));
   }
-  EXPECT_LT(relation->join_comparisons, 512U);
-  EXPECT_EQ(relation->TotalRows(), 1U);
-  ASSERT_SUCCESS(relation->ForEachRow(
-      [](const Row& row) { EXPECT_EQ(row[0], Value(1)); }));
+
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_PARACHUTE_FILTER", "1");
+    const ScopedEnvVar unset_disable("TINYLAMB_DISABLE_PARACHUTE_FILTER",
+                                     nullptr);
+    auto input = make_input();
+    auto joined =
+        TryMaterializedStarJoin(input, {0, 0, 0}, predicates, statement, true);
+
+    ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
+    ASSERT_TRUE(joined.Value().has_value());
+    EXPECT_LT(joined.Value()->join_comparisons, 512U);
+    EXPECT_EQ(joined.Value()->TotalRows(), 1U);
+    ASSERT_SUCCESS(joined.Value()->ForEachRow(
+        [](const Row& row) { EXPECT_EQ(row[0], Value(1)); }));
+  }
+
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_PARACHUTE_FILTER", "1");
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_PARACHUTE_FILTER", "1");
+    auto input = make_input();
+    auto joined =
+        TryMaterializedStarJoin(input, {0, 0, 0}, predicates, statement, true);
+
+    ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
+    ASSERT_TRUE(joined.Value().has_value());
+    EXPECT_GE(joined.Value()->join_comparisons, 512U);
+    EXPECT_EQ(joined.Value()->TotalRows(), 1U);
+  }
 }
 
 TEST_F(RelationalRegressionTest, PromoReturnThresholdCountsMatchesCanonical) {

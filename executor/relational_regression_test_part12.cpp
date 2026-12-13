@@ -1685,7 +1685,6 @@ TEST_F(RelationalRegressionTest,
     ASSERT_SUCCESS(setup.PreCommit());
   }
 
-
   const std::vector<std::string> queries{
       "SELECT id, v / w FROM NumericSortTbl WHERE w != 0 ORDER BY id;",
       "SELECT id, CAST(v AS NUMERIC) FROM NumericSortTbl ORDER BY id LIMIT 2;",
@@ -2186,6 +2185,101 @@ TEST_F(RelationalRegressionTest,
       std::vector<Row>({Row({Value(1), Value(2)}), Row({Value(2), Value(2)}),
                         Row({Value(3), Value(2)}), Row({Value(4), Value(2)}),
                         Row({Value(5), Value(1)})}));
+}
+
+TEST_F(RelationalRegressionTest, CorrelatedSingleSourceColumnarSpillNoOob) {
+  RelationalRun(
+      *rs_,
+      "CREATE TABLE Rel01R (a INT64, b INT64, k INT64, v INT64, pad STRING)");
+  RelationalRun(*rs_, "CREATE TABLE Rel01S (b INT64, c INT64)");
+  RelationalRun(*rs_, "CREATE TABLE Rel01T (a INT64, c INT64)");
+  const std::string pad_value(400, 'x');
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl_r, rs_->GetTable(writer, "Rel01R"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          tbl_r
+              .Insert(writer.txn_,
+                      Row({Value(int64_t{1}), Value(int64_t{1}), Value(i % 4),
+                           Value(i + 1), Value(std::string(pad_value))}))
+              .GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl_s, rs_->GetTable(writer, "Rel01S"));
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(
+          tbl_s.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+              .GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl_t, rs_->GetTable(writer, "Rel01T"));
+    for (int64_t i = 0; i < 25; ++i) {
+      ASSERT_SUCCESS(
+          tbl_t.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  auto context = rs_->BeginContext();
+  relational_detail::ExecutionRuntime runtime;
+  context.set_execution_runtime(&runtime);
+
+  SelectSource src_r;
+  src_r.table = "Rel01R";
+  src_r.alias = "r";
+  SelectSource src_s;
+  src_s.table = "Rel01S";
+  src_s.alias = "s";
+  src_s.join_type = JoinType::kInner;
+  src_s.join_condition = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("r", "b")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("s", "b")));
+  SelectSource src_t;
+  src_t.table = "Rel01T";
+  src_t.alias = "t";
+  src_t.join_type = JoinType::kInner;
+  src_t.join_condition = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("s", "c")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("t", "c"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("r", "a"))));
+  auto sum_expr = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp(ColumnName("r", "v")));
+  auto min_pad_expr = std::make_shared<AggregateExpression>(
+      AggregationType::kMin, ColumnValueExp(ColumnName("r", "pad")));
+  auto equal = BinaryExpressionExp(ColumnValueExp(ColumnName("r", "k")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("o", "k")));
+  SelectStatement statement(
+      {NamedExpression("s", sum_expr), NamedExpression("pmin", min_pad_expr)},
+      {}, equal);
+  statement.SetSources({src_r, src_s, src_t});
+  const Schema outer_schema("o", {Column("k", ValueType::kInt64)});
+  const relational_detail::CteMap ctes;
+
+  const size_t saved_limit = QueryMemoryBudget::Global().Limit();
+  const ScopeExit restore_budget([saved_limit]() {
+    QueryMemoryBudget::Global().ResetForTest(saved_limit);
+  });
+  QueryMemoryBudget::Global().ResetForTest(size_t{2} << 20);
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 4);
+
+  const Row outer_row({Value(int64_t{3})});
+  const relational_detail::Scope scope{.row = &outer_row,
+                                       .schema = &outer_schema};
+  auto result = relational_detail::ExecuteCorrelatedSingleSource(
+      context, statement, scope, ctes);
+
+  EXPECT_FALSE(result.has_value());
+  EXPECT_GE(runtime.relation_spills, 1U);
+  EXPECT_EQ(runtime.correlated_index_builds, 0U);
+
+  context.set_execution_runtime(nullptr);
+  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
 }
 
 }  // namespace

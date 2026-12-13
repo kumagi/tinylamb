@@ -20,6 +20,7 @@
 #include "common/runtime_filter.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
+#include "executor/detail/relational_rpt_transfer.hpp"
 #include "executor/detail/rpt_transfer_graph.hpp"
 #include "query/sql_engine.hpp"
 
@@ -183,7 +184,8 @@ TEST(RptDynamicExecutionTest, MicrobenchmarkStaticRptVsDynamicRptPlus) {
       "  Dynamic RPT+: time=%.2f ms, probes=%llu (saved=%llu, aborted=%zu), "
       "surviving=%zu\n"
       "  Speedup=%.2fx, probe_reduction=%.2fx\n",
-      static_ms, static_cast<unsigned long long>(static_res.probe_checks_performed),
+      static_ms,
+      static_cast<unsigned long long>(static_res.probe_checks_performed),
       static_res.surviving_rows[0].size(), dyn_ms,
       static_cast<unsigned long long>(dyn_res.probe_checks_performed),
       static_cast<unsigned long long>(dyn_res.probe_checks_saved),
@@ -258,8 +260,8 @@ TEST(RptDynamicExecutionTest, RuntimeFilterGroupDynamicBypassAndRealSqlParity) {
     ASSIGN_OR_ASSERT_FAIL(Table, d_sel, db->GetTable(ctx, "d_sel"));
     for (int64_t i = 0; i < 6000; ++i) {
       ASSERT_SUCCESS(
-          fact.Insert(ctx.txn_, Row({Value(i % 1000), Value(i % 1000),
-                                     Value(i % 17)}))
+          fact.Insert(ctx.txn_,
+                      Row({Value(i % 1000), Value(i % 1000), Value(i % 17)}))
               .GetStatus());
     }
     for (int64_t k = 0; k < 950; ++k) {
@@ -308,6 +310,102 @@ TEST(RptDynamicExecutionTest, RuntimeFilterGroupDynamicBypassAndRealSqlParity) {
   }
 
   db->DeleteAll();
+}
+
+TEST(RptDynamicExecutionTest, BuildScanBindingSortSatisfiesStrictWeakOrdering) {
+  auto make_group = [](size_t distinct, bool sample, double target_pass_rate,
+                       bool bypass) {
+    RuntimeFilterBuilder builder;
+    for (size_t k = 0; k < distinct; ++k) {
+      builder.Observe(static_cast<int64_t>(k));
+    }
+    auto g = builder.Build();
+    if (sample && g != nullptr) {
+      g->EnableDynamicBypass(/*sample_window=*/100,
+                             /*max_useful_pass_rate=*/bypass ? 0.50 : 0.99);
+      const size_t passes = static_cast<size_t>(target_pass_rate * 100.0);
+      for (size_t i = 0; i < 100; ++i) {
+        const int64_t key =
+            (i < passes)
+                ? static_cast<int64_t>(i % std::max<size_t>(1, distinct))
+                : static_cast<int64_t>(1'000'000 + i);
+        (void)g->Reject(key);
+      }
+    }
+    return g;
+  };
+
+  // Classic non-transitive cycle under the old comparator:
+  //   A(sampled pass=0.10, distinct=100), B(sampled pass=0.50, distinct=10),
+  //   C(unsampled, distinct=50) -> A < B < C < A.
+  // Replicate across 32 filters with RejectAll and bypassed entries to force
+  // introsort (quicksort + insertion sort).
+  std::vector<relational_detail::RelationalRptFilter> filters;
+  std::vector<slot_t> proj;
+  slot_t col = 0;
+
+  auto push_filter = [&](std::shared_ptr<const RuntimeFilterGroup> g) {
+    filters.push_back(relational_detail::RelationalRptFilter{
+        .full_col = col,
+        .type = ValueType::kInt64,
+        .group = std::move(g),
+        .direction = RptTransferDirection::kForward,
+    });
+    proj.push_back(col);
+    ++col;
+  };
+
+  auto reject_all = RuntimeFilterBuilder{}.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(reject_all, nullptr);
+  ASSERT_TRUE(reject_all->RejectsAll());
+
+  auto g_unsampled_50 = make_group(50, /*sample=*/false, 0.0, false);
+  auto g_sampled_50pct = make_group(10, /*sample=*/true, 0.50, false);
+  auto g_sampled_10pct = make_group(100, /*sample=*/true, 0.10, false);
+  auto g_unsampled_20 = make_group(20, /*sample=*/false, 0.0, false);
+  auto g_bypassed = make_group(90, /*sample=*/true, 0.90, /*bypass=*/true);
+  ASSERT_TRUE(g_bypassed->IsDynamicallyBypassed());
+
+  for (int rep = 0; rep < 6; ++rep) {
+    push_filter(g_unsampled_50);
+    push_filter(g_sampled_50pct);
+    push_filter(g_sampled_10pct);
+    push_filter(g_unsampled_20);
+    push_filter(g_bypassed);
+  }
+  push_filter(reject_all);
+  push_filter(nullptr);
+
+  const ScanRuntimeFilter binding =
+      relational_detail::BuildScanBindingFromRptFilters(filters, proj);
+
+  ASSERT_TRUE(binding.enabled());
+  EXPECT_EQ(binding.group, reject_all);
+  ASSERT_EQ(binding.extra.size(), 7U);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(binding.extra[i].group, g_sampled_10pct) << "i=" << i;
+  }
+  EXPECT_EQ(binding.extra[6].group, g_sampled_50pct);
+
+  // Without duplicates or RejectAll, verify sampled < unsampled and
+  // unsampled ordered by DistinctKeys, with bypassed skipped.
+  std::vector<relational_detail::RelationalRptFilter> distinct_filters = {
+      {.full_col = 0, .type = ValueType::kInt64, .group = g_unsampled_50},
+      {.full_col = 1, .type = ValueType::kInt64, .group = g_sampled_50pct},
+      {.full_col = 2, .type = ValueType::kInt64, .group = g_bypassed},
+      {.full_col = 3, .type = ValueType::kInt64, .group = g_sampled_10pct},
+      {.full_col = 4, .type = ValueType::kInt64, .group = g_unsampled_20},
+  };
+  const ScanRuntimeFilter ordered =
+      relational_detail::BuildScanBindingFromRptFilters(distinct_filters,
+                                                        {0, 1, 2, 3, 4});
+
+  ASSERT_TRUE(ordered.enabled());
+  EXPECT_EQ(ordered.group, g_sampled_10pct);
+  ASSERT_EQ(ordered.extra.size(), 3U);
+  EXPECT_EQ(ordered.extra[0].group, g_sampled_50pct);
+  EXPECT_EQ(ordered.extra[1].group, g_unsampled_20);
+  EXPECT_EQ(ordered.extra[2].group, g_unsampled_50);
 }
 
 }  // namespace

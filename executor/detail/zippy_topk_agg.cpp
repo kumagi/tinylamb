@@ -3,11 +3,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <string_view>
+
+#include "common/platform/process.hpp"
 
 namespace tinylamb::relational_detail::partitioned_detail {
 
 namespace {
 std::atomic<uint64_t> g_zippy_topk_activations{0};
+
+inline bool IsEnvTruthy(const char* name) noexcept {
+  const char* env = ::tinylamb::platform::GetEnv(name);
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+         std::string_view(env) != "false";
+}
 
 inline bool CheckedAddNonNeg(int64_t a, int64_t b, int64_t* out) noexcept {
   if (b < 0) {
@@ -16,6 +25,11 @@ inline bool CheckedAddNonNeg(int64_t a, int64_t b, int64_t* out) noexcept {
   return !__builtin_add_overflow(a, b, out);
 }
 }  // namespace
+
+bool IsZippyTopKEnabled() noexcept {
+  return IsEnvTruthy("TINYLAMB_ENABLE_ZIPPY_TOPK") &&
+         !IsEnvTruthy("TINYLAMB_DISABLE_ZIPPY_TOPK");
+}
 
 uint64_t ZippyTopKActivationsForTest() noexcept {
   return g_zippy_topk_activations.load(std::memory_order_relaxed);
@@ -218,8 +232,13 @@ void ZippyTopKAggregator::AddNullValKey(int64_t key) noexcept {
       if (hot_count_ >= kHotCap) {
         frozen_ = true;
       }
+      return;
     }
   }
+  // Key could not be admitted to the hot table (2-way pair collision or
+  // frozen_): mark cold_used_ so TryExtractExactTopK cannot drop this NULL
+  // group when hot groups alone do not certify topk_cap strictly above 0.
+  cold_used_ = true;
 }
 
 void ZippyTopKAggregator::AddNullKeySum(int64_t val) noexcept {
@@ -237,9 +256,7 @@ void ZippyTopKAggregator::AddNullKeySum(int64_t val) noexcept {
   null_key_has_val_ = true;
 }
 
-void ZippyTopKAggregator::AddNullKeyNullVal() noexcept {
-  has_null_key_ = true;
-}
+void ZippyTopKAggregator::AddNullKeyNullVal() noexcept { has_null_key_ = true; }
 
 void ZippyTopKAggregator::AddSumBatch(const int64_t* keys, const int64_t* vals,
                                       size_t n) noexcept {
@@ -336,7 +353,7 @@ bool ZippyTopKAggregator::TryExtractExactTopK(size_t topk_cap,
   }
 
   const int64_t max_cold = MaxColdUpper();
-  if (!cold_used_ || max_cold == 0) {
+  if (!cold_used_) {
     std::sort(out->begin(), out->end(), [](const Entry& a, const Entry& b) {
       if (a.agg_is_null != b.agg_is_null) {
         return !a.agg_is_null;
@@ -377,9 +394,8 @@ bool ZippyTopKAggregator::TryExtractExactTopK(size_t topk_cap,
     return false;
   }
 
-  std::erase_if(*out, [tau](const Entry& e) {
-    return e.agg_is_null || e.agg < tau;
-  });
+  std::erase_if(*out,
+                [tau](const Entry& e) { return e.agg_is_null || e.agg < tau; });
   std::sort(out->begin(), out->end(), [](const Entry& a, const Entry& b) {
     if (a.agg != b.agg) {
       return a.agg > b.agg;

@@ -19,7 +19,8 @@ class TransactionContext;
 namespace tinylamb::relational_detail {
 
 // Telemetry for VLDB'26 SplitJoin (cyclic light/heavy degree-split joins and
-// VLDB'26 Per-Split Query Plans with specialized physical plans per skew split).
+// VLDB'26 Per-Split Query Plans with specialized physical plans per skew
+// split).
 struct SplitJoinStats {
   size_t triangles_executed{0};
   size_t chain_joins_executed{0};
@@ -37,14 +38,17 @@ struct SplitJoinStats {
 
 struct SplitJoinOptions {
   // Degree threshold Delta separating Light (deg <= Delta) and Heavy
-  // (deg > Delta) keys. When 0, defaults to max(16, ceil(sqrt(max(|R|,|S|,|T|)))).
+  // (deg > Delta) keys. When 0, defaults to max(16,
+  // ceil(sqrt(max(|R|,|S|,|T|)))).
   size_t degree_threshold{0};
 };
 
 // Returns false when TINYLAMB_DISABLE_SPLIT_JOIN is set to a truthy value.
 [[nodiscard]] bool IsSplitJoinEnabled();
 
-// Returns false when TINYLAMB_DISABLE_PER_SPLIT_PLAN is set to a truthy value.
+// Opt-in gate: returns true only when TINYLAMB_ENABLE_PER_SPLIT_PLAN is set to
+// a truthy value and TINYLAMB_DISABLE_PER_SPLIT_PLAN is not set to a truthy
+// value.
 [[nodiscard]] bool IsPerSplitPlanEnabled();
 
 // Fast syntactic check: true when a SelectStatement has >= 3 all-INNER/CROSS
@@ -74,8 +78,8 @@ void ResetLastSplitJoinStats();
 //   returns the complete joined `Relation` and removes consumed equality
 //   predicates from `join_residual`.
 // - When `non_absorbed_count > 3` and a triangle `{r, s, t}` exists, folds the
-//   triangle into `relations[r]`, marks `absorbed[s] = 1` and `absorbed[t] = 1`,
-//   remaps `predicates` referencing `s` or `t` to `r`, and returns
+//   triangle into `relations[r]`, marks `absorbed[s] = 1` and `absorbed[t] =
+//   1`, remaps `predicates` referencing `s` or `t` to `r`, and returns
 //   `std::nullopt` so the caller continues joining the remaining relations.
 // - Returns `std::nullopt` without modifying inputs if no eligible cyclic
 //   triangle exists or SplitJoin is disabled.
@@ -86,8 +90,8 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     size_t non_absorbed_count, SplitJoinStats* stats = nullptr,
     const SplitJoinOptions& options = {});
 
-// VLDB'26 Per-Split Query Plans for 3-way chain equi-joins R(a) ⋈ S(a,b) ⋈ T(b).
-// Partitions the bridge relation S into disjoint skew splits based on
+// VLDB'26 Per-Split Query Plans for 3-way chain equi-joins R(a) ⋈ S(a,b) ⋈
+// T(b). Partitions the bridge relation S into disjoint skew splits based on
 // (deg_R(a), deg_T(b)), immediately pruning non-matching splits and executing
 // opposite physical join orders per split:
 //   - Split A (deg_R(a) <= deg_T(b)): (S_A ⋈ R) ⋈ T
