@@ -84,7 +84,13 @@ class ColumnVector {
   [[nodiscard]] bool IsUnsigned() const { return unsigned_; }
   void SetUnsigned(bool value) { unsigned_ = value; }
   [[nodiscard]] bool IsHeterogeneous() const { return heterogeneous_; }
+  [[nodiscard]] bool AllowHeterogeneous() const noexcept {
+    return allow_heterogeneous_;
+  }
   void SetAllowHeterogeneous(bool allow) { allow_heterogeneous_ = allow; }
+  [[nodiscard]] size_t RecycledStringCountForTest() const noexcept {
+    return string_spare_.size();
+  }
   // Returns false (and changes nothing) when the column is not empty. Callers
   // that rely on the rebind must check the result; the old void form silently
   // left the old type in place while the caller believed it had changed.
@@ -119,6 +125,7 @@ class ColumnVector {
     std::vector<int64_t>().swap(integers_);
     std::vector<double>().swap(doubles_);
     std::vector<std::string>().swap(strings_);
+    std::vector<std::string>().swap(string_spare_);
     std::vector<Value>().swap(nested_);
     return true;
   }
@@ -148,6 +155,8 @@ class ColumnVector {
  private:
   void ObserveCollation(const Value& value);
   void ObserveSourceCollation(const ColumnVector& source);
+  void PushRecycledString(std::string_view sv);
+  void PushRecycledEmptyString();
   void AppendDefault();
   void EnsureNullBit(size_t index, bool is_null);
   void MaterializeInferredStorage();
@@ -165,6 +174,7 @@ class ColumnVector {
   std::vector<int64_t> integers_;
   std::vector<double> doubles_;
   std::vector<std::string> strings_;
+  std::vector<std::string> string_spare_;
   std::vector<Value> nested_;
 };
 
@@ -213,22 +223,49 @@ class DataChunk {
   [[nodiscard]] const RowPosition& PositionAt(size_t row_index) const {
     // CHECK is active in release builds; assert() vanishes under NDEBUG and
     // leaves the vector subscript unchecked.
-    CHECK_MSG(row_index < size_, "DataChunk::PositionAt out of range");
-    if (row_index >= positions_.size()) {
+    CHECK_MSG(row_index < Size(), "DataChunk::PositionAt out of range");
+    const size_t phys = MapRowIndex(row_index);
+    if (phys >= positions_.size()) {
       static const RowPosition kInvalidPos{};
       return kInvalidPos;
     }
-    return positions_[row_index];
+    return positions_[phys];
   }
   void SetPositionAt(size_t row_index, RowPosition pos) {
-    CHECK_MSG(row_index < size_, "DataChunk::SetPositionAt out of range");
+    CHECK_MSG(row_index < Size(), "DataChunk::SetPositionAt out of range");
+    const size_t phys = MapRowIndex(row_index);
     if (positions_.size() < size_) {
       positions_.resize(size_);
     }
-    positions_[row_index] = pos;
+    positions_[phys] = pos;
   }
-  [[nodiscard]] size_t Size() const { return size_; }
-  [[nodiscard]] bool Empty() const { return size_ == 0; }
+  [[nodiscard]] size_t Size() const {
+    return has_selection_ ? selection_.size() : size_;
+  }
+  [[nodiscard]] bool Empty() const { return Size() == 0; }
+  [[nodiscard]] size_t PhysicalSize() const noexcept { return size_; }
+  [[nodiscard]] bool HasSelection() const noexcept { return has_selection_; }
+  [[nodiscard]] std::span<const uint32_t> Selection() const noexcept {
+    return selection_;
+  }
+  [[nodiscard]] size_t MapRowIndex(size_t logical_index) const noexcept {
+    return has_selection_ ? static_cast<size_t>(selection_[logical_index])
+                          : logical_index;
+  }
+  // Attaches a lazy selection vector referencing physical row indices in
+  // `[0, PhysicalSize())`. Downstream operators that support selection inputs
+  // avoid copying columns until MaterializeSelection() is invoked.
+  void SetSelection(std::span<const uint32_t> physical_indices);
+  // Composes a logical selection (`[0, Size())`) onto the current chunk in
+  // place without copying column data.
+  void ApplySelectionInPlace(std::span<const uint32_t> logical_indices);
+  // Slices the logical row view to `[offset, offset + count)` in place without
+  // copying column data.
+  void SliceInPlace(size_t offset, size_t count);
+  // Compacts the chunk so `HasSelection() == false` and every ColumnVector has
+  // dense physical storage matching `Size()`. When `scratch` is supplied, its
+  // buffers are reused to avoid fresh allocations.
+  void MaterializeSelection(DataChunk* scratch = nullptr);
   [[nodiscard]] size_t ColumnCount() const { return columns_.size(); }
   [[nodiscard]] bool HasLayout(const Schema& schema) const;
   // Like HasLayout, and also verifies the chunk's column names match `schema`
@@ -272,12 +309,28 @@ class DataChunk {
 
  private:
   void EnsureLayout(const Row& row);
+  [[nodiscard]] const RowPosition& PositionAtPhysical(
+      size_t phys_index) const noexcept {
+    if (phys_index >= positions_.size()) {
+      static const RowPosition kInvalidPos{};
+      return kInvalidPos;
+    }
+    return positions_[phys_index];
+  }
+  void AppendGatherPhysical(const DataChunk& source,
+                            const uint32_t* phys_selection, size_t count);
+  void AppendGatherProjectedPhysical(const DataChunk& source,
+                                     const uint32_t* phys_selection,
+                                     size_t count,
+                                     std::span<const size_t> projected_cols);
 
   std::vector<ColumnVector> columns_;
   std::vector<std::string> column_names_;
   std::vector<ZoneMap> zone_maps_;
   std::vector<RowPosition> positions_;
+  std::vector<uint32_t> selection_;
   size_t size_{0};
+  bool has_selection_{false};
   bool schema_fixed_{false};
   bool rebind_on_first_row_{true};
 };

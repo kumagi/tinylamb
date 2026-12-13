@@ -2072,6 +2072,13 @@ Status OocCrossJoinBuildSink::Consume(PipelineContext* /*pctx*/,
   return cross_ctx_->right_store->AppendChunk(input);
 }
 
+Status OocCrossJoinBuildSink::OnSpillRequested(PipelineContext* /*pctx*/) {
+  if (cross_ctx_ != nullptr && cross_ctx_->right_store != nullptr) {
+    return cross_ctx_->right_store->ForceSpill();
+  }
+  return Status::kSuccess;
+}
+
 StatusOr<std::shared_ptr<PipelineSource>> OocCrossJoinBuildSink::Finalize(
     PipelineContext* /*pctx*/) {
   RETURN_IF_FAIL(cross_ctx_->right_store->Seal());
@@ -2156,6 +2163,7 @@ Status OocCrossJoinProbeSource::Open(PipelineContext* ctx) try {
   flushing_right_unmatched_ = false;
   right_outer_done_ = false;
   right_flush_global_idx_ = 0;
+  spilled_right_resets_ = 0;
   if (left_.source != nullptr) {
     RETURN_IF_FAIL(left_.source->Open(ctx));
   }
@@ -2323,10 +2331,8 @@ Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
         }
       }
       if (left_block_.capacity() == 0) {
-        left_block_.reserve(right_cached_
-                                ? std::min(in_left_chunk_.Size() - in_left_idx_,
-                                           max_bytes / sizeof(LeftEntry))
-                                : size_t{1});
+        left_block_.reserve(std::min(in_left_chunk_.Size() - in_left_idx_,
+                                     max_bytes / sizeof(LeftEntry)));
       }
       Row r = in_left_chunk_.RowAt(in_left_idx_);
       const RowPosition pos = in_left_chunk_.PositionAt(in_left_idx_);
@@ -2342,12 +2348,6 @@ Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
       cur_bytes += add;
       left_block_charged_bytes_ += add;
       left_block_.push_back(LeftEntry{.row = std::move(r), .pos = pos});
-      // When right_store is too large to cache, left-major output must rewind
-      // right_store per left row anyway, so buffering extra left rows wastes
-      // budget without saving passes.
-      if (!right_cached_) {
-        break;
-      }
     }
     return Status::kSuccess;
   } catch (const std::bad_alloc&) {
@@ -2537,37 +2537,29 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
     }
 
     if (scanning_right_) {
-      // Left-major order (the legacy contract): emit every right partner of
-      // one left row before advancing to the next left row. A single shared
-      // right pass would instead be right-major and change the output of
-      // LIMIT / window / streaming consumers.
       size_t pair_evals = 0;
-      while (out->Size() < max_rows) {
-        if ((++pair_evals & 1023U) == 0) {
-          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
-        }
-        if (left_scan_idx_ >= left_block_.size()) {
-          scanning_right_ = false;
-          if (left_outer || semi || anti) {
-            flushing_left_unmatched_ = true;
-            left_flush_idx_ = 0;
-          } else {
-            left_block_.clear();
+      if (right_cached_) {
+        // In-memory cached right side: exact left-major order with zero I/O.
+        while (out->Size() < max_rows) {
+          if ((++pair_evals & 1023U) == 0) {
+            RETURN_IF_FAIL(CheckPipelineCancel(ctx));
           }
-          break;
-        }
-        if (!right_pass_at_start_) {
-          if (!right_cached_) {
-            RETURN_IF_FAIL(cross_ctx_->right_store->ResetCursor());
-            cur_right_chunk_.Reset();
+          if (left_scan_idx_ >= left_block_.size()) {
+            scanning_right_ = false;
+            if (left_outer || semi || anti) {
+              flushing_left_unmatched_ = true;
+              left_flush_idx_ = 0;
+            } else {
+              left_block_.clear();
+            }
+            break;
           }
-          right_cache_chunk_idx_ = 0;
-          cur_right_row_idx_ = 0;
-          cur_right_global_idx_ = 0;
-          right_pass_at_start_ = true;
-        }
-        Row rr;
-        if (right_cached_) {
+          if (!right_pass_at_start_) {
+            right_cache_chunk_idx_ = 0;
+            cur_right_row_idx_ = 0;
+            cur_right_global_idx_ = 0;
+            right_pass_at_start_ = true;
+          }
           while (right_cache_chunk_idx_ < right_cache_.size() &&
                  cur_right_row_idx_ >=
                      right_cache_[right_cache_chunk_idx_].Size()) {
@@ -2579,44 +2571,88 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
             right_pass_at_start_ = false;
             continue;
           }
-          rr = right_cache_[right_cache_chunk_idx_].RowAt(cur_right_row_idx_++);
-        } else {
-          if (cur_right_row_idx_ >= cur_right_chunk_.Size()) {
+          const Row rr =
+              right_cache_[right_cache_chunk_idx_].RowAt(cur_right_row_idx_++);
+          const uint64_t right_gidx = cur_right_global_idx_++;
+          LeftEntry& le = left_block_[left_scan_idx_];
+          if ((semi || anti) && le.matched) {
+            ++left_scan_idx_;
+            right_pass_at_start_ = false;
+            continue;
+          }
+          ASSIGN_OR_RETURN(bool, ok, PairPasses(le.row, rr));
+          if (!ok) {
+            continue;
+          }
+          if (kind == JoinKind::kSingle && ++le.matches > 1) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "single join matched more than once");
+          }
+          le.matched = true;
+          if (right_outer) {
+            SetBit(&right_matched_bits_, right_gidx);
+          }
+          if (!semi && !anti) {
+            out->Append(le.row + rr, le.pos);
+          }
+        }
+      } else {
+        // True Block Nested Loop for spilled right side (`OOC-14`): scan
+        // `right_store` ONCE per `left_block_` (O((|L|/|B_L|)*|R|) disk I/O
+        // instead of O(|L|*|R|)), keeping left-major order within each
+        // `(left_block_, cur_right_chunk_)` pair.
+        while (out->Size() < max_rows) {
+          if ((++pair_evals & 1023U) == 0) {
+            RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+          }
+          if (!right_pass_at_start_ || left_scan_idx_ >= left_block_.size()) {
+            if (right_pass_at_start_) {
+              cur_right_global_idx_ += cur_right_chunk_.Size();
+            }
             cur_right_chunk_.Reset();
             cur_right_row_idx_ = 0;
+            left_scan_idx_ = 0;
             ASSIGN_OR_RETURN(
                 bool, got,
                 cross_ctx_->right_store->NextChunk(&cur_right_chunk_));
-            if (!got) {
-              // This left row has seen every right row; restart for the next.
-              ++left_scan_idx_;
+            if (!got || cur_right_chunk_.Empty()) {
+              scanning_right_ = false;
               right_pass_at_start_ = false;
-              continue;
+              if (left_outer || semi || anti) {
+                flushing_left_unmatched_ = true;
+                left_flush_idx_ = 0;
+              } else {
+                left_block_.clear();
+              }
+              break;
             }
+            right_pass_at_start_ = true;
           }
-          rr = cur_right_chunk_.RowAt(cur_right_row_idx_++);
-        }
-        const uint64_t right_gidx = cur_right_global_idx_++;
-        LeftEntry& le = left_block_[left_scan_idx_];
-        if ((semi || anti) && le.matched) {
-          ++left_scan_idx_;
-          right_pass_at_start_ = false;
-          continue;
-        }
-        ASSIGN_OR_RETURN(bool, ok, PairPasses(le.row, rr));
-        if (!ok) {
-          continue;
-        }
-        if (kind == JoinKind::kSingle && ++le.matches > 1) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "single join matched more than once");
-        }
-        le.matched = true;
-        if (right_outer) {
-          SetBit(&right_matched_bits_, right_gidx);
-        }
-        if (!semi && !anti) {
-          out->Append(le.row + rr, le.pos);
+          LeftEntry& le = left_block_[left_scan_idx_];
+          if (((semi || anti) && le.matched) ||
+              cur_right_row_idx_ >= cur_right_chunk_.Size()) {
+            ++left_scan_idx_;
+            cur_right_row_idx_ = 0;
+            continue;
+          }
+          const uint64_t right_gidx =
+              cur_right_global_idx_ + cur_right_row_idx_;
+          const Row rr = cur_right_chunk_.RowAt(cur_right_row_idx_++);
+          ASSIGN_OR_RETURN(bool, ok, PairPasses(le.row, rr));
+          if (!ok) {
+            continue;
+          }
+          if (kind == JoinKind::kSingle && ++le.matches > 1) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "single join matched more than once");
+          }
+          le.matched = true;
+          if (right_outer) {
+            SetBit(&right_matched_bits_, right_gidx);
+          }
+          if (!semi && !anti) {
+            out->Append(le.row + rr, le.pos);
+          }
         }
       }
       continue;
@@ -2645,7 +2681,10 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       }
       continue;
     }
-    RETURN_IF_FAIL(cross_ctx_->right_store->ResetCursor());
+    if (!right_cached_) {
+      RETURN_IF_FAIL(cross_ctx_->right_store->ResetCursor());
+      ++spilled_right_resets_;
+    }
     cur_right_chunk_.Reset();
     cur_right_row_idx_ = 0;
     cur_right_global_idx_ = 0;

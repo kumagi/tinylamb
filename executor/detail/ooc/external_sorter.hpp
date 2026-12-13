@@ -83,6 +83,10 @@ class ExternalSorter {
       size_t sql_key_count) const noexcept;
   void RecordSkippedRow() noexcept { ++total_rows_; }
 
+  // Cooperatively flushes buffered in-memory rows to a sorted spill run and
+  // releases unused grant headroom (used by PipelineSink::OnSpillRequested).
+  [[nodiscard]] Status ForceSpillCurrentRun();
+
   // Completes input phase, flushes any remaining run, and reduces spilled runs
   // via intermediate merge passes until a single streaming K-way pass can
   // emit directly into `NextRow`/`NextChunk`.
@@ -114,13 +118,23 @@ class ExternalSorter {
  private:
   struct MergeStream {
     std::unique_ptr<SpillSegmentReader> reader;
-    std::optional<RowBlockStreamReader> row_stream;
+    DataChunk chunk_buf;
+    size_t chunk_row_idx{0};
+    std::vector<Row> row_buf;
+    size_t row_buf_idx{0};
+    std::string decode_scratch;
     Row current_row;
     bool has_row{false};
-    // Preserves a row decoded from `row_stream` if `RefreshStreamKey` fails
+    // Preserves a row decoded from the active block if `RefreshStreamKey` fails
     // so a retry can re-emit `current_row` without dropping the next row.
     std::optional<Row> pushback_row;
     bool eof{false};
+    // Normalized 8-byte memcomparable prefix of key 0 (`OOC-06`) so most loser
+    // tree comparisons resolve in a single integer compare without inspecting
+    // `Value` variants or dereferencing strings.
+    uint64_t key0_preview{0};
+    uint8_t key0_null_rank{1};  // 0 = NULLS FIRST, 1 = non-NULL, 2 = NULLS LAST
+    uint8_t key0_kind{0};       // 0 = unsupported/none, 1..7 = PreviewKind
     // P34/61: owned copy of the current row's key columns (deep Value
     // copies; a copied VarChar materializes its data, so scratch reuse
     // cannot dangle).  The K-way merge compares these compact, contiguous

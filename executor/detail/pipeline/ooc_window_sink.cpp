@@ -290,17 +290,20 @@ class SegmentIndexedReader {
     cached_rows_.clear();
     cached_block_first_row_ = std::numeric_limits<uint64_t>::max();
     cached_block_row_count_ = 0;
+    next_block_first_row_ = std::numeric_limits<uint64_t>::max();
+    next_block_offset_ = 0;
+    next_block_valid_ = false;
     uint64_t next_row = 0;
     // Build a bounded sparse block directory from row-block headers only.
-    // Capping the directory at kMaxBlockEntries (~6 KiB) with stride-doubling
-    // keeps memory strictly O(1) even on multi-million-row skewed partitions,
-    // while ReadAt binary-searches to the nearest anchor and skips headers.
-    static constexpr size_t kMaxBlockEntries = 256;
+    // Capping at 8192 entries (~192 KiB max) keeps memory strictly O(1) while
+    // eliminating stride-doubling on partitions up to millions of rows, and
+    // ReadAt streams sequential next blocks in O(1) with zero seeks (`OOC-11`).
+    static constexpr size_t kMaxBlockEntries = 8192;
     size_t stride = 1;
     size_t block_idx = 0;
     std::array<uint32_t, 2> header{0, 0};
     try {
-      blocks_.reserve(std::min<size_t>(kMaxBlockEntries, 32));
+      blocks_.reserve(std::min<size_t>(kMaxBlockEntries, 64));
       while (!reader_.Eof()) {
         const uint64_t off = reader_.Offset();
         RETURN_IF_FAIL(reader_.ReadExact(header.data(), sizeof(header)));
@@ -348,6 +351,38 @@ class SegmentIndexedReader {
           cached_rows_[static_cast<size_t>(row_idx - cached_block_first_row_)];
       return Status::kSuccess;
     }
+    // O(1) zero-seek sequential advance: when the caller steps from the end of
+    // block K straight into block K+1, `reader_` is already parked at the start
+    // of block K+1 so we stream it directly without seeking or re-scanning.
+    if (next_block_valid_ && row_idx == next_block_first_row_ &&
+        reader_.Offset() == next_block_offset_) {
+      uint64_t cur_first_row = next_block_first_row_;
+      cached_rows_.clear();
+      cached_block_first_row_ = std::numeric_limits<uint64_t>::max();
+      cached_block_row_count_ = 0;
+      next_block_valid_ = false;
+      while (!reader_.Eof()) {
+        ASSIGN_OR_RETURN(bool, got_block,
+                         ReadRowBlock(&reader_, &cached_rows_, &scratch_));
+        if (!got_block) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "SegmentIndexedReader failed to read sequential block");
+        }
+        if (cached_rows_.empty()) {
+          continue;
+        }
+        cached_block_first_row_ = cur_first_row;
+        cached_block_row_count_ = cached_rows_.size();
+        next_block_first_row_ = cur_first_row + cached_rows_.size();
+        next_block_offset_ = reader_.Offset();
+        next_block_valid_ = !reader_.Eof();
+        *out = cached_rows_[0];
+        return Status::kSuccess;
+      }
+      return StatusError(StatusCode::kCorrupt,
+                         "SegmentIndexedReader sequential advance hit EOF");
+    }
     auto it = std::upper_bound(blocks_.begin(), blocks_.end(), row_idx,
                                [](uint64_t target, const BlockEntry& b) {
                                  return target < b.first_row;
@@ -359,6 +394,7 @@ class SegmentIndexedReader {
     --it;
     uint64_t cur_off = it->offset;
     uint64_t cur_first_row = it->first_row;
+    next_block_valid_ = false;
     RETURN_IF_FAIL(reader_.Seek(cur_off));
     // Advance past intermediate blocks (header-only) until the block
     // containing `row_idx` is reached.
@@ -391,6 +427,9 @@ class SegmentIndexedReader {
         }
         cached_block_first_row_ = cur_first_row;
         cached_block_row_count_ = cached_rows_.size();
+        next_block_first_row_ = cur_first_row + cached_rows_.size();
+        next_block_offset_ = reader_.Offset();
+        next_block_valid_ = !reader_.Eof();
         *out = cached_rows_[local_idx];
         return Status::kSuccess;
       }
@@ -415,6 +454,9 @@ class SegmentIndexedReader {
   std::vector<Row> cached_rows_;
   uint64_t cached_block_first_row_{std::numeric_limits<uint64_t>::max()};
   uint64_t cached_block_row_count_{0};
+  uint64_t next_block_first_row_{std::numeric_limits<uint64_t>::max()};
+  uint64_t next_block_offset_{0};
+  bool next_block_valid_{false};
   uint64_t total_rows_{0};
   std::string scratch_;
 };
@@ -1423,7 +1465,9 @@ class StreamingWindowAggState {
            fn == "MIN" || fn == "MAX" || fn == "BIT_AND" || fn == "BIT_OR" ||
            fn == "BIT_XOR" || fn == "LOGICAL_AND" || fn == "LOGICAL_OR" ||
            fn == "ANY_VALUE" || fn == "FIRST_VALUE" || fn == "LAST_VALUE" ||
-           fn == "NTH_VALUE";
+           fn == "NTH_VALUE" || fn == "VAR_POP" || fn == "VAR_SAMP" ||
+           fn == "VARIANCE" || fn == "STDDEV_POP" || fn == "STDDEV_SAMP" ||
+           fn == "STDDEV";
   }
 
   [[nodiscard]] static bool SupportsInvertibleSubtract(
@@ -1495,6 +1539,9 @@ class StreamingWindowAggState {
     logical_trues_ = 0;
     logical_falses_ = 0;
     bit_ones_.fill(0);
+    welford_mean_ = 0;
+    welford_m2_ = 0;
+    welford_non_finite_ = false;
     any_double_ = false;
     has_best_ = false;
     best_is_nan_ = false;
@@ -1737,6 +1784,31 @@ class StreamingWindowAggState {
       bit_acc_ ^= v.value.int_value;
       return Status::kSuccess;
     }
+    if (fn_ == "VAR_POP" || fn_ == "VAR_SAMP" || fn_ == "VARIANCE" ||
+        fn_ == "STDDEV_POP" || fn_ == "STDDEV_SAMP" || fn_ == "STDDEV") {
+      double dv = 0.0;
+      if (v.type == ValueType::kDouble) {
+        dv = v.value.double_value;
+      } else if (v.type == ValueType::kInt64) {
+        dv = v.IsUnsigned()
+                 ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+                 : static_cast<double>(v.value.int_value);
+      } else {
+        return StatusError(StatusCode::kInvalidArgument,
+                           fn_ + " requires numeric arguments");
+      }
+      if (std::isnan(dv) || std::isinf(dv)) {
+        welford_non_finite_ = true;
+      } else if (!welford_non_finite_) {
+        const auto x = static_cast<platform::ExtendedFloat>(dv);
+        const platform::ExtendedFloat delta = x - welford_mean_;
+        welford_mean_ +=
+            delta / static_cast<platform::ExtendedFloat>(non_null_count_);
+        const platform::ExtendedFloat delta2 = x - welford_mean_;
+        welford_m2_ += delta * delta2;
+      }
+      return Status::kSuccess;
+    }
     // T2131: "this aggregate has no streaming implementation" is a
     // capability gap (SQLSTATE 0A000 via kNotImplemented), not a resource
     // failure -- 53200 here made clients retry with more memory forever.
@@ -1890,6 +1962,24 @@ class StreamingWindowAggState {
       Value res(bit_acc_);
       return bit_unsigned_count_ > 0 ? res.WithUnsigned() : res;
     }
+    if (fn_ == "VAR_POP" || fn_ == "VAR_SAMP" || fn_ == "VARIANCE" ||
+        fn_ == "STDDEV_POP" || fn_ == "STDDEV_SAMP" || fn_ == "STDDEV") {
+      const bool samp = (fn_ != "VAR_POP" && fn_ != "STDDEV_POP");
+      const bool take_sqrt =
+          (fn_ == "STDDEV_POP" || fn_ == "STDDEV_SAMP" || fn_ == "STDDEV");
+      if (samp && non_null_count_ < 2) {
+        return {};
+      }
+      if (welford_non_finite_) {
+        return Value(std::numeric_limits<double>::quiet_NaN());
+      }
+      const auto denom = static_cast<platform::ExtendedFloat>(
+          samp ? (non_null_count_ - 1) : non_null_count_);
+      const platform::ExtendedFloat variance =
+          std::max<platform::ExtendedFloat>(0, welford_m2_) / denom;
+      return Value(
+          static_cast<double>(take_sqrt ? platform::Sqrt(variance) : variance));
+    }
     return {};
   }
 
@@ -1934,6 +2024,9 @@ class StreamingWindowAggState {
   int64_t logical_trues_{0};
   int64_t logical_falses_{0};
   std::array<int32_t, 64> bit_ones_{};
+  platform::ExtendedFloat welford_mean_{0};
+  platform::ExtendedFloat welford_m2_{0};
+  bool welford_non_finite_{false};
   bool count_star_{false};
   bool any_double_{false};
   bool any_numeric_{false};
@@ -6873,6 +6966,34 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
   std::remove_reference_t<decltype(in_mem_rows_)>().swap(in_mem_rows_);
   buffered_bytes_ = 0;
   ooc_mode_ = true;
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
+  if (partition_stream_mode_) {
+    if (cur_part_sorter_ != nullptr) {
+      RETURN_IF_FAIL(cur_part_sorter_->ForceSpillCurrentRun());
+    }
+    if (streamed_output_store_ != nullptr) {
+      RETURN_IF_FAIL(streamed_output_store_->ForceSpill());
+    }
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
+    return Status::kSuccess;
+  }
+  if (!ooc_mode_ && !in_mem_rows_.empty()) {
+    RETURN_IF_FAIL(TransitionToOoc(ctx));
+  }
+  if (stage0_sorter_ != nullptr) {
+    RETURN_IF_FAIL(stage0_sorter_->ForceSpillCurrentRun());
+  }
+  if (passthrough_store_ != nullptr) {
+    RETURN_IF_FAIL(passthrough_store_->ForceSpill());
+  }
+  if (grant_cache_.has_value()) {
+    grant_cache_->FlushUnusedCache();
+  }
   return Status::kSuccess;
 }
 

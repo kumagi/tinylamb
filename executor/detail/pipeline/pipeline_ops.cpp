@@ -3,12 +3,91 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <limits>
 #include <utility>
 
 #include "common/platform/process.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/constant_value.hpp"
+#include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 
 namespace tinylamb {
+
+namespace {
+
+struct ScanBatchedRejectCounts {
+  static constexpr size_t kInline = 8;
+  std::array<uint64_t, kInline> inline_counts{};
+  std::vector<uint64_t> extra_counts;
+
+  void Add(size_t idx) {
+    if (idx < kInline) {
+      ++inline_counts[idx];
+    } else {
+      const size_t extra_idx = idx - kInline;
+      if (extra_counts.size() <= extra_idx) {
+        extra_counts.resize(extra_idx + 1, 0);
+      }
+      ++extra_counts[extra_idx];
+    }
+  }
+
+  template <typename Entries>
+  void Flush(const Entries& entries) {
+    const size_t n = std::min(entries.size(), kInline);
+    for (size_t i = 0; i < n; ++i) {
+      if (inline_counts[i] != 0) {
+        entries[i].group->RecordRejected(inline_counts[i]);
+        inline_counts[i] = 0;
+      }
+    }
+    for (size_t i = 0; i < extra_counts.size() && i + kInline < entries.size();
+         ++i) {
+      if (extra_counts[i] != 0) {
+        entries[i + kInline].group->RecordRejected(extra_counts[i]);
+        extra_counts[i] = 0;
+      }
+    }
+  }
+};
+
+bool CanDecodeTypedParallelScan(
+    const Schema& schema,
+    const std::optional<std::vector<slot_t>>& projection) {
+  const auto supported = [](const Column& column) {
+    const ValueType type = column.Type();
+    return !column.IsInterval() && !column.IsVector() &&
+           column.GetCollation() == 0 &&
+           (type == ValueType::kInt64 || type == ValueType::kDate ||
+            type == ValueType::kDouble || type == ValueType::kVarChar ||
+            type == ValueType::kBytes);
+  };
+  if (projection.has_value()) {
+    if (projection->empty()) {
+      return false;
+    }
+    std::optional<slot_t> previous;
+    for (const slot_t slot : *projection) {
+      if (slot >= schema.ColumnCount() ||
+          (previous.has_value() && *previous >= slot) ||
+          !supported(schema.GetColumn(slot))) {
+        return false;
+      }
+      previous = slot;
+    }
+    return true;
+  }
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    if (!supported(schema.GetColumn(i))) {
+      return false;
+    }
+  }
+  return schema.ColumnCount() != 0;
+}
+
+}  // namespace
 
 StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
                                             DataChunk* out, size_t max_rows) {
@@ -57,6 +136,65 @@ StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
     }
   }
   return true;
+}
+
+Status ChunkVectorSource::OpenParallel(PipelineContext* /*ctx*/,
+                                       size_t worker_count) {
+  worker_cursors_.assign(std::max<size_t>(1, worker_count), WorkerCursor{});
+  parallel_chunk_cursor_.store(idx_, std::memory_order_release);
+  return Status::kSuccess;
+}
+
+StatusOr<bool> ChunkVectorSource::NextBatchParallel(PipelineContext* /*ctx*/,
+                                                    size_t worker_id,
+                                                    DataChunk* out,
+                                                    size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  if (worker_id >= worker_cursors_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "ChunkVectorSource worker_id out of range");
+  }
+  WorkerCursor& wc = worker_cursors_[worker_id];
+  while (true) {
+    if (wc.chunk_idx < chunks_.size()) {
+      DataChunk& cur = chunks_[wc.chunk_idx];
+      if (wc.row_in_chunk < cur.Size()) {
+        const size_t end =
+            wc.row_in_chunk + std::min(cur.Size() - wc.row_in_chunk, max_rows);
+        for (size_t r = wc.row_in_chunk; r < end; ++r) {
+          out->AppendFrom(cur, r);
+        }
+        wc.row_in_chunk = end;
+        if (wc.row_in_chunk >= cur.Size()) {
+          cur.Reset();
+          wc.chunk_idx = std::numeric_limits<size_t>::max();
+          wc.row_in_chunk = 0;
+        }
+        return true;
+      }
+      cur.Reset();
+      wc.chunk_idx = std::numeric_limits<size_t>::max();
+      wc.row_in_chunk = 0;
+    }
+    const size_t c =
+        parallel_chunk_cursor_.fetch_add(1, std::memory_order_relaxed);
+    if (c >= chunks_.size()) {
+      return false;
+    }
+    DataChunk& cur = chunks_[c];
+    if (cur.Empty()) {
+      continue;
+    }
+    if (cur.Size() <= max_rows) {
+      *out = std::move(cur);
+      return true;
+    }
+    wc.chunk_idx = c;
+    wc.row_in_chunk = 0;
+  }
 }
 
 StatusOr<bool> SpillableStoreSource::NextBatch(PipelineContext* /*ctx*/,
@@ -137,6 +275,701 @@ StatusOr<bool> RowVectorSource::NextBatch(PipelineContext* /*ctx*/,
   return true;
 }
 
+Status RowVectorSource::OpenParallel(PipelineContext* /*ctx*/,
+                                     size_t /*worker_count*/) {
+  parallel_row_cursor_.store(idx_, std::memory_order_release);
+  return Status::kSuccess;
+}
+
+StatusOr<bool> RowVectorSource::NextBatchParallel(PipelineContext* /*ctx*/,
+                                                  size_t /*worker_id*/,
+                                                  DataChunk* out,
+                                                  size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  const size_t total = rows_.size();
+  const size_t start =
+      parallel_row_cursor_.fetch_add(max_rows, std::memory_order_relaxed);
+  if (start >= total) {
+    return false;
+  }
+  const size_t end = std::min(total, start + max_rows);
+  out->Reserve(end - start);
+  for (size_t i = start; i < end; ++i) {
+    out->Append(std::move(rows_[i]));
+  }
+  return true;
+}
+
+// --- ParallelTableScanSource (`PIPE-02`) ---
+
+ParallelTableScanSource::ParallelTableScanSource(
+    const Table* table, Schema output_schema,
+    std::optional<std::vector<slot_t>> projection,
+    std::vector<IntegerPeekCompare> peek_compares, size_t pages_per_morsel,
+    bool explain_as_parallel, std::optional<uint64_t> estimated_rows,
+    std::string label)
+    : table_(table),
+      output_schema_(std::move(output_schema)),
+      projection_(std::move(projection)),
+      peek_compares_(std::move(peek_compares)),
+      pages_per_morsel_(std::max<size_t>(1, pages_per_morsel)),
+      explain_as_parallel_(explain_as_parallel),
+      typed_decode_ok_(
+          table_ != nullptr &&
+          CanDecodeTypedParallelScan(table_->GetSchema(), projection_)),
+      estimated_rows_(estimated_rows),
+      label_(std::move(label)) {}
+
+bool ParallelTableScanSource::AttachRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+    ValueType type) {
+  if (opened_ || table_ == nullptr || group == nullptr || group->empty()) {
+    return false;
+  }
+  const size_t output_cols = OutputColumnCount();
+  if (column >= output_cols) {
+    return false;
+  }
+  const slot_t table_column = TableColumnSlot(column);
+  const Schema& schema = table_->GetSchema();
+  if (table_column >= schema.ColumnCount()) {
+    return false;
+  }
+  const ValueType declared = schema.GetColumn(table_column).Type();
+  if (declared == ValueType::kVarChar) {
+    if (!group->HasStringFilter() && !group->RejectsAll()) {
+      return false;
+    }
+    if (type != ValueType::kNull && type != ValueType::kVarChar) {
+      return false;
+    }
+    constexpr size_t kMaxVarcharRuntimeFilters = 7;
+    if (varchar_runtime_filters_.size() >= kMaxVarcharRuntimeFilters) {
+      return false;
+    }
+    varchar_runtime_filters_.push_back(VarcharRuntimeFilterEntry{
+        .group = group, .table_col = table_column, .output_col = column});
+    RecordRuntimeFilterPushdown(std::string(schema.Name()), {table_column},
+                                /*is_string=*/true, /*is_composite=*/false,
+                                group);
+    return true;
+  }
+  if (declared != ValueType::kInt64 && declared != ValueType::kDate) {
+    return false;
+  }
+  if (type != ValueType::kNull && declared != type) {
+    return false;
+  }
+  constexpr size_t kMaxIntRuntimeFilters = 8;
+  if (runtime_filters_.size() >= kMaxIntRuntimeFilters) {
+    return false;
+  }
+  runtime_filters_.push_back(IntRuntimeFilterEntry{.group = group,
+                                                   .table_col = table_column,
+                                                   .output_col = column,
+                                                   .type = type});
+  RecordRuntimeFilterPushdown(std::string(schema.Name()), {table_column},
+                              /*is_string=*/false, /*is_composite=*/false,
+                              group);
+  return true;
+}
+
+bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group,
+    const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+    const std::vector<bool>& case_insensitive) {
+  if (opened_ || table_ == nullptr || group == nullptr || group->empty() ||
+      columns.size() < 2 || columns.size() != types.size() ||
+      columns.size() != case_insensitive.size()) {
+    return false;
+  }
+  if (!group->HasStringFilter() && !group->RejectsAll()) {
+    return false;
+  }
+  const Schema& schema = table_->GetSchema();
+  const size_t output_cols = OutputColumnCount();
+  std::vector<slot_t> table_cols;
+  table_cols.reserve(columns.size());
+  std::vector<uint8_t> ci_flags;
+  ci_flags.reserve(case_insensitive.size());
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const slot_t out_col = columns[i];
+    if (out_col >= output_cols) {
+      return false;
+    }
+    const slot_t tcol = TableColumnSlot(out_col);
+    if (tcol >= schema.ColumnCount()) {
+      return false;
+    }
+    const Column& cdef = schema.GetColumn(tcol);
+    if (cdef.IsUnsigned() ||
+        (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
+         cdef.Type() != ValueType::kVarChar)) {
+      return false;
+    }
+    if (types[i] != ValueType::kNull && types[i] != cdef.Type()) {
+      return false;
+    }
+    table_cols.push_back(tcol);
+    ci_flags.push_back(case_insensitive[i] ? 1U : 0U);
+  }
+  constexpr size_t kMaxCompositeRuntimeFilters = 7;
+  if (composite_runtime_filters_.size() >= kMaxCompositeRuntimeFilters) {
+    return false;
+  }
+  composite_runtime_filters_.push_back(CompositeRuntimeFilterEntry{
+      .group = group,
+      .table_cols = table_cols,
+      .output_cols = columns,
+      .case_insensitive = std::move(ci_flags),
+  });
+  RecordRuntimeFilterPushdown(std::string(schema.Name()), std::move(table_cols),
+                              /*is_string=*/true, /*is_composite=*/true, group);
+  return true;
+}
+
+void ParallelTableScanSource::SetRowFilter(
+    std::vector<Expression> conjuncts,
+    relational_detail::CompiledScanFilter filter,
+    relational_detail::WorkerScanFilterPrograms programs) {
+  if (opened_ || table_ == nullptr) {
+    return;
+  }
+  const auto peeks = relational_detail::BuildIntegerPeeks(
+      filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
+  peek_compares_.insert(peek_compares_.end(), peeks.begin(), peeks.end());
+  row_filter_conjuncts_ = std::move(conjuncts);
+  row_filter_ = std::make_unique<relational_detail::CompiledScanFilter>(
+      std::move(filter));
+  row_filter_programs_ =
+      std::make_unique<relational_detail::WorkerScanFilterPrograms>(
+          std::move(programs));
+}
+
+std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
+    PipelineContext* ctx) const {
+  if (opened_ || row_filter_ != nullptr || HasRuntimeFilters() ||
+      !peek_compares_.empty() || table_ == nullptr || ctx == nullptr ||
+      ctx->txn == nullptr) {
+    return std::nullopt;
+  }
+  const Transaction& txn = ctx->txn->txn_;
+  if (txn.IsFailed() || !(txn.IsReadOnly() || txn.WriteSetEmpty()) ||
+      txn.HasAnyPageVersionChains() || table_->RowsRewrittenInPlace()) {
+    return std::nullopt;
+  }
+  if (const auto tlcs = table_->GetBackingTlcsStore();
+      tlcs != nullptr &&
+      tlcs->LayoutGeneration() == table_->LayoutGeneration() &&
+      tlcs->FirstPageId() == table_->FirstPageId()) {
+    return tlcs->TotalRows();
+  }
+  return std::nullopt;
+}
+
+bool ParallelTableScanSource::RejectedByIntegerMembership(
+    const Transaction& txn) const noexcept {
+  return lstable_store_ != nullptr && !txn.HasAnyPageVersionChains() &&
+         lstable_store_->layout_generation == table_->LayoutGeneration() &&
+         std::ranges::any_of(peek_compares_, [&](const auto& compare) {
+           return compare.op == BinaryOperation::kEquals &&
+                  !lstable_store_->MayContainInteger(compare.column,
+                                                     compare.constant);
+         });
+}
+
+Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
+  if (morsels_built_) {
+    return morsel_status_;
+  }
+  morsels_built_ = true;
+  if (table_ == nullptr || ctx == nullptr || ctx->txn == nullptr) {
+    morsel_status_ = StatusError(StatusCode::kInvalidArgument,
+                                 "ParallelTableScanSource missing table/txn");
+    return morsel_status_;
+  }
+  Transaction& txn = ctx->txn->txn_;
+  if (projection_.has_value()) {
+    const size_t width = table_->GetSchema().ColumnCount();
+    for (size_t i = 0; i < projection_->size(); ++i) {
+      if ((*projection_)[i] >= width ||
+          (i > 0 && (*projection_)[i - 1] >= (*projection_)[i])) {
+        morsel_status_ =
+            StatusError(StatusCode::kInvalidArgument,
+                        "scan projection must be ascending and in range");
+        return morsel_status_;
+      }
+    }
+  }
+  StatusOr<TableLease> lease = table_->AcquireLease(txn.ID());
+  if (!lease.HasValue()) {
+    morsel_status_ = lease.GetStatus();
+    return morsel_status_;
+  }
+  table_lease_ = lease.MoveValue();
+
+  if ((txn.IsReadOnly() || txn.WriteSetEmpty()) &&
+      !txn.HasAnyPageVersionChains()) {
+    std::vector<slot_t> needed;
+    if (projection_.has_value()) {
+      needed = *projection_;
+      for (const auto& compare : peek_compares_) {
+        needed.push_back(compare.column);
+      }
+    }
+    lstable_store_ = GetOrBuildLSTableStore(txn, *table_, true,
+                                            projection_ ? &needed : nullptr);
+    if (lstable_store_ != nullptr &&
+        (lstable_store_->uncommitted_owner_txn != 0 ||
+         lstable_store_->layout_generation != table_->LayoutGeneration() ||
+         lstable_store_->first_pid != table_->FirstPageId())) {
+      lstable_store_.reset();
+    }
+  }
+  rejected_by_membership_ = RejectedByIntegerMembership(txn);
+  if (rejected_by_membership_) {
+    morsels_.clear();
+    morsel_status_ = Status::kSuccess;
+    return Status::kSuccess;
+  }
+  auto scheduling_store = lstable_store_;
+  if (!scheduling_store && (txn.IsReadOnly() || txn.WriteSetEmpty()) &&
+      !txn.HasAnyPageVersionChains()) {
+    scheduling_store = table_->GetProjectedLSTableStore();
+    if (scheduling_store != nullptr &&
+        (scheduling_store->uncommitted_owner_txn != 0 ||
+         scheduling_store->layout_generation != table_->LayoutGeneration() ||
+         scheduling_store->first_pid != table_->FirstPageId())) {
+      scheduling_store.reset();
+    }
+  }
+  if (scheduling_store != nullptr) {
+    const size_t step = pages_per_morsel_;
+    morsels_.reserve((scheduling_store->page_ids.size() + step - 1) / step);
+    for (size_t i = 0; i < scheduling_store->page_ids.size(); i += step) {
+      const size_t end = std::min(scheduling_store->page_ids.size(), i + step);
+      Table::ScanMorsel morsel(
+          scheduling_store->page_ids.begin() + static_cast<ptrdiff_t>(i),
+          scheduling_store->page_ids.begin() + static_cast<ptrdiff_t>(end));
+      morsels_.push_back(std::move(morsel));
+    }
+    morsel_status_ = Status::kSuccess;
+  } else {
+    Status ms = Status::kSuccess;
+    morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
+    morsel_status_ = ms;
+  }
+  return morsel_status_;
+}
+
+std::optional<size_t> ParallelTableScanSource::MaxParallelWorkers(
+    PipelineContext* ctx) {
+  if (ctx == nullptr || ctx->txn == nullptr) {
+    return std::nullopt;
+  }
+  if (table_ != nullptr && table_->GetBackingTlcsStore() != nullptr &&
+      HasRuntimeFilters()) {
+    return size_t{1};
+  }
+  if (!PrepareMorsels(ctx).ok()) {
+    return size_t{1};
+  }
+  return std::max<size_t>(1, morsels_.size());
+}
+
+Status ParallelTableScanSource::Open(PipelineContext* ctx) {
+  return OpenParallel(ctx, 1);
+}
+
+Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
+                                             size_t worker_count) {
+  use_full_scan_tlcs_ = false;
+  if (worker_count <= 1 && table_ != nullptr && ctx != nullptr &&
+      ctx->txn != nullptr && table_->GetBackingTlcsStore() != nullptr &&
+      HasRuntimeFilters() && row_filter_ == nullptr) {
+    // Preserve TLCS point-decode late materialization when runtime filters
+    // (especially composite/varchar filters) are attached on a TLCS table.
+    Transaction& txn = ctx->txn->txn_;
+    TableScanOptions opts;
+    opts.projection = projection_;
+    opts.typed_batches_only = false;
+    active_workers_ = 1;
+    workers_.clear();
+    workers_.resize(1);
+    workers_[0].iter.emplace(table_->BeginFullScan(txn, opts));
+    if (!runtime_filters_.empty()) {
+      workers_[0].iter->SetRuntimeFilter(runtime_filters_[0].group.get(),
+                                         runtime_filters_[0].table_col,
+                                         runtime_filters_[0].type);
+      for (size_t i = 1; i < runtime_filters_.size(); ++i) {
+        workers_[0].iter->AddExtraRuntimeFilter(runtime_filters_[i].group.get(),
+                                                runtime_filters_[i].table_col,
+                                                runtime_filters_[i].type);
+      }
+    }
+    for (const auto& vf : varchar_runtime_filters_) {
+      workers_[0].iter->AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
+    }
+    for (const auto& cf : composite_runtime_filters_) {
+      workers_[0].iter->AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
+                                                  cf.case_insensitive);
+    }
+    use_full_scan_tlcs_ = true;
+    opened_ = true;
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(PrepareMorsels(ctx));
+  active_workers_ = std::max<size_t>(1, worker_count);
+  workers_.clear();
+  workers_.resize(active_workers_);
+  next_morsel_.store(0, std::memory_order_release);
+  opened_ = true;
+  return Status::kSuccess;
+}
+
+Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
+  (void)ctx;
+  workers_.clear();
+  morsels_.clear();
+  lstable_store_.reset();
+  table_lease_.reset();
+  morsels_built_ = false;
+  rejected_by_membership_ = false;
+  use_full_scan_tlcs_ = false;
+  morsel_status_ = Status::kSuccess;
+  opened_ = false;
+  active_workers_ = 1;
+  next_morsel_.store(0, std::memory_order_release);
+  return Status::kSuccess;
+}
+
+Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
+                                               TypedCellBatch* batch,
+                                               DataChunk* out,
+                                               size_t max_rows) const {
+  const size_t limit = std::min(max_rows, kDefaultVectorSize);
+  batch->capture_positions = true;
+  const size_t count = iter->DecodeNextTypedBatch(batch, limit);
+  iter->DropPageLatch();
+  if (const Status st = iter->GetStatus(); !st.ok()) {
+    return st;
+  }
+  if (count == 0) {
+    return Status::kSuccess;
+  }
+  out->Reset(output_schema_, count);
+  std::array<int64_t, kDefaultVectorSize> ints{};
+  std::array<double, kDefaultVectorSize> doubles{};
+  std::array<uint8_t, kDefaultVectorSize> nulls{};
+  std::array<std::string_view, kDefaultVectorSize> strings;
+  size_t variable_slot = 0;
+  for (size_t col = 0; col < batch->stride; ++col) {
+    const ValueType type = batch->slot_types[col];
+    ColumnVector& values = out->ColumnAt(col);
+    ZoneMap* zone = out->MutableZoneMapAt(col);
+    for (size_t row = 0, cell = col; row < count;
+         ++row, cell += batch->stride) {
+      nulls[row] = batch->nulls[cell];
+    }
+    if (type == ValueType::kVarChar || type == ValueType::kBytes) {
+      for (size_t row = 0; row < count; ++row) {
+        strings[row] = batch->Varchar(row, variable_slot);
+      }
+      ++variable_slot;
+      if (type == ValueType::kVarChar) {
+        values.AppendStringViewBatch(strings.data(), nulls.data(), count, zone);
+      } else {
+        for (size_t row = 0; row < count; ++row) {
+          Value value =
+              (nulls[row] != 0U) ? Value() : Value::Bytes(strings[row]);
+          zone->Add(value);
+          values.Append(std::move(value));
+        }
+      }
+    } else if (type == ValueType::kDouble) {
+      for (size_t row = 0, cell = col; row < count;
+           ++row, cell += batch->stride) {
+        doubles[row] = (nulls[row] != 0U)
+                           ? 0.0
+                           : std::bit_cast<double>(batch->cells[cell]);
+      }
+      values.AppendDoubleBatch(doubles.data(), nulls.data(), count, zone);
+    } else {
+      for (size_t row = 0, cell = col; row < count;
+           ++row, cell += batch->stride) {
+        ints[row] = (nulls[row] != 0U) ? 0 : batch->cells[cell];
+      }
+      values.AppendIntBatch(type, batch->slot_unsigned[col], ints.data(),
+                            nulls.data(), count, zone);
+    }
+  }
+  out->CommitBatchAppend(count);
+  for (size_t row = 0; row < count; ++row) {
+    out->SetPositionAt(row, batch->positions[row]);
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<bool> ParallelTableScanSource::NextBatch(PipelineContext* ctx,
+                                                  DataChunk* out,
+                                                  size_t max_rows) {
+  if (!opened_) {
+    RETURN_IF_FAIL(Open(ctx));
+  }
+  return NextBatchWorker(ctx, 0, out, max_rows);
+}
+
+StatusOr<bool> ParallelTableScanSource::NextBatchParallel(PipelineContext* ctx,
+                                                          size_t worker_id,
+                                                          DataChunk* out,
+                                                          size_t max_rows) {
+  return NextBatchWorker(ctx, worker_id, out, max_rows);
+}
+
+StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
+                                                        size_t worker_id,
+                                                        DataChunk* out,
+                                                        size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  if (ctx == nullptr || ctx->txn == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "ParallelTableScanSource missing pipeline context");
+  }
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "ParallelTableScanSource worker_id out of range");
+  }
+  if (rejected_by_membership_) {
+    return false;
+  }
+  WorkerState& w = workers_[worker_id];
+  if (w.eof) {
+    return false;
+  }
+  Transaction& txn = ctx->txn->txn_;
+  const bool use_typed_fast_path = typed_decode_ok_ && row_filter_ == nullptr &&
+                                   varchar_runtime_filters_.empty() &&
+                                   composite_runtime_filters_.empty();
+
+  ScanBatchedRejectCounts varchar_rejected;
+  ScanBatchedRejectCounts composite_rejected;
+  struct RejectFlushGuard {
+    ScanBatchedRejectCounts& vc;
+    ScanBatchedRejectCounts& cc;
+    const std::vector<VarcharRuntimeFilterEntry>& vf;
+    const std::vector<CompositeRuntimeFilterEntry>& cf;
+    ~RejectFlushGuard() {
+      if (!vf.empty()) {
+        vc.Flush(vf);
+      }
+      if (!cf.empty()) {
+        cc.Flush(cf);
+      }
+    }
+  } reject_flush_guard{varchar_rejected, composite_rejected,
+                       varchar_runtime_filters_, composite_runtime_filters_};
+
+  while (true) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (!w.iter.has_value() || !w.iter->IsValid()) {
+      if (w.iter.has_value()) {
+        const Status st = w.iter->GetStatus();
+        w.iter.reset();
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      if (use_full_scan_tlcs_) {
+        w.eof = true;
+        return !out->Empty();
+      }
+      const size_t morsel_idx =
+          next_morsel_.fetch_add(1, std::memory_order_relaxed);
+      if (morsel_idx >= morsels_.size()) {
+        w.eof = true;
+        return !out->Empty();
+      }
+      w.iter.emplace(table_->BeginMorselScan(
+          txn, morsels_[morsel_idx], projection_, nullptr, std::nullopt,
+          peek_compares_.empty() ? nullptr : &peek_compares_));
+      for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+        const auto& rf = runtime_filters_[ri];
+        if (ri == 0) {
+          w.iter->SetRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
+        } else {
+          w.iter->AddExtraRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
+        }
+      }
+      for (const auto& vf : varchar_runtime_filters_) {
+        w.iter->AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
+      }
+      for (const auto& cf : composite_runtime_filters_) {
+        w.iter->AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
+                                          cf.case_insensitive);
+      }
+      if (const Status st = w.iter->GetStatus(); !st.ok()) {
+        w.iter.reset();
+        return st;
+      }
+      if (!w.iter->IsValid()) {
+        w.iter.reset();
+        continue;
+      }
+    }
+
+    if (use_typed_fast_path && out->Empty()) {
+      RETURN_IF_FAIL(FillTypedBatch(&*w.iter, &w.typed_batch, out, max_rows));
+      if (!out->Empty()) {
+        return true;
+      }
+      if (!w.iter->IsValid()) {
+        const Status st = w.iter->GetStatus();
+        w.iter.reset();
+        if (!st.ok()) {
+          return st;
+        }
+        continue;
+      }
+      // Fall through to row-by-row decode if typed decode declined a layout
+      // while rows remain valid.
+    }
+
+    if (out->ColumnCount() == 0) {
+      out->Reset(output_schema_, std::min(max_rows, kDefaultVectorSize));
+    }
+    const bool check_vf = !varchar_runtime_filters_.empty() &&
+                          !w.iter->EnforcesVarcharRuntimeFilters();
+    const bool check_cf = !composite_runtime_filters_.empty() &&
+                          !w.iter->EnforcesCompositeRuntimeFilters();
+    while (w.iter->IsValid() && out->Size() < max_rows) {
+      const RowPosition position = w.iter->Position();
+      Row row = *(*w.iter);
+      if (const Status st = w.iter->GetStatus(); !st.ok()) {
+        w.iter->DropPageLatch();
+        out->Reset();
+        return st;
+      }
+      ++(*w.iter);
+      bool rejected = false;
+      if (check_vf) {
+        for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+          const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
+          if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
+              (row[vf.output_col].type == ValueType::kVarChar &&
+               vf.group->RejectString(
+                   row[vf.output_col].value.varchar_value))) {
+            varchar_rejected.Add(vi);
+            rejected = true;
+            break;
+          }
+        }
+      }
+      if (!rejected && check_cf) {
+        for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+          const CompositeRuntimeFilterEntry& cf =
+              composite_runtime_filters_[ci];
+          w.tuple_buf.clear();
+          bool any_null = false;
+          bool type_ok = true;
+          for (size_t i = 0; i < cf.output_cols.size(); ++i) {
+            const slot_t oc = cf.output_cols[i];
+            if (oc >= row.Count() || row[oc].IsNull()) {
+              any_null = true;
+              break;
+            }
+            const Value& v = row[oc];
+            if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+              AppendTupleKeyInt64(&w.tuple_buf, v.value.int_value);
+            } else if (v.type == ValueType::kVarChar) {
+              AppendTupleKeyString(&w.tuple_buf, v.value.varchar_value,
+                                   cf.case_insensitive[i] != 0U);
+            } else {
+              type_ok = false;
+              break;
+            }
+          }
+          if (any_null || (type_ok && cf.group->RejectString(w.tuple_buf))) {
+            composite_rejected.Add(ci);
+            rejected = true;
+            break;
+          }
+        }
+      }
+      if (rejected) {
+        continue;
+      }
+      if (row_filter_ != nullptr) {
+        const int verdict = relational_detail::MatchScanFilterWorker(
+            row, output_schema_, *row_filter_, *row_filter_programs_);
+        if (verdict == 0) {
+          continue;
+        }
+        if (verdict == 2) {
+          w.iter->DropPageLatch();
+          ASSIGN_OR_RETURN(bool, matched,
+                           relational_detail::EvaluateConjunctsTolerant(
+                               row_filter_conjuncts_,
+                               [&](const Expression& e) -> StatusOr<Value> {
+                                 return e->TryEvaluate(row, output_schema_);
+                               }));
+          if (!matched) {
+            continue;
+          }
+        }
+      }
+      out->Append(std::move(row), position);
+    }
+    w.iter->DropPageLatch();
+    if (const Status st = w.iter->GetStatus(); !st.ok()) {
+      w.iter.reset();
+      out->Reset();
+      return st;
+    }
+    if (out->Size() >= max_rows) {
+      return true;
+    }
+    if (!w.iter->IsValid()) {
+      w.iter.reset();
+    }
+  }
+}
+
+void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  if (table_ == nullptr) {
+    out << pad << label_ << "\n";
+    return;
+  }
+  if (explain_as_parallel_ || row_filter_ != nullptr) {
+    out << pad << "ParallelScan: " << table_->GetSchema().Name() << " ("
+        << active_workers_ << " workers, " << morsels_.size() << " morsels)";
+  } else {
+    out << pad << "FullScan: " << table_->GetSchema().Name();
+  }
+  if (projection_.has_value()) {
+    out << " columns=" << projection_->size() << "/"
+        << table_->GetSchema().ColumnCount();
+  }
+  if (row_filter_ != nullptr) {
+    out << " worker-filter";
+  }
+  if (!runtime_filters_.empty()) {
+    out << " (runtime filter: " << runtime_filters_[0].group->Describe()
+        << " on column " << runtime_filters_[0].table_col << ")";
+  }
+  out << "\n";
+}
+
+void ParallelTableScanSource::Explain(std::ostream& out, int indent) const {
+  DumpExplain(out, indent);
+}
+
 FilterOp::FilterOp(Expression predicate, Schema input_schema)
     : predicate_(std::move(predicate)),
       input_schema_(std::move(input_schema)),
@@ -152,7 +985,280 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema)
   } else if (predicate_ && BytecodeEnabled()) {
     bytecode_ = BytecodeCompiler::Compile(predicate_, input_schema_,
                                           BytecodeCompiler::Context::kFilter);
+    if (bytecode_.has_value()) {
+      std::vector<uint8_t> seen(input_schema_.ColumnCount(), 0);
+      for (const BytecodeInstruction& inst : bytecode_->Instructions()) {
+        if (inst.opcode == BytecodeOp::kLoadColumn &&
+            inst.operand < seen.size() && seen[inst.operand] == 0) {
+          seen[inst.operand] = 1;
+          referenced_cols_.push_back(inst.operand);
+        }
+      }
+    }
   }
+}
+
+Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
+                                         DataChunk* chunk, bool* exhausted,
+                                         bool* handled) {
+  (void)exhausted;
+  *handled = false;
+  if (chunk->Empty()) {
+    *handled = true;
+    return Status::kSuccess;
+  }
+  const size_t n = chunk->Size();
+  const bool matching_width =
+      (chunk->ColumnCount() == input_schema_.ColumnCount());
+  if (always_false_) {
+    ++empty_batches_;
+    if (selection_ != nullptr) {
+      selection_->RecordEvaluated(n, 0);
+    }
+    chunk->SliceInPlace(0, 0);
+    *handled = true;
+    return Status::kSuccess;
+  }
+  if (always_true_ && matching_width) {
+    ++all_pass_batches_;
+    if (selection_ != nullptr) {
+      selection_->RecordEvaluated(n, n);
+    }
+    *handled = true;
+    return Status::kSuccess;
+  }
+  if (!bytecode_ || !matching_width) {
+    return Status::kSuccess;
+  }
+  if (!chunk->HasSelection()) {
+    StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(*chunk);
+    if (!batch.HasValue()) {
+      return Status::kSuccess;
+    }
+    const ColumnVector& column = batch.Value();
+    selection_vector_.clear();
+    selection_vector_.reserve(n);
+    if (column.Type() == ValueType::kInt64 && !column.IsHeterogeneous() &&
+        column.IntegerData().size() == n) {
+      const int64_t* bits = column.IntegerData().data();
+      if (column.NullBitmap().empty()) {
+        for (size_t i = 0; i < n; ++i) {
+          if (bits[i] != 0) {
+            selection_vector_.push_back(static_cast<uint32_t>(i));
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          if (!column.IsNull(i) && bits[i] != 0) {
+            selection_vector_.push_back(static_cast<uint32_t>(i));
+          }
+        }
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        const Value v = column.ValueAt(i);
+        if (!v.IsNull() && v.Truthy()) {
+          selection_vector_.push_back(static_cast<uint32_t>(i));
+        }
+      }
+    }
+    if (selection_ != nullptr) {
+      selection_->RecordEvaluated(n, selection_vector_.size());
+    }
+    *handled = true;
+    if (selection_vector_.empty()) {
+      ++empty_batches_;
+      chunk->SliceInPlace(0, 0);
+      return Status::kSuccess;
+    }
+    if (selection_vector_.size() == n) {
+      ++all_pass_batches_;
+      return Status::kSuccess;
+    }
+    chunk->SetSelection(selection_vector_);
+    return Status::kSuccess;
+  }
+
+  // Evaluate directly on the already-active SelectionVector without copying
+  // columns (only referencing surviving physical indices).
+  if (!bytecode_->FastInterpretable()) {
+    return Status::kSuccess;
+  }
+  const std::span<const uint32_t> sel = chunk->Selection();
+  const size_t phys_n = chunk->PhysicalSize();
+  const size_t ncols = chunk->ColumnCount();
+  if (sel_col_views_.size() < ncols) {
+    sel_col_views_.resize(ncols);
+    sel_null_bufs_.resize(ncols);
+    sel_sv_bufs_.resize(ncols);
+  }
+  bool views_ok = true;
+  for (uint16_t c : referenced_cols_) {
+    if (c >= ncols) {
+      views_ok = false;
+      break;
+    }
+    const ColumnVector& col = chunk->ColumnAt(c);
+    if (col.IsHeterogeneous() || col.Size() != phys_n) {
+      views_ok = false;
+      break;
+    }
+    if (col.Type() == ValueType::kVarChar &&
+        (col.HasMixedCollation() ||
+         col.ColumnCollation() != Collation::kNone)) {
+      views_ok = false;
+      break;
+    }
+    BytecodeColumnView view{};
+    view.type = col.Type();
+    view.is_unsigned = col.IsUnsigned();
+    view.is_uniform = true;
+    if (col.Type() == ValueType::kNull) {
+      view.has_null = true;
+      view.encoding = BytecodeColumnView::Encoding::kConstant;
+      view.const_is_null = true;
+      sel_col_views_[c] = view;
+      continue;
+    }
+    bool any_null_word = false;
+    for (uint64_t w : col.NullBitmap()) {
+      if (w != 0) {
+        any_null_word = true;
+        break;
+      }
+    }
+    if (any_null_word) {
+      auto& nbuf = sel_null_bufs_[c];
+      if (nbuf.size() < phys_n) {
+        nbuf.resize(phys_n, 0);
+      }
+      bool any_sel_null = false;
+      for (uint32_t r : sel) {
+        const uint8_t is_n = col.IsNull(r) ? 1U : 0U;
+        nbuf[r] = is_n;
+        any_sel_null |= (is_n != 0U);
+      }
+      if (any_sel_null) {
+        view.has_null = true;
+        view.nulls = nbuf.data();
+      }
+    }
+    switch (col.Type()) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+        if (col.IntegerData().size() < phys_n) {
+          views_ok = false;
+        } else {
+          view.ints = col.IntegerData().data();
+        }
+        break;
+      case ValueType::kDouble:
+        if (col.DoubleData().size() < phys_n) {
+          views_ok = false;
+        } else {
+          view.doubles = col.DoubleData().data();
+        }
+        break;
+      case ValueType::kVarChar:
+        if (col.StringData().size() < phys_n) {
+          views_ok = false;
+        } else {
+          auto& svbuf = sel_sv_bufs_[c];
+          if (svbuf.size() < phys_n) {
+            svbuf.resize(phys_n);
+          }
+          const auto& strs = col.StringData();
+          for (uint32_t r : sel) {
+            svbuf[r] = strs[r];
+          }
+          view.strings = svbuf.data();
+        }
+        break;
+      default:
+        views_ok = false;
+        break;
+    }
+    if (!views_ok) {
+      break;
+    }
+    sel_col_views_[c] = view;
+  }
+  if (!views_ok) {
+    return Status::kSuccess;
+  }
+  sel_sink_nulls_.clear();
+  sel_sink_ints_.clear();
+  sel_sink_doubles_.clear();
+  sel_sink_strings_.clear();
+  sel_sink_fallback_.clear();
+  BytecodeColumnSink sink{
+      .initial_rows = 0,
+      .type = ValueType::kNull,
+      .is_uniform = true,
+      .is_unsigned = false,
+      .is_interval = false,
+      .has_null = false,
+      .may_borrow_constant_strings = false,
+      .nulls = &sel_sink_nulls_,
+      .ints = &sel_sink_ints_,
+      .doubles = &sel_sink_doubles_,
+      .strings = &sel_sink_strings_,
+      .fallback = &sel_sink_fallback_,
+  };
+  Status eval_err = Status::kSuccess;
+  const auto st = bytecode_->TryEvaluateColumnarBatch(
+      std::span<const BytecodeColumnView>(sel_col_views_.data(), ncols),
+      sel.data(), n, &sink, &eval_err);
+  if (st == BytecodeProgram::FastEval::kError) {
+    return eval_err;
+  }
+  if (st != BytecodeProgram::FastEval::kDone) {
+    return Status::kSuccess;
+  }
+  selection_vector_.clear();
+  selection_vector_.reserve(n);
+  const bool check_null = sink.has_null && sel_sink_nulls_.size() >= n;
+  if (!sink.is_uniform) {
+    for (size_t i = 0; i < n; ++i) {
+      if (i < sel_sink_fallback_.size() && sel_sink_fallback_[i].Truthy()) {
+        selection_vector_.push_back(sel[i]);
+      }
+    }
+  } else if (sink.type == ValueType::kInt64) {
+    for (size_t i = 0; i < n; ++i) {
+      if ((!check_null || sel_sink_nulls_[i] == 0) && sel_sink_ints_[i] != 0) {
+        selection_vector_.push_back(sel[i]);
+      }
+    }
+  } else if (sink.type == ValueType::kDouble) {
+    for (size_t i = 0; i < n; ++i) {
+      if ((!check_null || sel_sink_nulls_[i] == 0) &&
+          sel_sink_doubles_[i] != 0.0) {
+        selection_vector_.push_back(sel[i]);
+      }
+    }
+  } else if (sink.type != ValueType::kNull) {
+    for (size_t i = 0; i < n; ++i) {
+      if (!check_null || sel_sink_nulls_[i] == 0) {
+        selection_vector_.push_back(sel[i]);
+      }
+    }
+  }
+  if (selection_ != nullptr) {
+    selection_->RecordEvaluated(n, selection_vector_.size());
+  }
+  *handled = true;
+  if (selection_vector_.empty()) {
+    ++empty_batches_;
+    chunk->SliceInPlace(0, 0);
+    return Status::kSuccess;
+  }
+  if (selection_vector_.size() == n) {
+    ++all_pass_batches_;
+    return Status::kSuccess;
+  }
+  chunk->SetSelection(selection_vector_);
+  return Status::kSuccess;
 }
 
 Status FilterOp::Process(PipelineContext* ctx, const DataChunk& input,
@@ -573,6 +1679,47 @@ Status LimitOp::Process(PipelineContext* ctx, const DataChunk& input,
   if (passed_through) {
     *output = input;
   }
+  return Status::kSuccess;
+}
+
+Status LimitOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
+                                        DataChunk* chunk, bool* exhausted,
+                                        bool* handled) {
+  *handled = true;
+  if (has_limit_ && emitted_ >= limit_) {
+    early_stop_ = true;
+    *exhausted = true;
+    chunk->SliceInPlace(0, 0);
+    return Status::kSuccess;
+  }
+  const size_t in_rows = chunk->Size();
+  size_t start = 0;
+  if (skipped_ < offset_) {
+    const size_t need_skip = offset_ - skipped_;
+    if (in_rows <= need_skip) {
+      skipped_ += in_rows;
+      consumed_rows_ += in_rows;
+      chunk->SliceInPlace(0, 0);
+      return Status::kSuccess;
+    }
+    start = need_skip;
+    consumed_rows_ += need_skip;
+    skipped_ = offset_;
+  }
+  size_t take = in_rows - start;
+  if (has_limit_) {
+    const size_t rem = limit_ - emitted_;
+    if (take >= rem) {
+      take = rem;
+      early_stop_ = true;
+      *exhausted = true;
+    }
+  }
+  if (start != 0 || take != in_rows) {
+    chunk->SliceInPlace(start, take);
+  }
+  consumed_rows_ += take;
+  emitted_ += take;
   return Status::kSuccess;
 }
 

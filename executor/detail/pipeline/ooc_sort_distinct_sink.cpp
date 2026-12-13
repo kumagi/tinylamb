@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -382,13 +383,22 @@ class KWayExternalSorterOutputSource final : public PipelineSource {
     }
     if (streams_.empty() || (limit_.has_value() && emitted_ >= *limit_)) {
       streams_.clear();
+      heap_.clear();
       return !out->Empty();
     }
-    while (out->Size() < max_rows) {
-      if (limit_.has_value() && emitted_ >= *limit_) {
-        break;
+    // Binary min-heap comparator (`OOC-12`): std::push_heap / std::pop_heap
+    // place the largest element at front(), so return true when `a` sorts AFTER
+    // `b` (putting the smallest key — breaking ties by stream index — on top).
+    const auto heap_worse = [this](size_t a, size_t b) noexcept {
+      const int cmp = CompareRows(streams_[a].current, streams_[b].current);
+      if (cmp != 0) {
+        return cmp > 0;
       }
-      size_t best = streams_.size();
+      return a > b;
+    };
+    if (!heap_initialized_) {
+      heap_.clear();
+      heap_.reserve(streams_.size());
       for (size_t i = 0; i < streams_.size(); ++i) {
         StreamState& st = streams_[i];
         if (!st.has_row && !st.eof) {
@@ -409,18 +419,55 @@ class KWayExternalSorterOutputSource final : public PipelineSource {
             st.sorter.reset();
           }
         }
-        if (st.has_row &&
-            (best == streams_.size() ||
-             CompareRows(st.current, streams_[best].current) < 0)) {
-          best = i;
+        if (st.has_row) {
+          heap_.push_back(i);
         }
       }
-      if (best == streams_.size()) {
+      std::make_heap(heap_.begin(), heap_.end(), heap_worse);
+      heap_initialized_ = true;
+    }
+    while (out->Size() < max_rows) {
+      if (limit_.has_value() && emitted_ >= *limit_) {
+        break;
+      }
+      if (heap_.empty()) {
         streams_.clear();
         break;
       }
-      Row row = std::move(streams_[best].current);
-      streams_[best].has_row = false;
+      std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
+      const size_t best = heap_.back();
+      heap_.pop_back();
+      StreamState& st = streams_[best];
+      Row row = std::move(st.current);
+      st.has_row = false;
+
+      // Advance `best` into a local before committing `row` so a transient
+      // read error rolls back cleanly with zero dropped or duplicated rows.
+      Row next_row;
+      StatusOr<bool> has_next_or = st.sorter->NextRow(&next_row);
+      if (!has_next_or.HasValue()) {
+        st.current = std::move(row);
+        st.has_row = true;
+        heap_.push_back(best);
+        std::push_heap(heap_.begin(), heap_.end(), heap_worse);
+        if (!out->Empty()) {
+          emitted_ -= out->Size();
+          pending_batch_ = std::move(*out);
+          pending_cursor_ = 0;
+          out->Reset();
+        }
+        return has_next_or.GetStatus();
+      }
+      if (has_next_or.Value()) {
+        st.current = std::move(next_row);
+        st.has_row = true;
+        heap_.push_back(best);
+        std::push_heap(heap_.begin(), heap_.end(), heap_worse);
+      } else {
+        st.eof = true;
+        st.sorter.reset();
+      }
+
       if (skipped_ < offset_) {
         ++skipped_;
         continue;
@@ -449,8 +496,10 @@ class KWayExternalSorterOutputSource final : public PipelineSource {
       ++emitted_;
     }
     if (out->Empty()) {
-      if (streams_.empty() || (limit_.has_value() && emitted_ >= *limit_)) {
+      if (streams_.empty() || heap_.empty() ||
+          (limit_.has_value() && emitted_ >= *limit_)) {
         streams_.clear();
+        heap_.clear();
       }
       return false;
     }
@@ -500,6 +549,8 @@ class KWayExternalSorterOutputSource final : public PipelineSource {
   }
 
   std::vector<StreamState> streams_;
+  std::vector<size_t> heap_;
+  bool heap_initialized_{false};
   std::vector<OocSortKey> keys_;
   std::vector<SortKeyOrder> key_orders_;
   size_t payload_cols_{0};
@@ -654,6 +705,24 @@ class DistinctOutputSource final : public PipelineSource {
       if (ctx != nullptr) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
       }
+      if (hash_leaf_cursor_ < hash_leaf_rows_.size()) {
+        while (out->Size() < max_rows &&
+               hash_leaf_cursor_ < hash_leaf_rows_.size()) {
+          out->Append(std::move(hash_leaf_rows_[hash_leaf_cursor_++]));
+        }
+        if (hash_leaf_cursor_ >= hash_leaf_rows_.size()) {
+          std::vector<Row>().swap(hash_leaf_rows_);
+          hash_leaf_cursor_ = 0;
+          if (hash_leaf_cache_.has_value()) {
+            hash_leaf_cache_->ReleaseAll();
+            hash_leaf_cache_.reset();
+          }
+        }
+        if (!out->Empty()) {
+          return true;
+        }
+        continue;
+      }
       if (skew_sorter_ != nullptr) {
         Row row;
         size_t skew_iter = 0;
@@ -686,9 +755,73 @@ class DistinctOutputSource final : public PipelineSource {
         return false;
       }
       const PartitionLeaf& leaf = leaves_.leaves[leaf_idx_];
-      // Dedup EVERY spilled leaf through ExternalSorter, which streams under
-      // this source's query grant and removes consecutive equal keys during
-      // emission, so no leaf-sized resident containers are needed here.
+      // O(N) hash-based dedup for non-skew leaves that fit cleanly inside
+      // budget (`OOC-10`/`PIPE-03`), falling back to ExternalSorter on skew,
+      // tight budget, or grant pressure.
+      const bool try_hash_leaf =
+          !leaf.skew_fallback && !has_seq_suffix_ &&
+          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+          (budget_bytes_ == 0 ||
+           leaf.estimated_bytes <=
+               std::max<size_t>(size_t{16} << 10, budget_bytes_ / 2));
+      if (try_hash_leaf) {
+        std::optional<QueryMemoryGrant::LocalBatchCache> cache;
+        if (grant_ != nullptr) {
+          const size_t refill =
+              budget_bytes_ > 0
+                  ? std::min<size_t>(
+                        QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                        std::max<size_t>(16384, budget_bytes_ / 4))
+                  : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+          cache.emplace(grant_, refill);
+        }
+        relational_detail::GroupKeyMap seen;
+        std::vector<Row> unique;
+        size_t mem_used = 0;
+        bool overflowed = false;
+        const Status read_st = RecursivePartitioner::ReadLeafRows(
+            store_, leaf, [&](Row&& r) -> Status {
+              if (overflowed) {
+                return Status::kSuccess;
+              }
+              ASSIGN_OR_RETURN(Row, key, ExtractKey(r));
+              if (seen.contains(key)) {
+                return Status::kSuccess;
+              }
+              StripTrailingKeyCols(&r);
+              const size_t add_bytes =
+                  EstimateRowMemoryBytes(r) + EstimateRowMemoryBytes(key) + 64;
+              if ((budget_bytes_ > 0 && mem_used + add_bytes > budget_bytes_) ||
+                  (cache.has_value() && !cache->Reserve(add_bytes))) {
+                overflowed = true;
+                return Status::kSuccess;
+              }
+              const size_t idx = unique.size();
+              unique.push_back(std::move(r));
+              seen.emplace(std::move(key), idx);
+              mem_used += add_bytes;
+              return Status::kSuccess;
+            });
+        RETURN_IF_FAIL(read_st);
+        if (!overflowed) {
+          seen.clear();
+          leaves_.DropLeaf(leaf_idx_);
+          ++leaf_idx_;
+          if (!unique.empty()) {
+            hash_leaf_rows_ = std::move(unique);
+            hash_leaf_cursor_ = 0;
+            hash_leaf_cache_ = std::move(cache);
+          } else if (cache.has_value()) {
+            cache->ReleaseAll();
+          }
+          continue;
+        }
+        seen.clear();
+        std::vector<Row>().swap(unique);
+        if (cache.has_value()) {
+          cache->ReleaseAll();
+        }
+      }
       ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sk,
                        BuildSkewSorter(leaf));
       ++leaf_idx_;
@@ -883,6 +1016,9 @@ class DistinctOutputSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
 
   size_t leaf_idx_{0};
+  std::vector<Row> hash_leaf_rows_;
+  size_t hash_leaf_cursor_{0};
+  std::optional<QueryMemoryGrant::LocalBatchCache> hash_leaf_cache_;
   std::unique_ptr<ExternalSorter> skew_sorter_;
   std::unique_ptr<ExternalSorter> restored_order_sorter_;
   Row prev_key_;
@@ -948,6 +1084,7 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
   input_rows_ = 0;
   output_rows_ = 0;
   spilled_ = false;
+  combined_ = false;
   finalized_ = false;
   worker_count_ = std::max<size_t>(1, worker_count);
   columnar_batches_.clear();
@@ -1118,8 +1255,61 @@ Status OocSortSink::FallBackToRowSort(PipelineContext* ctx) {
 }
 
 Status OocSortSink::OnSpillRequested(PipelineContext* ctx) {
-  return columnar_memory_.has_value() ? FallBackToRowSort(ctx)
-                                      : Status::kSuccess;
+  if (columnar_memory_.has_value()) {
+    RETURN_IF_FAIL(FallBackToRowSort(ctx));
+  }
+  for (WorkerState& w : workers_) {
+    if (w.sorter != nullptr) {
+      RETURN_IF_FAIL(w.sorter->ForceSpillCurrentRun());
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OocSortSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
+  if (worker_id == 0 && columnar_memory_.has_value()) {
+    RETURN_IF_FAIL(FallBackToRowSort(ctx));
+  }
+  if (worker_id < workers_.size() && workers_[worker_id].sorter != nullptr) {
+    return workers_[worker_id].sorter->ForceSpillCurrentRun();
+  }
+  return Status::kSuccess;
+}
+
+Status OocSortSink::Combine(PipelineContext* ctx) {
+  if (combined_) {
+    return Status::kSuccess;
+  }
+  combined_ = true;
+  if (columnar_memory_.has_value()) {
+    return Status::kSuccess;
+  }
+  std::vector<size_t> active;
+  active.reserve(workers_.size());
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    if (workers_[wi].sorter != nullptr) {
+      active.push_back(wi);
+    }
+  }
+  if (active.size() <= 1) {
+    for (const size_t wi : active) {
+      RETURN_IF_FAIL(workers_[wi].sorter->Finish());
+    }
+    return Status::kSuccess;
+  }
+  // Finish all per-worker sorters in parallel (`PIPE-03`).
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::vector<Status> statuses(active.size(), Status::kSuccess);
+  const Status par_st = RunParallelTasks(active.size(), [&](size_t idx) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    OocQueryScope ooc_scope(&ctx->ooc_metrics);
+    statuses[idx] = workers_[active[idx]].sorter->Finish();
+  });
+  RETURN_IF_FAIL(par_st);
+  for (const Status& st : statuses) {
+    RETURN_IF_FAIL(st);
+  }
+  return Status::kSuccess;
 }
 
 Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
@@ -1186,7 +1376,7 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
-    PipelineContext* /*ctx*/) {
+    PipelineContext* ctx) {
   if (columnar_memory_.has_value()) {
     const auto key_slot = direct_slots_.front();
     if (!key_slot.has_value()) {
@@ -1205,6 +1395,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     columnar_memory_.reset();
     consumer_guard_.reset();
     return std::shared_ptr<PipelineSource>(std::move(source));
+  }
+  if (!combined_) {
+    RETURN_IF_FAIL(Combine(ctx));
   }
   std::vector<std::unique_ptr<ExternalSorter>> active_sorters;
   std::vector<OocSortKey> merge_keys;
@@ -1359,6 +1552,7 @@ Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = ctx->OperatorBudgetBytes();
   worker_count_ = std::max<size_t>(1, worker_count);
+  combined_ = false;
   const size_t per_worker_budget =
       worker_count_ > 1
           ? std::max<size_t>(size_t{16} << 10, budget_bytes_ / worker_count_)
@@ -1373,11 +1567,93 @@ Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
           : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
   for (WorkerState& w : workers_) {
     w.budget_bytes = per_worker_budget;
+    w.refill_bytes = refill;
+    w.initialized = false;
     w.next_seq = 0;
     w.spilled = false;
     w.mem_bytes = 0;
     w.partition_key_status = Status::kSuccess;
-    w.grant_cache.emplace(&ctx->grant, refill);
+    w.combined_leaves.reset();
+  }
+  return Status::kSuccess;
+}
+
+void OocDistinctSink::EnsureWorkerInitialized(PipelineContext* ctx,
+                                              WorkerState* w) {
+  if (w->initialized) {
+    return;
+  }
+  w->initialized = true;
+  if (ctx != nullptr) {
+    w->grant_cache.emplace(&ctx->grant, w->refill_bytes);
+  }
+}
+
+Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx) {
+  for (WorkerState& w : workers_) {
+    if (!w.initialized) {
+      continue;
+    }
+    if (!w.spilled && !w.unique_rows.empty()) {
+      RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+    }
+    if (w.grant_cache.has_value()) {
+      w.grant_cache->FlushUnusedCache();
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OocDistinctSink::OnSpillRequested(PipelineContext* ctx,
+                                         size_t worker_id) {
+  if (worker_id >= workers_.size()) {
+    return Status::kSuccess;
+  }
+  WorkerState& w = workers_[worker_id];
+  if (!w.initialized) {
+    return Status::kSuccess;
+  }
+  if (!w.spilled && !w.unique_rows.empty()) {
+    RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+  }
+  if (w.grant_cache.has_value()) {
+    w.grant_cache->FlushUnusedCache();
+  }
+  return Status::kSuccess;
+}
+
+Status OocDistinctSink::Combine(PipelineContext* ctx) {
+  if (combined_) {
+    return Status::kSuccess;
+  }
+  combined_ = true;
+  std::vector<size_t> spilled_workers;
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    if (workers_[wi].spilled && workers_[wi].partitioner != nullptr) {
+      spilled_workers.push_back(wi);
+    }
+  }
+  if (spilled_workers.size() <= 1) {
+    return Status::kSuccess;
+  }
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::vector<Status> statuses(spilled_workers.size(), Status::kSuccess);
+  const Status par_st =
+      RunParallelTasks(spilled_workers.size(), [&](size_t idx) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+        OocQueryScope ooc_scope(&ctx->ooc_metrics);
+        WorkerState& w = workers_[spilled_workers[idx]];
+        PartitionLeafSet leaves;
+        Status st = w.partitioner->Finalize(&leaves);
+        if (st.ok()) {
+          w.partitioner.reset();
+          w.combined_leaves.emplace(std::move(leaves));
+        }
+        statuses[idx] = st;
+      });
+  RETURN_IF_FAIL(par_st);
+  for (const Status& st : statuses) {
+    RETURN_IF_FAIL(st);
   }
   return Status::kSuccess;
 }
@@ -1423,11 +1699,15 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
 
 Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
                                 const DataChunk& input) {
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
   if (worker_id >= workers_.size()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "distinct worker_id out of range");
   }
   WorkerState& w = workers_[worker_id];
+  EnsureWorkerInitialized(ctx, &w);
   const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   if (!w.spilled && always_spill) {
     RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
@@ -1483,15 +1763,23 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     PipelineContext* ctx) {
+  if (!combined_) {
+    RETURN_IF_FAIL(Combine(ctx));
+  }
   std::vector<size_t> active_workers;
   bool any_spilled = false;
+  size_t total_unique_rows = 0;
+  size_t total_unique_bytes = 0;
   for (size_t i = 0; i < workers_.size(); ++i) {
     FlushBatchedPeakMemory(workers_[i].mem_bytes,
                            &workers_[i].last_reported_peak_bytes);
     RETURN_IF_FAIL(workers_[i].partition_key_status);
-    if (workers_[i].spilled || !workers_[i].unique_rows.empty()) {
+    if (workers_[i].spilled || !workers_[i].unique_rows.empty() ||
+        workers_[i].combined_leaves.has_value()) {
       active_workers.push_back(i);
       any_spilled |= workers_[i].spilled;
+      total_unique_rows += workers_[i].unique_rows.size();
+      total_unique_bytes += workers_[i].mem_bytes;
     } else if (workers_[i].grant_cache.has_value()) {
       workers_[i].grant_cache->ReleaseAll();
     }
@@ -1555,6 +1843,113 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
 
   std::unique_ptr<RecursivePartitioner> merged_partitioner;
   if (!any_spilled) {
+    const bool can_parallel_distinct =
+        !preserve_input_order_ && distinct_on_exprs_.empty() &&
+        total_unique_rows > 4096 && active_workers.size() >= 2 &&
+        !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+        (budget_bytes_ == 0 || total_unique_bytes <= budget_bytes_);
+    if (can_parallel_distinct) {
+      size_t num_parts = 4;
+      const size_t max_parts = std::min<size_t>(active_workers.size(), 32);
+      while (num_parts * 2 <= max_parts &&
+             total_unique_rows / (num_parts * 2) >= 256) {
+        num_parts *= 2;
+      }
+      const size_t num_active = active_workers.size();
+      const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+
+      std::vector<std::vector<std::vector<uint32_t>>> buckets(
+          num_active, std::vector<std::vector<uint32_t>>(num_parts));
+      std::vector<Status> scatter_statuses(num_active, Status::kSuccess);
+      const Status scatter_st = RunParallelTasks(num_active, [&](size_t ai) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+        WorkerState& w = workers_[active_workers[ai]];
+        w.index_map.clear();
+        const size_t nr = w.unique_rows.size();
+        auto& wb = buckets[ai];
+        for (size_t p = 0; p < num_parts; ++p) {
+          wb[p].reserve((nr / num_parts) + 8);
+        }
+        for (size_t r = 0; r < nr; ++r) {
+          auto k_or = ExtractKey(w.unique_rows[r]);
+          if (!k_or.HasValue()) {
+            scatter_statuses[ai] = k_or.GetStatus();
+            return;
+          }
+          const size_t p = static_cast<size_t>(HashCanonicalRow(k_or.Value()) &
+                                               (num_parts - 1));
+          wb[p].push_back(static_cast<uint32_t>(r));
+        }
+      });
+      RETURN_IF_FAIL(scatter_st);
+      for (const Status& st : scatter_statuses) {
+        RETURN_IF_FAIL(st);
+      }
+
+      std::vector<std::vector<Row>> part_unique(num_parts);
+      std::vector<Status> merge_statuses(num_parts, Status::kSuccess);
+      const Status merge_st = RunParallelTasks(num_parts, [&](size_t p) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+        try {
+          relational_detail::GroupKeyMap local_map;
+          auto& out_vec = part_unique[p];
+          size_t step = 0;
+          for (size_t ai = 0; ai < num_active; ++ai) {
+            WorkerState& w = workers_[active_workers[ai]];
+            for (const uint32_t r : buckets[ai][p]) {
+              if (ctx != nullptr && (step++ & 4095U) == 0) {
+                if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                  merge_statuses[p] = cst;
+                  return;
+                }
+              }
+              Row row = std::move(w.unique_rows[r]);
+              auto k_or = ExtractKey(row);
+              if (!k_or.HasValue()) {
+                merge_statuses[p] = k_or.GetStatus();
+                return;
+              }
+              if (local_map.contains(k_or.Value())) {
+                continue;
+              }
+              const size_t new_idx = out_vec.size();
+              out_vec.push_back(std::move(row));
+              local_map.emplace(k_or.MoveValue(), new_idx);
+            }
+          }
+        } catch (const std::bad_alloc&) {
+          merge_statuses[p] = Status::kMemoryLimitExceeded;
+        } catch (const std::exception& e) {
+          merge_statuses[p] = StatusError(StatusCode::kRuntimeError, e.what());
+        }
+      });
+      for (WorkerState& w : workers_) {
+        if (w.grant_cache.has_value()) {
+          w.grant_cache->ReleaseAll();
+        }
+      }
+      workers_.clear();
+      RETURN_IF_FAIL(merge_st);
+      for (const Status& st : merge_statuses) {
+        RETURN_IF_FAIL(st);
+      }
+      size_t total_out = 0;
+      for (const auto& pv : part_unique) {
+        total_out += pv.size();
+      }
+      std::vector<Row> merged_rows;
+      merged_rows.reserve(total_out);
+      for (auto& pv : part_unique) {
+        for (Row& r : pv) {
+          merged_rows.push_back(std::move(r));
+        }
+      }
+      auto out_guard = std::move(consumer_guard_);
+      consumer_guard_.reset();
+      return std::make_shared<RowVectorSource>(
+          std::move(merged_rows), label_ + "Output", std::move(out_guard));
+    }
+
     WorkerState& base = workers_[active_workers[0]];
     relational_detail::GroupKeyMap merged_map = std::move(base.index_map);
     std::vector<Row> merged_rows = std::move(base.unique_rows);
@@ -1638,16 +2033,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     for (const size_t wi : active_workers) {
       WorkerState& w = workers_[wi];
       if (w.spilled) {
-        PartitionLeafSet w_leaves;
-        RETURN_IF_FAIL(w.partitioner->Finalize(&w_leaves));
-        w.partitioner.reset();
-        for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
-          RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-              &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
-                RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(r)));
-                return merged_key_status;
-              }));
-          w_leaves.DropLeaf(li);
+        if (w.combined_leaves.has_value()) {
+          PartitionLeafSet& w_leaves = *w.combined_leaves;
+          for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
+            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
+                  RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(r)));
+                  return merged_key_status;
+                }));
+            w_leaves.DropLeaf(li);
+          }
+          w.combined_leaves.reset();
+        } else if (w.partitioner != nullptr) {
+          PartitionLeafSet w_leaves;
+          RETURN_IF_FAIL(w.partitioner->Finalize(&w_leaves));
+          w.partitioner.reset();
+          for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
+            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
+                  RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(r)));
+                  return merged_key_status;
+                }));
+            w_leaves.DropLeaf(li);
+          }
         }
       } else {
         for (Row& r : w.unique_rows) {

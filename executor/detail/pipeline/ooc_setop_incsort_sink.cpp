@@ -1304,6 +1304,23 @@ Status OocSetOpInputSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
   return coord_->ConsumeFromSource(ctx, source_idx_, input);
 }
 
+Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx) {
+  if (!initialized_) {
+    return Status::kSuccess;
+  }
+  if (!spilled_ && mem_bytes_ > 0) {
+    RETURN_IF_FAIL(TransitionToSpill(ctx));
+  }
+  if (grant_cache_.has_value()) {
+    grant_cache_->FlushUnusedCache();
+  }
+  return Status::kSuccess;
+}
+
+Status OocSetOpInputSink::OnSpillRequested(PipelineContext* ctx) {
+  return coord_ != nullptr ? coord_->OnSpillRequested(ctx) : Status::kSuccess;
+}
+
 StatusOr<std::shared_ptr<PipelineSource>> OocSetOpInputSink::Finalize(
     PipelineContext* ctx) {
   if (!is_final_) {
