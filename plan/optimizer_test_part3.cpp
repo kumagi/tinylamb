@@ -2354,4 +2354,91 @@ TEST_F(OptimizerTest, IndexScanRejectsOverflowingInt64AffineMultiply) {
   EXPECT_TRUE(scan.IsOrderedBy({k_mul_1}, {true}));
 }
 
+TEST_F(OptimizerTest, SnapshotProofScansRespectExplainFlagAndFkFastPath) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim,
+        rs_->CreateTable(
+            writer,
+            Schema("Opt17Dim", {Column("id", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey)),
+                                Column("label", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact_no_fk,
+        rs_->CreateTable(
+            writer,
+            Schema("Opt17FactNoFk", {Column("id", ValueType::kInt64),
+                                     Column("dim_id", ValueType::kInt64)})));
+    Constraint fk(Constraint::kForeign, Value(std::string("Opt17Dim(id)")));
+    Column fk_col("dim_id", ValueType::kInt64, fk);
+    fk_col.SetNotNull(true);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact_fk,
+        rs_->CreateTable(
+            writer,
+            Schema("Opt17FactFk", {Column("id", ValueType::kInt64), fk_col})));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          dim.Insert(writer.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      ASSERT_SUCCESS(fact_no_fk.Insert(writer.txn_, Row({Value(i), Value(i)}))
+                         .GetStatus());
+      ASSERT_SUCCESS(
+          fact_fk.Insert(writer.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  // Without FK and with allow_snapshot_proof_scans=false (EXPLAIN mode),
+  // TryEliminateUnusedJoins must NOT scan tables or mark snapshot proof.
+  {
+    QueryData no_fk_query{
+        {"Opt17FactNoFk", "Opt17Dim"},
+        BinaryExpressionExp(
+            ColumnValueExp(ColumnName("Opt17FactNoFk", "dim_id")),
+            BinaryOperation::kEquals,
+            ColumnValueExp(ColumnName("Opt17Dim", "id"))),
+        {NamedExpression("id",
+                         ColumnValueExp(ColumnName("Opt17FactNoFk", "id")))}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(no_fk_query.Rewrite(ctx));
+    OptimizerOptions explain_opts = OptimizerOptions::Default();
+    explain_opts.allow_snapshot_proof_scans = false;
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan,
+                          Optimizer::Optimize(no_fk_query, ctx, explain_opts));
+    ASSERT_SUCCESS(ctx.PreCommit());
+
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_FALSE(plan->DependsOnSnapshotProof());
+    EXPECT_NE(dump.str().find("Opt17Dim"), std::string::npos) << dump.str();
+  }
+
+  // With declared FK + NOT NULL, TryEliminateUnusedJoins eliminates the unused
+  // dimension in O(1) without scanning even when
+  // allow_snapshot_proof_scans=false, and keeps the plan cacheable
+  // (DependsOnSnapshotProof() == false).
+  {
+    QueryData fk_query{
+        {"Opt17FactFk", "Opt17Dim"},
+        BinaryExpressionExp(ColumnValueExp(ColumnName("Opt17FactFk", "dim_id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("Opt17Dim", "id"))),
+        {NamedExpression("id",
+                         ColumnValueExp(ColumnName("Opt17FactFk", "id")))}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(fk_query.Rewrite(ctx));
+    OptimizerOptions explain_opts = OptimizerOptions::Default();
+    explain_opts.allow_snapshot_proof_scans = false;
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan,
+                          Optimizer::Optimize(fk_query, ctx, explain_opts));
+    ASSERT_SUCCESS(ctx.PreCommit());
+
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_FALSE(plan->DependsOnSnapshotProof());
+    EXPECT_EQ(dump.str().find("Opt17Dim"), std::string::npos) << dump.str();
+  }
+}
+
 }  // namespace tinylamb

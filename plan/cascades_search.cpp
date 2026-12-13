@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/string_util.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -978,15 +980,46 @@ bool Rule::Apply(Memo& memo, GroupId group,
 }
 
 RuleSet& RuleSet::Add(Rule rule) {
-  Remove(rule.Name());
+  const bool removed = Remove(rule.Name());
   rules_.push_back(std::move(rule));
+  if (!removed) {
+    const size_t idx = rules_.size() - 1;
+    all_indices_.push_back(idx);
+    for (size_t op = 0; op < kLogicalOperatorCount; ++op) {
+      if (rules_[idx].MayApply(static_cast<LogicalOperator>(op))) {
+        by_op_[op].push_back(idx);
+      }
+    }
+  } else {
+    RebuildIndex();
+  }
   return *this;
 }
 
 bool RuleSet::Remove(std::string_view name) {
   const size_t old_size = rules_.size();
   std::erase_if(rules_, [&](const Rule& rule) { return rule.Name() == name; });
-  return old_size != rules_.size();
+  if (old_size != rules_.size()) {
+    RebuildIndex();
+    return true;
+  }
+  return false;
+}
+
+void RuleSet::RebuildIndex() {
+  for (auto& bucket : by_op_) {
+    bucket.clear();
+  }
+  all_indices_.clear();
+  all_indices_.reserve(rules_.size());
+  for (size_t i = 0; i < rules_.size(); ++i) {
+    all_indices_.push_back(i);
+    for (size_t op = 0; op < kLogicalOperatorCount; ++op) {
+      if (rules_[i].MayApply(static_cast<LogicalOperator>(op))) {
+        by_op_[op].push_back(i);
+      }
+    }
+  }
 }
 
 bool RuleSet::Contains(std::string_view name) const {
@@ -1159,6 +1192,74 @@ double EstimateMemorySpillCost(OperatorCostKind kind, double input_rows,
                                    : kConservativeNonFiniteSpillPenalty;
 }
 
+size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
+  if (schema.ColumnCount() == 0) {
+    return floor_bytes;
+  }
+  size_t total = 16;  // Row container / null-bitmap overhead.
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const Column& col = schema.GetColumn(i);
+    size_t width = 8;
+    if (col.IsVector()) {
+      width = std::max<size_t>(
+          32, static_cast<size_t>(col.VectorDimension()) * sizeof(float) + 16);
+    } else {
+      switch (col.Type()) {
+        case ValueType::kNull:
+        case ValueType::kInt64:
+        case ValueType::kDouble:
+        case ValueType::kDate:
+          width = 8;
+          break;
+        case ValueType::kNumeric:
+          width = 24;
+          break;
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
+          const uint64_t declared = col.MaxLength();
+          if (declared > 0) {
+            width = 24 + static_cast<size_t>(
+                             std::clamp<uint64_t>(declared / 2, 16, 4096));
+          } else {
+            width = 64;
+          }
+          break;
+        }
+        case ValueType::kArray:
+        case ValueType::kStruct:
+          width = 128;
+          break;
+      }
+    }
+    if (total > std::numeric_limits<size_t>::max() - width) {
+      total = std::numeric_limits<size_t>::max();
+      break;
+    }
+    total += width;
+  }
+  return std::max(floor_bytes, total);
+}
+
+size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept {
+  const auto& pb = ProcessMemoryBudget::Global();
+  if (pb.AlwaysSpillEnabled()) {
+    constexpr size_t kAlwaysSpillPlannerBudgetBytes = size_t{256} << 10;
+    const size_t override_bytes = pb.OpMemoryOverrideBytes();
+    return override_bytes > 0
+               ? std::min(override_bytes, kAlwaysSpillPlannerBudgetBytes)
+               : kAlwaysSpillPlannerBudgetBytes;
+  }
+  const size_t override_bytes = pb.OpMemoryOverrideBytes();
+  if (override_bytes > 0) {
+    return override_bytes;
+  }
+  // Nominal deterministic per-operator budget B_op (ADR-0004 D2): reads only
+  // static configured caps, never transient Used(), so planning stays
+  // deterministic across concurrent load and safe for PreparedPlanCache.
+  const size_t nominal = QueryMemoryGrant().OperatorBudgetBytes(0);
+  return nominal > 0 ? nominal : (size_t{64} << 20);
+}
+
 const RuleContext& RuleContext::Empty() {
   // Function-local statics are initialized on first use, so this singleton is
   // never read before it is constructed regardless of translation-unit order.
@@ -1185,8 +1286,19 @@ std::vector<PlanAlternative> ImplementationRule::Apply(
 }
 
 ImplementationRuleSet& ImplementationRuleSet::Add(ImplementationRule rule) {
-  Remove(rule.Name());
+  const bool removed = Remove(rule.Name());
   rules_.push_back(std::move(rule));
+  if (!removed) {
+    const size_t idx = rules_.size() - 1;
+    all_indices_.push_back(idx);
+    for (size_t op = 0; op < kLogicalOperatorCount; ++op) {
+      if (rules_[idx].MayApply(static_cast<LogicalOperator>(op))) {
+        by_op_[op].push_back(idx);
+      }
+    }
+  } else {
+    RebuildIndex();
+  }
   return *this;
 }
 
@@ -1195,7 +1307,27 @@ bool ImplementationRuleSet::Remove(std::string_view name) {
   std::erase_if(rules_, [&](const ImplementationRule& rule) {
     return rule.Name() == name;
   });
-  return old_size != rules_.size();
+  if (old_size != rules_.size()) {
+    RebuildIndex();
+    return true;
+  }
+  return false;
+}
+
+void ImplementationRuleSet::RebuildIndex() {
+  for (auto& bucket : by_op_) {
+    bucket.clear();
+  }
+  all_indices_.clear();
+  all_indices_.reserve(rules_.size());
+  for (size_t i = 0; i < rules_.size(); ++i) {
+    all_indices_.push_back(i);
+    for (size_t op = 0; op < kLogicalOperatorCount; ++op) {
+      if (rules_[i].MayApply(static_cast<LogicalOperator>(op))) {
+        by_op_[op].push_back(i);
+      }
+    }
+  }
 }
 
 bool ImplementationRuleSet::Contains(std::string_view name) const {
@@ -1218,63 +1350,74 @@ double PlanProfileMillisSince(std::chrono::steady_clock::time_point begin) {
 namespace {
 
 std::string FormatPhysicalProperties(const PhysicalProperties& properties) {
-  std::ostringstream out;
-  out << "row_position=" << (properties.require_row_position ? "true" : "false")
-      << ", wait_for_write_intent="
-      << (properties.wait_for_write_intent ? "true" : "false")
-      << ", ordering=[";
+  std::string out;
+  out.reserve(256 + (properties.ordering.size() * 32) +
+              (properties.partition_by.size() * 24) +
+              (properties.bloom_filter_keys.size() * 24) +
+              properties.collation.size());
+  out.append("row_position=");
+  out.append(properties.require_row_position ? "true" : "false");
+  out.append(", wait_for_write_intent=");
+  out.append(properties.wait_for_write_intent ? "true" : "false");
+  out.append(", ordering=[");
   for (size_t i = 0; i < properties.ordering.size(); ++i) {
     if (i > 0) {
-      out << ',';
+      out.push_back(',');
     }
-    out << properties.ordering[i].ToString();
+    out.append(properties.ordering[i].ToString());
     if (i < properties.sort_ascending.size()) {
-      out << (properties.sort_ascending[i] ? " ASC" : " DESC");
+      out.append(properties.sort_ascending[i] ? " ASC" : " DESC");
     }
     const std::optional<bool>& nulls_first =
         i < properties.sort_nulls_first.size() ? properties.sort_nulls_first[i]
                                                : std::nullopt;
     if (nulls_first.has_value()) {
-      out << (*nulls_first ? " NULLS FIRST" : " NULLS LAST");
+      out.append(*nulls_first ? " NULLS FIRST" : " NULLS LAST");
     }
   }
-  out << "]"
-      << ", limit_hint="
-      << (properties.limit_hint == std::numeric_limits<size_t>::max()
-              ? "unlimited"
-              : std::to_string(properties.limit_hint))
-      << ", access_method=" << static_cast<int>(properties.access_method)
-      << ", distribution=" << static_cast<int>(properties.distribution)
-      << ", distinct=" << (properties.distinct ? "true" : "false")
-      << ", unique=" << (properties.is_unique ? "true" : "false");
+  out.append("], limit_hint=");
+  if (properties.limit_hint == std::numeric_limits<size_t>::max()) {
+    out.append("unlimited");
+  } else {
+    AppendInteger(out, properties.limit_hint);
+  }
+  out.append(", access_method=");
+  AppendInteger(out, static_cast<int>(properties.access_method));
+  out.append(", distribution=");
+  AppendInteger(out, static_cast<int>(properties.distribution));
+  out.append(", distinct=");
+  out.append(properties.distinct ? "true" : "false");
+  out.append(", unique=");
+  out.append(properties.is_unique ? "true" : "false");
   if (!properties.collation.empty()) {
-    out << ", collation=" << properties.collation;
+    out.append(", collation=");
+    out.append(properties.collation);
   }
   if (properties.join_multiplicity != JoinMultiplicity::kUnknown) {
-    out << ", join_multiplicity="
-        << static_cast<int>(properties.join_multiplicity);
+    out.append(", join_multiplicity=");
+    AppendInteger(out, static_cast<int>(properties.join_multiplicity));
   }
   if (!properties.partition_by.empty()) {
-    out << ", partition_by=[";
+    out.append(", partition_by=[");
     for (size_t i = 0; i < properties.partition_by.size(); ++i) {
       if (i > 0) {
-        out << ',';
+        out.push_back(',');
       }
-      out << properties.partition_by[i].ToString();
+      out.append(properties.partition_by[i].ToString());
     }
-    out << ']';
+    out.push_back(']');
   }
   if (!properties.bloom_filter_keys.empty()) {
-    out << ", bloom_filter_keys=[";
+    out.append(", bloom_filter_keys=[");
     for (size_t i = 0; i < properties.bloom_filter_keys.size(); ++i) {
       if (i > 0) {
-        out << ',';
+        out.push_back(',');
       }
-      out << properties.bloom_filter_keys[i].ToString();
+      out.append(properties.bloom_filter_keys[i].ToString());
     }
-    out << ']';
+    out.push_back(']');
   }
-  return out.str();
+  return out;
 }
 
 }  // namespace
@@ -1401,6 +1544,7 @@ void SearchEngine::Explore(GroupId root) {
   best_.clear();
   optimizing_.clear();
   next_expression_.clear();
+  dirty_children_.clear();
   applied_rules_.clear();
   steps_ = 0;
   budget_exhausted_ = false;
@@ -1457,12 +1601,17 @@ void SearchEngine::Explore(GroupId root) {
     const GroupId group = queue.front();
     queue.pop_front();
     queued.erase(group);
-    ExploreGroup(group, enqueue);
+    std::unordered_set<GroupId> dirty;
+    if (auto it = dirty_children_.find(group); it != dirty_children_.end()) {
+      dirty = std::move(it->second);
+      dirty_children_.erase(it);
+    }
+    ExploreGroup(group, enqueue, dirty.empty() ? nullptr : &dirty);
     for (GroupId touched : memo_.DrainTouchedGroups()) {
       enqueue(touched);
       for (GroupId parent : memo_.Get(touched).logical_property_dependents) {
         if (next_expression_[parent] != 0) {
-          next_expression_[parent] = 0;
+          dirty_children_[parent].insert(touched);
           enqueue(parent);
         }
       }
@@ -1495,27 +1644,35 @@ void SearchEngine::Explore(GroupId root) {
 
 // Worklist exploration: each group keeps a cursor over its
 // expressions; rules appending expressions (here or in other groups) extend
-// the work instead of rescanning settled state. The memo is append-only and
-// fingerprints deduplicate, so there is no convergence loop to detect -- but
-// exploration is still bounded by the step caps below (kMaxExploreSteps and
-// kMaxExploreRuleSteps), which set explore_limit_reached_ when hit.
-void SearchEngine::ExploreGroup(GroupId group,
-                                const std::function<void(GroupId)>& enqueue) {
-  size_t& next = next_expression_[group];
-  while (next < memo_.Get(group).expressions.size()) {
-    const LogicalExpression expression = memo_.Get(group).expressions[next];
-    ++next;
-    for (const Rule& rule : rules_->Rules()) {
-      if (!rule.MayApply(expression.operation)) {
-        continue;
+// the work instead of rescanning settled state. When a child group gains new
+// alternatives, only already-scanned parent expressions that reference that
+// dirty child are re-checked, and rule dispatch uses operator-indexed buckets
+// (OPT-15). Exploration remains bounded by kMaxExploreSteps and
+// kMaxExploreRuleSteps, which set explore_limit_reached_ when hit.
+void SearchEngine::ExploreGroup(
+    GroupId group, const std::function<void(GroupId)>& enqueue,
+    const std::unordered_set<GroupId>* dirty_children) {
+  const auto& all_rules = rules_->Rules();
+  const auto apply_rules_to = [&](const LogicalExpression& expression) -> bool {
+    const bool join_claimed = expression.operation == LogicalOperator::kJoin &&
+                              memo_.JoinEnumerationClaimed(group);
+    for (const size_t rule_idx : rules_->IndicesFor(expression.operation)) {
+      const Rule& rule = all_rules[rule_idx];
+      if (join_claimed) {
+        const std::string& rname = rule.Name();
+        if (rname == "join_enumeration" || rname == "join_commutativity" ||
+            rname == "join_associativity_left" ||
+            rname == "join_associativity_right") {
+          continue;
+        }
       }
       if (step_budget_ != 0 && steps_ >= step_budget_) {
         budget_exhausted_ = true;
-        return;
+        return false;
       }
       if (steps_ >= kMaxExploreRuleSteps) {
         explore_limit_reached_ = true;
-        return;
+        return false;
       }
       ++steps_;
       if (rule_stats_) {
@@ -1524,15 +1681,9 @@ void SearchEngine::ExploreGroup(GroupId group,
       const auto rule_begin = rule_stats_
                                   ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
-      // Transformation rules may legitimately decline; the return value is
-      // only advisory for callers that track memo growth.
-      // PRODUCTION FIX: a buggy rule used to throw straight out of Explore,
-      // failing the whole query instead of just skipping one bad alternative.
       // Contain rule-local failures (.at()/out_of_range, bad StatusOr access)
       // so a single buggy alternative is skipped instead of failing the query.
-      // Allocation failure is NOT rule-local: swallowing bad_alloc lets the
-      // search "succeed" with a half-built memo under memory pressure, so let
-      // it propagate to the caller's error path.
+      // Allocation failure is NOT rule-local: let bad_alloc propagate.
       try {
         if (rule.Apply(memo_, group, expression)) {
           applied_rules_.insert(rule.Name());
@@ -1557,6 +1708,32 @@ void SearchEngine::ExploreGroup(GroupId group,
                 .count());
       }
     }
+    return true;
+  };
+
+  size_t& next = next_expression_[group];
+  if (dirty_children != nullptr && !dirty_children->empty()) {
+    const size_t prior_limit =
+        std::min(next, memo_.Get(group).expressions.size());
+    for (size_t idx = 0; idx < prior_limit; ++idx) {
+      const LogicalExpression expression = memo_.Get(group).expressions[idx];
+      const bool touches_dirty = std::ranges::any_of(
+          expression.children,
+          [&](GroupId child) { return dirty_children->contains(child); });
+      if (!touches_dirty) {
+        continue;
+      }
+      if (!apply_rules_to(expression)) {
+        return;
+      }
+    }
+  }
+  while (next < memo_.Get(group).expressions.size()) {
+    const LogicalExpression expression = memo_.Get(group).expressions[next];
+    ++next;
+    if (!apply_rules_to(expression)) {
+      return;
+    }
     for (GroupId child : expression.children) {
       enqueue(child);
     }
@@ -1566,6 +1743,7 @@ void SearchEngine::ExploreGroup(GroupId group,
 std::optional<BestPlan> SearchEngine::Optimize(
     GroupId root, const PhysicalProperties& properties,
     const Implement& implement, const RuleContext& context) {
+  branch_and_bound_active_ = branch_and_bound_override_.value_or(false);
   const bool profile =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
   const auto explore_begin = std::chrono::steady_clock::now();
@@ -1597,7 +1775,8 @@ std::optional<BestPlan> SearchEngine::Optimize(
   if (profile) {
     LOG(INFO) << "plan-profile: explore=" << explore_ms
               << "ms lower=" << PlanProfileMillisSince(lower_begin)
-              << "ms groups=" << memo_.GroupCount();
+              << "ms groups=" << memo_.GroupCount()
+              << " pruned=" << pruned_branches_;
   }
   return result;
 }
@@ -1613,24 +1792,35 @@ std::optional<BestPlan> SearchEngine::Optimize(
     bound_context->implementation_rules = &implementation_rules;
     effective_context = &*bound_context;
   }
+  // All standard ImplementationRuleSet rules guarantee non-negative local_cost,
+  // making exact upper-bound branch-and-bound pruning sound by default.
+  const std::optional<bool> saved_override = branch_and_bound_override_;
+  if (!branch_and_bound_override_.has_value()) {
+    branch_and_bound_override_ = true;
+  }
+  struct OverrideRestore {
+    std::optional<bool>* slot;
+    std::optional<bool> prev;
+    ~OverrideRestore() { *slot = prev; }
+  } restore{&branch_and_bound_override_, saved_override};
+  const auto& impl_rules = implementation_rules.Rules();
   return Optimize(
       root, properties,
       [&](GroupId group, const Memo&, const LogicalExpression& expression,
           const std::vector<BestPlan>& children,
           const PhysicalProperties& required, const RuleContext& ctx) {
         std::vector<PlanAlternative> alternatives;
-        alternatives.reserve(implementation_rules.Rules().size());
-        for (const ImplementationRule& rule : implementation_rules.Rules()) {
-          if (!rule.MayApply(expression.operation)) {
-            continue;
-          }
+        alternatives.reserve(4);
+        for (const size_t rule_idx :
+             implementation_rules.IndicesFor(expression.operation)) {
+          const ImplementationRule& rule = impl_rules[rule_idx];
           std::vector<PlanAlternative> generated =
               rule.Apply(memo_, group, expression, children, required, ctx);
           for (PlanAlternative& alternative : generated) {
             alternative.rule_name = rule.Name();
-            // Explain info is attached once by OptimizeGroup() below, which
-            // sees every alternative produced by implement(); attaching here
-            // as well rebuilt the same strings twice per alternative.
+            // Explain info is attached once at the root winner in
+            // OptimizeGroupImpl(), avoiding redundant ToString() work per
+            // memo subgroup.
           }
           alternatives.insert(alternatives.end(),
                               std::make_move_iterator(generated.begin()),
@@ -1925,8 +2115,12 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
     const Implement& implement, const RuleContext& context) {
   optimize_steps_ = 0;
   optimize_limit_reached_ = false;
+  pruned_branches_ = 0;
   bool hit_cycle = false;
-  return OptimizeGroupImpl(group, properties, implement, context, &hit_cycle);
+  bool pruned = false;
+  return OptimizeGroupImpl(group, properties, implement, context,
+                           std::numeric_limits<double>::infinity(),
+                           /*is_root=*/true, &hit_cycle, &pruned);
 }
 
 std::optional<BestPlan>
@@ -1935,11 +2129,32 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
                                   // groups by design; memo depth is bounded by
                                   // the finite query.
     GroupId group, const PhysicalProperties& properties,
-    const Implement& implement, const RuleContext& context, bool* hit_cycle) {
+    const Implement& implement, const RuleContext& context, double upper_bound,
+    bool is_root, bool* hit_cycle, bool* pruned) {
   constexpr size_t kDefaultMaxOptimizeSteps = 200000;
+  constexpr double kInf = std::numeric_limits<double>::infinity();
   const std::string cache_key = IntegerToString(group) + '/' + properties.Key();
   if (const auto found = best_.find(cache_key); found != best_.end()) {
-    return found->second;
+    const MemoizedBest& entry = found->second;
+    if (entry.exact) {
+      if (branch_and_bound_active_ && entry.best.has_value() &&
+          std::isfinite(upper_bound) && entry.best->cost >= upper_bound) {
+        ++pruned_branches_;
+        if (pruned != nullptr) {
+          *pruned = true;
+        }
+        return std::nullopt;
+      }
+      return entry.best;
+    }
+    if (branch_and_bound_active_ && std::isfinite(upper_bound) &&
+        upper_bound <= entry.failed_lower_bound) {
+      ++pruned_branches_;
+      if (pruned != nullptr) {
+        *pruned = true;
+      }
+      return std::nullopt;
+    }
   }
 
   // Equivalence rewrites can form cycles between groups. An alternative
@@ -1972,9 +2187,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
           : properties.sort_ascending;
   std::optional<BestPlan> best;
   std::optional<PlanAlternative> best_alt;
-  bool best_shares_child_plan = false;
   bool any_child_cycle = false;
-  double best_score = std::numeric_limits<double>::infinity();
+  bool any_branch_pruned = false;
+  double best_score = kInf;
   const Group& memo_group = memo_.Get(group);
   for (size_t index = 0; index < memo_group.expressions.size(); ++index) {
     const LogicalExpression& expression = memo_group.expressions[index];
@@ -2057,18 +2272,42 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
         }
       }
     }
+    const bool is_empty_op = expression.operation == LogicalOperator::kEmpty;
     for (const auto& candidate_properties : property_sets) {
       std::vector<BestPlan> children;
       children.reserve(expression.children.size());
       double child_cost = 0;
       bool valid = true;
       for (size_t child = 0; child < expression.children.size(); ++child) {
+        const double current_bound = std::min(upper_bound, best_score);
+        double child_bound = kInf;
+        if (branch_and_bound_active_ && !is_empty_op &&
+            std::isfinite(current_bound)) {
+          if (child_cost >= current_bound) {
+            ++pruned_branches_;
+            any_branch_pruned = true;
+            valid = false;
+            break;
+          }
+          // Pass a finite upper bound only to unordered children, where
+          // score == cost identically; ordered children use +inf so sort
+          // enforcer tie-breaking stays exact. Widen by 1 ULP to guard against
+          // floating-point subtraction rounding.
+          if (candidate_properties[child].ordering.empty()) {
+            child_bound = std::nextafter(current_bound - child_cost, kInf);
+          }
+        }
         bool child_cycle = false;
+        bool child_pruned = false;
         std::optional<BestPlan> child_plan = OptimizeGroupImpl(
             expression.children[child], candidate_properties[child], implement,
-            context, &child_cycle);
+            context, child_bound, /*is_root=*/false, &child_cycle,
+            &child_pruned);
         if (child_cycle) {
           any_child_cycle = true;
+        }
+        if (child_pruned) {
+          any_branch_pruned = true;
         }
         if (!child_plan) {
           valid = false;
@@ -2081,10 +2320,17 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
         continue;
       }
       // Empty keeps its child only for schema; execution never reads it.
-      if (expression.operation == LogicalOperator::kEmpty) {
+      if (is_empty_op) {
         child_cost = 0;
       }
       if (!std::isfinite(child_cost)) {
+        continue;
+      }
+      const double pre_impl_bound = std::min(upper_bound, best_score);
+      if (branch_and_bound_active_ && !is_empty_op &&
+          std::isfinite(pre_impl_bound) && child_cost >= pre_impl_bound) {
+        ++pruned_branches_;
+        any_branch_pruned = true;
         continue;
       }
 
@@ -2109,7 +2355,8 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
             const double rows = std::isfinite(alternative.estimated_rows)
                                     ? std::max(0.0, alternative.estimated_rows)
                                     : 0.0;
-            const MemoryBudget sort_budget{};
+            const MemoryBudget sort_budget = EffectiveMemoryBudget(
+                context, alternative.plan->GetSchema(), size_t{64} << 20, 64);
             score += (rows * std::log2(std::max(2.0, rows))) +
                      EstimateMemorySpillCost(OperatorCostKind::kSort, rows,
                                              sort_budget);
@@ -2117,21 +2364,23 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
           if (!std::isfinite(cost) || !std::isfinite(score)) {
             continue;
           }
+          if (branch_and_bound_active_ && std::isfinite(upper_bound) &&
+              score >= upper_bound) {
+            ++pruned_branches_;
+            any_branch_pruned = true;
+            continue;
+          }
           if (!best || score < best_score ||
-              (score == best_score &&
-               expression.operation == LogicalOperator::kEmpty)) {
-            const bool shares_child =
-                std::ranges::any_of(children, [&](const BestPlan& child) {
-                  return child.plan == alternative.plan;
-                });
+              (score == best_score && is_empty_op)) {
             best_score = score;
-            best_shares_child_plan = shares_child;
             best = BestPlan{.plan = alternative.plan,
                             .cost = cost,
                             .estimated_rows = alternative.estimated_rows,
                             .group = group,
                             .expression_index = index};
-            best_alt = std::move(alternative);
+            if (is_root) {
+              best_alt = std::move(alternative);
+            }
           }
         }
       } catch (const std::bad_alloc&) {
@@ -2149,17 +2398,33 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
       }
     }
   }
-  if (best_alt) {
+  if (is_root && best_alt) {
     AttachPlanExplainInfo(*best_alt, properties, context);
   }
-  static_cast<void>(best_shares_child_plan);
   optimizing_.erase(cache_key);
   if (any_child_cycle) {
     if (hit_cycle != nullptr) {
       *hit_cycle = true;
     }
-  } else {
-    best_.emplace(cache_key, best);
+  } else if (!optimize_limit_reached_) {
+    if (best.has_value() || !any_branch_pruned) {
+      best_[cache_key] =
+          MemoizedBest{.exact = true, .failed_lower_bound = 0.0, .best = best};
+    } else {
+      if (pruned != nullptr) {
+        *pruned = true;
+      }
+      if (std::isfinite(upper_bound)) {
+        auto [it, inserted] = best_.emplace(
+            cache_key, MemoizedBest{.exact = false,
+                                    .failed_lower_bound = upper_bound,
+                                    .best = std::nullopt});
+        if (!inserted && !it->second.exact &&
+            upper_bound > it->second.failed_lower_bound) {
+          it->second.failed_lower_bound = upper_bound;
+        }
+      }
+    }
   }
   return best;
 }

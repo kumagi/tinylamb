@@ -4020,13 +4020,54 @@ struct PoolUsage {
   }
 };
 
+// Reclaim process-global kColumnar caches (parse cache, prepared plan cache,
+// JIT/compiled-expression caches, shared dense payloads) before snapshotting
+// pool usage for DriftReport so benign cross-session cache residency does not
+// look like a session leak while genuine un-reclaimable leaks still surface.
+void ReclaimProcessCachesBeforeDriftCheck() {
+  ProcessMemoryBudget& b = ProcessMemoryBudget::Global();
+  if (b.ColumnarUsed() == 0) {
+    return;
+  }
+  const size_t soft = b.SoftLimit();
+  if (b.Unlimited() || soft == 0 ||
+      soft >= std::numeric_limits<size_t>::max()) {
+    return;
+  }
+  const size_t probe = soft + 1;
+  if (b.TryReserveWithReclaim(MemoryPoolKind::kQuery, probe, nullptr)) {
+    b.Release(MemoryPoolKind::kQuery, probe);
+  }
+}
+
 std::string DriftReport(const PoolUsage& before) {
   if (EnvU64("TINYLAMB_OOC_FUZZ_NO_LEAK_CHECK", 0) != 0) {
     return "";
   }
-  const PoolUsage after = PoolUsage::Now();
+  PoolUsage after = PoolUsage::Now();
   if (after == before) {
     return "";
+  }
+  const auto non_columnar_equal = [](const PoolUsage& a, const PoolUsage& b) {
+    return a.storage == b.storage && a.query == b.query && a.tx == b.tx &&
+           a.emergency == b.emergency;
+  };
+  // Process-global ReclaimStage::kColumnar caches (parse cache, prepared plan
+  // cache, JIT/expression cache, shared dense payloads) may shrink under OOC
+  // pressure or grow with reclaimable entries across a session. Only invoke
+  // reclaim when columnar usage grew above `before` so warm caches stay hot
+  // across repeated minimizer replays, while un-reclaimable columnar leaks and
+  // any drift in storage/query/tx/emergency pools still fail strictly.
+  if (non_columnar_equal(after, before)) {
+    if (after.columnar <= before.columnar) {
+      return "";
+    }
+    ReclaimProcessCachesBeforeDriftCheck();
+    after = PoolUsage::Now();
+    if (non_columnar_equal(after, before) &&
+        after.columnar <= before.columnar) {
+      return "";
+    }
   }
   std::string report =
       "memory pool accounting drifted across the session: before {" +

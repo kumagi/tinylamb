@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/unwind_guard.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -26,8 +27,13 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
+#include "expression/lambda_expression.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "query/plan_cache.hpp"
+#include "query/statement.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -538,6 +544,260 @@ TEST(PlanCacheToggleInvalidationTest, EnvGenerationCacheHitsAndInvalidates) {
   const uint64_t live_off = CurrentPlanOptToggleBits();
   EXPECT_NE(live_on, live_off);
   EXPECT_EQ(live_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
+}
+
+TEST(PreparedPlanCacheTest, EraseAndEvictDatabasePurgeTargetedEntries) {
+  auto& cache = PreparedPlanCache::Instance();
+  cache.Clear();
+  const UnwindGuard cleanup([&] { cache.Clear(); });
+  const auto* db_a = reinterpret_cast<const Database*>(0x100100);
+  const auto* db_b = reinterpret_cast<const Database*>(0x200200);
+  const uint64_t epoch = 11;
+  const uint64_t opt_bits = CurrentPlanOptToggleBits();
+  const PlanMemorySettings mem = PlanMemorySettings::Current();
+  auto make_plan = [&](const Database* db) {
+    auto plan = std::make_shared<CompiledPlan>();
+    plan->database = db;
+    plan->epoch = epoch;
+    plan->opt_bits = opt_bits;
+    plan->memory_settings = mem;
+    return plan;
+  };
+  auto plan_a1 = make_plan(db_a);
+  auto plan_a2 = make_plan(db_a);
+  auto plan_b1 = make_plan(db_b);
+  cache.Store("erase_fp_a1", plan_a1);
+  cache.Store("erase_fp_a2", plan_a2);
+  cache.Store("erase_fp_b1", plan_b1);
+
+  const bool erased_first = cache.Erase("erase_fp_a1", opt_bits, mem);
+  const bool erased_second = cache.Erase("erase_fp_a1", opt_bits, mem);
+  const size_t evicted_a = cache.EvictDatabase(db_a);
+
+  EXPECT_TRUE(erased_first);
+  EXPECT_FALSE(erased_second);
+  EXPECT_EQ(cache.Find("erase_fp_a1", db_a, epoch, opt_bits, mem), nullptr);
+  EXPECT_EQ(evicted_a, 1U);
+  EXPECT_EQ(cache.Find("erase_fp_a2", db_a, epoch, opt_bits, mem), nullptr);
+  EXPECT_EQ(cache.Find("erase_fp_b1", db_b, epoch, opt_bits, mem), plan_b1);
+}
+
+TEST(PreparedPlanCacheTest, ByteBudgetedLruAndColumnarReclaimKeepZeroDrift) {
+  auto& cache = PreparedPlanCache::Instance();
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t saved_columnar_limit = budget.ColumnarPoolLimit();
+  const UnwindGuard cleanup([&] {
+    cache.Clear();
+    cache.SetMaxBytesForTest(0);
+    budget.SetColumnarPoolLimitForTest(saved_columnar_limit);
+  });
+  cache.Clear();
+  const size_t baseline_columnar = budget.ColumnarUsed();
+  const auto* db = reinterpret_cast<const Database*>(0x300300);
+  const uint64_t epoch = 5;
+  const uint64_t opt_bits = CurrentPlanOptToggleBits();
+  const PlanMemorySettings mem = PlanMemorySettings::Current();
+  auto make_big_plan = [&](size_t idx) {
+    auto plan = std::make_shared<CompiledPlan>();
+    plan->database = db;
+    plan->epoch = epoch;
+    plan->opt_bits = opt_bits;
+    plan->memory_settings = mem;
+    plan->parameters.emplace_back(std::string(size_t{16} << 10, 'p'));
+    return std::pair<std::string, CompiledPlanPtr>{
+        "reclaim_plan_" + std::to_string(idx), std::move(plan)};
+  };
+
+  for (size_t i = 0; i < 8; ++i) {
+    auto [fp, plan] = make_big_plan(i);
+    cache.Store(fp, std::move(plan));
+  }
+  const size_t cached_after_fill = cache.CachedBytes();
+  const size_t columnar_after_fill = budget.ColumnarUsed();
+  budget.SetColumnarPoolLimitForTest(baseline_columnar + cached_after_fill +
+                                     4096U);
+  const bool reclaimed_ok = budget.TryReserveWithReclaim(
+      MemoryPoolKind::kColumnar, cached_after_fill);
+  if (reclaimed_ok) {
+    budget.Release(MemoryPoolKind::kColumnar, cached_after_fill);
+  }
+  const size_t cached_after_reclaim = cache.CachedBytes();
+  cache.Clear();
+  const size_t cached_after_clear = cache.CachedBytes();
+  const size_t columnar_after_clear = budget.ColumnarUsed();
+  budget.SetColumnarPoolLimitForTest(baseline_columnar + 16U);
+  auto [tight_fp, tight_plan] = make_big_plan(99);
+  cache.Store(tight_fp, std::move(tight_plan));
+  const size_t cached_under_tight = cache.CachedCount();
+  const size_t columnar_under_tight = budget.ColumnarUsed();
+
+  EXPECT_GT(cached_after_fill, size_t{100} << 10);
+  EXPECT_EQ(columnar_after_fill, baseline_columnar + cached_after_fill);
+  EXPECT_TRUE(reclaimed_ok);
+  EXPECT_LT(cached_after_reclaim, cached_after_fill);
+  EXPECT_EQ(cached_after_clear, 0U);
+  EXPECT_EQ(columnar_after_clear, baseline_columnar);
+  EXPECT_EQ(cached_under_tight, 0U);
+  EXPECT_EQ(columnar_under_tight, baseline_columnar);
+}
+
+TEST(PreparedPlanCacheTest, SessionCacheEvictsTrueLruWithinByteCap) {
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  const auto* db = reinterpret_cast<const Database*>(0x400400);
+  const uint64_t epoch = 3;
+  const uint64_t opt_bits = CurrentPlanOptToggleBits();
+  const PlanMemorySettings mem = PlanMemorySettings::Current();
+  auto make_plan = [&] {
+    auto plan = std::make_shared<CompiledPlan>();
+    plan->database = db;
+    plan->epoch = epoch;
+    plan->opt_bits = opt_bits;
+    plan->memory_settings = mem;
+    plan->parameters.emplace_back(std::string(4096U, 's'));
+    return plan;
+  };
+  auto plan1 = make_plan();
+  auto plan2 = make_plan();
+  auto plan3 = make_plan();
+  const size_t one_plan_bytes = EstimateCompiledPlanBytes("sess_fp_1", *plan1);
+  session.SetMaxBytesForTest((one_plan_bytes * 2U) + 256U);
+  const uint64_t evictions_before = PlanCacheStats().evictions.load();
+
+  StoreThreadCompiledPlan("sess_fp_1", plan1);
+  StoreThreadCompiledPlan("sess_fp_2", plan2);
+  const CompiledPlanPtr touched =
+      FindThreadCompiledPlan("sess_fp_1", db, epoch, opt_bits, mem);
+  StoreThreadCompiledPlan("sess_fp_3", plan3);
+
+  EXPECT_EQ(touched, plan1);
+  EXPECT_EQ(FindThreadCompiledPlan("sess_fp_1", db, epoch, opt_bits, mem),
+            plan1);
+  EXPECT_EQ(FindThreadCompiledPlan("sess_fp_2", db, epoch, opt_bits, mem),
+            nullptr);
+  EXPECT_EQ(FindThreadCompiledPlan("sess_fp_3", db, epoch, opt_bits, mem),
+            plan3);
+  EXPECT_GE(PlanCacheStats().evictions.load(), evictions_before + 1U);
+}
+
+TEST(PlanCacheParameterSlotTest,
+     CloneWithPreparedValuesLinearReusesUnchangedSubtreesOnDeepTree) {
+  auto initial = Vals({Value(int64_t{1})});
+  auto bound = Vals({Value(int64_t{10})});
+  constexpr int kDepth = 200;
+  Expression deep_with_slot =
+      std::make_shared<ParameterSlot>(0, ValueType::kInt64, initial);
+  Expression deep_slot_free = ConstantValueExp(Value(int64_t{1}));
+  for (int i = 0; i < kDepth; ++i) {
+    deep_with_slot = BinaryExpressionExp(deep_with_slot, BinaryOperation::kAdd,
+                                         ConstantValueExp(Value(int64_t{1})));
+    deep_slot_free = BinaryExpressionExp(deep_slot_free, BinaryOperation::kAdd,
+                                         ConstantValueExp(Value(int64_t{1})));
+  }
+  const Expression root = BinaryExpressionExp(
+      deep_with_slot, BinaryOperation::kAdd, deep_slot_free);
+
+  const Expression cloned = CloneWithPreparedValues(root, bound);
+  const Value evaluated =
+      cloned->Evaluate(Row({}), Schema("t", {Column("a", ValueType::kInt64)}));
+
+  ASSERT_NE(cloned.get(), root.get());
+  EXPECT_NE(cloned->AsBinaryExpression().Left().get(), deep_with_slot.get());
+  EXPECT_EQ(cloned->AsBinaryExpression().Right().get(), deep_slot_free.get());
+  EXPECT_EQ(evaluated, Value(int64_t{10 + kDepth + (1 + kDepth)}));
+}
+
+TEST(PlanCacheParameterSlotTest,
+     ContainsNonDeterministicCallHandlesLambdaWindowAndQuery) {
+  const Expression pure_lambda = std::make_shared<LambdaExpression>(
+      std::vector<std::string>{"x"},
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{1}))));
+  const Expression volatile_lambda = std::make_shared<LambdaExpression>(
+      std::vector<std::string>{"x"}, FunctionCallExp("RAND", {}));
+  const Expression pure_window = WindowFunctionCallExp(
+      "SUM", {ColumnValueExp("a")}, {ColumnValueExp("b")}, {});
+  const Expression volatile_arg_window = WindowFunctionCallExp(
+      "SUM", {FunctionCallExp("RAND", {})}, {ColumnValueExp("b")}, {});
+  auto volatile_filter_window =
+      std::make_shared<WindowFunctionCallExpression>();
+  volatile_filter_window->function = "SUM";
+  volatile_filter_window->args = {ColumnValueExp("a")};
+  volatile_filter_window->where_filter = FunctionCallExp("CURRENT_DATE", {});
+  const Expression subquery =
+      QueryExpressionExp(std::make_shared<SelectStatement>());
+  const Expression interval = IntervalExpressionExp(1, "DAY");
+
+  const bool pure_lambda_nd = ContainsNonDeterministicCall(pure_lambda);
+  const bool volatile_lambda_nd = ContainsNonDeterministicCall(volatile_lambda);
+  const bool pure_window_nd = ContainsNonDeterministicCall(pure_window);
+  const bool volatile_arg_window_nd =
+      ContainsNonDeterministicCall(volatile_arg_window);
+  const bool volatile_filter_window_nd =
+      ContainsNonDeterministicCall(Expression{volatile_filter_window});
+  const bool subquery_nd = ContainsNonDeterministicCall(subquery);
+  const bool interval_nd = ContainsNonDeterministicCall(interval);
+
+  EXPECT_FALSE(pure_lambda_nd);
+  EXPECT_TRUE(volatile_lambda_nd);
+  EXPECT_FALSE(pure_window_nd);
+  EXPECT_TRUE(volatile_arg_window_nd);
+  EXPECT_TRUE(volatile_filter_window_nd);
+  EXPECT_TRUE(subquery_nd);
+  EXPECT_FALSE(interval_nd);
+}
+
+TEST(PlanCacheParameterSlotTest,
+     RebindPlanParametersAndCloneCompiledPlanRespectSlotMutability) {
+  auto mutable_plan = std::make_shared<CompiledPlan>();
+  mutable_plan->kind = CompiledPlan::Kind::kSelect;
+  mutable_plan->parameters = {Value(int64_t{1}), Value(std::string("a"))};
+  auto slot0 = std::make_shared<ParameterSlot>(0, Value(int64_t{1}));
+  auto slot1 = std::make_shared<ParameterSlot>(1, Value(std::string("a")));
+  mutable_plan->parameter_slots = {slot0, slot1};
+  auto immutable_plan = std::make_shared<CompiledPlan>();
+  immutable_plan->kind = CompiledPlan::Kind::kSelect;
+  immutable_plan->database = reinterpret_cast<const Database*>(0x500500);
+  immutable_plan->epoch = 9;
+  immutable_plan->opt_bits = CurrentPlanOptToggleBits();
+  immutable_plan->memory_settings = PlanMemorySettings::Current();
+  immutable_plan->parameters = {Value(int64_t{5})};
+  auto imm_slot =
+      std::make_shared<ParameterSlot>(0, ValueType::kInt64, Vals({Value(5)}));
+  immutable_plan->parameter_slots = {imm_slot};
+  auto shape = std::make_shared<CompiledPlan::SelectShape>();
+  shape->column_name_expressions = {imm_slot};
+  immutable_plan->select_shape = shape;
+  auto& cache = PreparedPlanCache::Instance();
+  cache.Clear();
+  const UnwindGuard cleanup([&] { cache.Clear(); });
+
+  const bool bad_rebind = RebindPlanParameters(
+      *mutable_plan, {Value(int64_t{42}), Value(int64_t{99})});
+  const Value slot0_after_bad = slot0->GetValue();
+  const bool good_rebind = RebindPlanParameters(
+      *mutable_plan, {Value(int64_t{42}), Value(std::string("b"))});
+  const CompiledPlanPtr mutable_clone = CloneCompiledPlanForExecution(
+      *mutable_plan, {Value(int64_t{7}), Value(std::string("c"))});
+  cache.Store("imm_select_fp", immutable_plan);
+  const CompiledPlanPtr fetched = cache.Find(
+      "imm_select_fp", immutable_plan->database, immutable_plan->epoch,
+      immutable_plan->opt_bits, immutable_plan->memory_settings);
+  const CompiledPlanPtr exec_copy =
+      CloneCompiledPlanForExecution(*immutable_plan, {Value(int64_t{77})});
+
+  EXPECT_FALSE(bad_rebind);
+  EXPECT_EQ(slot0_after_bad, Value(int64_t{1}));
+  EXPECT_TRUE(good_rebind);
+  EXPECT_EQ(slot0->GetValue(), Value(int64_t{42}));
+  EXPECT_EQ(slot1->GetValue(), Value(std::string("b")));
+  EXPECT_EQ(mutable_clone, nullptr);
+  EXPECT_EQ(fetched, immutable_plan);
+  ASSERT_NE(exec_copy, nullptr);
+  ASSERT_NE(exec_copy->select_shape, nullptr);
+  EXPECT_EQ(exec_copy->select_shape->column_name_expressions[0]->Evaluate(
+                Row({}), Schema("t", {})),
+            Value(int64_t{77}));
 }
 
 }  // namespace tinylamb

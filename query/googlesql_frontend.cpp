@@ -15,9 +15,6 @@
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX sigset_t APIs
 #include <signal.h>
 #include <spawn.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#endif
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -49,6 +46,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <ranges>
 #include <string>
@@ -59,7 +57,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/unwind_guard.hpp"
+#include "transaction/transaction.hpp"
 
 namespace tinylamb {
 namespace {
@@ -264,6 +264,43 @@ std::chrono::seconds ParseTimeoutSeconds() {
 }
 
 constexpr size_t kMaxChildOutputBytes = 64U << 20;
+constexpr size_t kChildReadBufferBytes = 64U * 1024U;
+constexpr size_t kMaxDistinctOnDepth = 32;
+
+std::optional<std::chrono::steady_clock::time_point>
+ThreadStatementDeadline() noexcept {
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  if (deadline_ns <= 0) {
+    return std::nullopt;
+  }
+  return std::chrono::steady_clock::time_point(
+      std::chrono::nanoseconds(deadline_ns));
+}
+
+std::chrono::steady_clock::time_point EffectiveParseDeadline(
+    std::chrono::steady_clock::time_point base_deadline) noexcept {
+  if (const auto stmt_deadline = ThreadStatementDeadline();
+      stmt_deadline.has_value()) {
+    return std::min(base_deadline, *stmt_deadline);
+  }
+  return base_deadline;
+}
+
+bool IsStatementTimedOut(std::chrono::steady_clock::time_point now) noexcept {
+  const auto stmt_deadline = ThreadStatementDeadline();
+  return stmt_deadline.has_value() && now >= *stmt_deadline;
+}
+
+GoogleSqlParseResult TimeoutFailure(std::chrono::steady_clock::time_point now) {
+  if (IsStatementTimedOut(now)) {
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error = "statement timeout exceeded",
+            .retryable = false};
+  }
+  return RetryableParserFailure("GoogleSQL parser timed out");
+}
 
 struct ParseCacheKey {
   std::string bin_id;
@@ -316,6 +353,10 @@ struct ParseCacheKeyEqual {
                   const ParseCacheKey& b) const noexcept {
     return a.bin_id == b.bin_id && a.sql == b.sql;
   }
+  bool operator()(const ParseCacheKeyView& a,
+                  const ParseCacheKeyView& b) const noexcept {
+    return a.bin_id == b.bin_id && a.sql == b.sql;
+  }
 };
 
 struct CachedParseEntry {
@@ -323,39 +364,171 @@ struct CachedParseEntry {
   std::string source_sql;
 };
 
-size_t CachedEntryBytes(const ParseCacheKey& key,
-                        const CachedParseEntry& entry) {
-  return key.ByteSize() + entry.ast.size() + entry.source_sql.size();
-}
+struct PositiveCacheEntry {
+  ParseCacheKey key;
+  CachedParseEntry entry;
+  size_t charged_bytes{0};
+};
+
+struct NegativeCacheEntry {
+  std::chrono::steady_clock::time_point failed_at;
+  size_t charged_bytes{0};
+};
 
 struct alignas(64) ParseShard {
   std::mutex mutex;
   std::condition_variable parse_finished;
   std::unordered_set<ParseCacheKey, ParseCacheKeyHash, ParseCacheKeyEqual>
       pending;
-  std::unordered_map<ParseCacheKey, CachedParseEntry, ParseCacheKeyHash,
-                     ParseCacheKeyEqual>
-      cache;
-  size_t cached_bytes{0};
-  std::unordered_map<ParseCacheKey, std::chrono::steady_clock::time_point,
+  // Front = most recently used. `positive_index` holds string_views backed by
+  // list nodes; always erase from `positive_index` before erasing from
+  // `positive_lru`.
+  std::list<PositiveCacheEntry> positive_lru;
+  std::unordered_map<ParseCacheKeyView, std::list<PositiveCacheEntry>::iterator,
                      ParseCacheKeyHash, ParseCacheKeyEqual>
+      positive_index;
+  size_t cached_bytes{0};
+  std::unordered_map<ParseCacheKey, NegativeCacheEntry, ParseCacheKeyHash,
+                     ParseCacheKeyEqual>
       negative_cache;
   size_t negative_key_bytes{0};
 };
 
-std::array<ParseShard, kParseCacheShards> parse_shards;
+class ParseCacheState {
+ public:
+  static ParseCacheState& Instance() {
+    static ParseCacheState state;
+    return state;
+  }
+
+  ParseCacheState(const ParseCacheState&) = delete;
+  ParseCacheState& operator=(const ParseCacheState&) = delete;
+  ParseCacheState(ParseCacheState&&) = delete;
+  ParseCacheState& operator=(ParseCacheState&&) = delete;
+
+  ParseShard& ShardFor(const ParseCacheKeyView& key) {
+    return shards_[ParseCacheKeyHash{}(key) % kParseCacheShards];
+  }
+
+  static void EvictPositiveVictimLocked(
+      ParseShard& shard,
+      std::list<PositiveCacheEntry>::iterator victim) noexcept {
+    const ParseCacheKeyView victim_view{.bin_id = victim->key.bin_id,
+                                        .sql = victim->key.sql};
+    if (auto idx_it = shard.positive_index.find(victim_view);
+        idx_it != shard.positive_index.end()) {
+      shard.positive_index.erase(idx_it);
+    }
+    const size_t victim_bytes = victim->charged_bytes;
+    shard.positive_lru.erase(victim);
+    shard.cached_bytes -= std::min(shard.cached_bytes, victim_bytes);
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                          victim_bytes);
+  }
+
+  size_t Reclaim(size_t target_bytes) noexcept {
+    if (target_bytes == 0) {
+      return 0;
+    }
+    size_t freed = 0;
+    const size_t start =
+        reclaim_cursor_.fetch_add(1, std::memory_order_relaxed) %
+        kParseCacheShards;
+    for (size_t i = 0; i < kParseCacheShards && freed < target_bytes; ++i) {
+      ParseShard& shard = shards_[(start + i) % kParseCacheShards];
+      std::unique_lock<std::mutex> lock(shard.mutex, std::try_to_lock);
+      if (!lock.owns_lock()) {
+        continue;
+      }
+      while (!shard.positive_lru.empty() && freed < target_bytes) {
+        auto victim = std::prev(shard.positive_lru.end());
+        const size_t victim_bytes = victim->charged_bytes;
+        EvictPositiveVictimLocked(shard, victim);
+        freed += victim_bytes;
+      }
+      while (!shard.negative_cache.empty() && freed < target_bytes) {
+        auto victim = shard.negative_cache.begin();
+        const size_t victim_bytes = victim->second.charged_bytes;
+        shard.negative_cache.erase(victim);
+        shard.negative_key_bytes -=
+            std::min(shard.negative_key_bytes, victim_bytes);
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              victim_bytes);
+        freed += victim_bytes;
+      }
+    }
+    return freed;
+  }
+
+  void Clear() {
+    for (ParseShard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      const size_t total_bytes = shard.cached_bytes + shard.negative_key_bytes;
+      shard.positive_index.clear();
+      shard.positive_lru.clear();
+      shard.negative_cache.clear();
+      shard.cached_bytes = 0;
+      shard.negative_key_bytes = 0;
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            total_bytes);
+    }
+  }
+
+  [[nodiscard]] size_t CachedStatementCount() {
+    size_t total = 0;
+    for (ParseShard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      total += shard.positive_lru.size();
+    }
+    return total;
+  }
+
+  [[nodiscard]] size_t CachedBytes() {
+    size_t total = 0;
+    for (ParseShard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      total += shard.cached_bytes + shard.negative_key_bytes;
+    }
+    return total;
+  }
+
+ private:
+  ParseCacheState()
+      : reclaim_hook_(ReclaimStage::kColumnar,
+                      [this](size_t target_bytes) -> size_t {
+                        return Reclaim(target_bytes);
+                      }) {}
+
+  ~ParseCacheState() {
+    reclaim_hook_.Reset();
+    Clear();
+  }
+
+  std::array<ParseShard, kParseCacheShards> shards_{};
+  std::atomic<size_t> reclaim_cursor_{0};
+  ScopedReclaimHook reclaim_hook_;
+};
 
 // Bound child concurrency independently of the cache shard a statement hashes
 // to. A slow parse leaves both cache hits and other keys free to proceed.
 class ParseProcessSlots {
  public:
-  void lock() {
+  [[nodiscard]] bool TryAcquire(
+      std::optional<std::chrono::steady_clock::time_point> deadline) {
     std::unique_lock lock(mutex_);
-    ready_.wait(lock, [this] { return running_ < kParseCacheShards; });
+    if (deadline.has_value()) {
+      if (!ready_.wait_until(lock, *deadline,
+                             [this] { return running_ < kParseCacheShards; })) {
+        return false;
+      }
+    } else {
+      ready_.wait(lock, [this] { return running_ < kParseCacheShards; });
+    }
     ++running_;
+    return true;
   }
 
-  void unlock() {
+  void Release() {
     {
       std::scoped_lock lock(mutex_);
       --running_;
@@ -371,6 +544,27 @@ class ParseProcessSlots {
 
 ParseProcessSlots parse_process_slots;
 
+class ScopedParseSlot {
+ public:
+  explicit ScopedParseSlot(
+      std::optional<std::chrono::steady_clock::time_point> deadline)
+      : acquired_(parse_process_slots.TryAcquire(deadline)) {}
+  ~ScopedParseSlot() {
+    if (acquired_) {
+      parse_process_slots.Release();
+    }
+  }
+  ScopedParseSlot(const ScopedParseSlot&) = delete;
+  ScopedParseSlot& operator=(const ScopedParseSlot&) = delete;
+  ScopedParseSlot(ScopedParseSlot&&) = delete;
+  ScopedParseSlot& operator=(ScopedParseSlot&&) = delete;
+
+  [[nodiscard]] bool Acquired() const noexcept { return acquired_; }
+
+ private:
+  bool acquired_{false};
+};
+
 #ifdef TINYLAMB_OS_POSIX
 // Give an unresponsive zygote time to recover while new requests use spawn.
 constexpr std::chrono::seconds kZygoteRetryDelay{5};
@@ -379,7 +573,7 @@ std::atomic<std::chrono::steady_clock::time_point> zygote_retry_after{
 #endif
 
 ParseShard& ShardFor(const ParseCacheKeyView& key) {
-  return parse_shards[ParseCacheKeyHash{}(key) % kParseCacheShards];
+  return ParseCacheState::Instance().ShardFor(key);
 }
 
 std::filesystem::path ResolveGoogleSqlExecutable() {
@@ -572,7 +766,7 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
 
     const HANDLE stdout_read_raw = stdout_read.h;
     reader = std::thread([stdout_read_raw, &output, &output_truncated]() {
-      std::array<char, 4096> buffer{};
+      std::array<char, kChildReadBufferBytes> buffer{};
       for (;;) {
         DWORD n = 0;
         if (!::ReadFile(stdout_read_raw, buffer.data(),
@@ -601,10 +795,15 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
     return RetryableParserFailure("cannot start parser pipe workers");
   }
 
-  const auto timeout_ms =
-      static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             ParseTimeoutSeconds())
-                             .count());
+  const auto now_before_wait = std::chrono::steady_clock::now();
+  const auto deadline =
+      EffectiveParseDeadline(now_before_wait + ParseTimeoutSeconds());
+  const auto remaining_ms =
+      deadline <= now_before_wait
+          ? std::chrono::milliseconds(0)
+          : std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now_before_wait);
+  const auto timeout_ms = static_cast<DWORD>(remaining_ms.count());
   const DWORD wait_rc = ::WaitForSingleObject(pi.hProcess, timeout_ms);
   bool timed_out = false;
   if (wait_rc == WAIT_TIMEOUT) {
@@ -621,7 +820,7 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
   ::CloseHandle(pi.hProcess);
 
   if (timed_out) {
-    return RetryableParserFailure("GoogleSQL parser timed out");
+    return TimeoutFailure(std::chrono::steady_clock::now());
   }
   if (output_truncated) {
     return {.ok = false,
@@ -709,7 +908,7 @@ class
 
   ~AutoZygoteManager() { Shutdown(/*permanent=*/true); }
 
-  std::string EnsureSocketPath() {
+  std::string EnsureSocketPath(std::chrono::steady_clock::time_point deadline) {
     const auto retry_after = zygote_retry_after.load(std::memory_order_relaxed);
     if (retry_after != std::chrono::steady_clock::time_point::min() &&
         std::chrono::steady_clock::now() < retry_after) {
@@ -738,6 +937,7 @@ class
       sock_path_.clear();
       dir_path_.clear();
       disabled_ = false;
+      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
     }
     if (disabled_) {
       return {};
@@ -753,12 +953,10 @@ class
       return {};
     }
 
-    static std::atomic<uint64_t> seq{0};
-    const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
-    std::string dir = "/tmp/tinylamb-gsql-" + std::to_string(::getuid()) + "-" +
-                      std::to_string(self) + "-" + std::to_string(id);
-    if (::mkdir(dir.c_str(), 0700) != 0) {
-      disabled_ = true;
+    std::string dir = frontend_detail::CreateAutoZygoteTempDir();
+    if (dir.empty()) {
+      // Transient directory creation failure must not permanently disable the
+      // auto-zygote fast path.
       return {};
     }
     std::string sock = dir + "/z.sock";
@@ -778,35 +976,9 @@ class
       std::string arg0 = exe;
       std::string arg1 = "--zygote_sock=" + sock;
       std::array<char*, 3> argv = {arg0.data(), arg1.data(), nullptr};
-#ifdef __linux__
-      // Use fork()+prctl(PR_SET_PDEATHSIG, SIGTERM)+execve on Linux so the
-      // kernel terminates the auto-zygote even if the parent dies via abort()
-      // or SIGKILL (and even when running a stale execute_query binary that
-      // does not set PR_SET_PDEATHSIG itself).
-      char* const* envp = platform::Environment();
-      const pid_t pid = ::fork();
-      if (pid < 0) {
-        spawn_err = errno;
-      } else if (pid == 0) {
-        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (::getppid() != self) {
-          ::_exit(0);
-        }
-        const int devnull = ::open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-          (void)::dup2(devnull, STDIN_FILENO);
-          (void)::dup2(devnull, STDOUT_FILENO);
-          (void)::dup2(devnull, STDERR_FILENO);
-          if (devnull > STDERR_FILENO) {
-            ::close(devnull);
-          }
-        }
-        ::execve(exe.c_str(), argv.data(), envp);
-        ::_exit(127);
-      } else {
-        child = pid;
-      }
-#else
+      // Always use posix_spawn (never multithreaded ::fork()) so spawning the
+      // auto-zygote from a large buffer-pool process never duplicates page
+      // tables or risks fork-in-multithreaded-process deadlocks.
       posix_spawn_file_actions_t actions{};
       spawn_err = posix_spawn_file_actions_init(&actions);
       if (spawn_err == 0) {
@@ -831,16 +1003,24 @@ class
         }
         posix_spawn_file_actions_destroy(&actions);
       }
-#endif
     }
     if (spawn_err != 0 || child <= 0) {
       ::rmdir(dir.c_str());
-      disabled_ = true;
+      if (spawn_err == ENOENT || spawn_err == EACCES || spawn_err == ENOEXEC ||
+          spawn_err == ENOTDIR) {
+        disabled_ = true;
+      }
       return {};
     }
 
+    bool caller_timed_out = false;
     {
       for (int iter = 0; iter < 100; ++iter) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          caller_timed_out = true;
+          break;
+        }
         int st = 0;
         const pid_t w = ::waitpid(child, &st, WNOHANG);
         if (w == child) {
@@ -874,7 +1054,17 @@ class
           } else if (errno == EINPROGRESS || errno == EAGAIN ||
                      errno == EWOULDBLOCK) {
             pollfd pfd{.fd = probe_fd, .events = POLLOUT, .revents = 0};
-            if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLOUT) != 0) {
+            const auto rem = deadline - std::chrono::steady_clock::now();
+            const int poll_ms =
+                rem <= std::chrono::steady_clock::duration::zero()
+                    ? 1
+                    : std::max(1, static_cast<int>(
+                                      std::min<std::chrono::milliseconds>(
+                                          std::chrono::duration_cast<
+                                              std::chrono::milliseconds>(rem),
+                                          std::chrono::milliseconds(10))
+                                          .count()));
+            if (::poll(&pfd, 1, poll_ms) > 0 && (pfd.revents & POLLOUT) != 0) {
               int so_err = 0;
               socklen_t so_len = sizeof(so_err);
               if (::getsockopt(probe_fd, SOL_SOCKET, SO_ERROR, &so_err,
@@ -890,6 +1080,7 @@ class
             owner_pid_ = self;
             sock_path_ = std::move(sock);
             dir_path_ = std::move(dir);
+            consecutive_connect_failures_.store(0, std::memory_order_relaxed);
             static std::once_flag atexit_once;
             std::call_once(atexit_once, []() {
               // Process cleanup registration is best effort.
@@ -900,7 +1091,14 @@ class
             return sock_path_;
           }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto sleep_rem = deadline - std::chrono::steady_clock::now();
+        if (sleep_rem <= std::chrono::steady_clock::duration::zero()) {
+          caller_timed_out = true;
+          break;
+        }
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(
+                std::chrono::milliseconds(2), sleep_rem));
       }
 
       ::kill(child, SIGTERM);
@@ -923,12 +1121,66 @@ class
       ::unlink(sock.c_str());
       ::rmdir(dir.c_str());
     }
-    disabled_ = true;
+    if (!caller_timed_out) {
+      disabled_ = true;
+    }
     return {};
   }
 
   void Shutdown(bool permanent = true) {
     std::scoped_lock lk(mu_);
+    ShutdownLocked(permanent);
+  }
+
+  void OnConnectSuccess() noexcept {
+    if (consecutive_connect_failures_.load(std::memory_order_relaxed) != 0) {
+      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
+    }
+  }
+
+  void OnConnectFailure() {
+    std::scoped_lock lk(mu_);
+    if (owner_pid_ != ::getpid() || pid_ <= 0) {
+      return;
+    }
+    int st = 0;
+    const pid_t w = ::waitpid(pid_, &st, WNOHANG);
+    if (w == pid_ || (w < 0 && errno == ECHILD)) {
+      pid_ = -1;
+      owner_pid_ = 0;
+      disabled_ = false;
+      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
+      zygote_retry_after.store(
+          std::chrono::steady_clock::now() + kZygoteRetryDelay,
+          std::memory_order_relaxed);
+      if (!sock_path_.empty()) {
+        ::unlink(sock_path_.c_str());
+        sock_path_.clear();
+      }
+      if (!dir_path_.empty()) {
+        ::rmdir(dir_path_.c_str());
+        dir_path_.clear();
+      }
+      return;
+    }
+    // Escalate consecutive connect/handoff failures on an unresponsive living
+    // zygote to a non-permanent shutdown so a hung daemon recovers cleanly.
+    const uint32_t failures =
+        consecutive_connect_failures_.fetch_add(1, std::memory_order_relaxed) +
+        1;
+    if (failures >= kMaxConsecutiveConnectFailures) {
+      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
+      zygote_retry_after.store(
+          std::chrono::steady_clock::now() + kZygoteRetryDelay,
+          std::memory_order_relaxed);
+      ShutdownLocked(/*permanent=*/false);
+    }
+  }
+
+ private:
+  static constexpr uint32_t kMaxConsecutiveConnectFailures = 3;
+
+  void ShutdownLocked(bool permanent) {
     if (permanent) {
       disabled_ = true;
     }
@@ -938,6 +1190,7 @@ class
     const pid_t child = pid_;
     pid_ = -1;
     owner_pid_ = 0;
+    consecutive_connect_failures_.store(0, std::memory_order_relaxed);
     ::kill(child, SIGTERM);
     bool reaped = false;
     for (int i = 0; i < 25; ++i) {
@@ -965,38 +1218,13 @@ class
     }
   }
 
-  void OnConnectFailure() {
-    std::scoped_lock lk(mu_);
-    if (owner_pid_ != ::getpid() || pid_ <= 0) {
-      return;
-    }
-    int st = 0;
-    const pid_t w = ::waitpid(pid_, &st, WNOHANG);
-    if (w == pid_ || (w < 0 && errno == ECHILD)) {
-      pid_ = -1;
-      owner_pid_ = 0;
-      disabled_ = false;
-      zygote_retry_after.store(
-          std::chrono::steady_clock::now() + kZygoteRetryDelay,
-          std::memory_order_relaxed);
-      if (!sock_path_.empty()) {
-        ::unlink(sock_path_.c_str());
-        sock_path_.clear();
-      }
-      if (!dir_path_.empty()) {
-        ::rmdir(dir_path_.c_str());
-        dir_path_.clear();
-      }
-    }
-  }
-
- private:
   std::mutex mu_;
   pid_t pid_{-1};
   pid_t owner_pid_{0};
   std::string sock_path_;
   std::string dir_path_;
   bool disabled_{false};
+  std::atomic<uint32_t> consecutive_connect_failures_{0};
 };
 
 // Optional Unix-domain socket fast-path for a pre-warmed GoogleSQL parser
@@ -1016,7 +1244,7 @@ int TryConnectZygote(int stdin_fd, int stdout_fd,
   std::string auto_sock;
   bool using_auto = false;
   if (sock_path == nullptr || *sock_path == '\0') {
-    auto_sock = AutoZygoteManager::Instance().EnsureSocketPath();
+    auto_sock = AutoZygoteManager::Instance().EnsureSocketPath(deadline);
     if (auto_sock.empty()) {
       return -1;
     }
@@ -1130,6 +1358,9 @@ int TryConnectZygote(int stdin_fd, int stdout_fd,
     }
     return -1;
   }
+  if (using_auto) {
+    AutoZygoteManager::Instance().OnConnectSuccess();
+  }
   return sock;
 }
 
@@ -1137,8 +1368,9 @@ GoogleSqlParseResult ParseRawSubprocess(
     std::string_view sql, bool allow_zygote = true,
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + ParseTimeoutSeconds()) {
-  if (std::chrono::steady_clock::now() >= deadline) {
-    return RetryableParserFailure("GoogleSQL parser timed out");
+  deadline = EffectiveParseDeadline(deadline);
+  if (const auto now = std::chrono::steady_clock::now(); now >= deadline) {
+    return TimeoutFailure(now);
   }
   std::array<int, 2> input_pipe{};
   std::array<int, 2> output_pipe{};
@@ -1164,9 +1396,29 @@ GoogleSqlParseResult ParseRawSubprocess(
                    : -1;
   pid_t child = -1;
   if (zygote_sock < 0) {
-    if (input_pipe[0] > STDERR_FILENO && output_pipe[1] > STDERR_FILENO) {
+    // Ensure child pipe ends sit strictly above STDERR_FILENO so adddup2 onto
+    // 0/1/2 never aliases an existing source descriptor or leaves FD_CLOEXEC
+    // set on an identity dup2(fd, fd). This keeps spawn 100% posix_spawn-based
+    // even when standard fds were closed in the parent (no multithreaded fork).
+    auto move_above_stderr = [](int& fd) -> int {
+      if (fd > STDERR_FILENO) {
+        return 0;
+      }
+      const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      if (moved < 0) {
+        return errno;
+      }
+      ::close(fd);
+      fd = moved;
+      return 0;
+    };
+    int spawn_err = move_above_stderr(input_pipe[0]);
+    if (spawn_err == 0) {
+      spawn_err = move_above_stderr(output_pipe[1]);
+    }
+    if (spawn_err == 0) {
       posix_spawn_file_actions_t actions{};
-      int spawn_err = posix_spawn_file_actions_init(&actions);
+      spawn_err = posix_spawn_file_actions_init(&actions);
       if (spawn_err == 0) {
         spawn_err = posix_spawn_file_actions_adddup2(&actions, input_pipe[0],
                                                      STDIN_FILENO);
@@ -1194,61 +1446,12 @@ GoogleSqlParseResult ParseRawSubprocess(
         }
         posix_spawn_file_actions_destroy(&actions);
       }
-      if (spawn_err != 0) {
-        const std::string reason(::tinylamb::platform::StrError(spawn_err));
-        CloseAll(input_pipe);
-        CloseAll(output_pipe);
-        return RetryableParserFailure("cannot start GoogleSQL: " + reason);
-      }
-    } else {
-      // Resolve in the parent: a fork()ed child of a multi-threaded process
-      // may only run async-signal-safe code. std::getenv / std::filesystem /
-      // readlink / std::string allocation can deadlock on a lock some other
-      // thread held at fork time (see common/platform/process.cpp).
-      const std::string resolved = ResolveGoogleSqlExecutable().string();
-      child = fork();
-      if (child < 0) {
-        const std::string reason(::tinylamb::platform::StrError(errno));
-        CloseAll(input_pipe);
-        CloseAll(output_pipe);
-        return RetryableParserFailure("cannot start GoogleSQL: " + reason);
-      }
-      if (child == 0) {
-        int child_in = input_pipe[0];
-        int child_out = output_pipe[1];
-        if (child_in <= STDERR_FILENO) {
-          child_in = ::fcntl(child_in, F_DUPFD, STDERR_FILENO + 1);
-          if (child_in < 0) {
-            _exit(127);
-          }
-        }
-        if (child_out <= STDERR_FILENO) {
-          child_out = ::fcntl(child_out, F_DUPFD, STDERR_FILENO + 1);
-          if (child_out < 0) {
-            _exit(127);
-          }
-        }
-        if (::dup2(child_in, STDIN_FILENO) < 0 ||
-            ::dup2(child_out, STDOUT_FILENO) < 0 ||
-            ::dup2(child_out, STDERR_FILENO) < 0) {
-          _exit(127);
-        }
-        if (child_in != input_pipe[0]) {
-          ::close(child_in);
-        }
-        if (child_out != output_pipe[1]) {
-          ::close(child_out);
-        }
-        for (int fd :
-             {input_pipe[0], input_pipe[1], output_pipe[0], output_pipe[1]}) {
-          if (fd > STDERR_FILENO) {
-            ::close(fd);
-          }
-        }
-        execl(resolved.c_str(), resolved.c_str(), "--mode=parse", "-",
-              static_cast<char*>(nullptr));
-        _exit(127);
-      }
+    }
+    if (spawn_err != 0) {
+      const std::string reason(::tinylamb::platform::StrError(spawn_err));
+      CloseAll(input_pipe);
+      CloseAll(output_pipe);
+      return RetryableParserFailure("cannot start GoogleSQL: " + reason);
     }
   }
 
@@ -1276,91 +1479,96 @@ GoogleSqlParseResult ParseRawSubprocess(
   // still consuming the query, so a large result cannot deadlock a parent
   // that is stuck in write(). One syscall per readiness event keeps
   // the blocking descriptors from stalling the loop.
-  while (input_open || output_open) {
-    const auto remaining = deadline - std::chrono::steady_clock::now();
-    if (remaining <= std::chrono::steady_clock::duration::zero()) {
-      break;
-    }
-    // Fully written (or empty) query: hand the child its EOF even when no
-    // POLLOUT event will ever fire.
-    if (input_open && written >= sql.size()) {
-      close(input_pipe[1]);
-      input_pipe[1] = -1;
-      input_open = false;
-    }
-    const int timeout_ms = static_cast<int>(
-        std::min<std::chrono::milliseconds>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(remaining),
-            std::chrono::milliseconds(100))
-            .count());
-    // Pass fd = -1 for closed endpoints so poll() ignores them instead of
-    // returning immediately with POLLNVAL and busy-spinning in kernel space.
-    std::array<pollfd, 2> fds{};
-    fds[0] = {.fd = output_open ? output_pipe[0] : -1,
-              .events = static_cast<short>(output_open ? POLLIN : 0),
-              .revents = 0};
-    fds[1] = {.fd = (input_open && written < sql.size()) ? input_pipe[1] : -1,
-              .events = static_cast<short>(
-                  input_open && written < sql.size() ? POLLOUT : 0),
-              .revents = 0};
-    const int ready = ::poll(fds.data(), 2, timeout_ms);
-    if (ready < 0) {
-      if (errno == EINTR) {
+  {
+    std::array<char, kChildReadBufferBytes> buffer;
+    while (input_open || output_open) {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        break;
+      }
+      // Fully written (or empty) query: hand the child its EOF even when no
+      // POLLOUT event will ever fire.
+      if (input_open && written >= sql.size()) {
+        close(input_pipe[1]);
+        input_pipe[1] = -1;
+        input_open = false;
+      }
+      const int timeout_ms = std::max(
+          1, static_cast<int>(
+                 std::min<std::chrono::milliseconds>(
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         remaining),
+                     std::chrono::milliseconds(100))
+                     .count()));
+      // Pass fd = -1 for closed endpoints so poll() ignores them instead of
+      // returning immediately with POLLNVAL and busy-spinning in kernel space.
+      std::array<pollfd, 2> fds{};
+      fds[0] = {.fd = output_open ? output_pipe[0] : -1,
+                .events = static_cast<short>(output_open ? POLLIN : 0),
+                .revents = 0};
+      fds[1] = {.fd = (input_open && written < sql.size()) ? input_pipe[1] : -1,
+                .events = static_cast<short>(
+                    input_open && written < sql.size() ? POLLOUT : 0),
+                .revents = 0};
+      const int ready = ::poll(fds.data(), 2, timeout_ms);
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (ready == 0) {
         continue;
       }
-      break;
-    }
-    if (ready == 0) {
-      continue;
-    }
 
-    if (output_open &&
-        (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-      if ((fds[0].revents & POLLNVAL) != 0) {
-        output_pipe[0] = -1;
-        output_open = false;
-      } else {
-        std::array<char, 4096> buffer{};
-        const ssize_t count =
-            read(output_pipe[0], buffer.data(), buffer.size());
-        if (count > 0) {
-          output.append(buffer.data(), static_cast<size_t>(count));
-          if (output.size() > kMaxChildOutputBytes) {
-            // A partial dump must never be reported as a successful parse
-            // (nor cached): the AST reader would accept a truncated token.
-            output_truncated = true;
+      if (output_open &&
+          (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        if ((fds[0].revents & POLLNVAL) != 0) {
+          output_pipe[0] = -1;
+          output_open = false;
+        } else {
+          const ssize_t count =
+              read(output_pipe[0], buffer.data(), buffer.size());
+          if (count > 0) {
+            output.append(buffer.data(), static_cast<size_t>(count));
+            if (output.size() > kMaxChildOutputBytes) {
+              // A partial dump must never be reported as a successful parse
+              // (nor cached): the AST reader would accept a truncated token.
+              output_truncated = true;
+              close(output_pipe[0]);
+              output_pipe[0] = -1;
+              output_open = false;
+            }
+          } else if (count == 0 || (errno != EINTR && errno != EAGAIN &&
+                                    errno != EWOULDBLOCK)) {
             close(output_pipe[0]);
             output_pipe[0] = -1;
             output_open = false;
           }
-        } else if (count == 0 || (errno != EINTR && errno != EAGAIN &&
-                                  errno != EWOULDBLOCK)) {
-          close(output_pipe[0]);
-          output_pipe[0] = -1;
-          output_open = false;
         }
       }
-    }
 
-    if (input_open && written < sql.size() &&
-        (fds[1].revents & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-      if ((fds[1].revents & POLLNVAL) != 0) {
-        input_pipe[1] = -1;
-        input_open = false;
-      } else if ((fds[1].revents & (POLLHUP | POLLERR)) != 0) {
-        close(input_pipe[1]);
-        input_pipe[1] = -1;
-        input_open = false;
-      } else {
-        const ssize_t count =
-            write(input_pipe[1], sql.data() + written, sql.size() - written);
-        if (count >= 0) {
-          written += static_cast<size_t>(count);
-        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-          // EPIPE: the child died early; stop feeding it.
+      if (input_open && written < sql.size() &&
+          (fds[1].revents & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        if ((fds[1].revents & POLLNVAL) != 0) {
+          input_pipe[1] = -1;
+          input_open = false;
+        } else if ((fds[1].revents & (POLLHUP | POLLERR)) != 0) {
           close(input_pipe[1]);
           input_pipe[1] = -1;
           input_open = false;
+        } else {
+          const ssize_t count =
+              write(input_pipe[1], sql.data() + written, sql.size() - written);
+          if (count >= 0) {
+            written += static_cast<size_t>(count);
+          } else if (errno != EINTR && errno != EAGAIN &&
+                     errno != EWOULDBLOCK) {
+            // EPIPE: the child died early; stop feeding it.
+            close(input_pipe[1]);
+            input_pipe[1] = -1;
+            input_open = false;
+          }
         }
       }
     }
@@ -1408,19 +1616,24 @@ GoogleSqlParseResult ParseRawSubprocess(
     }
     ::close(zygote_sock);
     if (!got_status) {
-      // Retry this parse via spawn and let subsequent requests reconnect
-      // once the cooldown expires. The recursive call skips the zygote.
-      zygote_retry_after.store(
-          std::chrono::steady_clock::now() + kZygoteRetryDelay,
-          std::memory_order_relaxed);
+      const auto now = std::chrono::steady_clock::now();
+      if (IsStatementTimedOut(now)) {
+        // Statement timeout cancelled this query; do not tear down a healthy
+        // shared zygote or stall on a spawn retry.
+        return TimeoutFailure(now);
+      }
+      // Retry this parse via spawn within the remaining original deadline
+      // (never granting a fresh full timeout on top of an already-expired one)
+      // and let subsequent requests reconnect once the cooldown expires.
+      zygote_retry_after.store(now + kZygoteRetryDelay,
+                               std::memory_order_relaxed);
       AutoZygoteManager::Instance().Shutdown(/*permanent=*/false);
-      // The zygote consumed the original deadline while hanging. Passing it
-      // on would make the spawn branch fail its first "already expired"
-      // check, so the documented fallback never actually ran. Give spawn a
-      // fresh budget; allow_zygote=false keeps this a one-shot retry.
-      return ParseRawSubprocess(
-          sql, /*allow_zygote=*/false,
-          std::chrono::steady_clock::now() + ParseTimeoutSeconds());
+      const auto retry_deadline = EffectiveParseDeadline(deadline);
+      if (const auto after_shutdown = std::chrono::steady_clock::now();
+          after_shutdown >= retry_deadline) {
+        return TimeoutFailure(after_shutdown);
+      }
+      return ParseRawSubprocess(sql, /*allow_zygote=*/false, retry_deadline);
     }
     if (output_truncated) {
       GoogleSqlParseResult truncated;
@@ -1480,7 +1693,7 @@ GoogleSqlParseResult ParseRawSubprocess(
       kill(child, SIGKILL);
       while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
       }
-      return RetryableParserFailure("GoogleSQL parser timed out");
+      return TimeoutFailure(std::chrono::steady_clock::now());
     }
   }
   if (!auto_reaped &&
@@ -3450,7 +3663,19 @@ GoogleSqlParseResult ParseRawSubprocessWithWindowExclude(std::string_view sql) {
   return res;
 }
 
-GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
+GoogleSqlParseResult ParseViaSubprocess(  // NOLINT(misc-no-recursion)
+    std::string_view sql, size_t depth = 0) {
+  if (depth > kMaxDistinctOnDepth) {
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error = "ERROR: DISTINCT ON nesting depth exceeds limit",
+            .retryable = false};
+  }
+  if (const auto now = std::chrono::steady_clock::now();
+      IsStatementTimedOut(now)) {
+    return TimeoutFailure(now);
+  }
   std::string current_sql = NormalizeAtTimeZone(NormalizeCreateTableEngine(
       NormalizeCaseInsensitiveLike(NormalizeGroupByDistinct(sql))));
 
@@ -3458,14 +3683,25 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
   size_t dist_end = 0;
   std::string distinct_keys;
   if (ExtractDistinctOn(current_sql, &dist_start, &dist_end, &distinct_keys)) {
+    if (depth >= kMaxDistinctOnDepth) {
+      return {.ok = false,
+              .ast = {},
+              .source_sql = {},
+              .error = "ERROR: DISTINCT ON nesting depth exceeds limit",
+              .retryable = false};
+    }
     std::string main_sql = current_sql.substr(0, dist_start) + "DISTINCT " +
                            current_sql.substr(dist_end);
-    GoogleSqlParseResult main_res = ParseViaSubprocess(main_sql);
+    GoogleSqlParseResult main_res = ParseViaSubprocess(main_sql, depth + 1);
     if (!main_res.ok) {
       return main_res;
     }
+    if (const auto now = std::chrono::steady_clock::now();
+        IsStatementTimedOut(now)) {
+      return TimeoutFailure(now);
+    }
     GoogleSqlParseResult keys_res =
-        ParseViaSubprocess("SELECT " + distinct_keys + ";");
+        ParseViaSubprocess("SELECT " + distinct_keys + ";", depth + 1);
     if (!keys_res.ok) {
       // A malformed DISTINCT ON key list is a parse error, not a silent
       // downgrade to plain DISTINCT (which would run different semantics).
@@ -3622,14 +3858,38 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
 size_t GoogleSqlFrontend::CachedStatementCountForTest() {
 #if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
     (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  size_t total = 0;
-  for (ParseShard& shard : parse_shards) {
-    std::scoped_lock lock(shard.mutex);
-    total += shard.cache.size();
-  }
-  return total;
+  return ParseCacheState::Instance().CachedStatementCount();
 #else
   return 0;
+#endif
+}
+
+size_t GoogleSqlFrontend::CachedBytesForTest() {
+#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
+    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
+  return ParseCacheState::Instance().CachedBytes();
+#else
+  return 0;
+#endif
+}
+
+void GoogleSqlFrontend::ClearParseCacheForTest() {
+#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
+    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
+  ParseCacheState::Instance().Clear();
+#endif
+}
+
+std::string frontend_detail::CreateAutoZygoteTempDir() {
+#ifdef TINYLAMB_OS_POSIX
+  std::string tmpl = "/tmp/tinylamb-gsql-" + std::to_string(::getuid()) + "-" +
+                     std::to_string(::getpid()) + "-XXXXXX";
+  if (::mkdtemp(tmpl.data()) == nullptr) {
+    return {};
+  }
+  return tmpl;
+#else
+  return {};
 #endif
 }
 
@@ -3763,30 +4023,44 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
   ParseCacheKeyView key_view{.bin_id = bin_id, .sql = sql};
   ParseShard& shard = ShardFor(key_view);
   std::unique_lock cache_lock(shard.mutex);
-  shard.parse_finished.wait(cache_lock,
-                            [&] { return !shard.pending.contains(key_view); });
+  const auto stmt_deadline = ThreadStatementDeadline();
+  if (stmt_deadline.has_value()) {
+    if (!shard.parse_finished.wait_until(cache_lock, *stmt_deadline, [&] {
+          return !shard.pending.contains(key_view);
+        })) {
+      return TimeoutFailure(std::chrono::steady_clock::now());
+    }
+  } else {
+    shard.parse_finished.wait(
+        cache_lock, [&] { return !shard.pending.contains(key_view); });
+  }
   const size_t max_per_shard = MaxCachedStatementsPerShard();
   const auto neg_ttl = NegativeCacheTtlSeconds();
   const auto now = std::chrono::steady_clock::now();
   {
-    const auto cached = shard.cache.find(key_view);
-    if (cached != shard.cache.end()) {
+    const auto cached = shard.positive_index.find(key_view);
+    if (cached != shard.positive_index.end()) {
+      shard.positive_lru.splice(shard.positive_lru.begin(), shard.positive_lru,
+                                cached->second);
       return {.ok = true,
-              .ast = cached->second.ast,
-              .source_sql = cached->second.source_sql,
+              .ast = cached->second->entry.ast,
+              .source_sql = cached->second->entry.source_sql,
               .error = {}};
     }
     const auto failed = shard.negative_cache.find(key_view);
     if (failed != shard.negative_cache.end()) {
-      if (now - failed->second < neg_ttl) {
+      if (now - failed->second.failed_at < neg_ttl) {
         return {.ok = false,
                 .ast = {},
                 .source_sql = {},
                 .error = "GoogleSQL parse failed (recently cached)"};
       }
+      const size_t expired_bytes = failed->second.charged_bytes;
       shard.negative_key_bytes -=
-          std::min(shard.negative_key_bytes, failed->first.ByteSize());
+          std::min(shard.negative_key_bytes, expired_bytes);
       shard.negative_cache.erase(failed);
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            expired_bytes);
     }
   }
 
@@ -3799,6 +4073,9 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
             .error = "JSON_TABLE is not implemented",
             .retryable = false,
             .not_implemented = true};
+  }
+  if (IsStatementTimedOut(now)) {
+    return TimeoutFailure(now);
   }
 
   // Materialize an owning key only on cache miss and erase from pending on
@@ -3817,9 +4094,14 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
   cache_lock.unlock();
   GoogleSqlParseResult parsed;
   {
-    std::scoped_lock process_slot(parse_process_slots);
+    ScopedParseSlot process_slot(stmt_deadline);
+    if (!process_slot.Acquired()) {
+      return TimeoutFailure(std::chrono::steady_clock::now());
+    }
     parsed = ParseViaSubprocess(sql);
   }
+  const ParseCacheKeyView cache_key_view{.bin_id = cache_key.bin_id,
+                                         .sql = cache_key.sql};
   if (parsed.ok) {
     const size_t entry_bytes =
         cache_key.ByteSize() + parsed.ast.size() + parsed.source_sql.size();
@@ -3827,25 +4109,47 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
       return parsed;
     }
     cache_lock.lock();
-    // unordered_map iteration order is unspecified, so evict an ARBITRARY
-    // entry until both the count and total-byte bounds hold.
+    if (shard.positive_index.find(cache_key_view) !=
+        shard.positive_index.end()) {
+      return parsed;
+    }
     const size_t spare = kMaxParseCacheBytesPerShard - entry_bytes;
-    while (!shard.cache.empty() && (shard.cache.size() >= max_per_shard ||
-                                    shard.cached_bytes > spare)) {
-      auto victim = shard.cache.begin();
-      const size_t victim_bytes =
-          CachedEntryBytes(victim->first, victim->second);
-      shard.cached_bytes -= std::min(shard.cached_bytes, victim_bytes);
-      shard.cache.erase(victim);
+    while (!shard.positive_lru.empty() &&
+           (shard.positive_lru.size() >= max_per_shard ||
+            shard.cached_bytes > spare)) {
+      ParseCacheState::EvictPositiveVictimLocked(
+          shard, std::prev(shard.positive_lru.end()));
     }
-    const auto [_, inserted] = shard.cache.emplace(
-        cache_key,
-        CachedParseEntry{.ast = parsed.ast, .source_sql = parsed.source_sql});
-    if (inserted) {
-      shard.cached_bytes += entry_bytes;
+    // Budget cache growth against ProcessMemoryBudget::Global() (kColumnar);
+    // never fail Parse() when memory is tight — just return uncached.
+    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
+            MemoryPoolKind::kColumnar, entry_bytes)) {
+      return parsed;
     }
+    bool pushed = false;
+    try {
+      shard.positive_lru.push_front(PositiveCacheEntry{
+          .key = cache_key,
+          .entry = CachedParseEntry{.ast = parsed.ast,
+                                    .source_sql = parsed.source_sql},
+          .charged_bytes = entry_bytes});
+      pushed = true;
+      const auto entry_it = shard.positive_lru.begin();
+      const ParseCacheKeyView stored_view{.bin_id = entry_it->key.bin_id,
+                                          .sql = entry_it->key.sql};
+      shard.positive_index.emplace(stored_view, entry_it);
+    } catch (...) {
+      if (pushed) {
+        shard.positive_lru.pop_front();
+      }
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            entry_bytes);
+      throw;
+    }
+    shard.cached_bytes += entry_bytes;
   } else {
-    if (cache_key.ByteSize() > kMaxParseCacheKeyBytesPerShard) {
+    const size_t key_bytes = cache_key.ByteSize();
+    if (key_bytes > kMaxParseCacheKeyBytesPerShard) {
       return parsed;
     }
     cache_lock.lock();
@@ -3857,23 +4161,47 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
         (diagnostic.starts_with("ERROR: INVALID_ARGUMENT: Syntax error:") ||
          diagnostic.starts_with("ERROR: Syntax error:") ||
          diagnostic.starts_with("Syntax error:"))) {
-      const size_t spare =
-          kMaxParseCacheKeyBytesPerShard - cache_key.ByteSize();
+      const auto failed_at = std::chrono::steady_clock::now();
+      if (const auto existing = shard.negative_cache.find(cache_key_view);
+          existing != shard.negative_cache.end()) {
+        existing->second.failed_at = failed_at;
+        return parsed;
+      }
+      const size_t spare = kMaxParseCacheKeyBytesPerShard - key_bytes;
       while (!shard.negative_cache.empty() &&
              (shard.negative_cache.size() >= max_per_shard ||
               shard.negative_key_bytes > spare)) {
         const auto victim = shard.negative_cache.begin();
-        shard.negative_key_bytes -=
-            std::min(shard.negative_key_bytes, victim->first.ByteSize());
+        const size_t victim_bytes = victim->second.charged_bytes;
         shard.negative_cache.erase(victim);
+        shard.negative_key_bytes -=
+            std::min(shard.negative_key_bytes, victim_bytes);
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              victim_bytes);
       }
-      const auto failed_at = std::chrono::steady_clock::now();
-      const auto [it, inserted] =
-          shard.negative_cache.emplace(cache_key, failed_at);
+      if (!ProcessMemoryBudget::Global().TryReserveNoFault(
+              MemoryPoolKind::kColumnar, key_bytes)) {
+        return parsed;
+      }
+      bool inserted = false;
+      try {
+        const auto [it, ok_ins] = shard.negative_cache.emplace(
+            cache_key, NegativeCacheEntry{.failed_at = failed_at,
+                                          .charged_bytes = key_bytes});
+        inserted = ok_ins;
+        if (!ok_ins) {
+          it->second.failed_at = failed_at;
+        }
+      } catch (...) {
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              key_bytes);
+        throw;
+      }
       if (inserted) {
-        shard.negative_key_bytes += cache_key.ByteSize();
+        shard.negative_key_bytes += key_bytes;
       } else {
-        it->second = failed_at;
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              key_bytes);
       }
     }
   }

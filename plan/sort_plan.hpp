@@ -53,6 +53,9 @@ struct SortMemoryPolicy {
   size_t memory_budget_bytes{kSortDefaultMemoryBudgetBytes};
   // Rows a merge window holds while spilled runs are merged.
   size_t merge_window_rows{kSortDefaultMergeWindowRows};
+  // Estimated width per row (bytes) used to convert the byte budget into a row
+  // capacity; defaults to kSortEstimatedRowBytes for direct callers.
+  size_t estimated_row_bytes{kSortEstimatedRowBytes};
 };
 
 // Rows of the estimated width that fit in `memory`'s budget. The buffered
@@ -66,7 +69,8 @@ struct SortMemoryPolicy {
     return std::numeric_limits<size_t>::max();
   }
   return std::max<size_t>(1,
-                          memory.memory_budget_bytes / kSortEstimatedRowBytes);
+                          memory.memory_budget_bytes /
+                              std::max<size_t>(1, memory.estimated_row_bytes));
 }
 
 // Which shape a row estimate gets. This is the single place the capacity

@@ -2634,15 +2634,39 @@ constexpr double kDynamicFilterBuildRowCost = 0.5;
 constexpr double kDynamicFilterProbeMembershipCost = 0.25;
 constexpr double kDynamicFilterPrunedRowSaving = 0.75;
 
-[[nodiscard]] bool DynamicFilterBuildWouldSpill(double build_rows) {
-  const double build_bytes = build_rows * kHashJoinRowBytesEstimate;
+[[nodiscard]] bool ShouldUseHybridHashJoinForPlan(
+    double build_rows, const Schema& build_schema,
+    const cascades::RuleContext& context,
+    cascades::MemoryBudget* join_budget_out = nullptr) {
+  const size_t row_bytes = cascades::EffectiveEstimatedRowBytes(
+      context, build_schema, kHashJoinRowBytesEstimate);
+  const size_t budget_bytes = cascades::EffectiveOperatorMemoryBudgetBytes(
+      context, kSortDefaultMemoryBudgetBytes);
+  if (join_budget_out != nullptr) {
+    join_budget_out->max_memory_bytes = static_cast<double>(budget_bytes);
+    join_budget_out->row_size_bytes = static_cast<double>(row_bytes);
+  }
+  const double build_bytes = build_rows * static_cast<double>(row_bytes);
+  if (std::isnan(build_bytes)) {
+    return false;
+  }
+  if (context.operator_memory_budget_bytes > 0) {
+    return !std::isfinite(build_bytes) ||
+           build_bytes > static_cast<double>(budget_bytes);
+  }
   constexpr auto kMaxSizeDouble =
       static_cast<double>(std::numeric_limits<size_t>::max());
   const size_t clamped_build_bytes =
       (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)
           ? std::numeric_limits<size_t>::max()
           : (build_bytes <= 0.0 ? size_t{0} : static_cast<size_t>(build_bytes));
-  return !std::isnan(build_bytes) && PreferHybridHashJoin(clamped_build_bytes);
+  return PreferHybridHashJoin(clamped_build_bytes);
+}
+
+[[nodiscard]] bool DynamicFilterBuildWouldSpill(
+    double build_rows, const Schema& build_schema,
+    const cascades::RuleContext& context) {
+  return ShouldUseHybridHashJoinForPlan(build_rows, build_schema, context);
 }
 
 // Estimates the fraction of probe rows that survive a sound dynamic filter
@@ -2739,13 +2763,15 @@ constexpr double kDynamicFilterPrunedRowSaving = 0.75;
     const Plan& build_plan, const std::vector<ColumnName>& build_columns,
     double build_rows, const Plan& probe_plan,
     const std::vector<ColumnName>& probe_columns, double probe_rows,
-    double* survival_out = nullptr) {
+    const cascades::RuleContext& context, double* survival_out = nullptr) {
   if (!(build_rows >= 1.0) || !(probe_rows > build_rows) ||
       !std::isfinite(build_rows) || !std::isfinite(probe_rows)) {
     return false;
   }
   // A spilling build side cannot publish an in-memory runtime filter.
-  if (DynamicFilterBuildWouldSpill(build_rows)) {
+  if (DynamicFilterBuildWouldSpill(
+          build_rows, build_plan ? build_plan->GetSchema() : Schema{},
+          context)) {
     return false;
   }
   const double survival =
@@ -3198,19 +3224,9 @@ std::vector<PlanAlternative> JoinAlternatives(
       if (kind == JoinAlternativeKind::kInner && r_rows > l_rows) {
         local_cost += (r_rows - l_rows) * 0.5;
       }
-      const double build_bytes = r_rows * kHashJoinRowBytesEstimate;
-      // r_rows can be non-finite (unmeasured/divergent stats) or exceed
-      // SIZE_MAX; double->size_t on NaN/inf/>=2^64 is UB, so clamp first.
-      constexpr auto kMaxSizeDouble =
-          static_cast<double>(std::numeric_limits<size_t>::max());
-      const size_t clamped_build_bytes =
-          (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)
-              ? std::numeric_limits<size_t>::max()
-              : (build_bytes <= 0.0 ? size_t{0}
-                                    : static_cast<size_t>(build_bytes));
       cascades::MemoryBudget join_budget;
-      join_budget.row_size_bytes =
-          static_cast<double>(kHashJoinRowBytesEstimate);
+      const bool prefer_hybrid = ShouldUseHybridHashJoinForPlan(
+          r_rows, right_child->GetSchema(), context, &join_budget);
       const double build_spill = cascades::EstimateMemorySpillCost(
           cascades::OperatorCostKind::kHashJoin, r_rows, join_budget);
       double hybrid_spill = build_spill;
@@ -3225,8 +3241,7 @@ std::vector<PlanAlternative> JoinAlternatives(
       const double hybrid_overhead = hybrid_spill + (r_rows * 0.05);
       if (mode == HashJoinMode::kHybrid) {
         local_cost += hybrid_overhead;
-      } else if (!std::isnan(build_bytes) &&
-                 PreferHybridHashJoin(clamped_build_bytes)) {
+      } else if (prefer_hybrid) {
         local_cost += std::max(r_rows * 3.0, hybrid_overhead + r_rows);
       }
       if (auto* pp = dynamic_cast<ProductPlan*>(join.get())) {
@@ -3261,7 +3276,7 @@ std::vector<PlanAlternative> JoinAlternatives(
               any_key_supported &&
               DynamicFilterIsProfitable(left.plan, left_columns, build_rows,
                                         right.plan, right_columns, probe_rows,
-                                        &survival_rate)) {
+                                        context, &survival_rate)) {
             pp->PreferDynamicFilter(/*build_left=*/true);
             const double prunable =
                 DynamicFilterPrunableRows(probe_rows, survival_rate);
@@ -3280,13 +3295,13 @@ std::vector<PlanAlternative> JoinAlternatives(
                 (build_rows * kDynamicFilterBuildRowCost) +
                 (probe_rows * kDynamicFilterProbeMembershipCost) -
                 (prunable * kDynamicFilterPrunedRowSaving);
-            local_cost = l_rows + r_rows + filtered_cost;
+            local_cost = std::max(0.0, l_rows + r_rows + filtered_cost);
           } else if (dynamic_cast<const ProductPlan*>(left.plan.get()) !=
                          nullptr &&
                      any_key_supported &&
-                     DynamicFilterIsProfitable(right.plan, right_columns,
-                                               r_rows, left.plan, left_columns,
-                                               l_rows, &survival_rate)) {
+                     DynamicFilterIsProfitable(
+                         right.plan, right_columns, r_rows, left.plan,
+                         left_columns, l_rows, context, &survival_rate)) {
             pp->PreferDynamicFilter(/*build_left=*/false);
             const double prunable =
                 DynamicFilterPrunableRows(l_rows, survival_rate);
@@ -3294,7 +3309,7 @@ std::vector<PlanAlternative> JoinAlternatives(
                 (r_rows * kDynamicFilterBuildRowCost) +
                 (l_rows * kDynamicFilterProbeMembershipCost) -
                 (prunable * kDynamicFilterPrunedRowSaving);
-            local_cost = l_rows + r_rows + filtered_cost;
+            local_cost = std::max(0.0, l_rows + r_rows + filtered_cost);
           }
         }
         // Hash semi reduction (Phase 2 "Hash Semi Reduction"). Only an
@@ -3326,7 +3341,7 @@ std::vector<PlanAlternative> JoinAlternatives(
           const double reduced_cost = (l_rows * kDomainInsertCost) +
                                       (r_rows * kBuildMembershipCost) -
                                       ((r_rows - kept) * kPrunedRowSaving);
-          local_cost += reduced_cost;
+          local_cost = std::max(0.0, local_cost + reduced_cost);
         }
       }
       auto [plan, est] = with_residual(std::move(join));
@@ -4057,7 +4072,8 @@ std::optional<BandJoinSpec> TryBandJoinSpec(const Expression& predicate,
 std::vector<PlanAlternative> BandJoinAlternative(
     const cascades::Memo& memo, cascades::GroupId right_group,
     const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, JoinKind kind) {
+    const BestPlan& right, JoinKind kind,
+    const cascades::RuleContext& context) {
   if (!condition || !*condition) {
     return {};
   }
@@ -4076,11 +4092,18 @@ std::vector<PlanAlternative> BandJoinAlternative(
   const bool right_ordered =
       cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
       right.plan->IsOrderedBy({right_order}, ascending);
-  const auto sort_cost = [](double rows) {
-    const SortMemoryPolicy memory;
+  const auto make_sort_policy = [&](const Schema& schema) {
+    SortMemoryPolicy memory;
+    memory.memory_budget_bytes = cascades::EffectiveOperatorMemoryBudgetBytes(
+        context, kSortDefaultMemoryBudgetBytes);
+    memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+        context, schema, kSortEstimatedRowBytes);
+    return memory;
+  };
+  const auto sort_cost = [&](double rows, const SortMemoryPolicy& memory) {
     cascades::MemoryBudget budget;
     budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
-    budget.row_size_bytes = static_cast<double>(kSortEstimatedRowBytes);
+    budget.row_size_bytes = static_cast<double>(memory.estimated_row_bytes);
     return (rows * std::log2(std::max(2.0, rows))) +
            cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
                                              rows, budget);
@@ -4090,22 +4113,25 @@ std::vector<PlanAlternative> BandJoinAlternative(
   Plan right_plan = right.plan;
   double local_cost = left.estimated_rows + right.estimated_rows;
   if (!left_ordered) {
+    const SortMemoryPolicy left_mem = make_sort_policy(left_plan->GetSchema());
     left_plan =
         MakeSortPlan(std::move(left_plan),
                      std::vector<SortKey>{SortKey{.expression = left_order,
                                                   .ascending = true,
                                                   .nulls_first = std::nullopt}},
-                     left.estimated_rows);
-    local_cost += sort_cost(left.estimated_rows);
+                     left.estimated_rows, left_mem);
+    local_cost += sort_cost(left.estimated_rows, left_mem);
   }
   if (!right_ordered) {
+    const SortMemoryPolicy right_mem =
+        make_sort_policy(right_plan->GetSchema());
     right_plan =
         MakeSortPlan(std::move(right_plan),
                      std::vector<SortKey>{SortKey{.expression = right_order,
                                                   .ascending = true,
                                                   .nulls_first = std::nullopt}},
-                     right.estimated_rows);
-    local_cost += sort_cost(right.estimated_rows);
+                     right.estimated_rows, right_mem);
+    local_cost += sort_cost(right.estimated_rows, right_mem);
   }
 
   const double match_estimate =
@@ -4225,11 +4251,18 @@ std::vector<PlanAlternative> MergeJoinAlternative(
       cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
       right.plan->IsOrderedBy(ordering_right, ascending);
 
-  const auto sort_cost = [](double rows) {
-    const SortMemoryPolicy memory;
+  const auto make_sort_policy = [&](const Schema& schema) {
+    SortMemoryPolicy memory;
+    memory.memory_budget_bytes = cascades::EffectiveOperatorMemoryBudgetBytes(
+        context, kSortDefaultMemoryBudgetBytes);
+    memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+        context, schema, kSortEstimatedRowBytes);
+    return memory;
+  };
+  const auto sort_cost = [&](double rows, const SortMemoryPolicy& memory) {
     cascades::MemoryBudget budget;
     budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
-    budget.row_size_bytes = static_cast<double>(kSortEstimatedRowBytes);
+    budget.row_size_bytes = static_cast<double>(memory.estimated_row_bytes);
     return (rows * std::log2(std::max(2.0, rows))) +
            cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
                                              rows, budget);
@@ -4251,9 +4284,10 @@ std::vector<PlanAlternative> MergeJoinAlternative(
                              .ascending = true,
                              .nulls_first = std::nullopt});
     }
+    const SortMemoryPolicy left_mem = make_sort_policy(left_plan->GetSchema());
     left_plan = MakeSortPlan(std::move(left_plan), std::move(keys),
-                             left.estimated_rows);
-    local_cost += sort_cost(left.estimated_rows);
+                             left.estimated_rows, left_mem);
+    local_cost += sort_cost(left.estimated_rows, left_mem);
   }
   if (!right_ordered) {
     std::vector<SortKey> keys;
@@ -4263,9 +4297,11 @@ std::vector<PlanAlternative> MergeJoinAlternative(
                              .ascending = true,
                              .nulls_first = std::nullopt});
     }
+    const SortMemoryPolicy right_mem =
+        make_sort_policy(right_plan->GetSchema());
     right_plan = MakeSortPlan(std::move(right_plan), std::move(keys),
-                              right.estimated_rows);
-    local_cost += sort_cost(right.estimated_rows);
+                              right.estimated_rows, right_mem);
+    local_cost += sort_cost(right.estimated_rows, right_mem);
   }
   auto physical_kind = JoinKind{};
   if (kind == JoinAlternativeKind::kSemi) {
@@ -4484,7 +4520,7 @@ std::vector<PlanAlternative> ImplementBufferedSort(
     const cascades::Bindings& /*bindings*/,
     const cascades::LogicalExpression& logical,
     const std::vector<BestPlan>& children, const PhysicalProperties& required,
-    const cascades::RuleContext& /*context*/) {
+    const cascades::RuleContext& context) {
   const std::optional<SortShapeInput> prepared =
       PrepareSortShape(logical, required, children);
   if (!prepared) {
@@ -4497,7 +4533,11 @@ std::vector<PlanAlternative> ImplementBufferedSort(
   }
   // Only the buffered side of the split: above the row capacity the estimate
   // belongs to the external merge shape, which offers the alternative instead.
-  const SortMemoryPolicy memory;
+  SortMemoryPolicy memory;
+  memory.memory_budget_bytes = cascades::EffectiveOperatorMemoryBudgetBytes(
+      context, kSortDefaultMemoryBudgetBytes);
+  memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+      context, prepared->child->GetSchema(), kSortEstimatedRowBytes);
   if (SortStrategyForRows(prepared->rows, memory) != SortStrategy::kBuffered) {
     return {};
   }
@@ -4513,7 +4553,7 @@ std::vector<PlanAlternative> ImplementExternalMergeSort(
     const cascades::Bindings& /*bindings*/,
     const cascades::LogicalExpression& logical,
     const std::vector<BestPlan>& children, const PhysicalProperties& required,
-    const cascades::RuleContext& /*context*/) {
+    const cascades::RuleContext& context) {
   const std::optional<SortShapeInput> prepared =
       PrepareSortShape(logical, required, children);
   if (!prepared || prepared->elided) {
@@ -4521,7 +4561,11 @@ std::vector<PlanAlternative> ImplementExternalMergeSort(
   }
   // Only the spill side of the split, and never a second copy of the elision
   // the buffered rule already offered.
-  const SortMemoryPolicy memory;
+  SortMemoryPolicy memory;
+  memory.memory_budget_bytes = cascades::EffectiveOperatorMemoryBudgetBytes(
+      context, kSortDefaultMemoryBudgetBytes);
+  memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+      context, prepared->child->GetSchema(), kSortEstimatedRowBytes);
   if (SortStrategyForRows(prepared->rows, memory) !=
       SortStrategy::kExternalMerge) {
     return {};
@@ -4533,7 +4577,7 @@ std::vector<PlanAlternative> ImplementExternalMergeSort(
   // says is unavoidable (MemoryBudget in the same unit as the policy).
   cascades::MemoryBudget budget;
   budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
-  budget.row_size_bytes = static_cast<double>(kSortEstimatedRowBytes);
+  budget.row_size_bytes = static_cast<double>(memory.estimated_row_bytes);
   const double cost =
       SortComparisonCost(prepared->rows) +
       cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
@@ -4550,7 +4594,7 @@ cascades::MemoryBudget AggregateMemoryBudget(
     const AggregateMemoryPolicy& memory = AggregateMemoryPolicy{}) {
   cascades::MemoryBudget budget;
   budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
-  budget.row_size_bytes = static_cast<double>(kAggregateEstimatedRowBytes);
+  budget.row_size_bytes = static_cast<double>(memory.estimated_row_bytes);
   return budget;
 }
 
@@ -5464,7 +5508,14 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             payload.having = *logical.predicate;
           }
           payload.estimated_groups = output_rows;
-          payload.memory = AggregateMemoryPolicy{};
+          AggregateMemoryPolicy agg_memory;
+          agg_memory.memory_budget_bytes =
+              cascades::EffectiveOperatorMemoryBudgetBytes(
+                  context, kAggregateDefaultMemoryBudgetBytes);
+          agg_memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+              context, children[0].plan->GetSchema(),
+              kAggregateEstimatedRowBytes);
+          payload.memory = agg_memory;
 
           // COUNT(column) evaluates an argument and checks NULL per row;
           // COUNT(*) only increments the accumulator. Without this work in
@@ -5562,23 +5613,24 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           // order and the cheapest single pass. Above the group capacity the
           // table partitions its input and re-groups it per partition, so the
           // cost carries that spill exactly where the estimate says it happens.
+          const cascades::MemoryBudget agg_budget =
+              AggregateMemoryBudget(payload.memory);
           Plan hash =
               std::make_shared<HashAggregatePlan>(aggregate_input, payload);
           const double hash_cost =
               rows + cascades::EstimateMemorySpillCost(
                          cascades::OperatorCostKind::kHashJoin, output_rows,
-                         AggregateMemoryBudget());
+                         agg_budget);
           // SortAgg: sorted runs over the group keys, then one pass over the
           // equal runs. It materializes an ordering the hash shape does not, so
           // it is priced as a sort plus the accumulator pass and stays
           // selectable by rule disabling or a hint.
           Plan sort =
               std::make_shared<SortAggregatePlan>(aggregate_input, payload);
-          const double sort_cost = (rows * std::log2(std::max(2.0, rows))) +
-                                   rows +
-                                   cascades::EstimateMemorySpillCost(
-                                       cascades::OperatorCostKind::kSort, rows,
-                                       AggregateMemoryBudget());
+          const double sort_cost =
+              (rows * std::log2(std::max(2.0, rows))) + rows +
+              cascades::EstimateMemorySpillCost(
+                  cascades::OperatorCostKind::kSort, rows, agg_budget);
           std::vector<PlanAlternative> agg_alternatives{
               PlanAlternative{.plan = std::move(hash),
                               .local_cost = hash_cost + count_argument_cost,
@@ -5674,7 +5726,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         [](c::GroupId, const c::Memo&, const c::Bindings&,
            const c::LogicalExpression& logical,
            const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
+           const PhysicalProperties& required, const c::RuleContext& context) {
           if (children.size() != 1 || required.require_row_position ||
               logical.target_list.empty()) {
             return std::vector<PlanAlternative>{};
@@ -5686,14 +5738,20 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             }
           }
           const double rows = children[0].estimated_rows;
-          const WindowMemoryPolicy win_policy = WindowPolicyForRows(rows);
+          const size_t win_budget_bytes =
+              cascades::EffectiveOperatorMemoryBudgetBytes(
+                  context, kWindowDefaultMemoryBudgetBytes);
+          const size_t win_row_bytes = cascades::EffectiveEstimatedRowBytes(
+              context, children[0].plan->GetSchema(), kWindowEstimatedRowBytes);
+          const WindowMemoryPolicy win_policy =
+              WindowPolicyForRows(rows, win_budget_bytes, win_row_bytes);
           Plan window = std::make_shared<WindowPlan>(
               children[0].plan, logical.target_list, win_policy);
           cascades::MemoryBudget win_budget;
           win_budget.max_memory_bytes =
               static_cast<double>(win_policy.memory_budget_bytes);
           win_budget.row_size_bytes =
-              static_cast<double>(kWindowEstimatedRowBytes);
+              static_cast<double>(win_policy.estimated_row_bytes);
           const double cost =
               (rows * std::log2(std::max(2.0, rows))) +
               cascades::EstimateMemorySpillCost(
@@ -5847,7 +5905,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         [](c::GroupId, const c::Memo&, const c::Bindings&,
            const c::LogicalExpression& logical,
            const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
+           const c::RuleContext& context) {
           if (children.size() != 1) {
             return std::vector<PlanAlternative>{};
           }
@@ -5869,11 +5927,19 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           const double output_rows =
               EstimateDistinctRows(children[0].plan, columns);
           Plan distinct = std::make_shared<DistinctPlan>(children[0].plan);
+          AggregateMemoryPolicy distinct_mem;
+          distinct_mem.memory_budget_bytes =
+              cascades::EffectiveOperatorMemoryBudgetBytes(
+                  context, kAggregateDefaultMemoryBudgetBytes);
+          distinct_mem.estimated_row_bytes =
+              cascades::EffectiveEstimatedRowBytes(
+                  context, children[0].plan->GetSchema(),
+                  kAggregateEstimatedRowBytes);
           const double distinct_cost =
               children[0].estimated_rows +
               cascades::EstimateMemorySpillCost(
                   cascades::OperatorCostKind::kHashJoin, output_rows,
-                  AggregateMemoryBudget());
+                  AggregateMemoryBudget(distinct_mem));
           return std::vector<PlanAlternative>{
               PlanAlternative{.plan = std::move(distinct),
                               .local_cost = distinct_cost,
@@ -5885,7 +5951,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         [](c::GroupId, const c::Memo&, const c::Bindings&,
            const c::LogicalExpression& logical,
            const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
+           const c::RuleContext& context) {
           (void)logical;
           if (children.size() != 1) {
             return std::vector<PlanAlternative>{};
@@ -5914,16 +5980,22 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                   CollationOfOrdering(ordering, schema) ||
               !input->IsOrderedBy(ordering, ascending)) {
             const double rows = children[0].estimated_rows;
-            const SortMemoryPolicy memory;
+            SortMemoryPolicy memory;
+            memory.memory_budget_bytes =
+                cascades::EffectiveOperatorMemoryBudgetBytes(
+                    context, kSortDefaultMemoryBudgetBytes);
+            memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+                context, schema, kSortEstimatedRowBytes);
             cascades::MemoryBudget sort_budget;
             sort_budget.max_memory_bytes =
                 static_cast<double>(memory.memory_budget_bytes);
             sort_budget.row_size_bytes =
-                static_cast<double>(kSortEstimatedRowBytes);
+                static_cast<double>(memory.estimated_row_bytes);
             cost += (rows * std::log2(std::max(2.0, rows))) +
                     cascades::EstimateMemorySpillCost(
                         cascades::OperatorCostKind::kSort, rows, sort_budget);
-            input = MakeSortPlan(std::move(input), std::move(keys), rows);
+            input =
+                MakeSortPlan(std::move(input), std::move(keys), rows, memory);
           }
           const double output_rows =
               EstimateDistinctRows(children[0].plan, ordering);
@@ -6281,13 +6353,14 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         [](c::GroupId, const c::Memo& memo, const c::Bindings&,
            const c::LogicalExpression& logical,
            const std::vector<c::BestPlan>& children,
-           const c::PhysicalProperties& required, const c::RuleContext&) {
+           const c::PhysicalProperties& required,
+           const c::RuleContext& context) {
           if (children.size() != 2 || required.require_row_position) {
             return std::vector<PlanAlternative>{};
           }
           return BandJoinAlternative(memo, logical.children[1],
                                      logical.predicate, children[0],
-                                     children[1], JoinKind::kInner);
+                                     children[1], JoinKind::kInner, context);
         },
         c::LogicalOperator::kJoin));
     built.Add(c::ImplementationRule(

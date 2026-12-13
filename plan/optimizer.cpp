@@ -246,7 +246,7 @@ bool IsAggregate(const NamedExpression& expression) {
 // fact table just to remove a join.
 // ---------------------------------------------------------------------------
 
-constexpr size_t kMaxJoinEliminationProofRows = 1 << 16;
+constexpr size_t kMaxJoinEliminationProofRows = 256;
 
 struct RelationRef {
   std::unordered_set<std::string> relations;
@@ -615,7 +615,11 @@ bool ValueMatchesItselfInEquiJoin(const Value& v) {
 
 std::optional<QueryData> TryEliminateUnusedJoins(
     const QueryData& query, const std::vector<NamedExpression>& expanded_select,
-    TransactionContext& ctx) {
+    TransactionContext& ctx, bool allow_snapshot_proof_scans,
+    bool* used_snapshot_proof) {
+  if (used_snapshot_proof != nullptr) {
+    *used_snapshot_proof = false;
+  }
   if (query.from_.size() < 2 || query.require_row_position_) {
     return std::nullopt;
   }
@@ -816,75 +820,123 @@ std::optional<QueryData> TryEliminateUnusedJoins(
         !dim_constraint.IsUnique()) {
       continue;
     }
-    // Size gate: the proof scans both sides inside this snapshot.
-    const auto rows_of = [&ctx](std::string_view physical) -> size_t {
-      const auto stats = ctx.GetStats(physical);
-      if (!stats.HasValue()) {
-        // Missing statistics are not "zero rows": treating them as such would
-        // green-light a full snapshot proof on a possibly huge table and hide
-        // the real reason the proof was attempted. Fail the size gate instead.
-        LOG(WARN) << "join elimination: GetStats failed for " << physical
-                  << ": " << stats.GetStatus().GetMessage();
-        return kMaxJoinEliminationProofRows + 1;
-      }
-      return stats.Value()->Rows();
-    };
-    const size_t dim_rows = rows_of(dim_table->second->GetSchema().Name());
-    const size_t kept_rows = rows_of(kept_table->second->GetSchema().Name());
-    if (dim_rows > kMaxJoinEliminationProofRows ||
-        kept_rows > kMaxJoinEliminationProofRows - dim_rows) {
-      continue;
-    }
-    // (4) containment proof in the current transaction snapshot: every
-    // kept-side key value must be non-NULL and present on the dim side.
-    JoinKeySet dim_values;
-    bool proof_failed = false;
+    // (4a) O(1) scan-free proof via declared FOREIGN KEY + NOT NULL on the
+    // kept side (OPT-17): requires no snapshot scan and keeps the resulting
+    // plan cacheable.
+    bool proven_by_fk = false;
     {
-      auto iterator = dim_table->second->BeginFullScan(
-          ctx.txn_, TableScanOptions{.projection = std::vector<slot_t>{
-                                         static_cast<slot_t>(dim_offset)}});
-      size_t scanned = 0;
-      for (; iterator.IsValid(); ++iterator) {
-        if (++scanned > kMaxJoinEliminationProofRows) {
-          proof_failed = true;
-          break;
-        }
-        const Value& cell = (*iterator)[0];
-        if (ValueMatchesItselfInEquiJoin(cell)) {
-          dim_values.insert(cell);
-        }
-      }
-      // A failed page read ends the scan like EOF: an incomplete key set
-      // proves nothing.
-      if (!iterator.GetStatus().ok()) {
-        proof_failed = true;
-      }
-      if (!proof_failed) {
-        auto kept_iterator = kept_table->second->BeginFullScan(
-            ctx.txn_, TableScanOptions{.projection = std::vector<slot_t>{
-                                           static_cast<slot_t>(kept_offset)}});
-        size_t kept_scanned = 0;
-        for (; kept_iterator.IsValid(); ++kept_iterator) {
-          if (++kept_scanned > kMaxJoinEliminationProofRows) {
-            proof_failed = true;
-            break;
-          }
-          const Value& cell = (*kept_iterator)[0];
-          if (!ValueMatchesItselfInEquiJoin(cell) ||
-              !dim_values.contains(cell)) {
-            // An unmatched, NULL, or NaN kept key means the join filters rows;
-            // removal would change the result.
-            proof_failed = true;
-            break;
+      std::string ref_table;
+      std::vector<std::string> ref_columns;
+      const auto dim_alias = rewritten.aliases_.find(plan.dim);
+      const std::string& dim_physical =
+          dim_alias == rewritten.aliases_.end() ? plan.dim : dim_alias->second;
+      if (ParseForeignKeyReference(kept_column.GetConstraint(), &ref_table,
+                                   &ref_columns) &&
+          ref_columns.size() == 1 &&
+          ref_columns.front() == plan.dim_column.name &&
+          (ref_table == plan.dim || ref_table == dim_physical ||
+           ref_table == dim_table->second->GetSchema().Name())) {
+        bool kept_not_null = kept_column.IsNotNull();
+        if (!kept_not_null) {
+          for (const Expression& c : kept_conjuncts) {
+            if (!c || c->Type() != TypeTag::kUnaryExp ||
+                c->AsUnaryExpression().Op() != UnaryOperation::kIsNotNull ||
+                !c->AsUnaryExpression().Child() ||
+                c->AsUnaryExpression().Child()->Type() !=
+                    TypeTag::kColumnValue) {
+              continue;
+            }
+            const ColumnName& tested =
+                c->AsUnaryExpression().Child()->AsColumnValue().GetColumnName();
+            if (tested.name == plan.kept_column.name &&
+                (tested.schema.empty() || tested.schema == plan.kept)) {
+              kept_not_null = true;
+              break;
+            }
           }
         }
-        if (!kept_iterator.GetStatus().ok()) {
-          proof_failed = true;
-        }
+        proven_by_fk = kept_not_null;
       }
     }
-    if (proof_failed) {
-      continue;
+    if (!proven_by_fk) {
+      if (!allow_snapshot_proof_scans) {
+        continue;
+      }
+      // Size gate: the proof scans both sides inside this snapshot.
+      const auto rows_of = [&ctx](std::string_view physical) -> size_t {
+        const auto stats = ctx.GetStats(physical);
+        if (!stats.HasValue()) {
+          // Missing statistics are not "zero rows": treating them as such would
+          // green-light a full snapshot proof on a possibly huge table and hide
+          // the real reason the proof was attempted. Fail the size gate
+          // instead.
+          LOG(WARN) << "join elimination: GetStats failed for " << physical
+                    << ": " << stats.GetStatus().GetMessage();
+          return kMaxJoinEliminationProofRows + 1;
+        }
+        return stats.Value()->Rows();
+      };
+      const size_t dim_rows = rows_of(dim_table->second->GetSchema().Name());
+      const size_t kept_rows = rows_of(kept_table->second->GetSchema().Name());
+      if (dim_rows > kMaxJoinEliminationProofRows ||
+          kept_rows > kMaxJoinEliminationProofRows - dim_rows) {
+        continue;
+      }
+      // (4b) containment proof in the current transaction snapshot: every
+      // kept-side key value must be non-NULL and present on the dim side.
+      JoinKeySet dim_values;
+      bool proof_failed = false;
+      {
+        auto iterator = dim_table->second->BeginFullScan(
+            ctx.txn_, TableScanOptions{.projection = std::vector<slot_t>{
+                                           static_cast<slot_t>(dim_offset)}});
+        size_t scanned = 0;
+        for (; iterator.IsValid(); ++iterator) {
+          if (++scanned > kMaxJoinEliminationProofRows) {
+            proof_failed = true;
+            break;
+          }
+          const Value& cell = (*iterator)[0];
+          if (ValueMatchesItselfInEquiJoin(cell)) {
+            dim_values.insert(cell);
+          }
+        }
+        // A failed page read ends the scan like EOF: an incomplete key set
+        // proves nothing.
+        if (!iterator.GetStatus().ok()) {
+          proof_failed = true;
+        }
+        if (!proof_failed) {
+          auto kept_iterator = kept_table->second->BeginFullScan(
+              ctx.txn_,
+              TableScanOptions{.projection = std::vector<slot_t>{
+                                   static_cast<slot_t>(kept_offset)}});
+          size_t kept_scanned = 0;
+          for (; kept_iterator.IsValid(); ++kept_iterator) {
+            if (++kept_scanned > kMaxJoinEliminationProofRows) {
+              proof_failed = true;
+              break;
+            }
+            const Value& cell = (*kept_iterator)[0];
+            if (!ValueMatchesItselfInEquiJoin(cell) ||
+                !dim_values.contains(cell)) {
+              // An unmatched, NULL, or NaN kept key means the join filters
+              // rows; removal would change the result.
+              proof_failed = true;
+              break;
+            }
+          }
+          if (!kept_iterator.GetStatus().ok()) {
+            proof_failed = true;
+          }
+        }
+      }
+      if (proof_failed) {
+        continue;
+      }
+      if (used_snapshot_proof != nullptr) {
+        *used_snapshot_proof = true;
+      }
     }
     // Proof holds: drop the dimension and its equality conjunct.
     rewritten.from_.erase(std::ranges::find(rewritten.from_, plan.dim));
@@ -962,7 +1014,8 @@ bool SnapshotContainsKeys(const Table& outer_table, int outer_offset,
 }
 
 void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
-                             cascades::Memo& memo) {
+                             cascades::Memo& memo,
+                             bool allow_snapshot_proof_scans) {
   // Mirrors the memo kTopN construction: ordered + finite LIMIT only.
   if (query.order_expressions_.empty() || query.limit_count_ == 0 ||
       query.from_.size() != 2) {
@@ -1134,6 +1187,9 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
         memo.MarkProvenOneToOne(outer_rel, inner_rel);
         continue;
       }
+    }
+    if (!allow_snapshot_proof_scans) {
+      continue;
     }
     // Size gate: the proof scans both sides inside this snapshot.
     const auto rows_of = [&ctx](const std::string& physical) -> size_t {
@@ -3268,14 +3324,41 @@ double PlanProfileMillisSince(std::chrono::steady_clock::time_point begin) {
       .count();
 }
 
+const ExpressionRuleSet& DefaultValueContextRules() {
+  static const ExpressionRuleSet rules = [] {
+    ExpressionRuleSet built = ExpressionRuleSet::Default();
+    built.Remove("inner_join_not_null_inference");
+    return built;
+  }();
+  return rules;
+}
+
+bool MatchesDefaultExpressionRules(const ExpressionRuleSet& rules) {
+  const auto& default_rules = ExpressionRuleSet::Default().Rules();
+  const auto& actual_rules = rules.Rules();
+  if (actual_rules.size() != default_rules.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < actual_rules.size(); ++i) {
+    if (actual_rules[i].Name() != default_rules[i].Name()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
-StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
+StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                    TransactionContext& ctx,
                                    const OptimizerOptions& options) {
   cascades::RuleContext rule_context;
   rule_context.transaction = &ctx;
-  rule_context.query = &query;
+  rule_context.query = &input_query;
+  rule_context.operator_memory_budget_bytes =
+      options.operator_memory_budget_bytes > 0
+          ? options.operator_memory_budget_bytes
+          : cascades::DefaultPlannerOperatorMemoryBudgetBytes();
   // Catalog objects are keyed by relation identity (alias when given, else
   // table name); scans rename their output schemas to this identity so
   // self-joins of one physical table stay distinguishable end-to-end.
@@ -3283,18 +3366,18 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // objects: cells scan shared rows and recursive leaves run the worktable
   // driver, both wired below, so they skip this population.
   std::set<std::string> relation_identities;
-  for (const std::string& relation : query.from_) {
+  for (const std::string& relation : input_query.from_) {
     if (!relation_identities.insert(relation).second) {
       return StatusError(StatusCode::kAmbiguousQuery,
                          "duplicate relation identity: " + relation);
     }
-    if (query.lifted_ctes_.cells.contains(relation) ||
-        query.lifted_ctes_.recursive.contains(relation)) {
+    if (input_query.lifted_ctes_.cells.contains(relation) ||
+        input_query.lifted_ctes_.recursive.contains(relation)) {
       continue;
     }
-    const auto aliased = query.aliases_.find(relation);
+    const auto aliased = input_query.aliases_.find(relation);
     const std::string& physical =
-        aliased == query.aliases_.end() ? relation : aliased->second;
+        aliased == input_query.aliases_.end() ? relation : aliased->second;
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, table, ctx.GetTable(physical));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, table_statistics,
                      ctx.GetStats(physical));
@@ -3302,17 +3385,18 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     rule_context.statistics.emplace(relation, std::move(table_statistics));
   }
 
-  Schema input_schema = BuildInputSchema(query, rule_context.tables);
+  Schema input_schema = BuildInputSchema(input_query, rule_context.tables);
   // Lifted CTE schemas resolve references to non-catalog relations: cells
   // carry inferred types, opaque recursive leaves are Null-typed (typed
   // rewrites treat them conservatively). Without these entries the typed
   // rewrites below would throw on unknown columns.
-  for (const std::string& relation : query.from_) {
-    const auto cell = query.lifted_ctes_.cells.find(relation);
-    if (cell != query.lifted_ctes_.cells.end() && cell->second != nullptr) {
+  for (const std::string& relation : input_query.from_) {
+    const auto cell = input_query.lifted_ctes_.cells.find(relation);
+    if (cell != input_query.lifted_ctes_.cells.end() &&
+        cell->second != nullptr) {
       Schema cell_schema = cell->second->schema;
-      const auto sample = query.samples_.find(relation);
-      if (sample != query.samples_.end() && sample->second.with_weight) {
+      const auto sample = input_query.samples_.find(relation);
+      if (sample != input_query.samples_.end() && sample->second.with_weight) {
         std::vector<Column> columns;
         columns.reserve(static_cast<size_t>(cell_schema.ColumnCount()) + 1U);
         for (size_t i = 0; i < cell_schema.ColumnCount(); ++i) {
@@ -3329,11 +3413,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
       input_schema = input_schema + cell_schema;
       continue;
     }
-    const auto rec = query.lifted_ctes_.recursive.find(relation);
-    if (rec != query.lifted_ctes_.recursive.end()) {
+    const auto rec = input_query.lifted_ctes_.recursive.find(relation);
+    if (rec != input_query.lifted_ctes_.recursive.end()) {
       Schema recursive_schema = rec->second.output_schema;
-      const auto sample = query.samples_.find(relation);
-      if (sample != query.samples_.end() && sample->second.with_weight) {
+      const auto sample = input_query.samples_.find(relation);
+      if (sample != input_query.samples_.end() && sample->second.with_weight) {
         std::vector<Column> columns;
         columns.reserve(static_cast<size_t>(recursive_schema.ColumnCount()) +
                         1U);
@@ -3352,58 +3436,75 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
 
   // Value contexts (select items, ORDER BY keys) must not gain inferred
   // predicates: `x IS NOT NULL AND ...` changes a NULL projection/sort key
-  // into FALSE.  The inference rule is only sound in a filter context, so
+  // into FALSE. The inference rule is only sound in a filter context, so
   // it is stripped for these rewrites (WHERE keeps the full rule set).
-  ExpressionRuleSet value_context_rules = options.expression_rules;
-  value_context_rules.Remove("inner_join_not_null_inference");
-  ExpressionRewriter value_rewriter(value_context_rules);
+  // Reuse a static pre-built rule set for the default rules (OPT-17).
+  std::optional<ExpressionRuleSet> custom_value_rules;
+  const ExpressionRuleSet* value_rules_ptr = nullptr;
+  if (MatchesDefaultExpressionRules(options.expression_rules)) {
+    value_rules_ptr = &DefaultValueContextRules();
+  } else if (!options.expression_rules.Contains(
+                 "inner_join_not_null_inference")) {
+    value_rules_ptr = &options.expression_rules;
+  } else {
+    custom_value_rules = options.expression_rules;
+    custom_value_rules->Remove("inner_join_not_null_inference");
+    value_rules_ptr = &*custom_value_rules;
+  }
+  ExpressionRewriter value_rewriter(*value_rules_ptr);
   value_rewriter.set_schema(&input_schema);
-  bool order_rewritten = false;
-  QueryData scalar_normalized = query;
-  for (size_t i = 0; i < query.order_expressions_.size(); ++i) {
-    if (!query.order_expressions_[i] ||
-        ContainsWindowExpression(query.order_expressions_[i])) {
+  // Normalize ORDER BY (scalar rewrite + constant-key stripping) in-place in
+  // one pass instead of recursing back through Optimize() (OPT-17).
+  std::optional<QueryData> normalized_order_query;
+  for (size_t i = 0; i < input_query.order_expressions_.size(); ++i) {
+    if (!input_query.order_expressions_[i] ||
+        ContainsWindowExpression(input_query.order_expressions_[i])) {
       continue;
     }
-    ASSIGN_OR_RETURN(Expression, rewritten,
-                     (value_rewriter.TryRewrite(query.order_expressions_[i])));
+    ASSIGN_OR_RETURN(
+        Expression, rewritten,
+        (value_rewriter.TryRewrite(input_query.order_expressions_[i])));
     if (!rewritten) {
       return StatusError(StatusCode::kRuntimeError,
                          "ORDER BY rewrite returned an empty expression");
     }
-    if (rewritten->ToString() != query.order_expressions_[i]->ToString()) {
-      order_rewritten = true;
-      scalar_normalized.order_expressions_[i] = std::move(rewritten);
+    if (rewritten->ToString() !=
+        input_query.order_expressions_[i]->ToString()) {
+      if (!normalized_order_query) {
+        normalized_order_query = input_query;
+      }
+      normalized_order_query->order_expressions_[i] = std::move(rewritten);
     }
   }
-  if (order_rewritten) {
-    return Optimize(scalar_normalized, ctx, options);
-  }
-  // ORDER BY literals do not distinguish rows. Remove them before building
-  // the logical sort/top-N layers so direct optimizer callers and the SQL
-  // facade share the same property and limit behavior.
-  if (std::ranges::any_of(query.order_expressions_, [](const Expression& key) {
-        return key && key->Type() == TypeTag::kConstantValue;
-      })) {
-    QueryData normalized = query;
-    normalized.order_expressions_.clear();
-    normalized.order_ascending_.clear();
-    normalized.order_nulls_first_.clear();
-    for (size_t i = 0; i < query.order_expressions_.size(); ++i) {
-      const Expression& key = query.order_expressions_[i];
+  const auto& order_source =
+      normalized_order_query ? *normalized_order_query : input_query;
+  if (std::ranges::any_of(
+          order_source.order_expressions_, [](const Expression& key) {
+            return key && key->Type() == TypeTag::kConstantValue;
+          })) {
+    QueryData stripped = order_source;
+    stripped.order_expressions_.clear();
+    stripped.order_ascending_.clear();
+    stripped.order_nulls_first_.clear();
+    for (size_t i = 0; i < order_source.order_expressions_.size(); ++i) {
+      const Expression& key = order_source.order_expressions_[i];
       if (key && key->Type() == TypeTag::kConstantValue) {
         continue;
       }
-      normalized.order_expressions_.push_back(key);
-      if (i < query.order_ascending_.size()) {
-        normalized.order_ascending_.push_back(query.order_ascending_[i]);
+      stripped.order_expressions_.push_back(key);
+      if (i < order_source.order_ascending_.size()) {
+        stripped.order_ascending_.push_back(order_source.order_ascending_[i]);
       }
-      if (i < query.order_nulls_first_.size()) {
-        normalized.order_nulls_first_.push_back(query.order_nulls_first_[i]);
+      if (i < order_source.order_nulls_first_.size()) {
+        stripped.order_nulls_first_.push_back(
+            order_source.order_nulls_first_[i]);
       }
     }
-    return Optimize(normalized, ctx, options);
+    normalized_order_query = std::move(stripped);
   }
+  const QueryData& query =
+      normalized_order_query ? *normalized_order_query : input_query;
+  rule_context.query = &query;
   ASSIGN_OR_RETURN(std::vector<NamedExpression>, expanded_select,
                    (ExpandSelect(query, ctx)));
   for (NamedExpression& selected : expanded_select) {
@@ -3515,10 +3616,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // name a side the proof would drop).
   if (query.samples_.empty() && !has_window && query.from_.size() > 1 &&
       query.outer_joins_.empty()) {
-    if (std::optional<QueryData> eliminated =
-            TryEliminateUnusedJoins(query, expanded_select, ctx)) {
+    bool used_snapshot_proof = false;
+    if (std::optional<QueryData> eliminated = TryEliminateUnusedJoins(
+            query, expanded_select, ctx, options.allow_snapshot_proof_scans,
+            &used_snapshot_proof)) {
       ASSIGN_OR_RETURN(Plan, plan, Optimize(*eliminated, ctx, options));
-      if (plan != nullptr) {
+      if (plan != nullptr && used_snapshot_proof) {
         plan->MarkDependsOnSnapshotProof();
       }
       return plan;
@@ -4351,7 +4454,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // only: outer-join memos carry kOuterJoin (never matched by the TopN push
   // rule), so marking there would be dead data.
   if (!is_outer) {
-    MarkProvenOneToOneJoins(query, ctx, memo);
+    MarkProvenOneToOneJoins(query, ctx, memo,
+                            options.allow_snapshot_proof_scans);
   }
   if (needs_root_selection) {
     const cascades::GroupId selection =
@@ -4616,19 +4720,41 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // selected output contract explicit at the boundary: join reordering must
   // never leak the optimizer's internal column order to callers.
   if (!has_aggregate) {
-    Plan projection =
-        std::make_shared<ProjectionPlan>(best->plan, projection_items);
-    const Schema& projected_schema = projection->GetSchema();
     const Schema& actual_schema = best->plan->GetSchema();
-    bool same_layout =
-        projected_schema.ColumnCount() == actual_schema.ColumnCount();
-    for (size_t i = 0; same_layout && i < projected_schema.ColumnCount(); ++i) {
-      same_layout = projected_schema.GetColumn(i).Name() ==
-                    actual_schema.GetColumn(i).Name();
+    bool same_layout = projection_items.size() == actual_schema.ColumnCount();
+    for (size_t i = 0; same_layout && i < projection_items.size(); ++i) {
+      const NamedExpression& item = projection_items[i];
+      const ColumnName& actual_name = actual_schema.GetColumn(i).Name();
+      if (!item.name.empty()) {
+        same_layout =
+            actual_name.schema.empty() && actual_name.name == item.name;
+      } else if (item.expression &&
+                 item.expression->Type() == TypeTag::kColumnValue) {
+        const int source_offset = actual_schema.Offset(
+            item.expression->AsColumnValue().GetColumnName());
+        same_layout =
+            source_offset >= 0 &&
+            actual_schema.GetColumn(static_cast<size_t>(source_offset))
+                    .Name() == actual_name;
+      } else {
+        same_layout = false;
+      }
     }
     if (!same_layout) {
-      preserve_explain(projection, best->plan);
-      best->plan = std::move(projection);
+      Plan projection =
+          std::make_shared<ProjectionPlan>(best->plan, projection_items);
+      const Schema& projected_schema = projection->GetSchema();
+      bool exact_match =
+          projected_schema.ColumnCount() == actual_schema.ColumnCount();
+      for (size_t i = 0; exact_match && i < projected_schema.ColumnCount();
+           ++i) {
+        exact_match = projected_schema.GetColumn(i).Name() ==
+                      actual_schema.GetColumn(i).Name();
+      }
+      if (!exact_match) {
+        preserve_explain(projection, best->plan);
+        best->plan = std::move(projection);
+      }
     }
   }
 
