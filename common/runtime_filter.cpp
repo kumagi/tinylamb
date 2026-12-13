@@ -8,6 +8,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 
@@ -376,14 +377,6 @@ RuntimeFilterGroup::RuntimeFilterGroup(
           dense_bits_[off >> 6] |= uint64_t{1} << (off & 63);
         }
         has_dense_bits_ = true;
-      } else if (exact_keys_ == nullptr && candidate_keys->size() <= 500000 &&
-                 platform::GetEnv("TINYLAMB_DISABLE_MEMENTO_FILTER") ==
-                     nullptr) {
-        // SIGMOD'25 Memento Filter: when the key span is too wide/sparse for a
-        // dense bitmap and >4096 distinct keys bypass ExactSet, build a compact
-        // range filter so ZoneMap block pruning (`RejectRange`) can still
-        // eliminate interior empty blocks in O(1).
-        memento_filter_ = MementoFilter::BuildFromKeys(*candidate_keys);
       }
     }
   }
@@ -422,6 +415,19 @@ RuntimeFilterGroup::RuntimeFilterGroup(
   }
 }
 
+RuntimeFilterGroup::~RuntimeFilterGroup() {
+  if (telemetry_rejected_sink_ != nullptr) {
+    const uint64_t final_rejected =
+        rejected_rows_.load(std::memory_order_relaxed);
+    uint64_t cur = telemetry_rejected_sink_->load(std::memory_order_relaxed);
+    while (cur < final_rejected &&
+           !telemetry_rejected_sink_->compare_exchange_weak(
+               cur, final_rejected, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+  }
+}
+
 bool RuntimeFilterGroup::Has(RuntimeFilterKind kind) const {
   return std::ranges::any_of(parts_, [&](const auto& part) {
     return part != nullptr && part->Kind() == kind;
@@ -446,9 +452,6 @@ size_t RuntimeFilterGroup::MemoryBytes() const {
                  (string_bloom_bits_.size() * sizeof(uint64_t));
   for (const auto& s : string_exact_) {
     bytes += sizeof(std::string) + s.capacity();
-  }
-  if (memento_filter_ != nullptr) {
-    bytes += memento_filter_->MemoryBytes();
   }
   for (const std::unique_ptr<RuntimeFilter>& part : parts_) {
     bytes += part->MemoryBytes();
@@ -489,6 +492,32 @@ std::string RuntimeFilterGroup::Describe() const {
   return out;
 }
 
+void RuntimeFilterBuilder::MaybeInitOverflowDff() {
+  if (overflow_dff_ != nullptr || overflow_dff_saturated_) {
+    return;
+  }
+  size_t max_dff_bytes = DynamicFlatFilter::kDefaultMaxMemoryBytes;
+  const size_t proc_limit = ProcessMemoryBudget::Global().Limit();
+  if (proc_limit > 0) {
+    max_dff_bytes = std::min<size_t>(max_dff_bytes, proc_limit / 32);
+  }
+  if (max_dff_bytes < 4096) {
+    overflow_dff_saturated_ = true;
+    return;
+  }
+  overflow_dff_ = std::make_shared<DynamicFlatFilter>(
+      std::max<size_t>(max_tracked_keys_, 4096), max_dff_bytes,
+      /*deduplicate=*/true);
+  for (const int64_t prev : keys_) {
+    overflow_dff_->Insert(static_cast<uint64_t>(prev));
+    if (overflow_dff_->Saturated()) {
+      overflow_dff_saturated_ = true;
+      overflow_dff_.reset();
+      return;
+    }
+  }
+}
+
 void RuntimeFilterBuilder::Observe(int64_t key) {
   if (observations_ < std::numeric_limits<size_t>::max()) {
     ++observations_;
@@ -503,15 +532,15 @@ void RuntimeFilterBuilder::Observe(int64_t key) {
   }
   if (overflowed_ || keys_.size() >= max_tracked_keys_) {
     overflowed_ = true;
-    if (enable_dynamic_flat_on_overflow_) {
-      if (!overflow_dff_) {
-        overflow_dff_ = std::make_shared<DynamicFlatFilter>(
-            std::max<size_t>(max_tracked_keys_, 4096));
-        for (const int64_t prev : keys_) {
-          overflow_dff_->Insert(static_cast<uint64_t>(prev));
+    if (enable_dynamic_flat_on_overflow_ && !overflow_dff_saturated_) {
+      MaybeInitOverflowDff();
+      if (overflow_dff_ != nullptr) {
+        overflow_dff_->Insert(static_cast<uint64_t>(key));
+        if (overflow_dff_->Saturated()) {
+          overflow_dff_saturated_ = true;
+          overflow_dff_.reset();
         }
       }
-      overflow_dff_->Insert(static_cast<uint64_t>(key));
     }
     if (!keys_.empty()) {
       keys_.clear();
@@ -540,16 +569,17 @@ void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) {
   has_key_ = true;
   if (overflowed_ || keys.size() > max_tracked_keys_ - keys_.size()) {
     overflowed_ = true;
-    if (enable_dynamic_flat_on_overflow_) {
-      if (!overflow_dff_) {
-        overflow_dff_ = std::make_shared<DynamicFlatFilter>(
-            std::max<size_t>(max_tracked_keys_, 4096));
-        for (const int64_t prev : keys_) {
-          overflow_dff_->Insert(static_cast<uint64_t>(prev));
+    if (enable_dynamic_flat_on_overflow_ && !overflow_dff_saturated_) {
+      MaybeInitOverflowDff();
+      if (overflow_dff_ != nullptr) {
+        for (const int64_t k : keys) {
+          overflow_dff_->Insert(static_cast<uint64_t>(k));
+          if (overflow_dff_->Saturated()) {
+            overflow_dff_saturated_ = true;
+            overflow_dff_.reset();
+            break;
+          }
         }
-      }
-      for (const int64_t k : keys) {
-        overflow_dff_->Insert(static_cast<uint64_t>(k));
       }
     }
     std::vector<int64_t>().swap(keys_);
@@ -579,10 +609,13 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
   }
   std::vector<std::unique_ptr<RuntimeFilter>> parts;
   if (overflowed_) {
+    const bool use_dff =
+        overflow_dff_ != nullptr && !overflow_dff_->Saturated();
     parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
-        lo_, hi_, overflow_dff_ ? overflow_dff_->Size() : keys_.size()));
-    if (overflow_dff_) {
-      parts.push_back(std::make_unique<DynamicFlatRuntimeFilter>(overflow_dff_));
+        lo_, hi_, use_dff ? overflow_dff_->Size() : 0));
+    if (use_dff) {
+      parts.push_back(
+          std::make_unique<DynamicFlatRuntimeFilter>(overflow_dff_));
     }
     return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
   }
@@ -730,10 +763,19 @@ struct StoredPushdownEntry {
   std::vector<slot_t> columns;
   bool is_string{false};
   bool is_composite{false};
-  std::shared_ptr<const RuntimeFilterGroup> group;
+  size_t distinct_keys{0};
+  // Weak reference plus a tiny 8-byte atomic sink so the telemetry registry
+  // never keeps multi-MiB RuntimeFilterGroup bitmaps/Blooms alive after query
+  // completion.
+  std::weak_ptr<const RuntimeFilterGroup> group;
+  std::shared_ptr<std::atomic<uint64_t>> final_rejected_rows;
 };
 
 struct PushdownRegistry {
+  // Disabled by default in production so scans pay zero mutex overhead and
+  // retain zero entries; enabled on demand by
+  // ResetRuntimeFilterPushdownTelemetry() in tests.
+  std::atomic<bool> enabled{false};
   std::mutex mu;
   std::vector<StoredPushdownEntry> entries;
 };
@@ -867,11 +909,20 @@ std::shared_ptr<const RuntimeFilterGroup> StringRuntimeFilterBuilder::Build(
 void RecordRuntimeFilterPushdown(
     std::string table_name, std::vector<slot_t> columns, bool is_string,
     bool is_composite, std::shared_ptr<const RuntimeFilterGroup> group) {
-  if (!group) {
+  auto& reg = GetPushdownRegistry();
+  if (!reg.enabled.load(std::memory_order_acquire) || !group) {
     return;
   }
-  auto& reg = GetPushdownRegistry();
   std::scoped_lock lk(reg.mu);
+  if (!reg.enabled.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (group->telemetry_rejected_sink_ == nullptr) {
+    group->telemetry_rejected_sink_ =
+        std::make_shared<std::atomic<uint64_t>>(group->RejectedRows());
+    group->telemetry_rejected_ptr_.store(group->telemetry_rejected_sink_.get(),
+                                         std::memory_order_release);
+  }
   if (reg.entries.size() >= 256) {
     reg.entries.erase(reg.entries.begin());
   }
@@ -880,7 +931,9 @@ void RecordRuntimeFilterPushdown(
       .columns = std::move(columns),
       .is_string = is_string,
       .is_composite = is_composite,
-      .group = std::move(group),
+      .distinct_keys = group->DistinctKeys(),
+      .group = group,
+      .final_rejected_rows = group->telemetry_rejected_sink_,
   });
 }
 
@@ -890,13 +943,19 @@ std::vector<RuntimeFilterPushdownRecord> GetRuntimeFilterPushdownTelemetry() {
   std::vector<RuntimeFilterPushdownRecord> out;
   out.reserve(reg.entries.size());
   for (const auto& e : reg.entries) {
+    uint64_t rejected = 0;
+    if (const auto live = e.group.lock()) {
+      rejected = live->RejectedRows();
+    } else if (e.final_rejected_rows != nullptr) {
+      rejected = e.final_rejected_rows->load(std::memory_order_acquire);
+    }
     out.push_back(RuntimeFilterPushdownRecord{
         .table_name = e.table_name,
         .columns = e.columns,
         .is_string = e.is_string,
         .is_composite = e.is_composite,
-        .distinct_keys = e.group ? e.group->DistinctKeys() : 0,
-        .rejected_rows = e.group ? e.group->RejectedRows() : 0,
+        .distinct_keys = e.distinct_keys,
+        .rejected_rows = rejected,
     });
   }
   return out;
@@ -905,6 +964,14 @@ std::vector<RuntimeFilterPushdownRecord> GetRuntimeFilterPushdownTelemetry() {
 void ResetRuntimeFilterPushdownTelemetry() {
   auto& reg = GetPushdownRegistry();
   std::scoped_lock lk(reg.mu);
+  reg.entries.clear();
+  reg.enabled.store(true, std::memory_order_release);
+}
+
+void DisableRuntimeFilterPushdownTelemetry() {
+  auto& reg = GetPushdownRegistry();
+  std::scoped_lock lk(reg.mu);
+  reg.enabled.store(false, std::memory_order_release);
   reg.entries.clear();
 }
 

@@ -11,14 +11,20 @@ namespace tinylamb {
 
 namespace {
 
-std::atomic<bool> g_disable_parallel_csv_for_test{false};
+// -1 = unset (use env / default OFF), 0 = force enabled, 1 = force disabled.
+std::atomic<int> g_parallel_csv_override_for_test{-1};
 
-bool EnvDisablesParallelCsv() {
-  static const bool kDisabled = []() {
-    const char* env = platform::GetEnv("TINYLAMB_DISABLE_FUSED_PARALLEL_CSV");
-    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return kDisabled;
+bool EnvFlagTruthy(const char* name) {
+  const char* env = platform::GetEnv(name);
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
+         std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0;
+}
+
+bool EnvEnablesParallelCsv() {
+  if (EnvFlagTruthy("TINYLAMB_DISABLE_FUSED_PARALLEL_CSV")) {
+    return false;
+  }
+  return EnvFlagTruthy("TINYLAMB_ENABLE_FUSED_PARALLEL_CSV");
 }
 
 // Fast quote-parity count over [begin, end).
@@ -44,11 +50,10 @@ bool CountQuoteParity(const char* ptr, std::size_t len, char quote) {
 // Parses one RFC-4180 record starting at `pos` into `fields` (using `scratch`
 // only when a quoted field contains escaped quotes). Advances `pos` to the
 // first byte of the next record (past '\n' or to `len`).
-void ParseOneRecord(const char* ptr, std::size_t len, std::size_t& pos,
-                    char delim, char quote,
-                    std::vector<std::string_view>& fields,
-                    std::string& scratch,
-                    std::vector<std::pair<std::size_t, std::size_t>>& scratch_spans) {
+void ParseOneRecord(
+    const char* ptr, std::size_t len, std::size_t& pos, char delim, char quote,
+    std::vector<std::string_view>& fields, std::string& scratch,
+    std::vector<std::pair<std::size_t, std::size_t>>& scratch_spans) {
   fields.clear();
   scratch.clear();
   scratch_spans.clear();
@@ -193,77 +198,39 @@ bool CsvRowView::ParseDouble(std::string_view field, double* out) {
   if (p == end) {
     return false;
   }
-  // Fast path for standard decimal numbers without exponent: [-+]?\d+(\.\d+)?
-  bool neg = false;
-  if (*p == '-') {
-    neg = true;
+  // std::from_chars rejects a leading '+', so strip it when followed by a valid
+  // number body (not another sign).
+  if (*p == '+') {
     ++p;
-  } else if (*p == '+') {
-    ++p;
-  }
-  if (p == end) {
-    return false;
-  }
-  uint64_t int_part = 0;
-  uint64_t frac_part = 0;
-  uint64_t frac_scale = 1;
-  int digits = 0;
-  bool fast_ok = true;
-  while (p < end && *p >= '0' && *p <= '9') {
-    if (digits < 18) {
-      int_part = (int_part * 10) + static_cast<uint64_t>(*p - '0');
-    } else {
-      fast_ok = false;
-      break;
-    }
-    ++digits;
-    ++p;
-  }
-  if (fast_ok && p < end && *p == '.') {
-    ++p;
-    while (p < end && *p >= '0' && *p <= '9') {
-      if (digits < 18 && frac_scale < 1000000000000000000ULL) {
-        frac_part = (frac_part * 10) + static_cast<uint64_t>(*p - '0');
-        frac_scale *= 10;
-      } else {
-        fast_ok = false;
-        break;
-      }
-      ++digits;
-      ++p;
+    if (p == end || *p == '+' || *p == '-') {
+      return false;
     }
   }
-  if (fast_ok && p == end && digits > 0) {
-    double val =
-        static_cast<double>(int_part) +
-        (static_cast<double>(frac_part) / static_cast<double>(frac_scale));
-    *out = neg ? -val : val;
-    return true;
-  }
-  // Fallback for exponents / extreme precision.
-  std::string tmp(field);
-  char* str_end = nullptr;
-  const double v = std::strtod(tmp.c_str(), &str_end);
-  if (str_end == tmp.c_str()) {
+  double val = 0.0;
+  const auto res = std::from_chars(p, end, val);
+  if (res.ec != std::errc{} || res.ptr != end) {
     return false;
   }
-  while (*str_end == ' ' || *str_end == '\t') {
-    ++str_end;
-  }
-  if (*str_end != '\0') {
-    return false;
-  }
-  *out = v;
+  *out = val;
   return true;
 }
 
 bool FusedCsvParser::IsParallelDisabled() {
-  return g_disable_parallel_csv_for_test.load(std::memory_order_relaxed) ||
-         EnvDisablesParallelCsv();
+  const int override_val =
+      g_parallel_csv_override_for_test.load(std::memory_order_relaxed);
+  if (override_val >= 0) {
+    return override_val != 0;
+  }
+  return !EnvEnablesParallelCsv();
 }
 
 void FusedCsvParser::SetParallelDisabledForTest(bool disabled) {
-  g_disable_parallel_csv_for_test.store(disabled, std::memory_order_relaxed);
+  g_parallel_csv_override_for_test.store(disabled ? 1 : 0,
+                                         std::memory_order_relaxed);
+}
+
+void FusedCsvParser::ResetParallelDisabledForTest() {
+  g_parallel_csv_override_for_test.store(-1, std::memory_order_relaxed);
 }
 
 void FusedCsvParser::ParseSequential(

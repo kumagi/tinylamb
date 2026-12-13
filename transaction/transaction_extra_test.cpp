@@ -1296,5 +1296,74 @@ TEST(TransactionExtraTest,
   RemoveLogAndSegments(log_name);
 }
 
+TEST(TransactionExtraTest,
+     GcPreservesSnapshotUnderIdleStartAndConcurrentCommit) {
+  const std::string log_name = "gc_si_race-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  tm.SetSynchronousCommit(false);
+  const RowPosition rp{11, 0};
+  std::string current_heap = "v0";
+  {
+    Transaction init = tm.Begin();
+    ASSERT_TRUE(init.AddWriteSet(rp));
+    ASSERT_EQ(init.RegisterVersionWrite(rp, std::nullopt, current_heap),
+              Status::kSuccess);
+    ASSERT_EQ(tm.PreCommit(init), Status::kSuccess);
+    ASSERT_EQ(init.CommitWait(), Status::kSuccess);
+  }
+  tm.SweepCommittedVersionChains();
+  ASSERT_EQ(tm.RuntimeStats().version_chains, 0U);
+
+  std::atomic<bool> stop{false};
+  std::vector<std::jthread> gc_workers;
+  gc_workers.reserve(2);
+  for (int i = 0; i < 2; ++i) {
+    gc_workers.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        tm.SweepCommittedVersionChains();
+      }
+    });
+  }
+
+  for (int iter = 1; iter <= 500; ++iter) {
+    // At this point no transactions are active, so a racing GC thread observes
+    // an empty active_snapshots_ map. Bounding GC by the snapshotted
+    // stable_timestamp_ and durable_lsn under transaction_table_lock must
+    // prevent erasing the pre-image needed by a reader that starts immediately
+    // afterwards and races with a subsequent commit.
+    Transaction reader = tm.Begin(/*read_only=*/true);
+    const std::string expected_before = current_heap;
+    const std::string next_val = "v" + std::to_string(iter);
+
+    {
+      Transaction writer = tm.Begin();
+      ASSERT_TRUE(writer.AddWriteSet(rp, expected_before));
+      ASSERT_EQ(writer.RegisterVersionWrite(rp, expected_before, next_val),
+                Status::kSuccess);
+      ASSERT_EQ(tm.PreCommit(writer), Status::kSuccess);
+      if (iter <= 64 || (iter % 16) == 0) {
+        ASSERT_EQ(writer.CommitWait(), Status::kSuccess);
+      }
+    }
+    current_heap = next_val;
+
+    const auto visible = tm.ReadVersion(reader, rp, current_heap);
+    ASSERT_EQ(visible.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(visible.Value(), std::optional<std::string>(expected_before))
+        << "snapshot isolation broken at iter=" << iter;
+    ASSERT_EQ(tm.PreCommit(reader), Status::kSuccess);
+  }
+  stop.store(true, std::memory_order_release);
+  gc_workers.clear();
+
+  ASSERT_EQ(logger_holder->WaitForDurable(logger_holder->BufferedLSN()),
+            Status::kSuccess);
+  tm.SweepCommittedVersionChains();
+  EXPECT_EQ(tm.RuntimeStats().version_chains, 0U);
+  RemoveLogAndSegments(log_name);
+}
+
 }  // namespace
 }  // namespace tinylamb

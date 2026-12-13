@@ -55,7 +55,6 @@
 
 #include "common/constants.hpp"
 #include "common/dynamic_flat_filter.hpp"
-#include "common/memento_filter.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
@@ -227,13 +226,12 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
     return z;
   }
   static uint64_t WordMask(uint64_t z) noexcept {
-    return (uint64_t{1} << (z & 63U)) |
-           (uint64_t{1} << ((z >> 6U) & 63U)) |
+    return (uint64_t{1} << (z & 63U)) | (uint64_t{1} << ((z >> 6U) & 63U)) |
            (uint64_t{1} << ((z >> 12U) & 63U));
   }
   static size_t WordsForKeys(size_t distinct_keys);
-  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter>
-  BuildFromKeys(std::span<const int64_t> keys, size_t distinct_keys);
+  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter> BuildFromKeys(
+      std::span<const int64_t> keys, size_t distinct_keys);
 
  private:
   std::vector<uint64_t> blocks_;
@@ -306,6 +304,11 @@ class RuntimeFilterGroup final {
   RuntimeFilterGroup(std::vector<std::unique_ptr<RuntimeFilter>> parts,
                      std::vector<uint64_t> prebuilt_dense_bits, int64_t lo,
                      int64_t hi);
+  ~RuntimeFilterGroup();
+  RuntimeFilterGroup(const RuntimeFilterGroup&) = delete;
+  RuntimeFilterGroup& operator=(const RuntimeFilterGroup&) = delete;
+  RuntimeFilterGroup(RuntimeFilterGroup&&) = delete;
+  RuntimeFilterGroup& operator=(RuntimeFilterGroup&&) = delete;
 
   [[nodiscard]] bool empty() const {
     return parts_.empty() && !has_string_filter_;
@@ -327,6 +330,8 @@ class RuntimeFilterGroup final {
     if (reject_all_) {
       return;
     }
+    const uint64_t gid = NextBypassGroupId();
+    bypass_group_id_.store(gid, std::memory_order_release);
     adaptive_sample_window_.store(sample_window, std::memory_order_relaxed);
     adaptive_max_pass_permille_.store(
         static_cast<uint32_t>(max_useful_pass_rate * 1000.0),
@@ -342,7 +347,15 @@ class RuntimeFilterGroup final {
            static_cast<uint8_t>(AdaptiveMode::kBypassed);
   }
   [[nodiscard]] uint64_t DynamicBypassSavedProbes() const noexcept {
-    return adaptive_bypass_saved_.load(std::memory_order_relaxed);
+    uint64_t total = adaptive_bypass_saved_.load(std::memory_order_relaxed);
+    const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
+    if (gid != 0) {
+      const auto& slot = ThreadBypassSlots()[gid & (kThreadBypassSlots - 1)];
+      if (slot.group_id == gid) {
+        total += slot.pending;
+      }
+    }
+    return total;
   }
   [[nodiscard]] double ObservedPassRate() const noexcept {
     const uint64_t p = adaptive_probed_.load(std::memory_order_relaxed);
@@ -359,8 +372,8 @@ class RuntimeFilterGroup final {
       return true;
     }
     const uint8_t amode = adaptive_mode_.load(std::memory_order_relaxed);
-    if (amode == static_cast<uint8_t>(AdaptiveMode::kBypassed)) [[unlikely]] {
-      adaptive_bypass_saved_.fetch_add(1, std::memory_order_relaxed);
+    if (amode == static_cast<uint8_t>(AdaptiveMode::kBypassed)) {
+      RecordBypassSavedProbe();
       return false;
     }
     bool rejected = false;
@@ -389,9 +402,9 @@ class RuntimeFilterGroup final {
       const uint64_t probed =
           adaptive_probed_.fetch_add(1, std::memory_order_relaxed) + 1;
       const uint64_t passed =
-          rejected ? adaptive_passed_.load(std::memory_order_relaxed)
-                   : (adaptive_passed_.fetch_add(1, std::memory_order_relaxed) +
-                      1);
+          rejected
+              ? adaptive_passed_.load(std::memory_order_relaxed)
+              : (adaptive_passed_.fetch_add(1, std::memory_order_relaxed) + 1);
       const uint32_t window =
           adaptive_sample_window_.load(std::memory_order_relaxed);
       if (probed >= window) {
@@ -476,14 +489,7 @@ class RuntimeFilterGroup final {
       }
       return lo == exact_keys_->size() || (*exact_keys_)[lo] > max_key;
     }
-    if (memento_filter_ != nullptr &&
-        !memento_filter_->MayContainRange(min_key, max_key)) {
-      return true;
-    }
     return false;
-  }
-  [[nodiscard]] bool HasMementoRangeFilter() const noexcept {
-    return memento_filter_ != nullptr;
   }
   [[nodiscard]] bool has_dense_bits() const noexcept { return has_dense_bits_; }
   [[nodiscard]] const uint64_t* dense_bits_data() const noexcept {
@@ -524,7 +530,17 @@ class RuntimeFilterGroup final {
     return blocked_bloom_only_;
   }
   void RecordRejected(uint64_t n = 1) const noexcept {
-    rejected_rows_.fetch_add(n, std::memory_order_relaxed);
+    const uint64_t after =
+        rejected_rows_.fetch_add(n, std::memory_order_relaxed) + n;
+    if (std::atomic<uint64_t>* sink =
+            telemetry_rejected_ptr_.load(std::memory_order_acquire);
+        sink != nullptr) [[unlikely]] {
+      uint64_t cur = sink->load(std::memory_order_relaxed);
+      while (cur < after &&
+             !sink->compare_exchange_weak(cur, after, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+      }
+    }
   }
   [[nodiscard]] uint64_t RejectedRows() const noexcept {
     return rejected_rows_.load(std::memory_order_relaxed);
@@ -542,6 +558,43 @@ class RuntimeFilterGroup final {
                   size_t distinct_keys, bool case_insensitive);
 
  private:
+  friend void RecordRuntimeFilterPushdown(
+      std::string table_name, std::vector<slot_t> columns, bool is_string,
+      bool is_composite, std::shared_ptr<const RuntimeFilterGroup> group);
+
+  static constexpr size_t kThreadBypassSlots = 4;
+  static constexpr uint64_t kBypassFlushMask = 4095ULL;
+  struct ThreadBypassSlot {
+    uint64_t group_id{0};
+    uint64_t pending{0};
+  };
+  static std::array<ThreadBypassSlot, kThreadBypassSlots>&
+  ThreadBypassSlots() noexcept {
+    thread_local std::array<ThreadBypassSlot, kThreadBypassSlots> slots{};
+    return slots;
+  }
+  static uint64_t NextBypassGroupId() noexcept {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+  void RecordBypassSavedProbe() const noexcept {
+    const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
+    if (gid == 0) [[unlikely]] {
+      return;
+    }
+    auto& slot = ThreadBypassSlots()[gid & (kThreadBypassSlots - 1)];
+    if (slot.group_id != gid) [[unlikely]] {
+      slot.group_id = gid;
+      slot.pending = 1;
+      return;
+    }
+    ++slot.pending;
+    if ((slot.pending & kBypassFlushMask) == 0) [[unlikely]] {
+      adaptive_bypass_saved_.fetch_add(slot.pending, std::memory_order_relaxed);
+      slot.pending = 0;
+    }
+  }
+
   // `parts_` is immutable after construction and holds heap-allocated filters;
   // `exact_keys_` and `blocked_bloom_words_` borrow from parts owned by
   // `parts_` and therefore stay valid for the lifetime of this group.
@@ -551,7 +604,6 @@ class RuntimeFilterGroup final {
   const uint64_t* blocked_bloom_words_{nullptr};
   uint64_t blocked_bloom_mask_{0};
   const DynamicFlatFilter* dynamic_flat_filter_{nullptr};
-  std::shared_ptr<const MementoFilter> memento_filter_;
   int64_t lo_{0};
   int64_t hi_{0};
   bool has_bounds_{false};
@@ -565,13 +617,18 @@ class RuntimeFilterGroup final {
   std::vector<uint64_t> string_bloom_bits_;
   size_t string_bloom_mask_{0};
   size_t string_distinct_keys_{0};
-  mutable std::atomic<uint64_t> rejected_rows_{0};
+  // Read-mostly adaptive bypass configuration kept separate from hot atomic
+  // write counters below to avoid cross-core false sharing.
   mutable std::atomic<uint8_t> adaptive_mode_{0};
   mutable std::atomic<uint32_t> adaptive_sample_window_{2048};
   mutable std::atomic<uint32_t> adaptive_max_pass_permille_{800};
-  mutable std::atomic<uint64_t> adaptive_probed_{0};
+  mutable std::atomic<uint64_t> bypass_group_id_{0};
+  mutable std::shared_ptr<std::atomic<uint64_t>> telemetry_rejected_sink_;
+  mutable std::atomic<std::atomic<uint64_t>*> telemetry_rejected_ptr_{nullptr};
+  alignas(64) mutable std::atomic<uint64_t> rejected_rows_{0};
+  alignas(64) mutable std::atomic<uint64_t> adaptive_probed_{0};
   mutable std::atomic<uint64_t> adaptive_passed_{0};
-  mutable std::atomic<uint64_t> adaptive_bypass_saved_{0};
+  alignas(64) mutable std::atomic<uint64_t> adaptive_bypass_saved_{0};
 };
 
 // Collation- and NULL-aware string (or canonical composite-tuple byte) runtime
@@ -617,6 +674,7 @@ void RecordRuntimeFilterPushdown(
 [[nodiscard]] std::vector<RuntimeFilterPushdownRecord>
 GetRuntimeFilterPushdownTelemetry();
 void ResetRuntimeFilterPushdownTelemetry();
+void DisableRuntimeFilterPushdownTelemetry();
 
 // Canonical tuple-key serialization helpers shared by build-side composite
 // runtime filter creation and probe-side scan evaluation.
@@ -720,6 +778,8 @@ class RuntimeFilterBuilder {
       const std::vector<int64_t>& keys, size_t max_exact_keys = kMaxExactKeys);
 
  private:
+  void MaybeInitOverflowDff();
+
   size_t max_tracked_keys_{kMaxTrackedKeys};
   std::vector<int64_t> keys_;
   size_t observations_{0};
@@ -727,6 +787,7 @@ class RuntimeFilterBuilder {
   bool overflowed_{false};
   bool has_key_{false};
   bool enable_dynamic_flat_on_overflow_{false};
+  bool overflow_dff_saturated_{false};
   std::shared_ptr<DynamicFlatFilter> overflow_dff_;
   int64_t lo_{0};
   int64_t hi_{0};

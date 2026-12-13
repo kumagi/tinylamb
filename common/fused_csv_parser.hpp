@@ -3,12 +3,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
+
+#include "common/parallel_work.hpp"
 
 namespace tinylamb {
 
@@ -64,9 +66,13 @@ class CsvRowView {
 // result is bit-for-bit identical to sequential RFC-4180 parsing.
 class FusedCsvParser {
  public:
-  // Runtime kill-switch (TINYLAMB_DISABLE_FUSED_PARALLEL_CSV=1) or test toggle.
+  // Parallel speculative parsing is opt-in (default OFF). Enable via
+  // TINYLAMB_ENABLE_FUSED_PARALLEL_CSV=1 (overridden by
+  // TINYLAMB_DISABLE_FUSED_PARALLEL_CSV=1) or
+  // SetParallelDisabledForTest(false).
   static bool IsParallelDisabled();
   static void SetParallelDisabledForTest(bool disabled);
+  static void ResetParallelDisabledForTest();
 
   // Sequential single-pass parse (reference implementation and 1-thread path).
   static void ParseSequential(
@@ -77,10 +83,10 @@ class FusedCsvParser {
   // quote state, invoking on_row for every record whose first byte lies in
   // [chunk_begin, chunk_end). Returns the quote parity (xor of '"' bytes)
   // over [chunk_begin, chunk_end).
-  static bool ParseChunk(
-      std::string_view data, std::size_t chunk_begin, std::size_t chunk_end,
-      bool is_first_chunk, bool start_in_quote, const CsvParseOptions& options,
-      const std::function<void(const CsvRowView&)>& on_row);
+  static bool ParseChunk(std::string_view data, std::size_t chunk_begin,
+                         std::size_t chunk_end, bool is_first_chunk,
+                         bool start_in_quote, const CsvParseOptions& options,
+                         const std::function<void(const CsvRowView&)>& on_row);
 
   // Fused parallel single-pass parse + reduce.
   // - init_state(): creates a thread-local accumulator State.
@@ -97,30 +103,29 @@ class FusedCsvParser {
       return init_state();
     }
 
-    std::size_t threads = options.num_threads;
-    if (threads == 0) {
-      const unsigned hw = std::thread::hardware_concurrency();
-      threads = hw > 0 ? static_cast<std::size_t>(hw) : 1;
-    }
-
-    if (IsParallelDisabled() || threads <= 1 ||
-        data.size() < options.min_parallel_bytes) {
-      State state = init_state();
-      ParseSequential(data, options, [&](const CsvRowView& row) {
-        consume_row(state, row);
-      });
-      return state;
-    }
-
     const std::size_t max_chunks = data.size() / 4096;
-    if (max_chunks <= 1) {
+    if (IsParallelDisabled() || data.size() < options.min_parallel_bytes ||
+        max_chunks <= 1 || options.num_threads == 1) {
       State state = init_state();
-      ParseSequential(data, options, [&](const CsvRowView& row) {
-        consume_row(state, row);
-      });
+      ParseSequential(data, options,
+                      [&](const CsvRowView& row) { consume_row(state, row); });
       return state;
     }
-    const std::size_t num_chunks = threads < max_chunks ? threads : max_chunks;
+
+    const std::size_t pool_limit = ParallelWorkerCount(max_chunks);
+    const std::size_t requested =
+        options.num_threads == 0
+            ? pool_limit
+            : (options.num_threads < pool_limit ? options.num_threads
+                                                : pool_limit);
+    const std::size_t num_chunks =
+        requested < max_chunks ? requested : max_chunks;
+    if (num_chunks <= 1) {
+      State state = init_state();
+      ParseSequential(data, options,
+                      [&](const CsvRowView& row) { consume_row(state, row); });
+      return state;
+    }
 
     std::vector<std::size_t> boundaries(num_chunks + 1, 0);
     for (std::size_t i = 1; i < num_chunks; ++i) {
@@ -134,26 +139,25 @@ class FusedCsvParser {
       chunk_states.push_back(init_state());
     }
     std::vector<uint8_t> chunk_parity(num_chunks, 0);
+    std::vector<std::exception_ptr> chunk_errors(num_chunks);
 
-    // Phase 1: Speculative single-pass parallel parse assuming start_in_quote
-    // == false for every chunk, while computing each chunk's quote parity.
-    {
-      std::vector<std::thread> workers;
-      workers.reserve(num_chunks - 1);
-      auto run_chunk = [&](std::size_t idx) {
+    // Phase 1: Speculative parallel parse via the shared ParallelPool (no raw
+    // std::thread spawning, exception-safe across worker callbacks).
+    (void)RunParallelTasks(num_chunks, [&](std::size_t idx) {
+      try {
         State& st = chunk_states[idx];
-        const bool parity = ParseChunk(
-            data, boundaries[idx], boundaries[idx + 1], idx == 0,
-            /*start_in_quote=*/false, options,
-            [&](const CsvRowView& row) { consume_row(st, row); });
+        const bool parity =
+            ParseChunk(data, boundaries[idx], boundaries[idx + 1], idx == 0,
+                       /*start_in_quote=*/false, options,
+                       [&](const CsvRowView& row) { consume_row(st, row); });
         chunk_parity[idx] = parity ? 1 : 0;
-      };
-      for (std::size_t i = 1; i < num_chunks; ++i) {
-        workers.emplace_back(run_chunk, i);
+      } catch (...) {
+        chunk_errors[idx] = std::current_exception();
       }
-      run_chunk(0);
-      for (auto& w : workers) {
-        w.join();
+    });
+    for (const std::exception_ptr& err : chunk_errors) {
+      if (err != nullptr) {
+        std::rethrow_exception(err);
       }
     }
 
