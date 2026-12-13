@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -85,6 +86,7 @@ class OutOfLineStore {
   static constexpr uint32_t kDirectoryVersion = 1;
   static constexpr size_t kDefaultSegmentCapacity = size_t{128} << 20;  // 128M
   static constexpr size_t kDefaultGcMoveBudget = size_t{256} << 20;     // 256M
+  static constexpr size_t kDefaultMaxCachedSegmentFds = 64;
 
   explicit OutOfLineStore(std::string db_name);
   OutOfLineStore(const OutOfLineStore&) = delete;
@@ -107,6 +109,20 @@ class OutOfLineStore {
   }
   [[nodiscard]] uint32_t ChunkTargetBytes() const noexcept {
     return chunk_target_bytes_.load(std::memory_order_relaxed);
+  }
+  void SetMaxCachedSegmentFds(size_t max_fds);
+  [[nodiscard]] size_t MaxCachedSegmentFds() const noexcept {
+    return max_cached_fds_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] size_t CachedSegmentFdCount() const;
+  [[nodiscard]] uint64_t FdCacheHits() const noexcept {
+    return fd_cache_hits_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t FdCacheMisses() const noexcept {
+    return fd_cache_misses_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t DirSyncCount() const noexcept {
+    return dir_sync_count_.load(std::memory_order_relaxed);
   }
 
   // Computes effective chunk size clamped to logger record/segment limits.
@@ -253,6 +269,12 @@ class OutOfLineStore {
   };
 
   struct PendingSpillFile;
+  struct CachedSegmentFd;
+
+  struct FdCacheEntry {
+    std::shared_ptr<CachedSegmentFd> handle;
+    std::list<uint64_t>::iterator lru_it;
+  };
 
   struct MemChunk {
     std::string data;
@@ -295,6 +317,11 @@ class OutOfLineStore {
 
   [[nodiscard]] StatusOr<std::shared_ptr<PendingSpillFile>>
   OpenPendingSpillFile() const;
+  [[nodiscard]] StatusOr<std::shared_ptr<CachedSegmentFd>> GetOrOpenSegmentFd(
+      uint64_t segment_id, bool writable) const;
+  void InvalidateSegmentFd(uint64_t segment_id) const noexcept;
+  void ClearFdCache() const noexcept;
+  [[nodiscard]] Status SyncParentDirectory() const;
   [[nodiscard]] OutOfLineValueId GenerateUniqueIdLocked();
   [[nodiscard]] Status ReadChunkFromDisk(const OutOfLineValueId& id,
                                          uint32_t chunk_no, const ChunkLoc& loc,
@@ -320,6 +347,15 @@ class OutOfLineStore {
   mutable std::mutex pack_mu_;
   // Leaf lock protecting directory maps, pending maps, and pin registry.
   mutable std::mutex dir_mu_;
+  // Leaf lock protecting the bounded LRU open segment-FD cache. Never held
+  // across file open/close/read/write/fsync syscalls or alongside `dir_mu_`.
+  mutable std::mutex fd_cache_mu_;
+  mutable std::list<uint64_t> fd_lru_;
+  mutable std::unordered_map<uint64_t, FdCacheEntry> fd_cache_;
+  std::atomic<size_t> max_cached_fds_{kDefaultMaxCachedSegmentFds};
+  mutable std::atomic<uint64_t> fd_cache_hits_{0};
+  mutable std::atomic<uint64_t> fd_cache_misses_{0};
+  mutable std::atomic<uint64_t> dir_sync_count_{0};
 
   uint64_t next_segment_id_{1};
   uint64_t active_segment_id_{0};

@@ -16,6 +16,8 @@
 
 #include "index/lsm_index.hpp"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -502,6 +504,274 @@ TEST(HnswIndexTest, RejectsZeroNormAndDuplicatePositionsOnBuildAndDeserialize) {
 
   EXPECT_FALSE(dup_res.HasValue());
   EXPECT_EQ(dup_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
+TEST_F(LsmIndexTest,
+       BoundedMemoryDescendingAndAscendingStreamingWithUncommitted) {
+  constexpr int kTotalKeys = 4000;
+  auto make_key = [](int i) {
+    std::array<char, 16> buf{};
+    std::snprintf(buf.data(), buf.size(), "k_%05d", i);
+    return std::string(buf.data());
+  };
+
+  page_id_t root = 0;
+  {
+    Transaction setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(setup));
+    root = idx.Root();
+    for (int i = 0; i < kTotalKeys; ++i) {
+      ASSERT_SUCCESS(idx.Insert(setup, make_key(i), "v_" + std::to_string(i)));
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(root);
+
+  LsmIndex idx(root);
+  Transaction writer = tm_->Begin();
+  ASSERT_SUCCESS(idx.Update(writer, make_key(kTotalKeys - 1), "updated_top"));
+  ASSERT_SUCCESS(idx.Delete(writer, make_key(kTotalKeys - 2)));
+  ASSERT_SUCCESS(idx.Insert(writer, "k_99999", "uncommitted_max"));
+  ASSERT_SUCCESS(idx.Delete(writer, make_key(100)));
+
+  Transaction reader = tm_->Begin();
+
+  LsmIndexIterator desc_limit1 = idx.Begin(reader, "", "", /*ascending=*/false);
+  ASSERT_TRUE(desc_limit1.IsValid());
+  EXPECT_EQ(desc_limit1.Key(), make_key(kTotalKeys - 1));
+  EXPECT_EQ(desc_limit1.Value(), "v_" + std::to_string(kTotalKeys - 1));
+  EXPECT_EQ(desc_limit1.BufferedEntriesForTest(), 1U);
+
+  LsmIndexIterator writer_limit1 =
+      idx.Begin(writer, "", "", /*ascending=*/false);
+  ASSERT_TRUE(writer_limit1.IsValid());
+  EXPECT_EQ(writer_limit1.Key(), "k_99999");
+  EXPECT_EQ(writer_limit1.Value(), "uncommitted_max");
+  EXPECT_EQ(writer_limit1.BufferedEntriesForTest(), 1U);
+
+  size_t desc_count = 0;
+  size_t max_desc_window = 0;
+  std::string prev_key;
+  for (LsmIndexIterator it = idx.Begin(reader, "", "", /*ascending=*/false);
+       it.IsValid(); --it) {
+    const std::string cur = it.Key();
+    if (desc_count > 0) {
+      ASSERT_LT(cur, prev_key);
+    }
+    prev_key = cur;
+    max_desc_window = std::max(max_desc_window, it.BufferedEntriesForTest());
+    ++desc_count;
+  }
+
+  EXPECT_EQ(desc_count, static_cast<size_t>(kTotalKeys));
+  EXPECT_LE(max_desc_window, LsmIndexIterator::kMaxWindowEntries);
+
+  LsmIndexIterator writer_desc =
+      idx.Begin(writer, make_key(98), make_key(102), /*ascending=*/false);
+  std::vector<std::string> writer_range;
+  while (writer_desc.IsValid()) {
+    writer_range.push_back(writer_desc.Key());
+    --writer_desc;
+  }
+
+  EXPECT_EQ(writer_range,
+            (std::vector<std::string>{make_key(102), make_key(101),
+                                      make_key(99), make_key(98)}));
+
+  LsmIndexIterator seek_it = idx.Begin(reader, "", "", /*ascending=*/false);
+  ASSERT_TRUE(seek_it.SeekBefore(make_key(2500)));
+  EXPECT_EQ(seek_it.Key(), make_key(2499));
+  EXPECT_EQ(seek_it.BufferedEntriesForTest(), 1U);
+  --seek_it;
+  ASSERT_TRUE(seek_it.IsValid());
+  EXPECT_EQ(seek_it.Key(), make_key(2498));
+  ++seek_it;
+  ASSERT_TRUE(seek_it.IsValid());
+  EXPECT_EQ(seek_it.Key(), make_key(2499));
+
+  size_t asc_count = 0;
+  size_t max_asc_window = 0;
+  LsmIndexIterator asc = idx.Begin(reader, "", "", /*ascending=*/true);
+  for (; asc.IsValid(); ++asc) {
+    if (asc_count == 120) {
+      // Step backward past the 64-entry window to exercise bounded rewind.
+      for (int back = 0; back < 70; ++back) {
+        --asc;
+        ASSERT_TRUE(asc.IsValid());
+      }
+      EXPECT_EQ(asc.Key(), make_key(50));
+      for (int fwd = 0; fwd < 70; ++fwd) {
+        ++asc;
+        ASSERT_TRUE(asc.IsValid());
+      }
+      EXPECT_EQ(asc.Key(), make_key(120));
+    }
+    max_asc_window = std::max(max_asc_window, asc.BufferedEntriesForTest());
+    ++asc_count;
+  }
+
+  EXPECT_EQ(asc_count, static_cast<size_t>(kTotalKeys));
+  EXPECT_LE(max_asc_window, LsmIndexIterator::kMaxWindowEntries + 70U);
+
+  ASSERT_SUCCESS(writer.Abort());
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(LsmIndexTest, NonUniqueCompositeKeysTenThousandDuplicatesAndRollback) {
+  constexpr int kDuplicates = 10000;
+  const std::string hot_key = "dup_hot_key";
+  const std::string neighbor_lo = "dup_hot";
+  const std::string neighbor_nul = std::string("dup_hot_key") + '\0';
+  const std::string neighbor_hi = "dup_hot_key_next";
+
+  // Verify strict lexicographical order and round-trip across tricky byte keys.
+  const std::vector<std::string> ordered_keys = {"",
+                                                 std::string(1, '\0'),
+                                                 std::string(2, '\0'),
+                                                 "\x01",
+                                                 "a",
+                                                 std::string("a") + '\0',
+                                                 "ab"};
+  for (size_t i = 0; i < ordered_keys.size(); ++i) {
+    const RowPosition pos(static_cast<page_id_t>(i + 1),
+                          static_cast<slot_t>(i));
+    const std::string enc = LsmIndex::EncodeNonUniqueKey(ordered_keys[i], pos);
+    std::string dec_key;
+    RowPosition dec_pos;
+    ASSERT_TRUE(LsmIndex::DecodeNonUniqueKey(enc, &dec_key, &dec_pos));
+    EXPECT_EQ(dec_key, ordered_keys[i]);
+    EXPECT_EQ(dec_pos, pos);
+    if (i > 0) {
+      const std::string prev_enc = LsmIndex::EncodeNonUniqueKey(
+          ordered_keys[i - 1],
+          RowPosition(std::numeric_limits<page_id_t>::max(),
+                      std::numeric_limits<slot_t>::max()));
+      EXPECT_LT(prev_enc, enc);
+    }
+  }
+
+  page_id_t root = 0;
+  {
+    Transaction txn = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(txn));
+    root = idx.Root();
+    ASSERT_SUCCESS(
+        idx.InsertNonUnique(txn, neighbor_lo, RowPosition(1, 0), "lo"));
+    ASSERT_SUCCESS(
+        idx.InsertNonUnique(txn, neighbor_nul, RowPosition(1, 1), "nul"));
+    ASSERT_SUCCESS(
+        idx.InsertNonUnique(txn, neighbor_hi, RowPosition(1, 2), "hi"));
+    for (int i = 0; i < kDuplicates; ++i) {
+      const RowPosition pos(static_cast<page_id_t>(10 + (i / 100)),
+                            static_cast<slot_t>(i % 100));
+      ASSERT_SUCCESS(
+          idx.InsertNonUnique(txn, hot_key, pos, "row_" + std::to_string(i)));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(root);
+
+  // Stage and abort extra duplicates to confirm rollback leaves committed
+  // duplicates untouched.
+  {
+    Transaction aborted = tm_->Begin();
+    LsmIndex idx(root);
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(idx.InsertNonUnique(
+          aborted, hot_key, RowPosition(9000, static_cast<slot_t>(i)), "tmp"));
+    }
+    ASSERT_SUCCESS(idx.DeleteNonUnique(aborted, hot_key, RowPosition(10, 1)));
+    ASSERT_SUCCESS(aborted.Abort());
+  }
+
+  // Selectively delete all even duplicates (5,000 of 10,000) in O(log N) each.
+  {
+    Transaction del_txn = tm_->Begin();
+    LsmIndex idx(root);
+    for (int i = 0; i < kDuplicates; i += 2) {
+      const RowPosition pos(static_cast<page_id_t>(10 + (i / 100)),
+                            static_cast<slot_t>(i % 100));
+      ASSERT_SUCCESS(idx.DeleteNonUnique(del_txn, hot_key, pos));
+    }
+    ASSERT_SUCCESS(del_txn.PreCommit());
+  }
+
+  // Verify point lookup, forward scan, reverse scan, and bounded window.
+  {
+    Transaction txn = tm_->Begin();
+    LsmIndex idx(root);
+    EXPECT_EQ(idx.ReadNonUnique(txn, hot_key, RowPosition(10, 0)).GetStatus(),
+              Status::kNotExists);
+    ASSIGN_OR_ASSERT_FAIL(std::string, kept_val,
+                          idx.ReadNonUnique(txn, hot_key, RowPosition(10, 1)));
+    EXPECT_EQ(kept_val, "row_1");
+    EXPECT_EQ(idx.ReadNonUnique(txn, hot_key, RowPosition(9000, 0)).GetStatus(),
+              Status::kNotExists);
+
+    size_t fwd_count = 0;
+    size_t max_fwd_window = 0;
+    RowPosition prev_pos;
+    for (LsmIndexIterator it =
+             idx.BeginNonUniqueKey(txn, hot_key, /*ascending=*/true);
+         it.IsValid(); ++it) {
+      std::string k;
+      RowPosition p;
+      ASSERT_TRUE(it.DecodeCompositeKey(&k, &p));
+      ASSERT_EQ(k, hot_key);
+      if (fwd_count > 0) {
+        ASSERT_LT(std::tie(prev_pos.page_id, prev_pos.slot),
+                  std::tie(p.page_id, p.slot));
+      }
+      prev_pos = p;
+      max_fwd_window = std::max(max_fwd_window, it.BufferedEntriesForTest());
+      ++fwd_count;
+    }
+
+    EXPECT_EQ(fwd_count, static_cast<size_t>(kDuplicates / 2));
+    EXPECT_LE(max_fwd_window, LsmIndexIterator::kMaxWindowEntries);
+
+    size_t rev_count = 0;
+    size_t max_rev_window = 0;
+    for (LsmIndexIterator it =
+             idx.BeginNonUniqueKey(txn, hot_key, /*ascending=*/false);
+         it.IsValid(); --it) {
+      std::string k;
+      RowPosition p;
+      ASSERT_TRUE(it.DecodeCompositeKey(&k, &p));
+      ASSERT_EQ(k, hot_key);
+      if (rev_count > 0) {
+        ASSERT_LT(std::tie(p.page_id, p.slot),
+                  std::tie(prev_pos.page_id, prev_pos.slot));
+      }
+      prev_pos = p;
+      max_rev_window = std::max(max_rev_window, it.BufferedEntriesForTest());
+      ++rev_count;
+    }
+
+    EXPECT_EQ(rev_count, static_cast<size_t>(kDuplicates / 2));
+    EXPECT_LE(max_rev_window, LsmIndexIterator::kMaxWindowEntries);
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));
+  Reopen();
+  {
+    Transaction txn = tm_->Begin();
+    LsmIndex idx(root);
+    size_t recovered_count = 0;
+    for (LsmIndexIterator it =
+             idx.BeginNonUniqueKey(txn, hot_key, /*ascending=*/true);
+         it.IsValid(); ++it) {
+      ++recovered_count;
+    }
+
+    EXPECT_EQ(recovered_count, static_cast<size_t>(kDuplicates / 2));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::string, nul_val,
+        idx.ReadNonUnique(txn, neighbor_nul, RowPosition(1, 1)));
+    EXPECT_EQ(nul_val, "nul");
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
 }
 
 }  // namespace

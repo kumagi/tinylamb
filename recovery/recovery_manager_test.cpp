@@ -1409,5 +1409,159 @@ TEST_F(RecoveryManagerTest, ZeroByteMiddleFixedSegmentRejectedAsCorrupt) {
   RemoveLogAndSegments(log_path);
 }
 
+TEST_F(RecoveryManagerTest,
+       MultiSegmentBufferedTwoPassRecoveryWithPreRollAndTornTail) {
+  const std::string prefix = "rm_buf_2pass_" + RandomString();
+  const std::string log_path = prefix + ".log";
+  // Use 64 KiB segments so >2.5 MiB of WAL records span ~45 segments,
+  // exercising both multi-segment parallel Pass 1, pre-roll zero-padding,
+  // read-ahead refills, uncommitted losers, and torn-tail truncation.
+  constexpr size_t kSeg = size_t{64} << 10;
+  constexpr int kCommittedTxns = 40;
+  constexpr int kPagesPerTxn = 16;
+  constexpr int kRowsPerPage = 4;
+  const std::string payload_pad(800, 'p');
+  std::vector<page_id_t> committed_pids;
+  committed_pids.reserve(kCommittedTxns * kPagesPerTxn);
+  page_id_t loser_pid = 0;
+  lsn_t clean_end = 0;
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 128, false).MoveValue();
+    auto logger =
+        Logger::Create(log_path, size_t{1} << 20, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(log_path, pm->GetPool(), kSeg);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    for (int t = 0; t < kCommittedTxns; ++t) {
+      Transaction tx = tm.Begin();
+      for (int p = 0; p < kPagesPerTxn; ++p) {
+        ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                              pm->AllocateNewPage(tx, PageType::kRowPage));
+        committed_pids.push_back(page->PageID());
+        for (int r = 0; r < kRowsPerPage; ++r) {
+          const std::string row = "t" + std::to_string(t) + "_p" +
+                                  std::to_string(p) + "_r" + std::to_string(r) +
+                                  "_" + payload_pad;
+          ASSERT_TRUE(page->Insert(tx, row).HasValue());
+        }
+        page.PageUnlock();
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    Transaction loser = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, lp,
+                          pm->AllocateNewPage(loser, PageType::kRowPage));
+    loser_pid = lp->PageID();
+    ASSERT_TRUE(lp->Insert(loser, "loser_" + payload_pad).HasValue());
+    lp.PageUnlock();
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    clean_end = logger->BufferedLSN();
+    // Finish the logger before `loser` goes out of scope to simulate a crash
+    // before any abort record reaches the WAL.
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  bool any_seg = false;
+  ASSIGN_OR_ASSERT_FAIL(uint64_t, highest_seg,
+                        Logger::FindHighestSegment(log_path, &any_seg));
+  ASSERT_TRUE(any_seg);
+  ASSERT_GT(highest_seg, 20U);
+
+  const std::string torn_rec =
+      LogRecord::InsertingLogRecord(0, 999999, 1, 0, std::string(120, 'q'))
+          .Serialize();
+  {
+    std::ofstream tail_out(Logger::SegmentPath(log_path, highest_seg),
+                           std::ios::binary | std::ios::app);
+    ASSERT_TRUE(tail_out.good());
+    tail_out.write(torn_rec.data(),
+                   static_cast<std::streamsize>(torn_rec.size() / 2));
+    ASSERT_TRUE(tail_out.good());
+  }
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 128, false).MoveValue();
+    auto logger =
+        Logger::Create(log_path, size_t{1} << 20, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(log_path, pm->GetPool(), kSeg);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &tm));
+    EXPECT_TRUE(rm.RecoveryTornTailTruncated());
+    EXPECT_EQ(logger->BufferedLSN(), clean_end);
+
+    Transaction verify = tm.Begin();
+    for (int t = 0; t < kCommittedTxns; ++t) {
+      const page_id_t first_pid =
+          committed_pids[static_cast<size_t>(t * kPagesPerTxn)];
+      ASSIGN_OR_ASSERT_FAIL(PageRef, page, pm->GetPage(first_pid));
+      ASSIGN_OR_ASSERT_FAIL(std::string_view, first_row, page->Read(verify, 0));
+      EXPECT_TRUE(first_row.starts_with("t" + std::to_string(t) + "_p0_r0_"));
+      ASSIGN_OR_ASSERT_FAIL(std::string_view, last_row,
+                            page->Read(verify, kRowsPerPage - 1));
+      EXPECT_TRUE(last_row.starts_with("t" + std::to_string(t) + "_p0_r" +
+                                       std::to_string(kRowsPerPage - 1) + "_"));
+      page.PageUnlock();
+    }
+    EXPECT_FALSE(pm->GetPage(loser_pid).HasValue());
+    ASSERT_SUCCESS(verify.PreCommit());
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
+TEST_F(RecoveryManagerTest, ReadFdLruCacheHoldsMoreThanEightSegmentsNoThrash) {
+  const std::string prefix = "rm_fd_lru_" + RandomString();
+  const std::string log_path = prefix + ".log";
+  constexpr size_t kSeg = 256;
+  constexpr size_t kHotSegments = 24;
+  constexpr size_t kTotalSegments = 72;
+  std::vector<lsn_t> seg_lsns;
+  seg_lsns.reserve(kTotalSegments);
+
+  {
+    auto logger = Logger::Create(log_path, 4096, 1, kSeg, false).MoveValue();
+    const std::string rec_bytes =
+        LogRecord::InsertingLogRecord(0, 1, 1, 0, std::string(150, 'x'))
+            .Serialize();
+    ASSERT_GT(rec_bytes.size(), kSeg / 2);
+    ASSERT_LT(rec_bytes.size(), kSeg);
+    for (size_t s = 0; s < kTotalSegments; ++s) {
+      ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn, logger->AddLog(rec_bytes));
+      seg_lsns.push_back(lsn);
+    }
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  RecoveryManager rm(log_path, nullptr, kSeg);
+  LogRecord rec;
+  for (size_t pass = 0; pass < 3; ++pass) {
+    for (size_t s = 0; s < kHotSegments; ++s) {
+      ASSERT_TRUE(rm.ReadLog(seg_lsns[s], &rec));
+    }
+  }
+
+  EXPECT_EQ(rm.CachedReadFdCountForTest(), kHotSegments);
+  EXPECT_EQ(rm.ReadFdOpenCountForTest(), kHotSegments);
+
+  for (size_t s = 0; s < kTotalSegments; ++s) {
+    ASSERT_TRUE(rm.ReadLog(seg_lsns[s], &rec));
+  }
+
+  EXPECT_EQ(rm.CachedReadFdCountForTest(), RecoveryManager::kMaxCachedReadFds);
+  const uint64_t opens_before_mru = rm.ReadFdOpenCountForTest();
+  ASSERT_TRUE(rm.ReadLog(seg_lsns.back(), &rec));
+  EXPECT_EQ(rm.ReadFdOpenCountForTest(), opens_before_mru);
+
+  RemoveLogAndSegments(log_path);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -590,4 +590,87 @@ TEST(RegexGuardTest, Re2InlineFlagGroupsSupported) {
   EXPECT_EQ(sm[1].str(), "123");
 }
 
+TEST(RegexGuardTest, TlsCachesEnforceEntryAndByteCapsAcross500Patterns) {
+  constexpr int kPatterns = 500;
+
+  for (int i = 0; i < kPatterns; ++i) {
+    const std::string tag = "cap_" + std::to_string(i);
+    const std::string byte_pat = "^" + tag + "_([0-9]+)$";
+    const std::string utf8_pat = "^" + tag + "._([a-z]+)$";
+    const std::string contains_pat = tag + "-[0-9]+";
+
+    auto byte_re = CompileCheckedRegex(byte_pat);
+    ASSERT_TRUE(byte_re.HasValue());
+    EXPECT_TRUE(std::regex_match(tag + "_42", byte_re.Value()));
+    EXPECT_FALSE(std::regex_match(tag + "_xx", byte_re.Value()));
+
+    auto utf8_re = CompileCheckedUtf8Regex(utf8_pat);
+    ASSERT_TRUE(utf8_re.HasValue());
+    EXPECT_TRUE(std::regex_match(tag + "X_abc", utf8_re.Value()));
+    EXPECT_FALSE(std::regex_match(tag + "\n_abc", utf8_re.Value()));
+
+    auto rep = ReplaceCheckedRegex(tag + "_99", byte_pat, R"(\1-ok)");
+    ASSERT_TRUE(rep.HasValue());
+    EXPECT_EQ(rep.Value(), "99-ok");
+
+    auto hit = CheckedRegexContains("zz_" + tag + "-123_yy", contains_pat);
+    ASSERT_TRUE(hit.HasValue());
+    EXPECT_TRUE(hit.Value());
+    auto miss = CheckedRegexContains("zz_" + tag + "-abc_yy", contains_pat);
+    ASSERT_TRUE(miss.HasValue());
+    EXPECT_FALSE(miss.Value());
+
+    const RegexTlsCacheSnapshot snap = CurrentThreadRegexCacheStatsForTest();
+    EXPECT_LE(snap.byte_pattern.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+    EXPECT_LE(snap.utf8_pattern.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.utf8_pattern.bytes, kRegexTlsCacheMaxBytes);
+    EXPECT_LE(snap.replacement.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.replacement.bytes, kRegexTlsCacheMaxBytes);
+    EXPECT_LE(snap.contains.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.contains.bytes, kRegexTlsCacheMaxBytes);
+  }
+
+  const RegexTlsCacheSnapshot final_snap =
+      CurrentThreadRegexCacheStatsForTest();
+  EXPECT_GT(final_snap.byte_pattern.entries, 0U);
+  EXPECT_LE(final_snap.byte_pattern.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_GT(final_snap.utf8_pattern.entries, 0U);
+  EXPECT_LE(final_snap.utf8_pattern.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.utf8_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_GT(final_snap.replacement.entries, 0U);
+  EXPECT_LE(final_snap.replacement.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.replacement.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_GT(final_snap.contains.entries, 0U);
+  EXPECT_LE(final_snap.contains.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.contains.bytes, kRegexTlsCacheMaxBytes);
+
+  // An oversized replacement template exceeding the 256 KiB single-entry byte
+  // cap must still produce the exact result without being cached.
+  const std::string huge_rep(kRegexTlsCacheMaxBytes + 4096, 'q');
+  const size_t compiles_before = ReplacementProgramFullCompilesForTest();
+  for (int pass = 0; pass < 2; ++pass) {
+    auto huge_res = ReplaceCheckedRegex("x1", "^x", huge_rep);
+    ASSERT_TRUE(huge_res.HasValue());
+    EXPECT_EQ(huge_res.Value(), huge_rep + "1");
+  }
+  EXPECT_EQ(ReplacementProgramFullCompilesForTest(), compiles_before + 2);
+  const RegexTlsCacheSnapshot after_huge =
+      CurrentThreadRegexCacheStatsForTest();
+  EXPECT_LE(after_huge.replacement.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(after_huge.replacement.bytes, kRegexTlsCacheMaxBytes);
+
+  // An oversized pattern exceeding the 256 KiB single-entry cap must also work
+  // accurately without growing any cache past the byte cap.
+  const std::string huge_pat = "[" + std::string(20000, 'a') + "]";
+  auto huge_contains = CheckedRegexContains("zzza", huge_pat);
+  ASSERT_TRUE(huge_contains.HasValue());
+  EXPECT_TRUE(huge_contains.Value());
+  const RegexTlsCacheSnapshot after_huge_pat =
+      CurrentThreadRegexCacheStatsForTest();
+  EXPECT_LE(after_huge_pat.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_LE(after_huge_pat.contains.bytes, kRegexTlsCacheMaxBytes);
+}
+
 }  // namespace tinylamb

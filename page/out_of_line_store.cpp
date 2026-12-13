@@ -233,6 +233,22 @@ auto& GetOrInitSegmentMeta(SegmentMap& map, uint64_t seg_id) {
 
 }  // namespace
 
+struct OutOfLineStore::CachedSegmentFd {
+  int fd{-1};
+  bool writable{false};
+
+  CachedSegmentFd(int f, bool w) noexcept : fd(f), writable(w) {}
+  CachedSegmentFd(const CachedSegmentFd&) = delete;
+  CachedSegmentFd& operator=(const CachedSegmentFd&) = delete;
+  CachedSegmentFd(CachedSegmentFd&&) = delete;
+  CachedSegmentFd& operator=(CachedSegmentFd&&) = delete;
+  ~CachedSegmentFd() {
+    if (fd >= 0) {
+      platform::CloseFile(fd);
+    }
+  }
+};
+
 struct OutOfLineStore::PendingSpillFile {
   int fd{-1};
   uint64_t next_offset{0};
@@ -338,9 +354,128 @@ OutOfLineStore::OutOfLineStore(std::string db_name)
     : db_name_(std::move(db_name)) {}
 
 OutOfLineStore::~OutOfLineStore() {
+  ClearFdCache();
   auto& reg = GetDeferredUnlinkRegistry();
   std::scoped_lock lock(reg.mu);
   reg.pending.erase(this);
+}
+
+void OutOfLineStore::SetMaxCachedSegmentFds(size_t max_fds) {
+  max_cached_fds_.store(max_fds, std::memory_order_relaxed);
+  std::vector<std::shared_ptr<CachedSegmentFd>> evicted;
+  {
+    std::scoped_lock lock(fd_cache_mu_);
+    while (fd_cache_.size() > max_fds && !fd_lru_.empty()) {
+      const uint64_t victim = fd_lru_.back();
+      fd_lru_.pop_back();
+      if (const auto it = fd_cache_.find(victim); it != fd_cache_.end()) {
+        evicted.push_back(std::move(it->second.handle));
+        fd_cache_.erase(it);
+      }
+    }
+  }
+}
+
+size_t OutOfLineStore::CachedSegmentFdCount() const {
+  std::scoped_lock lock(fd_cache_mu_);
+  return fd_cache_.size();
+}
+
+StatusOr<std::shared_ptr<OutOfLineStore::CachedSegmentFd>>
+OutOfLineStore::GetOrOpenSegmentFd(uint64_t segment_id, bool writable) const {
+  {
+    std::scoped_lock lock(fd_cache_mu_);
+    if (const auto it = fd_cache_.find(segment_id); it != fd_cache_.end()) {
+      if (!writable || it->second.handle->writable) {
+        fd_lru_.splice(fd_lru_.begin(), fd_lru_, it->second.lru_it);
+        fd_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        return it->second.handle;
+      }
+    }
+  }
+
+  const std::string path = SegmentPath(segment_id);
+  const int fd =
+      writable ? OpenBlobReadWriteCreate(path) : OpenBlobReadOnly(path);
+  if (fd < 0) {
+    if (writable) {
+      return StatusError(StatusCode::kIOError,
+                         "failed to open blob segment for append: " + path);
+    }
+    return StatusError(StatusCode::kCorrupt,
+                       "missing blob segment file: " + path);
+  }
+  fd_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+  auto fresh = std::make_shared<CachedSegmentFd>(fd, writable);
+
+  std::vector<std::shared_ptr<CachedSegmentFd>> dropped;
+  std::shared_ptr<CachedSegmentFd> result = fresh;
+  {
+    std::scoped_lock lock(fd_cache_mu_);
+    const size_t cap = max_cached_fds_.load(std::memory_order_relaxed);
+    if (const auto it = fd_cache_.find(segment_id); it != fd_cache_.end()) {
+      if (!writable || it->second.handle->writable) {
+        fd_lru_.splice(fd_lru_.begin(), fd_lru_, it->second.lru_it);
+        result = it->second.handle;
+        dropped.push_back(std::move(fresh));
+      } else {
+        dropped.push_back(std::move(it->second.handle));
+        it->second.handle = fresh;
+        fd_lru_.splice(fd_lru_.begin(), fd_lru_, it->second.lru_it);
+      }
+    } else if (cap > 0) {
+      fd_lru_.push_front(segment_id);
+      fd_cache_.emplace(segment_id, FdCacheEntry{fresh, fd_lru_.begin()});
+      while (fd_cache_.size() > cap && !fd_lru_.empty()) {
+        const uint64_t victim = fd_lru_.back();
+        fd_lru_.pop_back();
+        if (const auto vit = fd_cache_.find(victim); vit != fd_cache_.end()) {
+          dropped.push_back(std::move(vit->second.handle));
+          fd_cache_.erase(vit);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+void OutOfLineStore::InvalidateSegmentFd(uint64_t segment_id) const noexcept {
+  std::shared_ptr<CachedSegmentFd> dropped;
+  {
+    std::scoped_lock lock(fd_cache_mu_);
+    if (const auto it = fd_cache_.find(segment_id); it != fd_cache_.end()) {
+      fd_lru_.erase(it->second.lru_it);
+      dropped = std::move(it->second.handle);
+      fd_cache_.erase(it);
+    }
+  }
+}
+
+void OutOfLineStore::ClearFdCache() const noexcept {
+  std::vector<std::shared_ptr<CachedSegmentFd>> dropped;
+  {
+    std::scoped_lock lock(fd_cache_mu_);
+    dropped.reserve(fd_cache_.size());
+    for (auto& [sid, entry] : fd_cache_) {
+      dropped.push_back(std::move(entry.handle));
+    }
+    fd_cache_.clear();
+    fd_lru_.clear();
+  }
+}
+
+Status OutOfLineStore::SyncParentDirectory() const {
+  const std::filesystem::path db_path(db_name_);
+  const std::filesystem::path parent_dir = db_path.has_parent_path()
+                                               ? db_path.parent_path()
+                                               : std::filesystem::path(".");
+  if (platform::SyncDirectory(parent_dir) != 0) {
+    return StatusError(StatusCode::kIOError,
+                       "failed to fsync parent directory for blob segments: " +
+                           parent_dir.string());
+  }
+  dir_sync_count_.fetch_add(1, std::memory_order_relaxed);
+  return Status::kSuccess;
 }
 
 std::string OutOfLineStore::SegmentPath(uint64_t segment_id) const {
@@ -561,12 +696,8 @@ StatusOr<uint64_t> OutOfLineStore::LogicalLength(
 Status OutOfLineStore::ReadChunkFromDisk(const OutOfLineValueId& id,
                                          uint32_t chunk_no, const ChunkLoc& loc,
                                          std::string* out) const {
-  const std::string path = SegmentPath(loc.segment_id);
-  const ScopedFd sfd(OpenBlobReadOnly(path));
-  if (sfd.fd < 0) {
-    return StatusError(StatusCode::kCorrupt,
-                       "missing blob segment file: " + path);
-  }
+  ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
+                   GetOrOpenSegmentFd(loc.segment_id, /*writable=*/false));
   if (loc.frame_length < kFrameOverheadBytes ||
       loc.frame_length !=
           kFrameOverheadBytes + static_cast<uint64_t>(loc.payload_length)) {
@@ -574,7 +705,7 @@ Status OutOfLineStore::ReadChunkFromDisk(const OutOfLineValueId& id,
                        "invalid blob frame length in directory");
   }
   std::string frame(loc.frame_length, '\0');
-  RETURN_IF_FAIL(ReadAllAt(sfd.fd, frame.data(), frame.size(), loc.offset));
+  RETURN_IF_FAIL(ReadAllAt(seg_fd->fd, frame.data(), frame.size(), loc.offset));
   std::string_view view(frame);
   uint32_t magic = 0;
   if (!ReadU32(&view, &magic) || magic != kFrameMagic) {
@@ -1074,12 +1205,8 @@ Status OutOfLineStore::AppendFrameToSegment(
     uint64_t segment_id, uint64_t offset, const OutOfLineValueId& id,
     uint32_t chunk_no, std::string_view payload, uint32_t* out_crc,
     uint32_t* out_frame_len) const {
-  const std::string path = SegmentPath(segment_id);
-  const ScopedFd sfd(OpenBlobReadWriteCreate(path));
-  if (sfd.fd < 0) {
-    return StatusError(StatusCode::kIOError,
-                       "failed to open blob segment for append: " + path);
-  }
+  ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
+                   GetOrOpenSegmentFd(segment_id, /*writable=*/true));
   std::string frame;
   frame.reserve(kFrameOverheadBytes + payload.size());
   AppendU32(&frame, kFrameMagic);
@@ -1092,7 +1219,7 @@ Status OutOfLineStore::AppendFrameToSegment(
   const uint32_t crc = Crc32cOf(frame.data() + 4, frame.size() - 4);
   AppendU32(&frame, crc);
 
-  RETURN_IF_FAIL(WriteAllAt(sfd.fd, frame.data(), frame.size(), offset));
+  RETURN_IF_FAIL(WriteAllAt(seg_fd->fd, frame.data(), frame.size(), offset));
   *out_crc = crc;
   *out_frame_len = static_cast<uint32_t>(frame.size());
   return Status::kSuccess;
@@ -1107,12 +1234,8 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
     return StatusError(StatusCode::kCorrupt,
                        "closed pending spill file during segment pack");
   }
-  const std::string path = SegmentPath(segment_id);
-  const ScopedFd sfd(OpenBlobReadWriteCreate(path));
-  if (sfd.fd < 0) {
-    return StatusError(StatusCode::kIOError,
-                       "failed to open blob segment for append: " + path);
-  }
+  ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
+                   GetOrOpenSegmentFd(segment_id, /*writable=*/true));
   std::string header;
   header.reserve(kFrameHeaderBytes);
   AppendU32(&header, kFrameMagic);
@@ -1121,7 +1244,7 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
                 OutOfLineValueId::kByteSize);
   AppendU32(&header, chunk_no);
   AppendU32(&header, payload_len);
-  RETURN_IF_FAIL(WriteAllAt(sfd.fd, header.data(), header.size(), offset));
+  RETURN_IF_FAIL(WriteAllAt(seg_fd->fd, header.data(), header.size(), offset));
 
   Crc32c frame_hasher;
   frame_hasher.Update(header.data() + 4, header.size() - 4);
@@ -1136,8 +1259,8 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
         ReadSpillAllAt(spill_fd, buf.data(), n, spill_offset + copied));
     payload_hasher.Update(buf.data(), n);
     frame_hasher.Update(buf.data(), n);
-    RETURN_IF_FAIL(
-        WriteAllAt(sfd.fd, buf.data(), n, offset + kFrameHeaderBytes + copied));
+    RETURN_IF_FAIL(WriteAllAt(seg_fd->fd, buf.data(), n,
+                              offset + kFrameHeaderBytes + copied));
     copied += n;
   }
   if (payload_hasher.Finalize() != expected_payload_crc) {
@@ -1147,7 +1270,7 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
   const uint32_t frame_crc = frame_hasher.Finalize();
   const auto footer =
       std::bit_cast<std::array<char, kFrameFooterBytes>>(frame_crc);
-  RETURN_IF_FAIL(WriteAllAt(sfd.fd, footer.data(), footer.size(),
+  RETURN_IF_FAIL(WriteAllAt(seg_fd->fd, footer.data(), footer.size(),
                             offset + kFrameHeaderBytes + payload_len));
   *out_crc = frame_crc;
   *out_frame_len = static_cast<uint32_t>(kFrameOverheadBytes + payload_len);
@@ -1255,14 +1378,19 @@ Status OutOfLineStore::PackCommittedToSegments() {
     packed_entries.emplace_back(id, std::move(disk));
   }
 
-  // Sync every modified segment before publishing the directory entries.
+  // Sync every modified segment and its parent directory before publishing the
+  // directory entries so newly created segment files survive power loss.
   for (const uint64_t seg_id : dirty_segments) {
-    const std::string path = SegmentPath(seg_id);
-    const ScopedFd sfd(OpenBlobReadWriteCreate(path));
-    if (sfd.fd < 0 || platform::DataSync(sfd.fd) != 0) {
-      return StatusError(StatusCode::kIOError,
-                         "failed to fsync blob segment: " + path);
+    ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
+                     GetOrOpenSegmentFd(seg_id, /*writable=*/true));
+    if (platform::DataSync(seg_fd->fd) != 0) {
+      return StatusError(
+          StatusCode::kIOError,
+          "failed to fsync blob segment: " + SegmentPath(seg_id));
     }
+  }
+  if (!dirty_segments.empty()) {
+    RETURN_IF_FAIL(SyncParentDirectory());
   }
 
   {
@@ -1526,6 +1654,8 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     }
   }
 
+  ClearFdCache();
+
   // Startup cleanup: truncate crash-leftover unsealed tail bytes on referenced
   // segments back to their manifest committed_end.
   for (const auto& [path, committed_end] : segments_to_truncate) {
@@ -1588,6 +1718,7 @@ void OutOfLineStore::SweepOrphanSegments() {
     if (referenced_segs.contains(seg_id) || pinned_segs.contains(seg_id)) {
       continue;
     }
+    InvalidateSegmentFd(seg_id);
     std::error_code rm_ec;
     std::filesystem::remove(it->path(), rm_ec);
     if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
@@ -1603,6 +1734,7 @@ void OutOfLineStore::SweepOrphanSegments() {
 }
 
 void OutOfLineStore::ResetInMemory() {
+  ClearFdCache();
   {
     decltype(committed_mem_) dropped_committed_mem;
     decltype(pending_by_txn_) dropped_pending;
@@ -1812,12 +1944,16 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
       }
     }
     for (const uint64_t sid : dirty_segments) {
-      const std::string path = SegmentPath(sid);
-      const ScopedFd sfd(OpenBlobReadWriteCreate(path));
-      if (sfd.fd < 0 || platform::DataSync(sfd.fd) != 0) {
-        return StatusError(StatusCode::kIOError,
-                           "failed to fsync compacted blob segment: " + path);
+      ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
+                       GetOrOpenSegmentFd(sid, /*writable=*/true));
+      if (platform::DataSync(seg_fd->fd) != 0) {
+        return StatusError(
+            StatusCode::kIOError,
+            "failed to fsync compacted blob segment: " + SegmentPath(sid));
       }
+    }
+    if (!dirty_segments.empty()) {
+      RETURN_IF_FAIL(SyncParentDirectory());
     }
   }
 
@@ -1875,6 +2011,7 @@ void OutOfLineStore::UnlinkReclaimableSegments(
       retry_ids.insert(sid);
       continue;
     }
+    InvalidateSegmentFd(sid);
     const std::string path = SegmentPath(sid);
     std::error_code ec;
     std::filesystem::remove(path, ec);

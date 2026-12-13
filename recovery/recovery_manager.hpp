@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -67,11 +68,17 @@ class RecoveryManager {
     return torn_tail_truncation_allowed_.load(std::memory_order_relaxed);
   }
 
+  static constexpr size_t kMaxCachedReadFds = 64;
+
   RecoveryManager(std::string_view log_path, PageManager* pm,
                   size_t segment_size = size_t{16} << 20);
   ~RecoveryManager();
 
   void SetLogger(Logger* logger) { logger_ = logger; }
+  [[nodiscard]] size_t CachedReadFdCountForTest() const;
+  [[nodiscard]] uint64_t ReadFdOpenCountForTest() const noexcept {
+    return read_fd_open_count_.load(std::memory_order_relaxed);
+  }
 
   Status RecoverFrom(lsn_t checkpoint_lsn, TransactionManager* tm);
 
@@ -158,6 +165,13 @@ class RecoveryManager {
     lsn_t last_record_end_lsn{0};
   };
 
+  class BufferedWalReader;
+  struct CachedReadFd {
+    std::shared_ptr<ReadFd> fd;
+    std::list<size_t>::iterator lru_it;
+  };
+  void ClearSegmentFdCache() const;
+
   [[nodiscard]] TailDamage ClassifyTailDamage(lsn_t valid_end,
                                               lsn_t on_disk) const;
   [[nodiscard]] DiscardedTailSummary ScanDiscardedTail(lsn_t valid_end,
@@ -180,8 +194,9 @@ class RecoveryManager {
   // The constructor cannot return a Status; a failed segment-format lookup
   // must be surfaced by RecoverFrom rather than fail-open as "variable size".
   Status format_status_{Status::kSuccess};
-  static constexpr size_t kMaxCachedReadFds = 8;
-  mutable std::unordered_map<size_t, std::shared_ptr<ReadFd>> segment_fds_;
+  mutable std::list<size_t> read_fd_lru_;
+  mutable std::unordered_map<size_t, CachedReadFd> segment_fds_;
+  mutable std::atomic<uint64_t> read_fd_open_count_{0};
   mutable std::mutex read_fd_mutex_;
   Logger* logger_{nullptr};
   PageManager* pm_{nullptr};

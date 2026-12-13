@@ -20,6 +20,14 @@
 namespace tinylamb {
 namespace {
 
+void UpdateAtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
+  uint64_t cur = target.load(std::memory_order_relaxed);
+  while (value > cur &&
+         !target.compare_exchange_weak(cur, value, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+  }
+}
+
 Status ErrnoToSpillStatus(int err, const char* context) {
 #ifdef EDQUOT
   const bool no_space = (err == ENOSPC || err == EDQUOT);
@@ -94,7 +102,10 @@ std::filesystem::path ResolveTempDir(const SpillStoreOptions& options) {
 }  // namespace
 
 SpillStore::SpillStore(SpillStoreOptions options)
-    : options_(std::move(options)) {
+    : options_(std::move(options)),
+      stripe_count_(
+          std::clamp<size_t>(options_.stripe_count, 1, kMaxStripeCount)),
+      stripes_(std::make_unique<Stripe[]>(stripe_count_)) {
   if (alive_anchor_) {
     alive_anchor_->store = this;
   }
@@ -106,25 +117,38 @@ SpillStore::~SpillStore() {
     alive_anchor_->store = nullptr;
   }
   alive_anchor_.reset();
-  std::unique_lock lk(mu_);
-  // A Read() or Append() that dropped mu_ for PreadAll/PwriteAll still needs
-  // mu_, segments_ and fd_ to finish. Wait for those in-flight operations
-  // before destroying any of them; the lifetime token above stops new
-  // helper-driven drops but not operations already inside Read()/Append().
-  reads_done_cv_.wait(lk, [this] {
-    return active_reads_total_ == 0 && active_writes_total_ == 0;
-  });
-  segments_.clear();
-  free_blocks_.clear();
-  active_blocks_ = 0;
-  leaked_blocks_ = 0;
-  current_active_bytes_ = 0;
-  SyncGlobalTempReleaseLocked();
-  if (fd_ >= 0) {
-    // Best-effort close on an unlinked temp file; a destructor has no caller
-    // to report a close error to.
-    platform::ReleaseFile(fd_);
-    fd_ = -1;
+  for (size_t i = 0; i < stripe_count_; ++i) {
+    Stripe& stripe = stripes_[i];
+    std::unique_lock lk(stripe.mu);
+    // A Read() or Append() that dropped stripe.mu for PreadAll/PwriteAll still
+    // needs stripe.mu, stripe.segments, and stripe.fd to finish. Mark
+    // `destroying` under stripe.mu so finishing ops wake reads_done_cv.
+    stripe.destroying = true;
+    stripe.reads_done_cv.wait(lk, [&stripe] {
+      return stripe.active_reads_total == 0 && stripe.active_writes_total == 0;
+    });
+    stripe.segments.clear();
+    std::vector<FreeExtent>().swap(stripe.free_extents);
+    stripe.free_block_count = 0;
+    stripe.active_blocks = 0;
+    stripe.leaked_blocks = 0;
+    stripe.current_active_bytes = 0;
+    stripe.live_segments = 0;
+    stripe.physical_file_bytes = 0;
+    if (stripe.fd >= 0) {
+      // Best-effort close on an unlinked temp file; a destructor has no caller
+      // to report a close error to.
+      platform::ReleaseFile(stripe.fd);
+      stripe.fd = -1;
+    }
+  }
+  total_accounted_blocks_.store(0, std::memory_order_relaxed);
+  total_physical_bytes_.store(0, std::memory_order_relaxed);
+  const uint64_t remaining_global =
+      global_temp_reserved_bytes_.exchange(0, std::memory_order_acq_rel);
+  if (remaining_global > 0) {
+    ProcessMemoryBudget::Global().ReleaseTempBytes(
+        static_cast<size_t>(remaining_global));
   }
 }
 
@@ -138,76 +162,149 @@ size_t SpillStore::EffectiveTempLimitBytes() const noexcept {
   return 0;
 }
 
-Status SpillStore::EnsureFileOpenLocked() {
-  if (fd_ >= 0) {
+Status SpillStore::EnsureFileOpenLocked(Stripe& stripe) {
+  if (stripe.fd >= 0) {
     return Status::kSuccess;
   }
   const int opened = platform::OpenUnlinkedTempFile(ResolveTempDir(options_));
   if (opened < 0) {
     return ErrnoToSpillStatus(errno, "failed to open spill temp file");
   }
-  fd_ = opened;
+  stripe.fd = opened;
   return Status::kSuccess;
 }
 
+void SpillStore::ReleaseGlobalTempBytes(uint64_t bytes) noexcept {
+  if (!options_.use_global_temp_limit || bytes == 0) {
+    return;
+  }
+  uint64_t cur = global_temp_reserved_bytes_.load(std::memory_order_relaxed);
+  while (cur > 0) {
+    const uint64_t release = std::min(cur, bytes);
+    if (global_temp_reserved_bytes_.compare_exchange_weak(
+            cur, cur - release, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      ProcessMemoryBudget::Global().ReleaseTempBytes(
+          static_cast<size_t>(release));
+      return;
+    }
+  }
+}
+
 void SpillStore::ReturnBlocksLocked(
-    const std::vector<uint32_t>& blocks) noexcept {
+    Stripe& stripe, const std::vector<uint32_t>& blocks) noexcept {
   if (blocks.empty()) {
     return;
   }
   size_t returned_to_free = 0;
-  for (const uint32_t blk : blocks) {
-    // Callers (DropSegment/Clear and Append's rollback) are noexcept cleanup
-    // paths: an escaping std::bad_alloc would terminate the process.  If the
-    // free list cannot grow, record the remaining physical blocks in
-    // `leaked_blocks_` so the temp-space limit stays honest until the store
-    // drains and truncates.
-    try {
-      free_blocks_.push_back(blk);
-      ++returned_to_free;
-    } catch (const std::bad_alloc&) {
-      break;
+  size_t idx = 0;
+  while (idx < blocks.size()) {
+    const uint32_t run_start = blocks[idx];
+    uint32_t run_len = 1;
+    while (idx + run_len < blocks.size() &&
+           run_len < std::numeric_limits<uint32_t>::max() &&
+           static_cast<uint64_t>(run_start) + run_len ==
+               blocks[idx + run_len]) {
+      ++run_len;
     }
+    // Coalesce with the top free extent when adjacent (zero allocation) so
+    // dropped contiguous segments remain contiguous for future coalesced I/O.
+    bool merged = false;
+    if (!stripe.free_extents.empty()) {
+      FreeExtent& back = stripe.free_extents.back();
+      if (back.count <= std::numeric_limits<uint32_t>::max() - run_len) {
+        if (static_cast<uint64_t>(back.start) + back.count == run_start) {
+          back.count += run_len;
+          merged = true;
+        } else if (static_cast<uint64_t>(run_start) + run_len == back.start) {
+          back.start = run_start;
+          back.count += run_len;
+          merged = true;
+        }
+      }
+    }
+    if (!merged) {
+      // Callers (DropSegment/Clear and Append's rollback) are noexcept cleanup
+      // paths: an escaping std::bad_alloc would terminate the process. If the
+      // free-extent list cannot grow, record the remaining physical blocks in
+      // `leaked_blocks` so the temp-space limit stays honest until this stripe
+      // drains and truncates.
+      try {
+        stripe.free_extents.push_back(
+            FreeExtent{.start = run_start, .count = run_len});
+      } catch (const std::bad_alloc&) {
+        break;
+      }
+    }
+    returned_to_free += run_len;
+    idx += run_len;
   }
-  leaked_blocks_ += blocks.size() - returned_to_free;
-  active_blocks_ =
-      active_blocks_ > blocks.size() ? active_blocks_ - blocks.size() : 0;
-  current_active_bytes_ = (active_blocks_ + leaked_blocks_) * kBlockSize;
-  SyncGlobalTempReleaseLocked();
+  stripe.free_block_count += returned_to_free;
+  stripe.leaked_blocks += blocks.size() - returned_to_free;
+  stripe.active_blocks = stripe.active_blocks > blocks.size()
+                             ? stripe.active_blocks - blocks.size()
+                             : 0;
+  stripe.current_active_bytes =
+      (stripe.active_blocks + stripe.leaked_blocks) * kBlockSize;
+  if (returned_to_free > 0) {
+    total_accounted_blocks_.fetch_sub(returned_to_free,
+                                      std::memory_order_acq_rel);
+    ReleaseGlobalTempBytes(returned_to_free * kBlockSize);
+  }
 }
 
-void SpillStore::SyncGlobalTempReleaseLocked() noexcept {
-  if (global_temp_reserved_bytes_ > current_active_bytes_) {
-    const uint64_t delta = global_temp_reserved_bytes_ - current_active_bytes_;
-    global_temp_reserved_bytes_ = current_active_bytes_;
-    ProcessMemoryBudget::Global().ReleaseTempBytes(static_cast<size_t>(delta));
-  }
-}
-
-void SpillStore::MaybeTruncateWhenEmptyLocked() noexcept {
-  if (active_blocks_ != 0 || fd_ < 0) {
+void SpillStore::MaybeTruncateWhenEmptyLocked(Stripe& stripe) noexcept {
+  if (stripe.active_blocks != 0 || stripe.fd < 0) {
     return;
   }
-  if (platform::Truncate(fd_, 0) != 0) {
-    return;  // keep the stale byte accounting; the file is still non-empty
+  if (platform::Truncate(stripe.fd, 0) != 0) {
+    return;  // keep stale byte accounting; the stripe file is still non-empty
   }
-  free_blocks_.clear();
-  leaked_blocks_ = 0;
-  current_active_bytes_ = 0;
-  SyncGlobalTempReleaseLocked();
-  next_block_index_ = 0;
-  physical_file_bytes_ = 0;
+  const uint64_t freed_leaked = stripe.leaked_blocks;
+  std::vector<FreeExtent>().swap(stripe.free_extents);
+  stripe.free_block_count = 0;
+  stripe.leaked_blocks = 0;
+  stripe.current_active_bytes = 0;
+  stripe.next_block_index = 0;
+  if (stripe.physical_file_bytes > 0) {
+    total_physical_bytes_.fetch_sub(stripe.physical_file_bytes,
+                                    std::memory_order_relaxed);
+    stripe.physical_file_bytes = 0;
+  }
+  if (freed_leaked > 0) {
+    total_accounted_blocks_.fetch_sub(freed_leaked, std::memory_order_acq_rel);
+    ReleaseGlobalTempBytes(freed_leaked * kBlockSize);
+  }
+}
+
+void SpillStore::RecordStripePhysicalExtentLocked(
+    Stripe& stripe, uint64_t written_extent) noexcept {
+  if (written_extent > stripe.physical_file_bytes) {
+    const uint64_t delta = written_extent - stripe.physical_file_bytes;
+    stripe.physical_file_bytes = written_extent;
+    const uint64_t total_phys =
+        total_physical_bytes_.fetch_add(delta, std::memory_order_relaxed) +
+        delta;
+    UpdateAtomicMax(peak_physical_file_bytes_, total_phys);
+  }
 }
 
 StatusOr<SpillSegmentId> SpillStore::AllocateSegment() {
-  std::scoped_lock lk(mu_);
-  if (next_segment_id_ == kInvalidSpillSegmentId) {
-    return StatusError(StatusCode::kNoSpace,
-                       "spill segment id space exhausted");
+  SpillSegmentId id = next_segment_id_.load(std::memory_order_relaxed);
+  for (;;) {
+    if (id == kInvalidSpillSegmentId) {
+      return StatusError(StatusCode::kNoSpace,
+                         "spill segment id space exhausted");
+    }
+    if (next_segment_id_.compare_exchange_weak(
+            id, id + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+      break;
+    }
   }
-  const SpillSegmentId id = next_segment_id_;
+  Stripe& stripe = StripeFor(id);
+  std::scoped_lock lk(stripe.mu);
   try {
-    const auto [it, inserted] = segments_.emplace(id, SegmentState{});
+    const auto [it, inserted] = stripe.segments.emplace(id, SegmentState{});
     if (!inserted) {
       // The id is still live; never hand an existing segment to a new owner.
       return StatusError(StatusCode::kCorrupt,
@@ -220,8 +317,8 @@ StatusOr<SpillSegmentId> SpillStore::AllocateSegment() {
     return StatusError(StatusCode::kNoSpace,
                        "spill segment table exceeded maximum capacity");
   }
-  ++next_segment_id_;
-  ++segments_created_;
+  ++stripe.segments_created;
+  ++stripe.live_segments;
   return id;
 }
 
@@ -229,23 +326,26 @@ void SpillStore::DropSegment(SpillSegmentId id) noexcept {
   if (id == kInvalidSpillSegmentId) {
     return;
   }
-  std::scoped_lock lk(mu_);
-  auto it = segments_.find(id);
-  if (it == segments_.end() || it->second.pending_drop) {
+  Stripe& stripe = StripeFor(id);
+  std::scoped_lock lk(stripe.mu);
+  auto it = stripe.segments.find(id);
+  if (it == stripe.segments.end() || it->second.pending_drop) {
     return;
   }
-  ++segments_dropped_;
+  ++stripe.segments_dropped;
+  if (stripe.live_segments > 0) {
+    --stripe.live_segments;
+  }
   if (it->second.write_in_progress || it->second.active_reads > 0) {
     // An Append() PwriteAll or Read() PreadAll is running unlocked; defer
     // returning existing blocks and erasing this entry until it finishes so
-    // those blocks cannot be reused or truncated underneath the in-flight
-    // I/O.
+    // those blocks cannot be reused or truncated underneath the in-flight I/O.
     it->second.pending_drop = true;
     return;
   }
-  ReturnBlocksLocked(it->second.blocks);
-  segments_.erase(it);
-  MaybeTruncateWhenEmptyLocked();
+  ReturnBlocksLocked(stripe, it->second.blocks);
+  stripe.segments.erase(it);
+  MaybeTruncateWhenEmptyLocked(stripe);
 }
 
 Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
@@ -253,12 +353,13 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid spill segment id");
   }
+  Stripe& stripe = StripeFor(id);
   if (len == 0) {
-    std::scoped_lock lk(mu_);
-    auto it = segments_.find(id);
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
     // Match the zero-length Read path: a segment scheduled for drop is no
     // longer writable, even for a zero-byte append.
-    if (it == segments_.end() || it->second.pending_drop) {
+    if (it == stripe.segments.end() || it->second.pending_drop) {
       return StatusError(StatusCode::kNotExists, "spill segment not found");
     }
     return Status::kSuccess;
@@ -267,28 +368,31 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null buffer in SpillStore::Append");
   }
-  // T37: the injected-failure counter is consumed at each actual Pwrite
-  // attempt below, NOT up front: a rejected Append (unknown / pending_drop
+  // T37: the injected-failure counter is consumed at each actual physical
+  // Pwrite run below, NOT up front: a rejected Append (unknown / pending_drop
   // segment, temp-space limit, block-index limit) never issues I/O, so it
   // must not burn a scheduled injection slot or inflate the OOC fuzz
   // sweep's fired-count with injections that were never observable.
 
-  struct WriteSlice {
-    uint32_t block_idx{0};
-    size_t offset_in_block{0};
-    size_t chunk_len{0};
+  struct WriteRun {
+    uint32_t start_block{0};
+    uint32_t last_block{0};
+    size_t offset_in_first_block{0};
+    size_t total_len{0};
     size_t src_offset{0};
-    bool completes_block{false};
+    uint32_t completed_blocks{0};
+    uint32_t num_blocks{0};
+    bool ends_at_block_boundary{false};
   };
 
   int fd = -1;
   std::vector<uint32_t> newly_reserved;
-  std::vector<WriteSlice> plan;
+  std::vector<WriteRun> plan;
 
   {
-    std::scoped_lock lk(mu_);
-    auto it = segments_.find(id);
-    if (it == segments_.end() || it->second.pending_drop) {
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
+    if (it == stripe.segments.end() || it->second.pending_drop) {
       return StatusError(StatusCode::kNotExists, "spill segment not found");
     }
     SegmentState& seg = it->second;
@@ -315,12 +419,12 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
         static_cast<size_t>(remaining_after_tail % kBlockSize != 0);
 
     const size_t limit_bytes = EffectiveTempLimitBytes();
-    if (limit_bytes > 0) {
-      // Round up to whole blocks so a positive limit below kBlockSize (or not
-      // aligned to kBlockSize) grants at least the blocks needed to hold it
-      // rather than silently truncating to zero capacity.
-      const uint64_t limit_blocks = ((limit_bytes - 1) / kBlockSize) + 1;
-      const uint64_t accounted_blocks = active_blocks_ + leaked_blocks_;
+    const uint64_t limit_blocks =
+        limit_bytes > 0 ? (((limit_bytes - 1) / kBlockSize) + 1) : 0;
+    if (limit_blocks > 0) {
+      // Fast pre-check before opening a backing fd or allocating vectors.
+      const uint64_t accounted_blocks =
+          total_accounted_blocks_.load(std::memory_order_acquire);
       if (accounted_blocks > limit_blocks ||
           needed_blocks > limit_blocks - accounted_blocks) {
         return StatusError(StatusCode::kNoSpace,
@@ -328,33 +432,33 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       }
     }
 
-    // Only blocks that cannot be reused from free_blocks_ advance
-    // next_block_index_; an Append served entirely from the free list must
+    // Only blocks that cannot be reused from free_extents advance
+    // next_block_index; an Append served entirely from the free pool must
     // succeed even when the high-water mark is near UINT32_MAX.
-    const size_t fresh_blocks =
-        needed_blocks - std::min(needed_blocks, free_blocks_.size());
+    const size_t reusable = static_cast<size_t>(
+        std::min<uint64_t>(needed_blocks, stripe.free_block_count));
+    const size_t fresh_blocks = needed_blocks - reusable;
     if (fresh_blocks >
-        std::numeric_limits<uint32_t>::max() - next_block_index_) {
+        std::numeric_limits<uint32_t>::max() - stripe.next_block_index) {
       return StatusError(StatusCode::kNoSpace,
                          "spill store maximum addressable blocks reached");
     }
 
     if (needed_blocks >= plan.max_size() ||
+        needed_blocks > std::numeric_limits<size_t>::max() / kBlockSize ||
         needed_blocks > seg.blocks.max_size() - seg.blocks.size()) {
       return StatusError(StatusCode::kTooBigData,
                          "spill store append plan is too large");
     }
 
-    RETURN_IF_FAIL(EnsureFileOpenLocked());
-    fd = fd_;
+    RETURN_IF_FAIL(EnsureFileOpenLocked(stripe));
+    fd = stripe.fd;
 
-    // Pre-allocate every vector this Append grows BEFORE mutating the block
-    // ledger: a push_back/insert reallocation throwing mid-section would
+    // Pre-allocate every vector this Append grows BEFORE mutating block
+    // ledgers: a push_back/insert reallocation throwing mid-section would
     // leave reserved blocks unowned and write_in_progress stuck true,
     // permanently leaking the segment (DropSegment/Clear only defer while a
-    // write is in progress). With capacity secured, the reservation, plan
-    // build and final commit cannot throw; an allocation failure here is
-    // translated to a Status while no state has changed yet.
+    // write is in progress).
     try {
       newly_reserved.reserve(needed_blocks);
       plan.reserve(needed_blocks + 1);
@@ -363,83 +467,145 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "spill store append plan allocation failed");
     }
-    if (needed_blocks > 0 && options_.use_global_temp_limit) {
-      const size_t needed_bytes = needed_blocks * kBlockSize;
-      const size_t global_limit_raw =
-          ProcessMemoryBudget::Global().TempLimitBytes();
-      const size_t global_limit =
-          global_limit_raw > 0
-              ? (((global_limit_raw - 1) / kBlockSize) + 1) * kBlockSize
-              : 0;
-      if (!ProcessMemoryBudget::Global().TryReserveTempBytes(needed_bytes,
-                                                             global_limit)) {
-        return StatusError(StatusCode::kNoSpace,
-                           "spill store temporary space limit exceeded");
+
+    // Atomically reserve aggregate store-wide blocks across all stripes so
+    // concurrent Appends on distinct stripes cannot overshoot TempLimitBytes.
+    uint64_t new_total_blocks =
+        total_accounted_blocks_.load(std::memory_order_relaxed);
+    if (needed_blocks > 0) {
+      uint64_t cur = new_total_blocks;
+      for (;;) {
+        if (limit_blocks > 0 &&
+            (cur > limit_blocks || needed_blocks > limit_blocks - cur)) {
+          return StatusError(StatusCode::kNoSpace,
+                             "spill store temporary space limit exceeded");
+        }
+        if (total_accounted_blocks_.compare_exchange_weak(
+                cur, cur + needed_blocks, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          new_total_blocks = cur + needed_blocks;
+          break;
+        }
       }
-      global_temp_reserved_bytes_ += needed_bytes;
+      if (options_.use_global_temp_limit) {
+        const size_t needed_bytes = needed_blocks * kBlockSize;
+        const size_t global_limit_raw =
+            ProcessMemoryBudget::Global().TempLimitBytes();
+        size_t global_limit = 0;
+        if (global_limit_raw > 0) {
+          const size_t blocks_lim = ((global_limit_raw - 1) / kBlockSize) + 1;
+          global_limit =
+              blocks_lim > (std::numeric_limits<size_t>::max() / kBlockSize)
+                  ? std::numeric_limits<size_t>::max()
+                  : blocks_lim * kBlockSize;
+        }
+        if (!ProcessMemoryBudget::Global().TryReserveTempBytes(needed_bytes,
+                                                               global_limit)) {
+          total_accounted_blocks_.fetch_sub(needed_blocks,
+                                            std::memory_order_acq_rel);
+          return StatusError(StatusCode::kNoSpace,
+                             "spill store temporary space limit exceeded");
+        }
+        global_temp_reserved_bytes_.fetch_add(needed_bytes,
+                                              std::memory_order_relaxed);
+      }
+      UpdateAtomicMax(peak_active_bytes_, new_total_blocks * kBlockSize);
     }
-    for (size_t i = 0; i < needed_blocks; ++i) {
-      if (!free_blocks_.empty()) {
-        newly_reserved.push_back(free_blocks_.back());
-        free_blocks_.pop_back();
-        ++blocks_reused_;
-      } else {
-        newly_reserved.push_back(next_block_index_++);
+
+    size_t remaining_to_alloc = needed_blocks;
+    while (remaining_to_alloc > 0 && !stripe.free_extents.empty()) {
+      FreeExtent& ext = stripe.free_extents.back();
+      const auto take = static_cast<uint32_t>(
+          std::min<uint64_t>(remaining_to_alloc, ext.count));
+      for (uint32_t k = 0; k < take; ++k) {
+        newly_reserved.push_back(ext.start + k);
+      }
+      ext.start += take;
+      ext.count -= take;
+      stripe.free_block_count -= take;
+      stripe.blocks_reused += take;
+      remaining_to_alloc -= take;
+      if (ext.count == 0) {
+        stripe.free_extents.pop_back();
       }
     }
-    active_blocks_ += needed_blocks;
-    current_active_bytes_ = (active_blocks_ + leaked_blocks_) * kBlockSize;
-    peak_active_bytes_ = std::max(peak_active_bytes_, current_active_bytes_);
+    while (remaining_to_alloc > 0) {
+      newly_reserved.push_back(stripe.next_block_index++);
+      --remaining_to_alloc;
+    }
+
+    stripe.active_blocks += needed_blocks;
+    stripe.current_active_bytes =
+        (stripe.active_blocks + stripe.leaked_blocks) * kBlockSize;
     seg.write_in_progress = true;
-    ++active_writes_total_;
+    ++stripe.active_writes_total;
+
+    const auto append_slice = [&](uint32_t blk, size_t off_in_blk,
+                                  size_t chunk_len, size_t src_off,
+                                  bool completes_block) {
+      if (!plan.empty() && off_in_blk == 0 &&
+          plan.back().ends_at_block_boundary &&
+          plan.back().last_block < std::numeric_limits<uint32_t>::max() &&
+          plan.back().last_block + 1 == blk &&
+          plan.back().num_blocks < kMaxCoalesceBlocks &&
+          plan.back().src_offset + plan.back().total_len == src_off) {
+        WriteRun& run = plan.back();
+        run.last_block = blk;
+        run.total_len += chunk_len;
+        ++run.num_blocks;
+        run.ends_at_block_boundary = completes_block;
+        if (completes_block) {
+          ++run.completed_blocks;
+        }
+        return;
+      }
+      plan.push_back(WriteRun{
+          .start_block = blk,
+          .last_block = blk,
+          .offset_in_first_block = off_in_blk,
+          .total_len = chunk_len,
+          .src_offset = src_off,
+          .completed_blocks = completes_block ? 1U : 0U,
+          .num_blocks = 1U,
+          .ends_at_block_boundary = completes_block,
+      });
+    };
 
     size_t src_off = 0;
     if (tail_free > 0 && !seg.blocks.empty()) {
       const size_t take = std::min(len, tail_free);
-      plan.push_back(WriteSlice{
-          .block_idx = seg.blocks.back(),
-          .offset_in_block = intra,
-          .chunk_len = take,
-          .src_offset = 0,
-          .completes_block = (intra + take == kBlockSize),
-      });
+      append_slice(seg.blocks.back(), intra, take, 0,
+                   (intra + take == kBlockSize));
       src_off += take;
     }
     for (const uint32_t blk : newly_reserved) {
       const size_t take = std::min(kBlockSize, len - src_off);
-      plan.push_back(WriteSlice{
-          .block_idx = blk,
-          .offset_in_block = 0,
-          .chunk_len = take,
-          .src_offset = src_off,
-          .completes_block = (take == kBlockSize),
-      });
+      append_slice(blk, 0, take, src_off, (take == kBlockSize));
       src_off += take;
     }
   }
 
-  // Execute Pwrite I/O outside `mu_` so independent segments/readers proceed
-  // without lock contention.
+  // Execute coalesced Pwrite I/O outside `stripe.mu` so independent segments
+  // and readers proceed without lock contention.
   Status io_status = Status::kSuccess;
   uint64_t written_extent = 0;
   const auto* bytes = static_cast<const uint8_t*>(data);
   try {
-    for (const auto& s : plan) {  // NOLINT(modernize-loop-convert)
+    for (const WriteRun& run : plan) {
       // T37: consume once per physical Pwrite so "fail the N-th spill I/O
-      // call" (docs/ooc_fuzzing.md) counts the same events the loop emits;
-      // previously only the SECOND+ block of one Append consulted the
-      // counter while a single up-front consume covered (or wasted) the lot.
+      // call" (docs/ooc_fuzzing.md) counts the same events the loop emits.
       if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
         io_status = StatusError(StatusCode::kIOError,
                                 "injected spill I/O failure during write");
         break;
       }
       const auto file_off = static_cast<int64_t>(
-          (static_cast<uint64_t>(s.block_idx) * kBlockSize) +
-          s.offset_in_block);
+          (static_cast<uint64_t>(run.start_block) * kBlockSize) +
+          run.offset_in_first_block);
       size_t written = 0;
-      io_status =
-          PwriteAll(fd, bytes + s.src_offset, s.chunk_len, file_off, written);
+      physical_write_ops_.fetch_add(1, std::memory_order_relaxed);
+      io_status = PwriteAll(fd, bytes + run.src_offset, run.total_len, file_off,
+                            written);
       if (written != 0) {
         written_extent =
             std::max(written_extent, static_cast<uint64_t>(file_off) + written);
@@ -447,63 +613,59 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       if (io_status != Status::kSuccess) {
         break;
       }
-      if (s.completes_block && platform::kSupportsAdviseDontNeed) {
+      if (run.completed_blocks > 0 && platform::kSupportsAdviseDontNeed) {
         platform::AdviseDontNeed(
             fd,
-            static_cast<int64_t>(static_cast<uint64_t>(s.block_idx) *
+            static_cast<int64_t>(static_cast<uint64_t>(run.start_block) *
                                  kBlockSize),
-            static_cast<int64_t>(kBlockSize));
-        // T2978: the header promises "Total blocks handed to
-        // platform::AdviseDontNeed since construction", but only the read
-        // path (ReleaseSegmentPageCache) counted; write-path advisories were
-        // invisible, so the #1094 regression guard under-counted exactly the
-        // write-dominated run-generation workloads.
-        advise_calls_.fetch_add(1, std::memory_order_relaxed);
+            static_cast<int64_t>(static_cast<uint64_t>(run.completed_blocks) *
+                                 kBlockSize));
+        // T2978: count every completed block handed to AdviseDontNeed.
+        advise_calls_.fetch_add(run.completed_blocks,
+                                std::memory_order_relaxed);
       }
     }
   } catch (...) {
     // An exception escaping the unlocked section (e.g. a StatusError
     // allocation failure) must still roll back the reservation and release the
-    // active-write pin, or ~SpillStore would wait forever on reads_done_cv_.
-    std::scoped_lock lk(mu_);
-    physical_file_bytes_ = std::max(physical_file_bytes_, written_extent);
-    peak_physical_file_bytes_ =
-        std::max(peak_physical_file_bytes_, physical_file_bytes_);
-    ReturnBlocksLocked(newly_reserved);
-    auto it = segments_.find(id);
-    if (it != segments_.end()) {
+    // active-write pin, or ~SpillStore would wait forever on reads_done_cv.
+    std::scoped_lock lk(stripe.mu);
+    RecordStripePhysicalExtentLocked(stripe, written_extent);
+    ReturnBlocksLocked(stripe, newly_reserved);
+    auto it = stripe.segments.find(id);
+    if (it != stripe.segments.end()) {
       it->second.write_in_progress = false;
       if (it->second.pending_drop && it->second.active_reads == 0) {
-        ReturnBlocksLocked(it->second.blocks);
-        segments_.erase(it);
+        ReturnBlocksLocked(stripe, it->second.blocks);
+        stripe.segments.erase(it);
       }
     }
-    MaybeTruncateWhenEmptyLocked();
-    if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
-      reads_done_cv_.notify_all();
+    MaybeTruncateWhenEmptyLocked(stripe);
+    if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
+        stripe.destroying) {
+      stripe.reads_done_cv.notify_all();
     }
     return StatusFromCurrentException("exception during spill write");
   }
 
   {
-    std::scoped_lock lk(mu_);
-    physical_file_bytes_ = std::max(physical_file_bytes_, written_extent);
-    peak_physical_file_bytes_ =
-        std::max(peak_physical_file_bytes_, physical_file_bytes_);
-    auto it = segments_.find(id);
-    if (io_status != Status::kSuccess || it == segments_.end() ||
+    std::scoped_lock lk(stripe.mu);
+    RecordStripePhysicalExtentLocked(stripe, written_extent);
+    auto it = stripe.segments.find(id);
+    if (io_status != Status::kSuccess || it == stripe.segments.end() ||
         it->second.pending_drop) {
-      ReturnBlocksLocked(newly_reserved);
-      if (it != segments_.end()) {
+      ReturnBlocksLocked(stripe, newly_reserved);
+      if (it != stripe.segments.end()) {
         it->second.write_in_progress = false;
         if (it->second.pending_drop && it->second.active_reads == 0) {
-          ReturnBlocksLocked(it->second.blocks);
-          segments_.erase(it);
+          ReturnBlocksLocked(stripe, it->second.blocks);
+          stripe.segments.erase(it);
         }
       }
-      MaybeTruncateWhenEmptyLocked();
-      if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
-        reads_done_cv_.notify_all();
+      MaybeTruncateWhenEmptyLocked(stripe);
+      if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
+          stripe.destroying) {
+        stripe.reads_done_cv.notify_all();
       }
       return io_status == Status::kSuccess
                  ? StatusError(StatusCode::kNotExists,
@@ -518,18 +680,21 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     } catch (const std::bad_alloc&) {
       // Data was written but cannot be tracked; release the reservation and
       // clear the in-progress flag so the segment does not wedge forever.
-      ReturnBlocksLocked(newly_reserved);
+      ReturnBlocksLocked(stripe, newly_reserved);
       seg.write_in_progress = false;
-      if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
-        reads_done_cv_.notify_all();
+      MaybeTruncateWhenEmptyLocked(stripe);
+      if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
+          stripe.destroying) {
+        stripe.reads_done_cv.notify_all();
       }
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "out of memory recording spill blocks");
     }
     seg.logical_bytes += len;
     seg.write_in_progress = false;
-    if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
-      reads_done_cv_.notify_all();
+    if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
+        stripe.destroying) {
+      stripe.reads_done_cv.notify_all();
     }
   }
 
@@ -544,10 +709,12 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid spill segment id");
   }
+  auto& self = const_cast<SpillStore&>(*this);
+  Stripe& stripe = self.StripeFor(id);
   if (len == 0) {
-    std::scoped_lock lk(mu_);
-    auto it = segments_.find(id);
-    if (it == segments_.end() || it->second.pending_drop) {
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
+    if (it == stripe.segments.end() || it->second.pending_drop) {
       return StatusError(StatusCode::kNotExists, "spill segment not found");
     }
     if (offset > it->second.logical_bytes) {
@@ -561,20 +728,21 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
                        "null destination in SpillStore::Read");
   }
 
-  struct ReadSlice {
-    uint32_t block_idx{0};
-    size_t offset_in_block{0};
-    size_t chunk_len{0};
+  struct ReadRun {
+    uint32_t start_block{0};
+    uint32_t last_block{0};
+    size_t offset_in_first_block{0};
+    size_t total_len{0};
     size_t dst_offset{0};
+    uint32_t num_blocks{0};
   };
 
   int fd = -1;
-  std::vector<ReadSlice> plan;
+  std::vector<ReadRun> plan;
   {
-    std::scoped_lock lk(mu_);
-    auto& self = const_cast<SpillStore&>(*this);
-    auto it = segments_.find(id);
-    if (it == segments_.end() || it->second.pending_drop) {
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
+    if (it == stripe.segments.end() || it->second.pending_drop) {
       return StatusError(StatusCode::kNotExists, "spill segment not found");
     }
     const SegmentState& seg = it->second;
@@ -582,7 +750,7 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
       return StatusError(StatusCode::kInvalidArgument,
                          "spill read range exceeds segment size");
     }
-    fd = fd_;
+    fd = stripe.fd;
     if (fd < 0) {
       return StatusError(StatusCode::kCorrupt,
                          "non-empty spill segment has no backing fd");
@@ -598,13 +766,27 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
           return StatusError(StatusCode::kCorrupt,
                              "spill segment block index out of range");
         }
+        const uint32_t phys_blk = seg.blocks[seg_blk_idx];
         const size_t take = std::min(rem, kBlockSize - intra);
-        plan.push_back(ReadSlice{
-            .block_idx = seg.blocks[seg_blk_idx],
-            .offset_in_block = intra,
-            .chunk_len = take,
-            .dst_offset = dst_off,
-        });
+        if (!plan.empty() && intra == 0 &&
+            plan.back().last_block < std::numeric_limits<uint32_t>::max() &&
+            plan.back().last_block + 1 == phys_blk &&
+            plan.back().num_blocks < kMaxCoalesceBlocks &&
+            plan.back().dst_offset + plan.back().total_len == dst_off) {
+          ReadRun& run = plan.back();
+          run.last_block = phys_blk;
+          run.total_len += take;
+          ++run.num_blocks;
+        } else {
+          plan.push_back(ReadRun{
+              .start_block = phys_blk,
+              .last_block = phys_blk,
+              .offset_in_first_block = intra,
+              .total_len = take,
+              .dst_offset = dst_off,
+              .num_blocks = 1U,
+          });
+        }
         pos += take;
         dst_off += take;
         rem -= take;
@@ -617,76 +799,70 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
                          "spill read plan exceeds capacity");
     }
     // Pin the segment's blocks against DropSegment/Clear block reuse and
-    // file truncation while PreadAll runs outside mu_. The store-wide count
-    // also lets ~SpillStore wait for this read before destroying mu_/fd_.
+    // stripe truncation while PreadAll runs outside stripe.mu.
     ++seg.active_reads;
-    ++self.active_reads_total_;
+    ++stripe.active_reads_total;
   }
 
   auto* out = static_cast<uint8_t*>(dst);
   Status io_status = Status::kSuccess;
   try {
-    for (const ReadSlice& s : plan) {
+    for (const ReadRun& run : plan) {
       // T37: consume once per physical Pread, mirroring Append's per-Pwrite
       // consumption, so "fail the N-th spill I/O" counts the same events the
-      // loop emits. All validation already passed above, so a rejected Read
-      // never burns a slot; the injection now fires outside mu_.
+      // loop emits.
       if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
         io_status = StatusError(StatusCode::kIOError,
                                 "injected spill I/O failure during read");
         break;
       }
       const auto file_off = static_cast<int64_t>(
-          (static_cast<uint64_t>(s.block_idx) * kBlockSize) +
-          s.offset_in_block);
-      io_status = PreadAll(fd, out + s.dst_offset, s.chunk_len, file_off);
+          (static_cast<uint64_t>(run.start_block) * kBlockSize) +
+          run.offset_in_first_block);
+      physical_read_ops_.fetch_add(1, std::memory_order_relaxed);
+      io_status = PreadAll(fd, out + run.dst_offset, run.total_len, file_off);
       if (io_status != Status::kSuccess) {
         break;
       }
     }
   } catch (...) {
-    // An exception escaping the unlocked section (e.g. a StatusError
-    // allocation failure) must still release the active-read pins, or
-    // ~SpillStore would wait forever on reads_done_cv_.
-    std::scoped_lock lk(mu_);
-    auto& self = const_cast<SpillStore&>(*this);
-    auto it = self.segments_.find(id);
-    if (it != self.segments_.end()) {
+    // An exception escaping the unlocked section must still release the
+    // active-read pins, or ~SpillStore would wait forever on reads_done_cv.
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
+    if (it != stripe.segments.end()) {
       SegmentState& seg = it->second;
       --seg.active_reads;
       if (seg.pending_drop && !seg.write_in_progress && seg.active_reads == 0) {
-        self.ReturnBlocksLocked(seg.blocks);
-        self.segments_.erase(it);
-        self.MaybeTruncateWhenEmptyLocked();
+        self.ReturnBlocksLocked(stripe, seg.blocks);
+        stripe.segments.erase(it);
+        self.MaybeTruncateWhenEmptyLocked(stripe);
       }
     }
-    if (--self.active_reads_total_ == 0) {
-      self.reads_done_cv_.notify_all();
+    if (--stripe.active_reads_total == 0 && stripe.active_writes_total == 0 &&
+        stripe.destroying) {
+      stripe.reads_done_cv.notify_all();
     }
     return StatusFromCurrentException("exception during spill read");
   }
 
   {
-    std::scoped_lock lk(mu_);
-    // Read() is const for callers, but deferred bookkeeping (active-read
-    // unpin, finishing a pending drop, freeing blocks, truncating the file)
-    // is a real internal mutation; it is serialized under mu_ like every
-    // other segment-state write.
-    auto& self = const_cast<SpillStore&>(*this);
-    auto it = self.segments_.find(id);
-    if (it != self.segments_.end()) {
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
+    if (it != stripe.segments.end()) {
       SegmentState& seg = it->second;
       --seg.active_reads;
       // Finish a drop deferred by DropSegment/Clear/Append once the last
       // in-flight I/O on this segment is done.
       if (seg.pending_drop && !seg.write_in_progress && seg.active_reads == 0) {
-        self.ReturnBlocksLocked(seg.blocks);
-        self.segments_.erase(it);
-        self.MaybeTruncateWhenEmptyLocked();
+        self.ReturnBlocksLocked(stripe, seg.blocks);
+        stripe.segments.erase(it);
+        self.MaybeTruncateWhenEmptyLocked(stripe);
       }
     }
-    if (--self.active_reads_total_ == 0) {
-      self.reads_done_cv_.notify_all();
+    if (--stripe.active_reads_total == 0 && stripe.active_writes_total == 0 &&
+        stripe.destroying) {
+      stripe.reads_done_cv.notify_all();
     }
   }
   RETURN_IF_FAIL(io_status);
@@ -701,21 +877,22 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
       up_to_offset < kBlockSize) {
     return;
   }
-  int fd = -1;
   auto& self = const_cast<SpillStore&>(*this);
-  // The newly completed blocks are almost always a single block (one 64 KiB
-  // boundary per refill); keep that case allocation- and lock-time free.
+  Stripe& stripe = self.StripeFor(id);
+  int fd = -1;
+  // The newly completed blocks are almost always a small run; keep <= 64
+  // blocks allocation-free on the stack.
   std::array<uint32_t, 64> stack_blocks{};
   std::vector<uint32_t> heap_blocks;
   size_t count = 0;
   const uint32_t* pending_blocks = nullptr;
   {
-    std::scoped_lock lk(mu_);
-    if (fd_ < 0) {
+    std::scoped_lock lk(stripe.mu);
+    if (stripe.fd < 0) {
       return;
     }
-    auto it = self.segments_.find(id);
-    if (it == self.segments_.end() || it->second.pending_drop) {
+    auto it = stripe.segments.find(id);
+    if (it == stripe.segments.end() || it->second.pending_drop) {
       return;
     }
     SegmentState& seg = it->second;
@@ -724,7 +901,7 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
     if (completed_blocks <= seg.advised_blocks) {
       return;
     }
-    fd = fd_;
+    fd = stripe.fd;
     const size_t first = seg.advised_blocks;
     count = completed_blocks - first;
     if (count <= stack_blocks.size()) {
@@ -743,45 +920,50 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
       }
       pending_blocks = heap_blocks.data();
     }
-    // Reserve the whole range under mu_ BEFORE issuing any advice outside the
-    // lock: a concurrent call with a larger up_to_offset then starts at this
-    // completed_blocks and only advises the newer blocks, so each block is
-    // handed to AdviseDontNeed at most once per segment lifetime.
+    // Reserve the whole range under stripe.mu BEFORE issuing any advice
+    // outside the lock so each block is advised at most once per segment
+    // lifetime.
     seg.advised_blocks = completed_blocks;
-    // Pin the block numbers just like Read() does. Otherwise Clear()/
-    // DropSegment() could return these physical blocks to the free list and a
-    // new segment could reuse them while the advisory syscalls below are
-    // outside mu_, aiming MADV_DONTNEED at another segment's live pages.
+    // Pin the block numbers just like Read() does so Clear()/DropSegment()
+    // cannot return and reuse them while advisory syscalls run unlocked.
     ++seg.active_reads;
-    ++self.active_reads_total_;
+    ++stripe.active_reads_total;
   }
-  // Always release the active_reads pins, even if an advisory syscall starts
-  // throwing: ~SpillStore waits for active_reads_total_ == 0, so an exception
-  // escaping this loop would hang destruction.
   const auto release_pins = [&]() {
-    std::scoped_lock lk(mu_);
-    auto it = self.segments_.find(id);
-    if (it != self.segments_.end()) {
+    std::scoped_lock lk(stripe.mu);
+    auto it = stripe.segments.find(id);
+    if (it != stripe.segments.end()) {
       SegmentState& seg = it->second;
       --seg.active_reads;
       if (seg.pending_drop && !seg.write_in_progress && seg.active_reads == 0) {
-        self.ReturnBlocksLocked(seg.blocks);
-        self.segments_.erase(it);
-        self.MaybeTruncateWhenEmptyLocked();
+        self.ReturnBlocksLocked(stripe, seg.blocks);
+        stripe.segments.erase(it);
+        self.MaybeTruncateWhenEmptyLocked(stripe);
       }
     }
-    if (--self.active_reads_total_ == 0) {
-      self.reads_done_cv_.notify_all();
+    if (--stripe.active_reads_total == 0 && stripe.active_writes_total == 0 &&
+        stripe.destroying) {
+      stripe.reads_done_cv.notify_all();
     }
   };
   try {
-    for (size_t i = 0; i < count; ++i) {
-      advise_calls_.fetch_add(1, std::memory_order_relaxed);
+    // Coalesce contiguous physical blocks into a single AdviseDontNeed syscall
+    // per run while accounting the exact number of blocks handed to it.
+    size_t i = 0;
+    while (i < count) {
+      const uint32_t run_start = pending_blocks[i];
+      size_t run_len = 1;
+      while (i + run_len < count &&
+             static_cast<uint64_t>(run_start) + run_len ==
+                 pending_blocks[i + run_len]) {
+        ++run_len;
+      }
+      advise_calls_.fetch_add(run_len, std::memory_order_relaxed);
       platform::AdviseDontNeed(
           fd,
-          static_cast<int64_t>(static_cast<uint64_t>(pending_blocks[i]) *
-                               kBlockSize),
-          static_cast<int64_t>(kBlockSize));
+          static_cast<int64_t>(static_cast<uint64_t>(run_start) * kBlockSize),
+          static_cast<int64_t>(static_cast<uint64_t>(run_len) * kBlockSize));
+      i += run_len;
     }
   } catch (...) {
     release_pins();
@@ -795,53 +977,62 @@ StatusOr<uint64_t> SpillStore::SegmentSize(SpillSegmentId id) const {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid spill segment id");
   }
-  std::scoped_lock lk(mu_);
-  auto it = segments_.find(id);
-  if (it == segments_.end() || it->second.pending_drop) {
+  const Stripe& stripe = StripeFor(id);
+  std::scoped_lock lk(stripe.mu);
+  auto it = stripe.segments.find(id);
+  if (it == stripe.segments.end() || it->second.pending_drop) {
     return StatusError(StatusCode::kNotExists, "spill segment not found");
   }
   return it->second.logical_bytes;
 }
 
 void SpillStore::Clear() noexcept {
-  std::scoped_lock lk(mu_);
-  for (auto it = segments_.begin(); it != segments_.end();) {
-    if (!it->second.pending_drop) {
-      ++segments_dropped_;
-      it->second.pending_drop = true;
+  for (size_t i = 0; i < stripe_count_; ++i) {
+    Stripe& stripe = stripes_[i];
+    std::scoped_lock lk(stripe.mu);
+    for (auto it = stripe.segments.begin(); it != stripe.segments.end();) {
+      if (!it->second.pending_drop) {
+        ++stripe.segments_dropped;
+        if (stripe.live_segments > 0) {
+          --stripe.live_segments;
+        }
+        it->second.pending_drop = true;
+      }
+      if (it->second.write_in_progress || it->second.active_reads > 0) {
+        ++it;
+        continue;
+      }
+      ReturnBlocksLocked(stripe, it->second.blocks);
+      it = stripe.segments.erase(it);
     }
-    if (it->second.write_in_progress || it->second.active_reads > 0) {
-      ++it;
-      continue;
-    }
-    ReturnBlocksLocked(it->second.blocks);
-    it = segments_.erase(it);
+    MaybeTruncateWhenEmptyLocked(stripe);
   }
-  MaybeTruncateWhenEmptyLocked();
 }
 
 SpillStoreStats SpillStore::Stats() const {
-  std::scoped_lock lk(mu_);
-  size_t live = 0;
-  for (const auto& [seg_id, seg] : segments_) {
-    (void)seg_id;
-    if (!seg.pending_drop) {
-      ++live;
+  SpillStoreStats stats{};
+  stats.bytes_written = bytes_written_.load(std::memory_order_relaxed);
+  stats.bytes_read = bytes_read_.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < stripe_count_; ++i) {
+    const Stripe& stripe = stripes_[i];
+    std::scoped_lock lk(stripe.mu);
+    stats.current_active_bytes += stripe.current_active_bytes;
+    stats.physical_file_bytes += stripe.physical_file_bytes;
+    stats.segments_created += stripe.segments_created;
+    stats.segments_dropped += stripe.segments_dropped;
+    stats.live_segments += stripe.live_segments;
+    stats.blocks_reused += stripe.blocks_reused;
+    if (stripe.fd >= 0) {
+      ++stats.open_fds;
     }
   }
-  return SpillStoreStats{
-      .bytes_written = bytes_written_.load(std::memory_order_relaxed),
-      .bytes_read = bytes_read_.load(std::memory_order_relaxed),
-      .current_active_bytes = current_active_bytes_,
-      .peak_active_bytes = peak_active_bytes_,
-      .physical_file_bytes = physical_file_bytes_,
-      .peak_physical_file_bytes = peak_physical_file_bytes_,
-      .segments_created = segments_created_,
-      .segments_dropped = segments_dropped_,
-      .live_segments = live,
-      .blocks_reused = blocks_reused_,
-      .open_fds = (fd_ >= 0) ? 1 : 0,
-  };
+  stats.peak_active_bytes =
+      std::max(peak_active_bytes_.load(std::memory_order_relaxed),
+               stats.current_active_bytes);
+  stats.peak_physical_file_bytes =
+      std::max(peak_physical_file_bytes_.load(std::memory_order_relaxed),
+               stats.physical_file_bytes);
+  return stats;
 }
 
 // --- SpillSegmentWriter ---
@@ -984,7 +1175,7 @@ StatusOr<SpillSegmentId> SpillSegmentWriter::Finish(bool keep_empty) {
   buffer_.clear();
   // T3462: shrink_to_fit reallocates and may throw bad_alloc straight out
   // of this Status-returning path (T2060 only covered Abort's noexcept
-  // route).  Swapping with an empty vector releases the capacity without
+  // route). Swapping with an empty vector releases the capacity without
   // any allocation.
   std::vector<uint8_t>().swap(buffer_);
   finished_ = true;

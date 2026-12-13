@@ -428,6 +428,32 @@ StatusOr<bool> Logger::FixedSizeSegmentFormat(
   return fixed;
 }
 
+StatusOr<std::pair<bool, size_t>> Logger::SegmentFormatAndSize(
+    const std::filesystem::path& base) {
+  bool exists = false;
+  bool fixed = false;
+  ASSIGN_OR_RETURN(size_t, persisted,
+                   ReadSegmentMetadata(base, &exists, &fixed));
+  return std::pair<bool, size_t>{fixed, persisted};
+}
+
+StatusOr<size_t> Logger::SegmentLogicalSizeFromFd(int fd, uint64_t index,
+                                                  size_t segment_size,
+                                                  bool fixed_size,
+                                                  bool allow_torn_footer) {
+  if (!fixed_size) {
+    int64_t size = 0;
+    if (platform::FileSize(fd, &size) != 0 || size < 0 ||
+        static_cast<uint64_t>(size) > std::numeric_limits<size_t>::max()) {
+      return StatusError(StatusCode::kIOError, "Failed to stat WAL segment fd");
+    }
+    return static_cast<size_t>(size);
+  }
+  ASSIGN_OR_RETURN(FixedTail, tail,
+                   ReadFixedTail(fd, index, segment_size, allow_torn_footer));
+  return tail.end;
+}
+
 StatusOr<size_t> Logger::SegmentLogicalSize(const std::filesystem::path& base,
                                             uint64_t index, size_t segment_size,
                                             bool allow_torn_footer) {
@@ -470,6 +496,13 @@ StatusOr<size_t> Logger::ReadSegmentLogicalSize(uint64_t index,
   std::scoped_lock footer_guard(footer_mu_);
   return SegmentLogicalSize(base_path_, index, segment_size_,
                             allow_torn_footer);
+}
+
+StatusOr<size_t> Logger::ReadSegmentLogicalSizeFromFd(
+    int fd, uint64_t index, bool allow_torn_footer) const {
+  std::scoped_lock footer_guard(footer_mu_);
+  return SegmentLogicalSizeFromFd(fd, index, segment_size_,
+                                  fixed_size_segments_, allow_torn_footer);
 }
 
 namespace {

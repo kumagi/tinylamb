@@ -35,6 +35,10 @@ struct SpillStoreOptions {
   // is true, reads `ProcessMemoryBudget::Global().TempLimitBytes()`.
   size_t temp_limit_bytes{0};
   bool use_global_temp_limit{true};
+  // Number of independent temp-file stripes (each with its own mutex, lazy fd,
+  // and free-extent pool) to eliminate single-inode kernel i_rwsem contention
+  // under high concurrency. Clamped to [1, SpillStore::kMaxStripeCount].
+  size_t stripe_count{8};
 };
 
 struct SpillStoreStats {
@@ -42,8 +46,8 @@ struct SpillStoreStats {
   uint64_t bytes_read{0};
   uint64_t current_active_bytes{0};
   uint64_t peak_active_bytes{0};
-  // Backing file length and its peak, including uncommitted bytes written by
-  // a failed append until the file is truncated.
+  // Sum of backing file lengths across stripes and its peak, including
+  // uncommitted bytes written by a failed append until the stripe truncates.
   uint64_t physical_file_bytes{0};
   uint64_t peak_physical_file_bytes{0};
   uint64_t segments_created{0};
@@ -53,25 +57,33 @@ struct SpillStoreStats {
   int open_fds{0};
 };
 
-// Block-multiplexed temporary storage manager (ADR 0005).
+// Block-multiplexed temporary storage manager (ADR 0005, CMN-02 multi-stripe).
 //
-// Uses at most one open file descriptor for an unlinked temp file regardless
-// of how many logical spill segments (partitions, sorted runs, hash buckets)
-// exist simultaneously. The descriptor is opened lazily by the first Append
-// and kept until store destruction. When the store becomes empty, the backing
-// file is normally truncated to zero (a failed best-effort truncation may
-// leave stale bytes). Space from dropped segments is recycled at 64 KiB block
-// granularity via an internal free list.
+// Uses at most `stripe_count` (default 8, clamped to [1, 16]) open file
+// descriptors for unlinked temp files regardless of how many logical spill
+// segments (partitions, sorted runs, hash buckets) exist simultaneously. Each
+// stripe's descriptor is opened lazily by the first Append mapped to that
+// stripe (`segment_id % stripe_count`) and kept until store destruction. When
+// a stripe becomes empty, its backing file is normally truncated to zero (a
+// failed best-effort truncation may leave stale bytes). Space from dropped
+// segments is recycled at 64 KiB block granularity via an extent-coalesced
+// free list, and contiguous runs up to 1 MiB (16 blocks) are coalesced into a
+// single Pwrite/Pread syscall.
 class SpillStore {
  public:
   static constexpr size_t kBlockSize = 64ULL * 1024ULL;
+  static constexpr size_t kDefaultStripeCount = 8;
+  static constexpr size_t kMaxStripeCount = 16;
+  static constexpr size_t kMaxCoalesceBlocks = 16;
+  static constexpr size_t kMaxCoalesceBytes = kMaxCoalesceBlocks * kBlockSize;
 
   explicit SpillStore(SpillStoreOptions options = {});
-  // Waits for in-flight Read() and Append() calls to finish before tearing down
-  // the mutex, segment map and backing fd, so operations released from mu_ for
-  // PreadAll/PwriteAll can always complete their bookkeeping. Starting a *new*
-  // operation on a store whose destruction has begun is still the caller's bug;
-  // guard that with LifetimeToken()/DropSegmentIfAlive.
+  // Waits for in-flight Read() and Append() calls across all stripes to finish
+  // before tearing down stripe mutexes, segment maps, and backing fds, so
+  // operations running unlocked PreadAll/PwriteAll can always complete their
+  // bookkeeping. Starting a *new* operation on a store whose destruction has
+  // begun is still the caller's bug; guard that with
+  // LifetimeToken()/DropSegmentIfAlive.
   ~SpillStore();
 
   SpillStore(const SpillStore&) = delete;
@@ -83,13 +95,13 @@ class SpillStore {
   // disk blocks until data is actually appended.
   [[nodiscard]] StatusOr<SpillSegmentId> AllocateSegment();
 
-  // Releases all blocks owned by `id` back to the free-block pool. Safe to call
-  // with `kInvalidSpillSegmentId` or an already-dropped ID.
+  // Releases all blocks owned by `id` back to its stripe's free-extent pool.
+  // Safe to call with `kInvalidSpillSegmentId` or an already-dropped ID.
   void DropSegment(SpillSegmentId id) noexcept;
 
-  // Appends `len` bytes to logical segment `id`. Checks temp-space limits
-  // before reserving new blocks and rolls back newly reserved blocks on any
-  // I/O or disk-space error.
+  // Appends `len` bytes to logical segment `id`. Checks aggregate temp-space
+  // limits before reserving new blocks and rolls back newly reserved blocks on
+  // any I/O or disk-space error.
   [[nodiscard]] Status Append(SpillSegmentId id, const void* data, size_t len);
 
   // Reads exactly `len` bytes from logical segment `id` starting at `offset`.
@@ -105,21 +117,31 @@ class SpillStore {
 
   [[nodiscard]] StatusOr<uint64_t> SegmentSize(SpillSegmentId id) const;
 
-  // Drops every segment; the backing file is truncated once no writes are in
-  // progress.
+  // Drops every segment across all stripes; each stripe's backing file is
+  // truncated once no writes/reads on that stripe are in progress.
   void Clear() noexcept;
 
   [[nodiscard]] SpillStoreStats Stats() const;
   // A return value of zero means temporary storage has no configured limit.
   [[nodiscard]] size_t EffectiveTempLimitBytes() const noexcept;
+  [[nodiscard]] size_t StripeCount() const noexcept { return stripe_count_; }
 
   // Total blocks handed to platform::AdviseDontNeed since construction.
   // Read-path advises are deduplicated per segment lifetime (#1094);
-  // Append may advise a completed block once earlier. Tests pin the
+  // Append may advise completed blocks once earlier. Tests pin the
   // O(1)-per-block bound on sequential reads.
   [[nodiscard]] uint64_t AdviseDontNeedCalls() const noexcept {
     return advise_calls_.load(std::memory_order_relaxed);
   }
+  // Number of physical coalesced Pwrite / Pread operations issued since
+  // construction (test/telemetry hook to verify contiguous block coalescing).
+  [[nodiscard]] uint64_t PhysicalWriteOps() const noexcept {
+    return physical_write_ops_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t PhysicalReadOps() const noexcept {
+    return physical_read_ops_.load(std::memory_order_relaxed);
+  }
+
   struct LifetimeAnchor {
     mutable std::mutex mu;
     SpillStore* store{nullptr};
@@ -146,72 +168,99 @@ class SpillStore {
   }
 
  private:
+  struct FreeExtent {
+    uint32_t start{0};
+    uint32_t count{0};
+  };
+
   struct SegmentState {
     std::vector<uint32_t> blocks;
     uint64_t logical_bytes{0};
     bool write_in_progress{false};
     bool pending_drop{false};
     // Number of in-flight operations that copied this segment's block numbers
-    // into a plan and are still using them outside mu_ (Read()'s PreadAll and
-    // ReleaseSegmentPageCache()'s AdviseDontNeed). DropSegment/Clear/Append
-    // must not return these blocks to the free list (or truncate the file)
-    // until the count reaches zero, or a reader would see another
-    // segment's rewritten bytes and a stale hint could evict its pages.
-    // Guarded by mu_; mutable so the const Read/release paths can advance it.
+    // into a plan and are still using them outside stripe.mu (Read()'s
+    // PreadAll and ReleaseSegmentPageCache()'s AdviseDontNeed).
+    // DropSegment/Clear/Append must not return these blocks to the free pool
+    // (or truncate the stripe file) until the count reaches zero, or a reader
+    // would see another segment's rewritten bytes and a stale hint could evict
+    // its pages. Guarded by stripe.mu.
     mutable size_t active_reads{0};
     // Count of blocks already handed to AdviseDontNeed by
     // ReleaseSegmentPageCache; each block is advised at most once per
     // segment lifetime (O(1) amortized syscalls instead of O(B^2) on
-    // sequential reads).  Guarded by mu_; mutable so the const release
-    // path can advance it.
+    // sequential reads). Guarded by stripe.mu.
     mutable size_t advised_blocks{0};
   };
 
-  [[nodiscard]] Status EnsureFileOpenLocked();
-  void ReturnBlocksLocked(const std::vector<uint32_t>& blocks) noexcept;
-  void MaybeTruncateWhenEmptyLocked() noexcept;
-  void SyncGlobalTempReleaseLocked() noexcept;
+  struct alignas(64) Stripe {
+    mutable std::mutex mu;
+    mutable std::condition_variable reads_done_cv;
+    // Read() and Append() calls on this stripe that released `mu` for
+    // PreadAll/PwriteAll/AdviseDontNeed and have not yet finished bookkeeping.
+    mutable size_t active_reads_total{0};
+    size_t active_writes_total{0};
+    bool destroying{false};
+    int fd{-1};
+    uint32_t next_block_index{0};
+    uint64_t active_blocks{0};
+    // Blocks that could not be pushed back onto `free_extents` on OOM during
+    // noexcept cleanup. They remain unreferenced by any segment, still occupy
+    // temp-file space until this stripe drains and truncates, and count toward
+    // the aggregate temp-space limit alongside `active_blocks`.
+    uint64_t leaked_blocks{0};
+    uint64_t free_block_count{0};
+    uint64_t current_active_bytes{0};
+    uint64_t physical_file_bytes{0};
+    uint64_t segments_created{0};
+    uint64_t segments_dropped{0};
+    uint64_t live_segments{0};
+    uint64_t blocks_reused{0};
+    std::vector<FreeExtent> free_extents;
+    std::unordered_map<SpillSegmentId, SegmentState> segments;
+  };
+
+  Stripe& StripeFor(SpillSegmentId id) noexcept {
+    return stripes_[static_cast<size_t>(id % stripe_count_)];
+  }
+  const Stripe& StripeFor(SpillSegmentId id) const noexcept {
+    return stripes_[static_cast<size_t>(id % stripe_count_)];
+  }
+
+  [[nodiscard]] Status EnsureFileOpenLocked(Stripe& stripe);
+  void ReturnBlocksLocked(Stripe& stripe,
+                          const std::vector<uint32_t>& blocks) noexcept;
+  void MaybeTruncateWhenEmptyLocked(Stripe& stripe) noexcept;
+  void RecordStripePhysicalExtentLocked(Stripe& stripe,
+                                        uint64_t written_extent) noexcept;
+  void ReleaseGlobalTempBytes(uint64_t bytes) noexcept;
 
   SpillStoreOptions options_;
+  size_t stripe_count_{kDefaultStripeCount};
+  std::unique_ptr<Stripe[]> stripes_;
 
-  mutable std::mutex mu_;
-  // Read() and Append() calls that have released mu_ for PreadAll/PwriteAll
-  // but have not yet finished their under-mu_ bookkeeping. The destructor waits
-  // for both counts to reach zero.
-  mutable size_t active_reads_total_{0};
-  size_t active_writes_total_{0};
-  mutable std::condition_variable reads_done_cv_;
-  int fd_{-1};
-  SpillSegmentId next_segment_id_{1};
-  uint32_t next_block_index_{0};
-  uint64_t active_blocks_{0};
-  // Blocks that could not be pushed back onto `free_blocks_` on OOM during
-  // noexcept cleanup. They remain unreferenced by any segment, still occupy
-  // temp-file space until the store becomes empty and truncates, and count
-  // toward the temp-space limit alongside `active_blocks_`.
-  uint64_t leaked_blocks_{0};
-  std::vector<uint32_t> free_blocks_;
-  std::unordered_map<SpillSegmentId, SegmentState> segments_;
+  alignas(64) std::atomic<SpillSegmentId> next_segment_id_{1};
+  alignas(64) std::atomic<uint64_t> total_accounted_blocks_{0};
+  alignas(64) std::atomic<uint64_t> peak_active_bytes_{0};
+  alignas(64) std::atomic<uint64_t> total_physical_bytes_{0};
+  alignas(64) std::atomic<uint64_t> peak_physical_file_bytes_{0};
+  alignas(64) std::atomic<uint64_t> global_temp_reserved_bytes_{0};
+  alignas(64) std::atomic<uint64_t> bytes_written_{0};
+  alignas(64) mutable std::atomic<uint64_t> bytes_read_{0};
+  alignas(64) mutable std::atomic<uint64_t> advise_calls_{0};
+  alignas(64) mutable std::atomic<uint64_t> physical_write_ops_{0};
+  alignas(64) mutable std::atomic<uint64_t> physical_read_ops_{0};
 
-  std::atomic<uint64_t> bytes_written_{0};
-  mutable std::atomic<uint64_t> bytes_read_{0};
-  mutable std::atomic<uint64_t> advise_calls_{0};
-  uint64_t current_active_bytes_{0};
-  uint64_t global_temp_reserved_bytes_{0};
-  uint64_t peak_active_bytes_{0};
-  uint64_t physical_file_bytes_{0};
-  uint64_t peak_physical_file_bytes_{0};
-  uint64_t segments_created_{0};
-  uint64_t segments_dropped_{0};
-  uint64_t blocks_reused_{0};
   std::shared_ptr<LifetimeAnchor> alive_anchor_{
       std::make_shared<LifetimeAnchor>()};
 };
 
 // Buffered sequential writer onto one `SpillStore` segment.
 // Holds at most `buffer_bytes` of staging RAM (configurable so high-fanout
-// partitioners remain strictly within small operator budgets). Drops the
-// segment automatically on destruction if destroyed before `Finish()`.
+// partitioners remain strictly within small operator budgets, while callers
+// with ample budget can pass larger multi-block sizes up to
+// `SpillStore::kMaxCoalesceBytes` for coalesced writes). Drops the segment
+// automatically on destruction if destroyed before `Finish()`.
 class SpillSegmentWriter {
  public:
   explicit SpillSegmentWriter(SpillStore* store,
@@ -272,7 +321,9 @@ class SpillSegmentWriter {
 
 // Buffered sequential reader over one `SpillStore` segment (the caller decides
 // when the segment is sealed). Uses at most `buffer_bytes` of read-ahead RAM
-// and releases completed kernel page-cache blocks progressively.
+// (supports multi-block read-ahead up to `SpillStore::kMaxCoalesceBytes` and
+// beyond seamlessly) and releases completed kernel page-cache blocks
+// progressively.
 class SpillSegmentReader {
  public:
   SpillSegmentReader(const SpillStore* store, SpillSegmentId id,

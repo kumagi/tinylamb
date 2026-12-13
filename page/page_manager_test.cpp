@@ -3209,5 +3209,281 @@ TEST_F(PageManagerTest, ConcurrentWriteFuzzyCheckpointAndEvictBatch) {
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
+TEST_F(PageManagerTest, OutOfLineFdCacheLruBoundsInvalidationAndDirSync) {
+  const std::string base = "ool_fd_cache_" + RandomString();
+  OutOfLineStore store(base);
+  store.SetSegmentCapacity(4096);
+  store.SetMaxCachedSegmentFds(3);
+
+  std::vector<OutOfLineValueId> ids;
+  std::vector<std::string> payloads;
+  for (int i = 0; i < 6; ++i) {
+    std::string payload(3200, static_cast<char>('a' + i));
+    uint32_t chunks = 0;
+    uint32_t crc = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        OutOfLineValueId, id,
+        store.StagePendingValue(static_cast<txn_id_t>(i + 1), payload, 1024,
+                                &chunks, &crc));
+    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    ids.push_back(id);
+    payloads.push_back(std::move(payload));
+  }
+
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+
+  EXPECT_GE(store.SegmentCount(), 6U);
+  EXPECT_GE(store.DirSyncCount(), 1U);
+  EXPECT_LE(store.CachedSegmentFdCount(), 3U);
+
+  const uint64_t hits_before = store.FdCacheHits();
+  for (int rep = 0; rep < 3; ++rep) {
+    for (size_t i = 0; i < 3; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(std::string, got,
+                            store.ReadFull(0, ids[i], payloads[i].size()));
+      EXPECT_EQ(got, payloads[i]);
+    }
+  }
+
+  EXPECT_GT(store.FdCacheHits(), hits_before);
+  EXPECT_LE(store.CachedSegmentFdCount(), 3U);
+
+  std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live{ids.back()};
+  const uint64_t dir_sync_before_gc = store.DirSyncCount();
+  ASSIGN_OR_ASSERT_FAIL(OutOfLineGcResult, gc, store.CompactForGc(live));
+  ASSERT_FALSE(gc.reclaimable_segment_ids.empty());
+  store.UnlinkReclaimableSegments(gc.reclaimable_segment_ids);
+
+  EXPECT_GE(store.DirSyncCount(), dir_sync_before_gc);
+  for (const uint64_t seg_id : gc.reclaimable_segment_ids) {
+    EXPECT_FALSE(std::filesystem::exists(store.SegmentPath(seg_id)));
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::string, survivor,
+                        store.ReadFull(0, ids.back(), payloads.back().size()));
+  EXPECT_EQ(survivor, payloads.back());
+
+  store.ResetInMemory();
+
+  EXPECT_EQ(store.CachedSegmentFdCount(), 0U);
+  for (uint64_t sid = 1; sid <= 16; ++sid) {
+    std::error_code ec;
+    std::filesystem::remove(store.SegmentPath(sid), ec);
+  }
+}
+
+TEST_F(PageManagerTest, ShardedBlocksConcurrentAccessAndCheckpoint) {
+  constexpr size_t kNumPages = 128;
+  std::vector<page_id_t> pids;
+  pids.reserve(kNumPages);
+  {
+    Transaction txn = tm_->Begin();
+    for (size_t i = 0; i < kNumPages; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(ref->PageID());
+      ASSERT_TRUE(
+          ref->Insert(txn, "shard_row_" + std::to_string(i)).HasValue());
+      ref.PageUnlock();
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(6);
+  for (int t = 0; t < 6; ++t) {
+    readers.emplace_back([&, t] {
+      Transaction rtxn = tm_->Begin(/*read_only=*/true);
+      for (int iter = 0; iter < 40 && !stop.load(std::memory_order_acquire) &&
+                         !failed.load(std::memory_order_relaxed);
+           ++iter) {
+        const size_t idx =
+            (static_cast<size_t>(t) * 19 + static_cast<size_t>(iter)) %
+            pids.size();
+        auto ref_or = pm_->GetPage(pids[idx], /*shared=*/true);
+        if (!ref_or.HasValue()) {
+          failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+        auto val_or = ref_or.Value()->Read(rtxn, 0);
+        if (!val_or.HasValue() ||
+            val_or.Value() != "shard_row_" + std::to_string(idx)) {
+          failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+      (void)rtxn.PreCommit();
+    });
+  }
+  for (int ck = 0; ck < 4; ++ck) {
+    if (pm_->EvictColdPagesForTest(0) != Status::kSuccess ||
+        pm_->WriteFuzzyCheckpoint(0) != Status::kSuccess) {
+      failed.store(true, std::memory_order_relaxed);
+      break;
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  for (std::thread& th : readers) {
+    th.join();
+  }
+
+  ASSERT_FALSE(failed.load());
+  pm_->DropAllPages();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr, nullptr));
+  Transaction verify_txn = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pids[i], /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, ref->Read(verify_txn, 0));
+    EXPECT_EQ(got, "shard_row_" + std::to_string(i));
+  }
+  ASSERT_SUCCESS(verify_txn.PreCommit());
+}
+
+TEST_F(PageManagerTest, IncrementalLsmCheckpointSkipsUnmodifiedTrees) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  constexpr page_id_t kTreeA = 88001;
+  constexpr page_id_t kTreeB = 88002;
+  const std::string val_a(1024, 'A');
+  const std::string val_b(1024, 'B');
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          pm_->LsmInsert(txn, kTreeA, "ka_" + std::to_string(1000 + i), val_a));
+      ASSERT_SUCCESS(
+          pm_->LsmInsert(txn, kTreeB, "kb_" + std::to_string(1000 + i), val_b));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(kTreeA);
+  pm_->FlushLsmBuffersForTest(kTreeB);
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 2U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 0U);
+
+  auto count_lsm_files = [&]() -> std::vector<std::string> {
+    std::vector<std::string> files;
+    std::error_code ec;
+    const std::filesystem::path db_p(pm_->DbPath());
+    const std::filesystem::path parent = db_p.has_parent_path()
+                                             ? db_p.parent_path()
+                                             : std::filesystem::path(".");
+    const std::string pref = db_p.filename().string() + ".lsm.";
+    for (std::filesystem::directory_iterator it(parent, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      const std::string fn = it->path().filename().string();
+      if (fn.starts_with(pref)) {
+        files.push_back(fn);
+      }
+    }
+    std::ranges::sort(files);
+    return files;
+  };
+  const std::vector<std::string> files_after_ckpt1 = count_lsm_files();
+  ASSERT_EQ(files_after_ckpt1.size(), 1U);
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 0U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 2U);
+  EXPECT_EQ(count_lsm_files(), files_after_ckpt1);
+
+  {
+    Transaction txn = tm_->Begin();
+    ASSERT_SUCCESS(
+        pm_->LsmUpdate(txn, kTreeA, "ka_1000", std::string(1024, 'Z')));
+    ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeA, "ka_9999", "extra_a"));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 1U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 1U);
+  EXPECT_EQ(count_lsm_files().size(), 2U);
+
+  pm_->DropAllPages();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr, nullptr));
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_a0, pm_->LsmRead(kTreeA, "ka_1000"));
+  EXPECT_EQ(got_a0, std::string(1024, 'Z'));
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_a_new,
+                        pm_->LsmRead(kTreeA, "ka_9999"));
+  EXPECT_EQ(got_a_new, "extra_a");
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_b0, pm_->LsmRead(kTreeB, "kb_1000"));
+  EXPECT_EQ(got_b0, val_b);
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_b199, pm_->LsmRead(kTreeB, "kb_1199"));
+  EXPECT_EQ(got_b199, val_b);
+
+  {
+    Transaction txn = tm_->Begin();
+    ASSERT_SUCCESS(
+        pm_->LsmUpdate(txn, kTreeB, "kb_1000", std::string(1024, 'W')));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 1U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 1U);
+  EXPECT_EQ(count_lsm_files().size(), 2U);
+}
+
+TEST_F(PageManagerTest, ReverseLsmScanCursorStreamsAndSeeksBeforeAcrossRuns) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  constexpr page_id_t kTreeId = 88101;
+  const std::string pad(600, 'p');
+
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 180; i += 2) {
+      ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeId,
+                                    "k" + std::to_string(1000 + i),
+                                    "run1_" + std::to_string(i) + "_" + pad));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(kTreeId);
+
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 1; i < 180; i += 2) {
+      ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeId,
+                                    "k" + std::to_string(1000 + i),
+                                    "run2_" + std::to_string(i) + "_" + pad));
+    }
+    ASSERT_SUCCESS(pm_->LsmUpdate(txn, kTreeId, "k1050", "override_50"));
+    ASSERT_SUCCESS(pm_->LsmDelete(txn, kTreeId, "k1052"));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  auto asc =
+      pm_->LsmScanRange(kTreeId, "k1010", "k1160", /*ascending=*/true, nullptr);
+  auto desc_cursor = pm_->OpenLsmScanCursor(kTreeId, "k1010", "k1160", nullptr,
+                                            /*ascending=*/false);
+  ASSERT_NE(desc_cursor, nullptr);
+  std::vector<std::pair<std::string, std::string>> desc_got;
+  std::pair<std::string, std::string> item;
+  while (desc_cursor->Next(&item)) {
+    desc_got.push_back(std::move(item));
+  }
+
+  ASSERT_SUCCESS(desc_cursor->status());
+  std::vector<std::pair<std::string, std::string>> expected_desc(asc.rbegin(),
+                                                                 asc.rend());
+  EXPECT_EQ(desc_got, expected_desc);
+
+  ASSERT_TRUE(desc_cursor->SeekBefore("k1053", &item));
+  EXPECT_EQ(item.first, "k1051");
+  ASSERT_TRUE(desc_cursor->Next(&item));
+  EXPECT_EQ(item.first, "k1050");
+  EXPECT_EQ(item.second, "override_50");
+  EXPECT_FALSE(desc_cursor->SeekBefore("k1010", &item));
+  EXPECT_SUCCESS(desc_cursor->status());
+}
+
 }  // namespace
 }  // namespace tinylamb

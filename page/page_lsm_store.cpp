@@ -925,6 +925,30 @@ Status LsmRunCursor::LoadBlock(size_t bidx) {
 
 Status LsmRunCursor::SeekToFirst() { return LoadBlock(0); }
 
+Status LsmRunCursor::SeekToLast() {
+  if (blocks_.empty()) {
+    block_.reset();
+    block_idx_ = 0;
+    entry_idx_ = 0;
+    return Status::kSuccess;
+  }
+  size_t bidx = blocks_.size() - 1;
+  for (;;) {
+    RETURN_IF_FAIL(LoadBlock(bidx));
+    if (block_ != nullptr && !block_->entries.empty()) {
+      entry_idx_ = block_->entries.size() - 1;
+      return Status::kSuccess;
+    }
+    if (bidx == 0) {
+      block_.reset();
+      block_idx_ = 0;
+      entry_idx_ = 0;
+      return Status::kSuccess;
+    }
+    --bidx;
+  }
+}
+
 Status LsmRunCursor::Seek(std::string_view key) {
   auto it = std::lower_bound(blocks_.begin(), blocks_.end(), key,
                              [](const LsmRunBlockMeta& b, std::string_view k) {
@@ -951,6 +975,48 @@ Status LsmRunCursor::Seek(std::string_view key) {
   return Status::kSuccess;
 }
 
+Status LsmRunCursor::SeekForPrev(std::string_view key) {
+  if (blocks_.empty()) {
+    block_.reset();
+    block_idx_ = 0;
+    entry_idx_ = 0;
+    return Status::kSuccess;
+  }
+  auto it = std::lower_bound(blocks_.begin(), blocks_.end(), key,
+                             [](const LsmRunBlockMeta& b, std::string_view k) {
+                               return b.last_key < k;
+                             });
+  if (it == blocks_.end()) {
+    return SeekToLast();
+  }
+  const auto bidx = static_cast<size_t>(std::distance(blocks_.begin(), it));
+  RETURN_IF_FAIL(LoadBlock(bidx));
+  if (block_ != nullptr && !block_->entries.empty()) {
+    auto eit = std::upper_bound(
+        block_->entries.begin(), block_->entries.end(), key,
+        [](std::string_view k, const LsmRunEntry& e) { return k < e.key; });
+    if (eit != block_->entries.begin()) {
+      --eit;
+      entry_idx_ =
+          static_cast<size_t>(std::distance(block_->entries.begin(), eit));
+      return Status::kSuccess;
+    }
+  }
+  size_t prev_bidx = bidx;
+  while (prev_bidx > 0) {
+    --prev_bidx;
+    RETURN_IF_FAIL(LoadBlock(prev_bidx));
+    if (block_ != nullptr && !block_->entries.empty()) {
+      entry_idx_ = block_->entries.size() - 1;
+      return Status::kSuccess;
+    }
+  }
+  block_.reset();
+  block_idx_ = 0;
+  entry_idx_ = 0;
+  return Status::kSuccess;
+}
+
 Status LsmRunCursor::Next() {
   if (block_ == nullptr) {
     return Status::kSuccess;
@@ -959,6 +1025,29 @@ Status LsmRunCursor::Next() {
   if (entry_idx_ >= block_->entries.size()) {
     return LoadBlock(block_idx_ + 1);
   }
+  return Status::kSuccess;
+}
+
+Status LsmRunCursor::Prev() {
+  if (block_ == nullptr) {
+    return Status::kSuccess;
+  }
+  if (entry_idx_ > 0) {
+    --entry_idx_;
+    return Status::kSuccess;
+  }
+  size_t bidx = block_idx_;
+  while (bidx > 0) {
+    --bidx;
+    RETURN_IF_FAIL(LoadBlock(bidx));
+    if (block_ != nullptr && !block_->entries.empty()) {
+      entry_idx_ = block_->entries.size() - 1;
+      return Status::kSuccess;
+    }
+  }
+  block_.reset();
+  block_idx_ = 0;
+  entry_idx_ = 0;
   return Status::kSuccess;
 }
 
@@ -993,8 +1082,8 @@ Status MergeLsmSourcesToFd(
   std::vector<LsmRunCursor> cursors;
   cursors.reserve(runs.size());
   for (const LsmRunSpec& r : runs) {
-    cursors.emplace_back(in_fd, in_file_mu, cache, r.run_id, r.blocks, 0,
-                         /*populate_cache=*/false);
+    cursors.emplace_back(r.fd >= 0 ? r.fd : in_fd, in_file_mu, cache, r.run_id,
+                         r.blocks, 0, /*populate_cache=*/false);
     RETURN_IF_FAIL(cursors.back().SeekToFirst());
   }
 
