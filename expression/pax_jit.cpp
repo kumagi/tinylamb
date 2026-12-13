@@ -707,7 +707,11 @@ std::unique_ptr<llvm::orc::LLJIT> CompileModuleO3(
     return nullptr;
   }
   module->setDataLayout((*machine)->createDataLayout());
+#if LLVM_VERSION_MAJOR >= 21
   module->setTargetTriple(target->getTargetTriple());
+#else
+  module->setTargetTriple(target->getTargetTriple().str());
+#endif
   for (auto& fn : *module) {
     if (!fn.isDeclaration()) {
       fn.addFnAttr("target-cpu", target->getCPU());
