@@ -189,7 +189,6 @@ class JitInt64Kernels {
       BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjectionChecked();
   static std::optional<JitInt64Kernels> CompileSumChecked();
-  static void WarmUpAll();
 
   // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
   //   (zonemap_prefix_sum_masked_sound)
@@ -361,7 +360,6 @@ class JitBranchlessProgram {
   static void ResetFastComposeStats() noexcept;
 
   [[nodiscard]] double CompileMilliseconds() const noexcept;
-  [[nodiscard]] bool HasUncheckedFastPath() const noexcept;
   [[nodiscard]] size_t CompiledVariantCountForTest() const noexcept;
 
  private:

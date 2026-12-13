@@ -5786,7 +5786,8 @@ EncodedCol EncWaveletRI64(const std::vector<int64_t>& vals) {
   const size_t stride = (static_cast<size_t>(n) + 7) / 8;
   const uint32_t rank_count = WaveletRRankCount(n);
   e.scheme = Scheme::kWaveletR;
-  e.buf.reserve(e.buf.size() + (static_cast<size_t>(width) * rank_count * 2));
+  const size_t base_size = e.buf.size();
+  e.buf.reserve(base_size + (static_cast<size_t>(width) * rank_count * 2));
   for (uint32_t level = 0; level < width; ++level) {
     const char* bitmap =
         e.buf.data() + 9 + (static_cast<size_t>(level) * stride);

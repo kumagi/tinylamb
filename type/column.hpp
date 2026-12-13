@@ -24,7 +24,6 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "page/row_position.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
 #include "value_type.hpp"

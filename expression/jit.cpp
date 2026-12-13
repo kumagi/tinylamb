@@ -2309,27 +2309,6 @@ double JitInt64Kernels::CompileMilliseconds() const {
   return impl_ ? impl_->compile_ms : 0.0;
 }
 
-void JitInt64Kernels::WarmUpAll() {
-#ifdef TINYLAMB_HAS_LLVM
-  static std::once_flag warmed;
-  std::call_once(warmed, [] {
-    (void)CompileFilter(BinaryOperation::kEquals);
-    (void)CompileFilter(BinaryOperation::kNotEquals);
-    (void)CompileFilter(BinaryOperation::kLessThan);
-    (void)CompileFilter(BinaryOperation::kLessThanEquals);
-    (void)CompileFilter(BinaryOperation::kGreaterThan);
-    (void)CompileFilter(BinaryOperation::kGreaterThanEquals);
-    (void)CompileSum();
-    (void)CompileMaskedSum();
-    (void)CompileProjection();
-    // These are the kernels production actually uses (projection/aggregation);
-    // omitting them left the first large query paying the JIT cost.
-    (void)CompileSumChecked();
-    (void)CompileProjectionChecked();
-  });
-#endif
-}
-
 // ============================================================================
 // Proof-backed General Branchless Bytecode JIT (`JitBranchlessProgram`)
 // ============================================================================
@@ -5174,10 +5153,6 @@ double JitBranchlessProgram::CompileMilliseconds() const noexcept {
                      impl_->compile_ns_.load(std::memory_order_relaxed)) /
                      1e6
                : 0.0;
-}
-
-bool JitBranchlessProgram::HasUncheckedFastPath() const noexcept {
-  return impl_ != nullptr;
 }
 
 size_t JitBranchlessProgram::CompiledVariantCountForTest() const noexcept {

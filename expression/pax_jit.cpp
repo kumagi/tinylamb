@@ -743,6 +743,75 @@ KernelOwnerPtr CompileKernelOwner(std::unique_ptr<llvm::Module> module,
   return owner;
 }
 
+template <typename CacheT, typename KeyT, typename BuildFn>
+KernelOwnerPtr LookupCachedKernelOwner(CacheT& cache, const KeyT& key,
+                                       double* compile_ms, BuildFn&& build_fn) {
+  bool cache_hit = false;
+  auto owner = cache.GetOrCompile(key, std::forward<BuildFn>(build_fn),
+                                  KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
+    *compile_ms += owner->compile_ms;
+  }
+  return owner;
+}
+
+template <typename Fn, typename CacheT, typename TlsCacheT, typename KeyT,
+          typename BuildFn>
+KernelLease<Fn> LookupTlsKernelLease(CacheT& cache, TlsCacheT& tl_cache,
+                                     const KeyT& key, double* compile_ms,
+                                     BuildFn&& build_fn) {
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<Fn>(std::move(hit));
+  }
+  auto owner = LookupCachedKernelOwner(cache, key, compile_ms,
+                                       std::forward<BuildFn>(build_fn));
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
+  }
+  return KernelLease<Fn>(std::move(owner));
+}
+
+// Bundles LLVMContext + Module + IRBuilder + common LLVM types for one
+// compiled kernel so builders share identical module setup & compilation.
+struct JitKernelUnit {
+  std::unique_ptr<llvm::LLVMContext> ctx;
+  std::unique_ptr<llvm::Module> mod;
+  llvm::IRBuilder<> b;
+  llvm::Type* i1;
+  llvm::Type* i8;
+  llvm::Type* i16;
+  llvm::Type* i32;
+  llvm::Type* i64;
+  llvm::Type* f64;
+  llvm::Type* ptr;
+  std::string symbol;
+
+  explicit JitKernelUnit(llvm::StringRef module_name,
+                         std::string_view symbol_name = {})
+      : ctx(std::make_unique<llvm::LLVMContext>()),
+        mod(CreateJitModule(module_name, *ctx)),
+        b(*ctx),
+        i1(b.getInt1Ty()),
+        i8(b.getInt8Ty()),
+        i16(b.getInt16Ty()),
+        i32(b.getInt32Ty()),
+        i64(b.getInt64Ty()),
+        f64(b.getDoubleTy()),
+        ptr(llvm::PointerType::get(*ctx, 0)),
+        symbol(symbol_name.empty() ? std::string(module_name)
+                                   : std::string(symbol_name)) {}
+
+  llvm::Function* CreateFn(llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args) {
+    return llvm::Function::Create(llvm::FunctionType::get(ret, args, false),
+                                  llvm::Function::ExternalLinkage, symbol,
+                                  mod.get());
+  }
+
+  KernelOwnerPtr Compile(std::string_view dump_tag = {}) {
+    return CompileKernelOwner(std::move(mod), std::move(ctx), symbol, dump_tag);
+  }
+};
+
 // Emit fast MSB-first bit unpack of compile-time constant width `w` (1..56)
 // assuming `byte_off + 8 <= payload_bytes`.
 llvm::Value* EmitFastUnpackMsb(llvm::IRBuilder<>& b, llvm::Module* mod,
@@ -951,10 +1020,8 @@ auto& g_bitweave_filter_sum_cache =
         128, 4ULL * 1024 * 1024);
 
 KernelOwnerPtr GetBitWeaveFilterSumKernel(uint32_t w, double* compile_ms) {
-  bool cache_hit = false;
-  auto owner = g_bitweave_filter_sum_cache.GetOrCompile(
-      w,
-      [w]() -> KernelOwnerPtr {
+  return LookupCachedKernelOwner(
+      g_bitweave_filter_sum_cache, w, compile_ms, [w]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bw_fsum", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -1039,12 +1106,7 @@ KernelOwnerPtr GetBitWeaveFilterSumKernel(uint32_t w, double* compile_ms) {
         b.CreateRet(cnt_tail);
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_fsum");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // --- 1B. ForBp Filter+Count+Sum (specialized on bpv in {1,2,3,4,8}) ---
@@ -1058,10 +1120,8 @@ auto& g_forbp_filter_sum_cache =
         64, 2ULL * 1024 * 1024);
 
 KernelOwnerPtr GetForBpFilterSumKernel(uint32_t bpv, double* compile_ms) {
-  bool cache_hit = false;
-  auto owner = g_forbp_filter_sum_cache.GetOrCompile(
-      bpv,
-      [bpv]() -> KernelOwnerPtr {
+  return LookupCachedKernelOwner(
+      g_forbp_filter_sum_cache, bpv, compile_ms, [bpv]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_forbp_fsum", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -1207,12 +1267,7 @@ KernelOwnerPtr GetForBpFilterSumKernel(uint32_t bpv, double* compile_ms) {
         b.CreateRet(final_cnt);
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "forbp_fsum");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // --- 1C. Dict/OpDict Filter+Count+Sum (specialized on code width `cw`, <= 64
@@ -1231,9 +1286,8 @@ auto& g_dict64_filter_sum_cache =
 KernelOwnerPtr GetDict64FilterSumKernel(uint32_t cw, bool need_sum,
                                         double* compile_ms) {
   const uint32_t key = (cw << 1U) | (need_sum ? 1U : 0U);
-  bool cache_hit = false;
-  auto owner = g_dict64_filter_sum_cache.GetOrCompile(
-      key,
+  return LookupCachedKernelOwner(
+      g_dict64_filter_sum_cache, key, compile_ms,
       [cw, need_sum]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_dict64_fsum", *ctx);
@@ -1330,12 +1384,7 @@ KernelOwnerPtr GetDict64FilterSumKernel(uint32_t cw, bool need_sum,
 
         return CompileKernelOwner(std::move(mod), std::move(ctx),
                                   "dict64_fsum");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // --- 1D. EliasFano Monotone Filter+Count+Sum (specialized on low-bits `l`) ---
@@ -1352,10 +1401,8 @@ auto& g_ef_filter_sum_cache =
         128, 4ULL * 1024 * 1024);
 
 KernelOwnerPtr GetEliasFanoFilterSumKernel(uint32_t l, double* compile_ms) {
-  bool cache_hit = false;
-  auto owner = g_ef_filter_sum_cache.GetOrCompile(
-      l,
-      [l]() -> KernelOwnerPtr {
+  return LookupCachedKernelOwner(
+      g_ef_filter_sum_cache, l, compile_ms, [l]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_ef_fsum", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -1498,12 +1545,7 @@ KernelOwnerPtr GetEliasFanoFilterSumKernel(uint32_t l, double* compile_ms) {
         b.CreateRet(final_c);
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "ef_fsum");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // --- 1E. Lane (nexc == 0) Filter+Count+Sum (specialized on lane count `nd`)
@@ -1518,10 +1560,8 @@ auto& g_lane_filter_sum_cache =
         64, 2ULL * 1024 * 1024);
 
 KernelOwnerPtr GetLaneFilterSumKernel(uint32_t nd, double* compile_ms) {
-  bool cache_hit = false;
-  auto owner = g_lane_filter_sum_cache.GetOrCompile(
-      nd,
-      [nd]() -> KernelOwnerPtr {
+  return LookupCachedKernelOwner(
+      g_lane_filter_sum_cache, nd, compile_ms, [nd]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_lane_fsum", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -1624,12 +1664,7 @@ KernelOwnerPtr GetLaneFilterSumKernel(uint32_t nd, double* compile_ms) {
         b.CreateRet(cnt_t);
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "lane_fsum");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // ============================================================================
@@ -1763,12 +1798,8 @@ KernelLease<BitWeaveMaskFn> GetBitWeaveMaskKernel(uint32_t w, bool and_mode,
   static thread_local jit_detail::BoundedTlsJitCache<uint32_t, KernelOwnerPtr,
                                                      64>
       tl_cache;
-  if (auto hit = tl_cache.Lookup(key)) {
-    return KernelLease<BitWeaveMaskFn>(std::move(hit));
-  }
-  bool cache_hit = false;
-  auto owner = g_bw_mask_cache.GetOrCompile(
-      key,
+  return LookupTlsKernelLease<BitWeaveMaskFn>(
+      g_bw_mask_cache, tl_cache, key, compile_ms,
       [w, and_mode]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bw_mask", *ctx);
@@ -1978,15 +2009,7 @@ KernelLease<BitWeaveMaskFn> GetBitWeaveMaskKernel(uint32_t w, bool and_mode,
         b.CreateRet(b.CreateTrunc(total_alive, i32));
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_mask");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  if (owner && owner->fn_ptr != nullptr) {
-    tl_cache.Insert(key, owner);
-  }
-  return KernelLease<BitWeaveMaskFn>(std::move(owner));
+      });
 }
 
 // Dict/OpDict (INT64 or VARCHAR, ncodes <= 64) -> 1024-bit selection mask JIT.
@@ -2005,12 +2028,8 @@ KernelLease<Dict64MaskFn> GetDict64MaskKernel(uint32_t cw, bool and_mode,
   static thread_local jit_detail::BoundedTlsJitCache<uint32_t, KernelOwnerPtr,
                                                      64>
       tl_cache;
-  if (auto hit = tl_cache.Lookup(key)) {
-    return KernelLease<Dict64MaskFn>(std::move(hit));
-  }
-  bool cache_hit = false;
-  auto owner = g_dict64_mask_cache.GetOrCompile(
-      key,
+  return LookupTlsKernelLease<Dict64MaskFn>(
+      g_dict64_mask_cache, tl_cache, key, compile_ms,
       [cw, and_mode]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_dict64_mask", *ctx);
@@ -2204,15 +2223,7 @@ KernelLease<Dict64MaskFn> GetDict64MaskKernel(uint32_t cw, bool and_mode,
 
         return CompileKernelOwner(std::move(mod), std::move(ctx),
                                   "dict64_mask");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  if (owner && owner->fn_ptr != nullptr) {
-    tl_cache.Insert(key, owner);
-  }
-  return KernelLease<Dict64MaskFn>(std::move(owner));
+      });
 }
 
 // ============================================================================
@@ -2464,9 +2475,8 @@ KernelOwnerPtr GetCompressedMonoAggKernel(uint8_t mode, ColReadKind k0,
       (static_cast<uint64_t>(k0) << 32U) | (static_cast<uint64_t>(w0) << 24U) |
       (static_cast<uint64_t>(k1) << 16U) | (static_cast<uint64_t>(w1) << 8U) |
       (all_inside ? 2ULL : 0ULL) | (use_i64 ? 1ULL : 0ULL);
-  bool cache_hit = false;
-  auto owner = g_mono_agg_cache.GetOrCompile(
-      key,
+  return LookupCachedKernelOwner(
+      g_mono_agg_cache, key, compile_ms,
       [mode, k0, w0, k1, w1, all_inside, use_i64]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_mono_agg", *ctx);
@@ -2682,12 +2692,7 @@ KernelOwnerPtr GetCompressedMonoAggKernel(uint8_t mode, ColReadKind k0,
         b.CreateRetVoid();
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "mono_agg");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // ============================================================================
@@ -2752,9 +2757,8 @@ KernelOwnerPtr GetQ1FusedKernel(uint8_t rf_cw, uint8_t ls_cw,
                        (static_cast<uint64_t>(disc_w) << 10U) |
                        (static_cast<uint64_t>(tax_w) << 2U) |
                        (all_inside ? 2ULL : 0ULL) | (use_i64 ? 1ULL : 0ULL);
-  bool cache_hit = false;
-  auto owner = g_q1_fused_cache.GetOrCompile(
-      key,
+  return LookupCachedKernelOwner(
+      g_q1_fused_cache, key, compile_ms,
       [rf_cw, ls_cw, qty_kind, qty_w, ext_bpv, disc_w, tax_w, all_inside,
        use_i64]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -3029,12 +3033,7 @@ KernelOwnerPtr GetQ1FusedKernel(uint8_t rf_cw, uint8_t ls_cw,
         b.CreateRetVoid();
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "q1_fused");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  return owner;
+      });
 }
 
 // Helper: prepare a CompressedColDesc for a row-group column (with optional
@@ -3249,12 +3248,8 @@ KernelLease<Fn> LookupUniversalKernelLease(uint64_t key, double* compile_ms,
   static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
                                                      64>
       tl_cache;
-  if (auto hit = tl_cache.Lookup(key)) {
-    return KernelLease<Fn>(std::move(hit));
-  }
-  bool cache_hit = false;
-  auto owner = g_universal_kernel_cache.GetOrCompile(
-      key,
+  return LookupTlsKernelLease<Fn>(
+      g_universal_kernel_cache, tl_cache, key, compile_ms,
       [&]() -> KernelOwnerPtr {
         const auto t0 = Clock::now();
         auto built = build_fn();
@@ -3264,31 +3259,21 @@ KernelLease<Fn> LookupUniversalKernelLease(uint64_t key, double* compile_ms,
                   .count();
         }
         return built;
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  if (owner && owner->fn_ptr != nullptr) {
-    tl_cache.Insert(key, owner);
-  }
-  return KernelLease<Fn>(std::move(owner));
+      });
 }
 
 KernelLease<PlainFilterSumFn> GetPlainFilterSumKernel(double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kPlainFilterSum, 0U);
   return LookupUniversalKernelLease<PlainFilterSumFn>(key, compile_ms, []() {
-    auto ctx = std::make_unique<llvm::LLVMContext>();
-    auto mod = CreateJitModule("pax_plain_fs", *ctx);
-    llvm::IRBuilder<> b(*ctx);
-    auto* i32 = llvm::Type::getInt32Ty(*ctx);
-    auto* i64 = llvm::Type::getInt64Ty(*ctx);
+    JitKernelUnit u("pax_plain_fs");
+    auto& ctx = u.ctx;
+    auto& mod = u.mod;
+    auto& b = u.b;
+    auto* i32 = u.i32;
+    auto* i64 = u.i64;
     auto* i128 = llvm::Type::getInt128Ty(*ctx);
-    auto* ptr = llvm::PointerType::get(*ctx, 0);
-    auto* fn = llvm::Function::Create(
-        llvm::FunctionType::get(i64, {ptr, i32, i64, i64, ptr, ptr}, false),
-        llvm::Function::ExternalLinkage, "pax_plain_fs", mod.get());
+    auto* fn = u.CreateFn(i64, {u.ptr, i32, i64, i64, u.ptr, u.ptr});
     auto* data_p = fn->getArg(0);
     auto* n_arg = fn->getArg(1);
     auto* lo_arg = fn->getArg(2);
@@ -3387,7 +3372,7 @@ KernelLease<PlainFilterSumFn> GetPlainFilterSumKernel(double* compile_ms) {
         sum_hi_p);
     b.CreateRet(cnt_phi);
 
-    return CompileKernelOwner(std::move(mod), std::move(ctx), "pax_plain_fs");
+    return u.Compile();
   });
 }
 
@@ -3395,15 +3380,13 @@ KernelLease<PlainMaskFn> GetPlainMaskKernel(bool and_mode, double* compile_ms) {
   const uint64_t key = MakeUniversalKernelKey(UniversalKernelKind::kPlainMask,
                                               and_mode ? 1U : 0U);
   return LookupUniversalKernelLease<PlainMaskFn>(key, compile_ms, [and_mode]() {
-    auto ctx = std::make_unique<llvm::LLVMContext>();
-    auto mod = CreateJitModule("pax_plain_mask", *ctx);
-    llvm::IRBuilder<> b(*ctx);
-    auto* i32 = llvm::Type::getInt32Ty(*ctx);
-    auto* i64 = llvm::Type::getInt64Ty(*ctx);
-    auto* ptr = llvm::PointerType::get(*ctx, 0);
-    auto* fn = llvm::Function::Create(
-        llvm::FunctionType::get(i32, {ptr, i32, i64, i64, ptr}, false),
-        llvm::Function::ExternalLinkage, "pax_plain_mask", mod.get());
+    JitKernelUnit u("pax_plain_mask");
+    auto& ctx = u.ctx;
+    auto& mod = u.mod;
+    auto& b = u.b;
+    auto* i32 = u.i32;
+    auto* i64 = u.i64;
+    auto* fn = u.CreateFn(i32, {u.ptr, i32, i64, i64, u.ptr});
     auto* data_p = fn->getArg(0);
     auto* n_arg = fn->getArg(1);
     auto* lo_arg = fn->getArg(2);
@@ -3505,7 +3488,7 @@ KernelLease<PlainMaskFn> GetPlainMaskKernel(bool and_mode, double* compile_ms) {
     res->addIncoming(next_alive, wstore);
     b.CreateRet(res);
 
-    return CompileKernelOwner(std::move(mod), std::move(ctx), "pax_plain_mask");
+    return u.Compile();
   });
 }
 
@@ -6923,12 +6906,8 @@ KernelLease<AlpDoubleAggFn> GetAlpDoubleAggKernel(PaxDoubleAggShape shape,
   static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
                                                      64>
       tl_cache;
-  if (auto hit = tl_cache.Lookup(key)) {
-    return KernelLease<AlpDoubleAggFn>(std::move(hit));
-  }
-  bool cache_hit = false;
-  auto owner = g_alp_double_agg_cache.GetOrCompile(
-      key,
+  return LookupTlsKernelLease<AlpDoubleAggFn>(
+      g_alp_double_agg_cache, tl_cache, key, compile_ms,
       [shape, k0, w0, k1, w1, k2, w2, all_inside]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_alp_dagg", *ctx);
@@ -7205,15 +7184,7 @@ KernelLease<AlpDoubleAggFn> GetAlpDoubleAggKernel(PaxDoubleAggShape shape,
         b.CreateRet(res_f64);
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "alp_dagg");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  if (owner && owner->fn_ptr != nullptr) {
-    tl_cache.Insert(key, owner);
-  }
-  return KernelLease<AlpDoubleAggFn>(std::move(owner));
+      });
 }
 
 // True single-pass Loop-Fused Filter + Aggregate JIT kernel for 1 INT64
@@ -7244,12 +7215,8 @@ KernelLease<FusedQ6BitWeaveFn> GetFusedQ6BitWeaveKernel(
   static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
                                                      64>
       tl_cache;
-  if (auto hit = tl_cache.Lookup(key)) {
-    return KernelLease<FusedQ6BitWeaveFn>(std::move(hit));
-  }
-  bool cache_hit = false;
-  auto owner = g_fused_q6_cache.GetOrCompile(
-      key,
+  return LookupTlsKernelLease<FusedQ6BitWeaveFn>(
+      g_fused_q6_cache, tl_cache, key, compile_ms,
       [w_sd, w_d0, w_d1, w_ext, sd_all_inside]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_fused_q6", *ctx);
@@ -7446,15 +7413,7 @@ KernelLease<FusedQ6BitWeaveFn> GetFusedQ6BitWeaveKernel(
             b.CreateFMul(b.CreateSIToFP(final_acc, f64), arg_inv_denom));
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "fused_q6");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  if (owner && owner->fn_ptr != nullptr) {
-    tl_cache.Insert(key, owner);
-  }
-  return KernelLease<FusedQ6BitWeaveFn>(std::move(owner));
+      });
 }
 
 // Production SQL DOUBLE-domain TPC-H Q1 fused GROUP BY + 6-aggregate JIT
@@ -7608,12 +7567,8 @@ KernelLease<Q1DoubleFusedFn> GetQ1DoubleFusedKernel(
   static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
                                                      64>
       tl_cache;
-  if (auto hit = tl_cache.Lookup(key)) {
-    return KernelLease<Q1DoubleFusedFn>(std::move(hit));
-  }
-  bool cache_hit = false;
-  auto owner = g_q1_double_cache.GetOrCompile(
-      key,
+  return LookupTlsKernelLease<Q1DoubleFusedFn>(
+      g_q1_double_cache, tl_cache, key, compile_ms,
       [rf_cw, ls_cw, qty_k, qty_w, ext_k, ext_w, disc_k, disc_w, tax_k, tax_w,
        all_inside]() -> KernelOwnerPtr {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -7866,15 +7821,7 @@ KernelLease<Q1DoubleFusedFn> GetQ1DoubleFusedKernel(
         b.CreateRetVoid();
 
         return CompileKernelOwner(std::move(mod), std::move(ctx), "q1_dbl");
-      },
-      KernelOwnerBytes, &cache_hit);
-  if (!cache_hit && owner && compile_ms != nullptr) {
-    *compile_ms += owner->compile_ms;
-  }
-  if (owner && owner->fn_ptr != nullptr) {
-    tl_cache.Insert(key, owner);
-  }
-  return KernelLease<Q1DoubleFusedFn>(std::move(owner));
+      });
 }
 
 #endif  // TINYLAMB_HAS_LLVM
@@ -8649,405 +8596,6 @@ RegionSlice SubRegionToSlice(const PaxNativeSubRegion& sub) noexcept {
 }
 
 }  // namespace
-
-uint32_t PaxCompressedJit::FilterMaskSubRegion(const PaxNativeSubRegion& sub,
-                                               const PaxIntRangePred& pred,
-                                               bool and_mode,
-                                               uint64_t* mask_words,
-                                               PaxJitStats* stats) {
-  PaxJitStats local_stats;
-  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
-  ScopedPaxJitQueryDeltaRecord query_rec(st);
-  const uint32_t n = sub.row_count;
-  const uint32_t nwords = (n + 63) / 64;
-  if (n == 0 || mask_words == nullptr) {
-    return 0;
-  }
-  if (query_rec.IsRoot()) {
-    ++st->rgs_total;
-  }
-  const ClosedRange r = NormalizeRange(pred);
-  if (r.empty) {
-    std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-    ++st->rgs_pruned_empty;
-    return 0;
-  }
-#ifdef TINYLAMB_HAS_LLVM
-  const RegionSlice reg = SubRegionToSlice(sub);
-  if (reg.scheme == PaxChunk::Scheme::kConst && reg.Size() >= 8) {
-    const auto v = static_cast<int64_t>(ReadBE64(reg.begin));
-    if (v < r.lo || v > r.hi) {
-      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-      ++st->rgs_pruned_empty;
-      return 0;
-    }
-    RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-    if (!and_mode) {
-      for (uint32_t wi = 0; wi < nwords; ++wi) {
-        const uint32_t rem = n - (wi * 64);
-        mask_words[wi] = (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
-      }
-      return n;
-    }
-    return PopcountMaskWords(mask_words, nwords);
-  }
-  if (reg.scheme == PaxChunk::Scheme::kBitWeave && reg.Size() >= 9) {
-    const auto base = static_cast<int64_t>(ReadBE64(reg.begin));
-    const uint32_t w = static_cast<uint8_t>(reg.begin[8]);
-    if (w >= 1 && w <= 56) {
-      const uint64_t max_off = (uint64_t{1} << w) - 1ULL;
-      uint64_t u_lo = 0, u_hi = 0;
-      const int proj = ProjectRangeToOffset(r, base, max_off, &u_lo, &u_hi);
-      if (proj == 0) {
-        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-        ++st->rgs_pruned_empty;
-        return 0;
-      }
-      if (proj == 1) {
-        ++st->rgs_pruned_full;
-        if (!and_mode) {
-          for (uint32_t wi = 0; wi < nwords; ++wi) {
-            const uint32_t rem = n - (wi * 64);
-            mask_words[wi] =
-                (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
-          }
-          return n;
-        }
-        return PopcountMaskWords(mask_words, nwords);
-      }
-      if (proj == 2) {
-        if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
-          const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
-          RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-          return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
-                    u_lo, u_hi - u_lo, mask_words);
-        }
-      }
-    }
-  }
-  if (reg.scheme == PaxChunk::Scheme::kForBp && reg.param >= 1 &&
-      reg.param <= 8 &&
-      reg.Size() >= 8 + (static_cast<size_t>(n) * reg.param)) {
-    const auto base = static_cast<int64_t>(ReadBE64(reg.begin));
-    const uint64_t max_off =
-        (reg.param == 8) ? ~0ULL : ((uint64_t{1} << (8U * reg.param)) - 1ULL);
-    uint64_t u_lo = 0, u_hi = 0;
-    const int proj = ProjectRangeToOffset(r, base, max_off, &u_lo, &u_hi);
-    if (proj == 0) {
-      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-      ++st->rgs_pruned_empty;
-      return 0;
-    }
-    if (proj == 1) {
-      ++st->rgs_pruned_full;
-      if (!and_mode) {
-        for (uint32_t wi = 0; wi < nwords; ++wi) {
-          const uint32_t rem = n - (wi * 64);
-          mask_words[wi] = (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
-        }
-        return n;
-      }
-      return PopcountMaskWords(mask_words, nwords);
-    }
-    if (proj == 2) {
-      if (auto fn = GetForBpMaskKernel(reg.param, and_mode, &st->compile_ms)) {
-        RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
-                  u_hi - u_lo, mask_words);
-      }
-    }
-  }
-  if (reg.scheme == PaxChunk::Scheme::kDict ||
-      reg.scheme == PaxChunk::Scheme::kOpDict) {
-    const auto pd = ParseIntDict(reg);
-    if (pd.valid && pd.ncodes > 0 && pd.ncodes <= 64 && pd.cw >= 1 &&
-        pd.cw <= 56) {
-      uint64_t pass_mask = 0;
-      for (uint16_t c = 0; c < pd.ncodes; ++c) {
-        const auto v = static_cast<int64_t>(
-            ReadBE64(pd.dict_be64 + (static_cast<size_t>(c) * 8)));
-        if (v >= r.lo && v <= r.hi) {
-          pass_mask |= (uint64_t{1} << c);
-        }
-      }
-      if (pass_mask == 0) {
-        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-        ++st->rgs_pruned_empty;
-        return 0;
-      }
-      if (auto fn = GetDict64MaskKernel(pd.cw, and_mode, &st->compile_ms)) {
-        const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
-        RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-        return fn(pd.codes, n, safe_n, pass_mask, mask_words);
-      }
-    }
-  }
-  if (reg.scheme == PaxChunk::Scheme::kPlain &&
-      reg.Size() >= static_cast<size_t>(n) * 8) {
-    if (auto fn = GetPlainMaskKernel(and_mode, &st->compile_ms)) {
-      RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-      return fn(reinterpret_cast<const uint8_t*>(reg.begin), n, r.lo, r.hi,
-                mask_words);
-    }
-  }
-  if (reg.scheme == PaxChunk::Scheme::kBitmap &&
-      reg.Size() >= 16 + ((static_cast<size_t>(n) + 7) / 8)) {
-    const auto tval = static_cast<int64_t>(ReadBE64(reg.begin));
-    const auto fval = static_cast<int64_t>(ReadBE64(reg.begin + 8));
-    const bool tok = (tval >= r.lo && tval <= r.hi);
-    const bool fok = (fval >= r.lo && fval <= r.hi);
-    if (!tok && !fok) {
-      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-      ++st->rgs_pruned_empty;
-      return 0;
-    }
-    if (tok && fok) {
-      ++st->rgs_pruned_full;
-      if (!and_mode) {
-        for (uint32_t wi = 0; wi < nwords; ++wi) {
-          const uint32_t rem = n - (wi * 64);
-          mask_words[wi] = (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
-        }
-        return n;
-      }
-      return PopcountMaskWords(mask_words, nwords);
-    }
-    if (auto fn =
-            GetBitmapMaskKernel(/*invert=*/!tok, and_mode, &st->compile_ms)) {
-      RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-      return fn(reinterpret_cast<const uint8_t*>(reg.begin + 16), n,
-                mask_words);
-    }
-  }
-  if (n <= PaxChunk::kRowGroupSize && reg.begin != nullptr) {
-    if (auto fn = GetUniversalIntMaskKernel(and_mode, &st->compile_ms)) {
-      RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterIntMask, n,
-                            static_cast<uint64_t>(n) * sizeof(int64_t));
-      return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
-                static_cast<uint32_t>(reg.scheme), reg.param, n, r.lo, r.hi,
-                mask_words);
-    }
-  }
-#endif
-  RecordFallbackDecomp(st, sub.scheme, PaxJitOpKind::kFilterIntMask, n,
-                       static_cast<uint64_t>(n) * sizeof(int64_t));
-  std::vector<int64_t> tmp(n, 0);
-  if (!DecodePaxSubRegionNumeric(sub.bytes.data(), sub.bytes.size(), sub.scheme,
-                                 sub.param, n, tmp.data())) {
-    std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-    return 0;
-  }
-  uint32_t alive = 0;
-  for (uint32_t wi = 0; wi < nwords; ++wi) {
-    const uint32_t base_r = wi * 64;
-    const uint32_t wlen = std::min<uint32_t>(64, n - base_r);
-    uint64_t word = 0;
-    for (uint32_t bi = 0; bi < wlen; ++bi) {
-      const int64_t v = tmp[base_r + bi];
-      if (v >= r.lo && v <= r.hi) {
-        word |= (uint64_t{1} << bi);
-      }
-    }
-    const uint64_t out_w = and_mode ? (mask_words[wi] & word) : word;
-    mask_words[wi] = out_w;
-    alive += static_cast<uint32_t>(std::popcount(out_w));
-  }
-  return alive;
-}
-
-uint32_t PaxCompressedJit::FilterMaskDoubleSubRegion(
-    const PaxNativeSubRegion& sub, const PaxDoubleRangePred& pred,
-    bool and_mode, uint64_t* mask_words, PaxJitStats* stats) {
-  PaxJitStats local_stats;
-  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
-  ScopedPaxJitQueryDeltaRecord query_rec(st);
-  const uint32_t n = sub.row_count;
-  const uint32_t nwords = (n + 63) / 64;
-  if (n == 0 || mask_words == nullptr) {
-    return 0;
-  }
-  if (query_rec.IsRoot()) {
-    ++st->rgs_total;
-  }
-#ifdef TINYLAMB_HAS_LLVM
-  const RegionSlice reg = SubRegionToSlice(sub);
-  const auto alp = ParseZeroExcAlp(reg);
-  if (alp.valid) {
-    ClosedRange mr;
-    if (DoubleRangeToAlpMantissaRange(pred, alp.exp, &mr)) {
-      if (mr.empty) {
-        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-        ++st->rgs_pruned_empty;
-        return 0;
-      }
-      if (alp.backend == PaxChunk::Scheme::kBitWeave && alp.inner.Size() >= 9) {
-        const auto base = static_cast<int64_t>(ReadBE64(alp.inner.begin));
-        const uint32_t w = static_cast<uint8_t>(alp.inner.begin[8]);
-        if (w >= 1 && w <= 56) {
-          uint64_t u_lo = 0, u_hi = 0;
-          const int proj = ProjectRangeToOffset(
-              mr, base, (uint64_t{1} << w) - 1ULL, &u_lo, &u_hi);
-          if (proj == 0) {
-            std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-            ++st->rgs_pruned_empty;
-            return 0;
-          }
-          if (proj == 2) {
-            if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
-              const uint32_t safe_n =
-                  SafeBitUnpackCount(alp.inner.Size() - 9, n, w);
-              RecordDirectCompressed(st, reg.scheme,
-                                     PaxJitOpKind::kFilterDoubleMask);
-              return fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9),
-                        n, safe_n, u_lo, u_hi - u_lo, mask_words);
-            }
-          }
-        }
-      }
-    }
-  }
-  if (n <= PaxChunk::kRowGroupSize && reg.begin != nullptr) {
-    if (auto fn = GetUniversalDoubleMaskKernel(pred.has_lo, pred.lo_inclusive,
-                                               pred.has_hi, pred.hi_inclusive,
-                                               and_mode, &st->compile_ms)) {
-      RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterDoubleMask, n,
-                            static_cast<uint64_t>(n) * sizeof(double));
-      return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
-                static_cast<uint32_t>(reg.scheme), reg.param, n, pred.lo,
-                pred.hi, mask_words);
-    }
-  }
-#endif
-  RecordFallbackDecomp(st, sub.scheme, PaxJitOpKind::kFilterDoubleMask, n,
-                       static_cast<uint64_t>(n) * sizeof(double));
-  std::vector<int64_t> tmp(n, 0);
-  if (!DecodePaxSubRegionNumeric(sub.bytes.data(), sub.bytes.size(), sub.scheme,
-                                 sub.param, n, tmp.data())) {
-    std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-    return 0;
-  }
-  uint32_t alive = 0;
-  for (uint32_t wi = 0; wi < nwords; ++wi) {
-    const uint32_t base_r = wi * 64;
-    const uint32_t wlen = std::min<uint32_t>(64, n - base_r);
-    uint64_t word = 0;
-    for (uint32_t bi = 0; bi < wlen; ++bi) {
-      double v = 0.0;
-      std::memcpy(&v, &tmp[base_r + bi], sizeof(v));
-      const bool lo_ok =
-          !pred.has_lo || (pred.lo_inclusive ? v >= pred.lo : v > pred.lo);
-      const bool hi_ok =
-          !pred.has_hi || (pred.hi_inclusive ? v <= pred.hi : v < pred.hi);
-      if (lo_ok && hi_ok) {
-        word |= (uint64_t{1} << bi);
-      }
-    }
-    const uint64_t out_w = and_mode ? (mask_words[wi] & word) : word;
-    mask_words[wi] = out_w;
-    alive += static_cast<uint32_t>(std::popcount(out_w));
-  }
-  return alive;
-}
-
-uint32_t PaxCompressedJit::FilterMaskVarcharSubRegion(
-    const PaxNativeSubRegion& sub, const PaxVarcharInPred& pred, bool and_mode,
-    uint64_t* mask_words, PaxJitStats* stats) {
-  PaxJitStats local_stats;
-  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
-  ScopedPaxJitQueryDeltaRecord query_rec(st);
-  const uint32_t n = sub.row_count;
-  const uint32_t nwords = (n + 63) / 64;
-  if (n == 0 || mask_words == nullptr) {
-    return 0;
-  }
-  if (query_rec.IsRoot()) {
-    ++st->rgs_total;
-  }
-  if (pred.values.empty()) {
-    std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-    ++st->rgs_pruned_empty;
-    return 0;
-  }
-#ifdef TINYLAMB_HAS_LLVM
-  const RegionSlice reg = SubRegionToSlice(sub);
-  if (reg.scheme == PaxChunk::Scheme::kOpDict ||
-      reg.scheme == PaxChunk::Scheme::kDict) {
-    const auto pd = ParseVarcharDict(reg);
-    if (pd.valid && pd.ncodes > 0 && pd.ncodes <= 64 && pd.cw >= 1 &&
-        pd.cw <= 56) {
-      uint64_t pass_mask = 0;
-      for (uint16_t c = 0; c < pd.ncodes; ++c) {
-        for (const auto& target : pred.values) {
-          if (pd.entries[c] == target) {
-            pass_mask |= (uint64_t{1} << c);
-            break;
-          }
-        }
-      }
-      if (pass_mask == 0) {
-        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-        ++st->rgs_pruned_empty;
-        return 0;
-      }
-      if (auto fn = GetDict64MaskKernel(pd.cw, and_mode, &st->compile_ms)) {
-        const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
-        RecordDirectCompressed(st, reg.scheme,
-                               PaxJitOpKind::kFilterVarcharInMask);
-        return fn(pd.codes, n, safe_n, pass_mask, mask_words);
-      }
-    }
-  }
-  if (reg.scheme == PaxChunk::Scheme::kConst && reg.Size() >= 4) {
-    const uint32_t len = ReadBE32(reg.begin);
-    if (reg.Size() >= 4 + static_cast<size_t>(len)) {
-      const std::string_view sv(reg.begin + 4, len);
-      bool hit = false;
-      for (const auto& target : pred.values) {
-        if (sv == target) {
-          hit = true;
-          break;
-        }
-      }
-      if (!hit) {
-        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
-        ++st->rgs_pruned_empty;
-        return 0;
-      }
-      RecordDirectCompressed(st, reg.scheme,
-                             PaxJitOpKind::kFilterVarcharInMask);
-      if (!and_mode) {
-        for (uint32_t wi = 0; wi < nwords; ++wi) {
-          const uint32_t rem = n - (wi * 64);
-          mask_words[wi] = (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
-        }
-        return n;
-      }
-      return PopcountMaskWords(mask_words, nwords);
-    }
-  }
-  if (reg.begin != nullptr) {
-    if (auto fn = GetUniversalVarcharInMaskKernel(and_mode, &st->compile_ms)) {
-      uint64_t decomp_bytes = 0;
-      const uint32_t alive =
-          fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
-             static_cast<uint32_t>(reg.scheme), reg.param, n,
-             pred.values.data(), pred.values.size(), mask_words, &decomp_bytes);
-      RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask,
-                            n, decomp_bytes);
-      return alive;
-    }
-  }
-#endif
-  uint32_t alive = 0;
-  uint64_t decomp_bytes = 0;
-  (void)MatchPaxSubRegionVarcharIn(sub.bytes.data(), sub.bytes.size(),
-                                   sub.scheme, sub.param, n, pred.values.data(),
-                                   pred.values.size(), and_mode, mask_words,
-                                   &alive, &decomp_bytes);
-  RecordFallbackDecomp(st, sub.scheme, PaxJitOpKind::kFilterVarcharInMask, n,
-                       decomp_bytes);
-  return alive;
-}
 
 PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
     const PaxNativeBlock& block, const PaxIntRangePred& pred) {
@@ -9827,11 +9375,15 @@ bool ExtractNativeSubRegionSlices(const PaxNativeColBlockRef& ref,
 
 uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
                             bool and_mode, uint64_t* mask_words,
-                            PaxJitStats* st) {
+                            PaxJitStats* st,
+                            bool standalone_subregion = false) {
   const uint32_t n = reg.rows;
   const uint32_t nwords = (n + 63) / 64;
   if (n == 0 || r.empty) {
     std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    if (standalone_subregion && r.empty) {
+      ++st->rgs_pruned_empty;
+    }
     return 0;
   }
 #ifdef TINYLAMB_HAS_LLVM
@@ -9839,7 +9391,13 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
     const auto v = static_cast<int64_t>(ReadBE64(reg.begin));
     if (v < r.lo || v > r.hi) {
       std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      if (standalone_subregion) {
+        ++st->rgs_pruned_empty;
+      }
       return 0;
+    }
+    if (standalone_subregion) {
+      RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
     }
     if (!and_mode) {
       for (uint32_t wi = 0; wi < nwords; ++wi) {
@@ -9859,9 +9417,15 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
                                             &u_lo, &u_hi);
       if (proj == 0) {
         std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        if (standalone_subregion) {
+          ++st->rgs_pruned_empty;
+        }
         return 0;
       }
       if (proj == 1) {
+        if (standalone_subregion) {
+          ++st->rgs_pruned_full;
+        }
         if (!and_mode) {
           for (uint32_t wi = 0; wi < nwords; ++wi) {
             const uint32_t rem = n - (wi * 64);
@@ -9876,7 +9440,7 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
         if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
           const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
           RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                                 /*bump_executed=*/false);
+                                 standalone_subregion);
           return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
                     u_lo, u_hi - u_lo, mask_words);
         }
@@ -9893,9 +9457,15 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
     const int proj = ProjectRangeToOffset(r, base, max_off, &u_lo, &u_hi);
     if (proj == 0) {
       std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      if (standalone_subregion) {
+        ++st->rgs_pruned_empty;
+      }
       return 0;
     }
     if (proj == 1) {
+      if (standalone_subregion) {
+        ++st->rgs_pruned_full;
+      }
       if (!and_mode) {
         for (uint32_t wi = 0; wi < nwords; ++wi) {
           const uint32_t rem = n - (wi * 64);
@@ -9908,7 +9478,7 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
     if (proj == 2) {
       if (auto fn = GetForBpMaskKernel(reg.param, and_mode, &st->compile_ms)) {
         RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                               /*bump_executed=*/false);
+                               standalone_subregion);
         return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
                   u_hi - u_lo, mask_words);
       }
@@ -9929,12 +9499,15 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
       }
       if (pass_mask == 0) {
         std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        if (standalone_subregion) {
+          ++st->rgs_pruned_empty;
+        }
         return 0;
       }
       if (auto fn = GetDict64MaskKernel(pd.cw, and_mode, &st->compile_ms)) {
         const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
         RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                               /*bump_executed=*/false);
+                               standalone_subregion);
         return fn(pd.codes, n, safe_n, pass_mask, mask_words);
       }
     }
@@ -9943,7 +9516,7 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
       reg.Size() >= static_cast<size_t>(n) * 8) {
     if (auto fn = GetPlainMaskKernel(and_mode, &st->compile_ms)) {
       RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                             /*bump_executed=*/false);
+                             standalone_subregion);
       return fn(reinterpret_cast<const uint8_t*>(reg.begin), n, r.lo, r.hi,
                 mask_words);
     }
@@ -9956,9 +9529,15 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
     const bool fok = (fval >= r.lo && fval <= r.hi);
     if (!tok && !fok) {
       std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      if (standalone_subregion) {
+        ++st->rgs_pruned_empty;
+      }
       return 0;
     }
     if (tok && fok) {
+      if (standalone_subregion) {
+        ++st->rgs_pruned_full;
+      }
       if (!and_mode) {
         for (uint32_t wi = 0; wi < nwords; ++wi) {
           const uint32_t rem = n - (wi * 64);
@@ -9970,7 +9549,7 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
     }
     if (auto fn = GetBitmapMaskKernel(!tok, and_mode, &st->compile_ms)) {
       RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                             /*bump_executed=*/false);
+                             standalone_subregion);
       return fn(reinterpret_cast<const uint8_t*>(reg.begin + 16), n,
                 mask_words);
     }
@@ -9979,7 +9558,7 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
     if (auto fn = GetUniversalIntMaskKernel(and_mode, &st->compile_ms)) {
       RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterIntMask, n,
                             static_cast<uint64_t>(n) * sizeof(int64_t),
-                            /*bump_executed=*/false);
+                            standalone_subregion);
       return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
                 static_cast<uint32_t>(reg.scheme), reg.param, n, r.lo, r.hi,
                 mask_words);
@@ -9988,9 +9567,15 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
 #endif
   RecordFallbackDecomp(st, reg.scheme, PaxJitOpKind::kFilterIntMask, n,
                        static_cast<uint64_t>(n) * sizeof(int64_t));
-  std::array<int64_t, PaxChunk::kRowGroupSize> buf{};
+  std::array<int64_t, PaxChunk::kRowGroupSize> stack_buf{};
+  std::vector<int64_t> heap_buf;
+  int64_t* buf = stack_buf.data();
+  if (n > PaxChunk::kRowGroupSize) {
+    heap_buf.assign(n, 0);
+    buf = heap_buf.data();
+  }
   if (!DecodePaxSubRegionNumeric(reg.begin, reg.Size(), reg.scheme, reg.param,
-                                 n, buf.data())) {
+                                 n, buf)) {
     std::memset(mask_words, 0, nwords * sizeof(uint64_t));
     return 0;
   }
@@ -10015,7 +9600,8 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
                                const PaxDoubleRangePred& pred, bool and_mode,
                                uint64_t* mask_words, PaxJitStats* st,
                                int64_t* decoded_out = nullptr,
-                               bool* did_decode_out = nullptr) {
+                               bool* did_decode_out = nullptr,
+                               bool standalone_subregion = false) {
   const uint32_t n = reg.rows;
   const uint32_t nwords = (n + 63) / 64;
   if (n == 0) {
@@ -10054,6 +9640,9 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
     if (DoubleRangeToAlpMantissaRange(pred, alp.exp, &mr)) {
       if (mr.empty) {
         std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        if (standalone_subregion) {
+          ++st->rgs_pruned_empty;
+        }
         return 0;
       }
       if (alp.backend == PaxChunk::Scheme::kBitWeave && alp.inner.Size() >= 9) {
@@ -10065,6 +9654,9 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
               mr, base, (uint64_t{1} << w) - 1ULL, &u_lo, &u_hi);
           if (proj == 0) {
             std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+            if (standalone_subregion) {
+              ++st->rgs_pruned_empty;
+            }
             return 0;
           }
           if (proj == 1) {
@@ -10084,7 +9676,7 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
                   SafeBitUnpackCount(alp.inner.Size() - 9, n, w);
               RecordDirectCompressed(st, reg.scheme,
                                      PaxJitOpKind::kFilterDoubleMask,
-                                     /*bump_executed=*/false);
+                                     standalone_subregion);
               return fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9),
                         n, safe_n, u_lo, u_hi - u_lo, mask_words);
             }
@@ -10103,7 +9695,7 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
     *did_decode_out = true;
     RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterDoubleMask, n,
                           static_cast<uint64_t>(n) * sizeof(double),
-                          /*bump_executed=*/false);
+                          standalone_subregion);
     return filter_decoded_buf(decoded_out);
   }
   if (n <= PaxChunk::kRowGroupSize && reg.begin != nullptr) {
@@ -10112,7 +9704,7 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
                                                and_mode, &st->compile_ms)) {
       RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterDoubleMask, n,
                             static_cast<uint64_t>(n) * sizeof(double),
-                            /*bump_executed=*/false);
+                            standalone_subregion);
       return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
                 static_cast<uint32_t>(reg.scheme), reg.param, n, pred.lo,
                 pred.hi, mask_words);
@@ -10138,11 +9730,15 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
 
 uint32_t FilterMaskVarcharSlice(const RegionSlice& reg,
                                 const PaxVarcharInPred& pred, bool and_mode,
-                                uint64_t* mask_words, PaxJitStats* st) {
+                                uint64_t* mask_words, PaxJitStats* st,
+                                bool standalone_subregion = false) {
   const uint32_t n = reg.rows;
   const uint32_t nwords = (n + 63) / 64;
   if (n == 0 || pred.values.empty()) {
     std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    if (standalone_subregion && pred.values.empty()) {
+      ++st->rgs_pruned_empty;
+    }
     return 0;
   }
 #ifdef TINYLAMB_HAS_LLVM
@@ -10162,13 +9758,16 @@ uint32_t FilterMaskVarcharSlice(const RegionSlice& reg,
       }
       if (pass_mask == 0) {
         std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        if (standalone_subregion) {
+          ++st->rgs_pruned_empty;
+        }
         return 0;
       }
       if (auto fn = GetDict64MaskKernel(pd.cw, and_mode, &st->compile_ms)) {
         const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
         RecordDirectCompressed(st, reg.scheme,
                                PaxJitOpKind::kFilterVarcharInMask,
-                               /*bump_executed=*/false);
+                               standalone_subregion);
         return fn(pd.codes, n, safe_n, pass_mask, mask_words);
       }
     }
@@ -10186,10 +9785,13 @@ uint32_t FilterMaskVarcharSlice(const RegionSlice& reg,
       }
       if (!hit) {
         std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        if (standalone_subregion) {
+          ++st->rgs_pruned_empty;
+        }
         return 0;
       }
       RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask,
-                             /*bump_executed=*/false);
+                             standalone_subregion);
       if (!and_mode) {
         for (uint32_t wi = 0; wi < nwords; ++wi) {
           const uint32_t rem = n - (wi * 64);
@@ -10208,7 +9810,7 @@ uint32_t FilterMaskVarcharSlice(const RegionSlice& reg,
              static_cast<uint32_t>(reg.scheme), reg.param, n,
              pred.values.data(), pred.values.size(), mask_words, &decomp_bytes);
       RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask,
-                            n, decomp_bytes, /*bump_executed=*/false);
+                            n, decomp_bytes, standalone_subregion);
       return alive;
     }
   }
@@ -10224,6 +9826,58 @@ uint32_t FilterMaskVarcharSlice(const RegionSlice& reg,
 }
 
 }  // namespace
+
+uint32_t PaxCompressedJit::FilterMaskSubRegion(const PaxNativeSubRegion& sub,
+                                               const PaxIntRangePred& pred,
+                                               bool and_mode,
+                                               uint64_t* mask_words,
+                                               PaxJitStats* stats) {
+  PaxJitStats local_stats;
+  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
+  ScopedPaxJitQueryDeltaRecord query_rec(st);
+  if (sub.row_count == 0 || mask_words == nullptr) {
+    return 0;
+  }
+  if (query_rec.IsRoot()) {
+    ++st->rgs_total;
+  }
+  return FilterMaskIntSlice(SubRegionToSlice(sub), NormalizeRange(pred),
+                            and_mode, mask_words, st,
+                            /*standalone_subregion=*/true);
+}
+
+uint32_t PaxCompressedJit::FilterMaskDoubleSubRegion(
+    const PaxNativeSubRegion& sub, const PaxDoubleRangePred& pred,
+    bool and_mode, uint64_t* mask_words, PaxJitStats* stats) {
+  PaxJitStats local_stats;
+  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
+  ScopedPaxJitQueryDeltaRecord query_rec(st);
+  if (sub.row_count == 0 || mask_words == nullptr) {
+    return 0;
+  }
+  if (query_rec.IsRoot()) {
+    ++st->rgs_total;
+  }
+  return FilterMaskDoubleSlice(SubRegionToSlice(sub), pred, and_mode,
+                               mask_words, st, nullptr, nullptr,
+                               /*standalone_subregion=*/true);
+}
+
+uint32_t PaxCompressedJit::FilterMaskVarcharSubRegion(
+    const PaxNativeSubRegion& sub, const PaxVarcharInPred& pred, bool and_mode,
+    uint64_t* mask_words, PaxJitStats* stats) {
+  PaxJitStats local_stats;
+  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
+  ScopedPaxJitQueryDeltaRecord query_rec(st);
+  if (sub.row_count == 0 || mask_words == nullptr) {
+    return 0;
+  }
+  if (query_rec.IsRoot()) {
+    ++st->rgs_total;
+  }
+  return FilterMaskVarcharSlice(SubRegionToSlice(sub), pred, and_mode,
+                                mask_words, st, /*standalone_subregion=*/true);
+}
 
 PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
     const PaxNativeGrid& grid, std::span<const PaxIntRangePred> int_preds,
