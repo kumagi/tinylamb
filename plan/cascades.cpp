@@ -3471,10 +3471,16 @@ namespace {
 
 bool PlannerComparisonTypesCompatible(const Memo& memo, const ColumnName& col,
                                       const Value& constant) {
+  if (constant.type == ValueType::kStruct) {
+    return false;
+  }
+  const std::optional<ValueType> col_type = ResolveMemoColumnType(memo, col);
+  if (col_type.has_value() && *col_type == ValueType::kStruct) {
+    return false;
+  }
   if (constant.IsNull()) {
     return true;
   }
-  const std::optional<ValueType> col_type = ResolveMemoColumnType(memo, col);
   if (!col_type.has_value()) {
     return true;
   }
@@ -3557,6 +3563,24 @@ bool SchemaFreePlannerExprSafe(  // NOLINT(misc-no-recursion)
           }
           if (bin.Left()->Type() == TypeTag::kColumnValue &&
               bin.Right()->Type() == TypeTag::kColumnValue) {
+            const auto lt = ResolveMemoColumnType(
+                memo, bin.Left()->AsColumnValue().GetColumnName());
+            const auto rt = ResolveMemoColumnType(
+                memo, bin.Right()->AsColumnValue().GetColumnName());
+            if ((lt.has_value() && *lt == ValueType::kStruct) ||
+                (rt.has_value() && *rt == ValueType::kStruct)) {
+              return false;
+            }
+            const bool is_ordering_op =
+                bin.Op() == BinaryOperation::kLessThan ||
+                bin.Op() == BinaryOperation::kLessThanEquals ||
+                bin.Op() == BinaryOperation::kGreaterThan ||
+                bin.Op() == BinaryOperation::kGreaterThanEquals;
+            if (is_ordering_op &&
+                ((lt.has_value() && *lt == ValueType::kArray) ||
+                 (rt.has_value() && *rt == ValueType::kArray))) {
+              return false;
+            }
             return !ColumnsProvenDifferentType(
                 memo, bin.Left()->AsColumnValue().GetColumnName(),
                 bin.Right()->AsColumnValue().GetColumnName());

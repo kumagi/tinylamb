@@ -19,6 +19,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/split_join.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/relational.hpp"
 #include "expression/column_value.hpp"
@@ -2983,6 +2984,55 @@ TEST_F(SqlEngineExtraTest, GroupedStarDeferredOrderByOrdinalAndCollate) {
   EXPECT_EQ(collated[1][2], Value("B"));
   EXPECT_EQ(collated[2][2], Value("C"));
   EXPECT_EQ(collated[3][2], Value("d"));
+}
+
+TEST_F(SqlEngineExtraTest, PerSplitThreeWayChainIsOptInByDefault) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ps_r (a INT64, rv INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ps_s (a INT64, b INT64, sv INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ps_t (b INT64, tv INT64)");
+  std::string r_ins = "INSERT INTO ps_r VALUES ";
+  std::string s_ins = "INSERT INTO ps_s VALUES ";
+  std::string t_ins = "INSERT INTO ps_t VALUES ";
+  for (int i = 1; i <= 40; ++i) {
+    if (i > 1) {
+      r_ins += ", ";
+      s_ins += ", ";
+      t_ins += ", ";
+    }
+    r_ins += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+    s_ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ", 1)";
+    t_ins += "(" + std::to_string(i) + ", " + std::to_string(i * 100) + ")";
+  }
+  RunSql(engine_.get(), context_.get(), r_ins);
+  RunSql(engine_.get(), context_.get(), s_ins);
+  RunSql(engine_.get(), context_.get(), t_ins);
+
+  const std::string sql =
+      "SELECT ps_r.a, ps_r.rv, ps_t.tv "
+      "FROM ps_r JOIN ps_s ON ps_r.a = ps_s.a "
+      "JOIN ps_t ON ps_s.b = ps_t.b "
+      "ORDER BY ps_r.a";
+
+  std::vector<Row> default_rows;
+  {
+    const ScopedEnvVar unset_opt_in("TINYLAMB_ENABLE_PER_SPLIT_PLAN", nullptr);
+    relational_detail::ResetLastSplitJoinStats();
+    default_rows = RunSql(engine_.get(), context_.get(), sql);
+    EXPECT_EQ(relational_detail::LastSplitJoinStats().chain_joins_executed, 0U);
+  }
+  std::vector<Row> opt_in_rows;
+  {
+    const ScopedEnvVar enable_opt_in("TINYLAMB_ENABLE_PER_SPLIT_PLAN", "1");
+    relational_detail::ResetLastSplitJoinStats();
+    opt_in_rows = RunSql(engine_.get(), context_.get(), sql);
+    EXPECT_EQ(relational_detail::LastSplitJoinStats().chain_joins_executed, 1U);
+  }
+
+  ASSERT_EQ(default_rows.size(), 40U);
+  EXPECT_EQ(default_rows, opt_in_rows);
 }
 
 }  // namespace tinylamb

@@ -1995,6 +1995,12 @@ class PostgresServer::
           std::min(kMaxReadWorkers,
                    std::max<size_t>(1, std::thread::hardware_concurrency()));
     }
+    if (options_.max_connections >
+        std::numeric_limits<size_t>::max() / kClientTxBufferFloorBytes) {
+      startup_error_ = "combined server buffer floor exceeds the byte limit";
+      read_worker_count_ = 0;
+      return;
+    }
     const size_t floor = options_.max_connections * kClientTxBufferFloorBytes;
     if (!ProcessMemoryBudget::Global().TryAddServerBufferFloorBytes(floor)) {
       startup_error_ = "combined server buffer floor exceeds the byte limit";
@@ -2468,7 +2474,44 @@ class PostgresServer::
     ActiveSelectStream& operator=(const ActiveSelectStream&) = delete;
     ActiveSelectStream(ActiveSelectStream&&) = delete;
     ActiveSelectStream& operator=(ActiveSelectStream&&) = delete;
+    struct SuspendedPortalChunk {
+      DataChunk chunk;
+      size_t reserved_bytes{0};
+    };
+
+    void ReleaseSuspendedBytes(size_t bytes) noexcept {
+      if (bytes == 0) {
+        return;
+      }
+      buffered_charge.Release(bytes);
+      if (client_suspended_bytes != nullptr) {
+        size_t cur = client_suspended_bytes->load(std::memory_order_acquire);
+        while (!client_suspended_bytes->compare_exchange_weak(
+            cur, cur >= bytes ? cur - bytes : 0, std::memory_order_release,
+            std::memory_order_acquire)) {
+        }
+      }
+    }
+
+    void ReleaseAllSuspendedBytes() noexcept {
+      size_t total = active_chunk_reserved_bytes;
+      active_chunk_reserved_bytes = 0;
+      for (const SuspendedPortalChunk& entry : buffered_chunks) {
+        total += entry.reserved_bytes;
+      }
+      buffered_chunks.clear();
+      if (client_suspended_bytes != nullptr && total > 0) {
+        size_t cur = client_suspended_bytes->load(std::memory_order_acquire);
+        while (!client_suspended_bytes->compare_exchange_weak(
+            cur, cur >= total ? cur - total : 0, std::memory_order_release,
+            std::memory_order_acquire)) {
+        }
+      }
+      buffered_charge.ReleaseAll();
+    }
+
     ~ActiveSelectStream() {
+      ReleaseAllSuspendedBytes();
       result.reset();
       auto abort_if_open =
           [](std::unique_ptr<TransactionContext>& txn) noexcept {
@@ -2493,7 +2536,10 @@ class PostgresServer::
     std::unique_ptr<TransactionContext> owned_txn;
     std::unique_ptr<TransactionContext> implicit_txn;
     std::unique_ptr<QueryResult> result;
-    std::deque<DataChunk> buffered_chunks;
+    std::deque<SuspendedPortalChunk> buffered_chunks;
+    ProcessMemoryCharge buffered_charge{MemoryPoolKind::kTx};
+    std::shared_ptr<std::atomic<size_t>> client_suspended_bytes;
+    size_t active_chunk_reserved_bytes{0};
     bool buffered_complete{false};
     Status buffered_error{Status::kSuccess};
     DataChunk chunk;
@@ -2588,6 +2634,8 @@ class PostgresServer::
         std::chrono::steady_clock::now()};
     lsn_t reply_durability_target{0};
     std::unique_ptr<ActiveSelectStream> active_stream;
+    std::shared_ptr<std::atomic<size_t>> suspended_portal_bytes{
+        std::make_shared<std::atomic<size_t>>(0)};
     size_t literal_constant_reply_bytes{0};
     // Implicit transaction spanning an Extended Query pipeline (between the
     // first Execute without BEGIN and the next Sync). Rolled back on error and
@@ -2962,22 +3010,29 @@ class PostgresServer::
     size_t bytes = chunk.Size() * sizeof(RowPosition);
     for (size_t col = 0; col < chunk.ColumnCount(); ++col) {
       const ColumnVector& cv = chunk.ColumnAt(col);
-      bytes += cv.NullBitmap().size() * sizeof(uint64_t);
-      bytes += cv.IntegerData().size() * sizeof(int64_t);
-      bytes += cv.DoubleData().size() * sizeof(double);
+      bytes += cv.NullBitmap().capacity() * sizeof(uint64_t);
+      bytes += cv.IntegerData().capacity() * sizeof(int64_t);
+      bytes += cv.DoubleData().capacity() * sizeof(double);
+      bytes += cv.StringData().capacity() * sizeof(std::string);
       for (const std::string& s : cv.StringData()) {
-        bytes += sizeof(std::string) + s.size();
+        bytes += s.capacity();
+      }
+      bytes += cv.NestedData().capacity() * sizeof(Value);
+      for (const Value& v : cv.NestedData()) {
+        bytes += v.owned_data.RetainedHeapBytes();
       }
       bytes += 64;
     }
     return bytes;
   }
 
-  static constexpr size_t kMaxSuspendedPortalBufferBytes = 64U << 20;  // 64 MiB
-
   static size_t PullNextStreamBatch(ActiveSelectStream* stream) {
+    stream->ReleaseSuspendedBytes(stream->active_chunk_reserved_bytes);
+    stream->active_chunk_reserved_bytes = 0;
     if (!stream->buffered_chunks.empty()) {
-      stream->chunk = std::move(stream->buffered_chunks.front());
+      stream->chunk = std::move(stream->buffered_chunks.front().chunk);
+      stream->active_chunk_reserved_bytes =
+          stream->buffered_chunks.front().reserved_bytes;
       stream->buffered_chunks.pop_front();
       return stream->chunk.Size();
     }
@@ -2993,7 +3048,11 @@ class PostgresServer::
       return true;
     }
     while (!stream->buffered_chunks.empty()) {
-      stream->chunk = std::move(stream->buffered_chunks.front());
+      stream->ReleaseSuspendedBytes(stream->active_chunk_reserved_bytes);
+      stream->active_chunk_reserved_bytes = 0;
+      stream->chunk = std::move(stream->buffered_chunks.front().chunk);
+      stream->active_chunk_reserved_bytes =
+          stream->buffered_chunks.front().reserved_bytes;
       stream->buffered_chunks.pop_front();
       stream->chunk_row_offset = 0;
       stream->chunk_row_count = stream->chunk.Size();
@@ -3002,6 +3061,8 @@ class PostgresServer::
         return true;
       }
     }
+    stream->ReleaseSuspendedBytes(stream->active_chunk_reserved_bytes);
+    stream->active_chunk_reserved_bytes = 0;
     if (stream->buffered_complete || stream->result == nullptr) {
       return false;
     }
@@ -3018,32 +3079,84 @@ class PostgresServer::
     return Status::kSuccess;
   }
 
-  // Drains remaining result batches into memory (up to
-  // kMaxSuspendedPortalBufferBytes) and destroys `stream->result` before
-  // returning PortalSuspended. This releases executor resources (notably
-  // IndexScanIterator's shared index mutation gate) so concurrent sessions'
-  // DML on the same or hash-colliding index shards is not blocked while a
-  // client pauses between Execute calls (issue #39138).
-  static void DetachResultForSuspend(ActiveSelectStream* stream) {
-    if (stream == nullptr || stream->result == nullptr ||
-        stream->buffered_complete) {
-      return;
+  // Drains remaining result batches into memory (up to the per-connection
+  // `max_suspended_portal_buffer_bytes` cap and ProcessMemoryBudget's kTx
+  // pool) and destroys `stream->result` before returning PortalSuspended.
+  // This releases executor resources (notably IndexScanIterator's shared index
+  // mutation gate) so concurrent sessions' DML on the same or hash-colliding
+  // index shards is not blocked while a client pauses between Execute calls
+  // (issue #39138), without allowing a single connection to accumulate
+  // unbounded memory across multiple suspended portals.
+  Status DetachResultForSuspend(Client& client, ActiveSelectStream* stream) {
+    if (stream == nullptr) {
+      return Status::kSuccess;
     }
-    size_t buffered_bytes = EstimateChunkBytes(stream->chunk);
-    for (const DataChunk& queued : stream->buffered_chunks) {
-      buffered_bytes += EstimateChunkBytes(queued);
+    if (!stream->client_suspended_bytes) {
+      stream->client_suspended_bytes = client.suspended_portal_bytes;
     }
-    while (buffered_bytes < kMaxSuspendedPortalBufferBytes) {
+    if (stream->chunk_row_offset >= stream->chunk_row_count) {
+      stream->ReleaseSuspendedBytes(stream->active_chunk_reserved_bytes);
+      stream->active_chunk_reserved_bytes = 0;
+    }
+    const size_t conn_limit = options_.max_suspended_portal_buffer_bytes;
+    if (stream->chunk_row_offset < stream->chunk_row_count &&
+        stream->active_chunk_reserved_bytes == 0) {
+      const size_t chunk_bytes = EstimateChunkBytes(stream->chunk);
+      if (chunk_bytes > 0) {
+        const size_t cur_conn =
+            client.suspended_portal_bytes->load(std::memory_order_acquire);
+        if (conn_limit > 0 &&
+            (chunk_bytes > conn_limit || cur_conn > conn_limit - chunk_bytes)) {
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "suspended portal buffer exceeds per-connection limit");
+        }
+        if (!stream->buffered_charge.TryAddWithReclaim(chunk_bytes)) {
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "suspended portal buffer exceeds process memory limit");
+        }
+        stream->active_chunk_reserved_bytes = chunk_bytes;
+        client.suspended_portal_bytes->fetch_add(chunk_bytes,
+                                                 std::memory_order_acq_rel);
+      }
+    }
+    if (stream->result == nullptr || stream->buffered_complete ||
+        conn_limit == 0) {
+      return Status::kSuccess;
+    }
+    while (true) {
+      const size_t cur_conn =
+          client.suspended_portal_bytes->load(std::memory_order_acquire);
+      if (cur_conn >= conn_limit) {
+        return Status::kSuccess;
+      }
+      if (!ProcessMemoryBudget::Global().CanReserve(MemoryPoolKind::kTx,
+                                                    4096)) {
+        return Status::kSuccess;
+      }
       DataChunk next;
       const size_t rows = stream->result->NextBatch(&next);
       if (rows == 0) {
         stream->buffered_error = stream->result->GetStatus();
         stream->buffered_complete = true;
         stream->result.reset();
-        return;
+        return Status::kSuccess;
       }
-      buffered_bytes += EstimateChunkBytes(next);
-      stream->buffered_chunks.push_back(std::move(next));
+      const size_t chunk_bytes = EstimateChunkBytes(next);
+      if (chunk_bytes > 0 &&
+          !stream->buffered_charge.TryAddWithReclaim(chunk_bytes)) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "suspended portal buffer exceeds process memory limit");
+      }
+      if (chunk_bytes > 0) {
+        client.suspended_portal_bytes->fetch_add(chunk_bytes,
+                                                 std::memory_order_acq_rel);
+      }
+      stream->buffered_chunks.push_back(
+          ActiveSelectStream::SuspendedPortalChunk{
+              .chunk = std::move(next), .reserved_bytes = chunk_bytes});
     }
   }
 
@@ -5550,7 +5663,12 @@ class PostgresServer::
           Queue(client, wire);
           return;
         }
-        DetachResultForSuspend(stream.get());
+        const Status detach_st = DetachResultForSuspend(client, stream.get());
+        if (detach_st != Status::kSuccess) {
+          fail_stream(detach_st.GetMessage(),
+                      ServerSqlStateForStatus(detach_st, {}, "53200"));
+          return;
+        }
         wire += pgwire::PortalSuspended();
         if (stream->owned_txn) {
           RecordReplyDependency(client, *stream->owned_txn);
@@ -8675,6 +8793,10 @@ class PostgresServer::
       if (completion.session) {
         CleanupActiveStream(*completion.session);
       }
+      if (completion.client_id != 0) {
+        ScopedUdfSessionScope udf_scope(completion.client_id);
+        ClearSessionRegistries();
+      }
       ScheduleSessionCleanup(std::move(completion.session));
     }
     {
@@ -8690,6 +8812,27 @@ class PostgresServer::
       }
     }
     read_workers_.clear();
+    {
+      // Any worker that finished a task while CloseClient ran may have
+      // populated the shared session view registry before exiting; sweep those
+      // tail completions once all worker threads have joined.
+      std::deque<ReadCompletion> tail_completions;
+      {
+        std::scoped_lock lock(read_completion_mutex_);
+        tail_completions.swap(read_completions_);
+      }
+      for (ReadCompletion& completion : tail_completions) {
+        completion.active_stream.reset();
+        if (completion.session) {
+          CleanupActiveStream(*completion.session);
+          AbortOpenTransaction(*completion.session);
+        }
+        if (completion.client_id != 0) {
+          ScopedUdfSessionScope udf_scope(completion.client_id);
+          ClearSessionRegistries();
+        }
+      }
+    }
     // Use the shared helper rather than duplicating the durability stop
     // sequence here, so both shutdown paths stay in lockstep.
     StopDurabilityWorker();
@@ -9415,6 +9558,10 @@ class PostgresServer::
         if (completion.session) {
           CleanupActiveStream(*completion.session);
         }
+        if (completion.client_id != 0) {
+          ScopedUdfSessionScope udf_scope(completion.client_id);
+          ClearSessionRegistries();
+        }
         ScheduleSessionCleanup(std::move(completion.session));
         continue;
       }
@@ -9430,6 +9577,10 @@ class PostgresServer::
         }
         if (completion.session) {
           CleanupActiveStream(*completion.session);
+        }
+        if (completion.client_id != 0) {
+          ScopedUdfSessionScope udf_scope(completion.client_id);
+          ClearSessionRegistries();
         }
         ScheduleSessionCleanup(std::move(completion.session));
         CloseClient(completion.client_fd);

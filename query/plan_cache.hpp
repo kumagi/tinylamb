@@ -636,6 +636,23 @@ class
       v != nullptr && std::string_view(v) == "0") {
     bits |= uint64_t{1} << 26U;
   }
+  const auto env_truthy = [](const char* name) noexcept {
+    const char* v = ::tinylamb::platform::GetEnv(name);
+    return v != nullptr && v[0] != '\0' && std::string_view(v) != "0" &&
+           std::string_view(v) != "false";
+  };
+  if (env_truthy("TINYLAMB_ENABLE_PER_SPLIT_PLAN")) {
+    bits |= uint64_t{1} << 27U;
+  }
+  if (env_truthy("TINYLAMB_DISABLE_PER_SPLIT_PLAN")) {
+    bits |= uint64_t{1} << 28U;
+  }
+  if (env_truthy("TINYLAMB_DISABLE_SPLIT_JOIN")) {
+    bits |= uint64_t{1} << 29U;
+  }
+  if (env_truthy("TINYLAMB_DISABLE_LPBOUND")) {
+    bits |= uint64_t{1} << 30U;
+  }
   return bits;
 }
 

@@ -97,11 +97,15 @@ bool ExtendedHasTrailingUnescapedBackslash(std::string_view pattern) {
 }
 
 bool ExtendedTypesComparable(ValueType lhs, ValueType rhs) {
+  if (lhs == ValueType::kArray || rhs == ValueType::kArray ||
+      lhs == ValueType::kStruct || rhs == ValueType::kStruct) {
+    return false;
+  }
   if (lhs == ValueType::kNull || rhs == ValueType::kNull) {
     return true;
   }
   if (lhs == rhs) {
-    return lhs != ValueType::kArray;
+    return true;
   }
   const bool lhs_num = (lhs == ValueType::kInt64 || lhs == ValueType::kDouble);
   const bool rhs_num = (rhs == ValueType::kInt64 || rhs == ValueType::kDouble);
@@ -132,7 +136,8 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
       if (v.IsNull()) {
         return ValueType::kNull;
       }
-      if (v.IsInterval() || v.type == ValueType::kArray) {
+      if (v.IsInterval() || v.type == ValueType::kArray ||
+          v.type == ValueType::kStruct) {
         return std::nullopt;
       }
       return v.type;
@@ -140,7 +145,8 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
     case TypeTag::kColumnValue: {
       const std::optional<ValueType> col_type =
           ResolveMemoColumnType(memo, expr->AsColumnValue().GetColumnName());
-      if (!col_type || *col_type == ValueType::kArray) {
+      if (!col_type || *col_type == ValueType::kArray ||
+          *col_type == ValueType::kStruct) {
         return std::nullopt;
       }
       return col_type;

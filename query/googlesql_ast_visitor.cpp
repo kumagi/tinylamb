@@ -21,6 +21,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -2316,8 +2317,13 @@ UdfRegistryState& UdfRegistryStateForThread() {
 
 }  // namespace
 
+void ResetPinnedViewRegistryForThread() noexcept;
+
 void SetUdfSessionScope(uint64_t session_id) {
   UdfRegistryStateForThread().session_id = session_id;
+  // Release any thread-local pin to a prior named session's shared view map so
+  // worker threads never retain disconnected sessions after leaving a task.
+  ResetPinnedViewRegistryForThread();
   // Keep the legacy string-constant ledger and TEMP TABLE registry in lockstep
   // with the typed, scope-keyed registries: a name defined by one connection
   // must not resolve in another that shares the event-loop thread.
@@ -4853,22 +4859,189 @@ Status ValidateSelectAsProjections(
 
 using ViewRegistryMap = std::unordered_map<std::string, StoredViewDefinition>;
 
-// NOLINTNEXTLINE(misc-use-anonymous-namespace): shared only within this TU.
-static std::unordered_map<uint64_t, ViewRegistryMap>& AllViewRegistries() {
-  static thread_local std::unordered_map<uint64_t, ViewRegistryMap> registries;
-  return registries;
+namespace {
+
+struct SessionViewEntry {
+  ViewRegistryMap views;
+  uint64_t registered_db_id{0};
+  uint64_t registered_epoch{0};
+  bool has_registered_stamp{false};
+};
+
+struct alignas(64) SharedViewRegistryShard {
+  std::mutex mu;
+  std::unordered_map<uint64_t, std::shared_ptr<SessionViewEntry>> by_session;
+};
+
+constexpr size_t kSharedViewRegistryShards = 64;
+
+std::array<SharedViewRegistryShard, kSharedViewRegistryShards>&
+SharedViewRegistryShards() {
+  static std::array<SharedViewRegistryShard, kSharedViewRegistryShards> shards;
+  return shards;
 }
 
+SharedViewRegistryShard& SharedViewShardFor(uint64_t scope) {
+  // SplitMix64 finalizer bit-mix so sequential client ids spread evenly.
+  uint64_t h = scope * 0x9e3779b97f4a7c15ULL;
+  h ^= h >> 30U;
+  return SharedViewRegistryShards()[static_cast<size_t>(
+      h % kSharedViewRegistryShards)];
+}
+
+// Default unscoped (scope == 0) registry remains thread-local so concurrent
+// standalone CLI/unit-test threads never race on a single shared map.
+std::optional<SessionViewEntry>& DefaultScopeViewEntry() {
+  static thread_local std::optional<SessionViewEntry> entry;
+  return entry;
+}
+
+// Keeps the active named session's SessionViewEntry alive on the calling thread
+// across pointer/reference returns even if another thread concurrently erases
+// the map slot during disconnect teardown. Cleared on SetUdfSessionScope and
+// ClearSessionRegistries so idle worker threads hold zero references.
+struct PinnedViewRegistry {
+  uint64_t scope{0};
+  std::shared_ptr<SessionViewEntry> entry;
+};
+
+PinnedViewRegistry& ThreadPinnedViewRegistry() {
+  static thread_local PinnedViewRegistry pinned;
+  return pinned;
+}
+
+SessionViewEntry* FindSessionViewEntry(uint64_t scope) {
+  if (scope == 0) {
+    auto& def = DefaultScopeViewEntry();
+    return def.has_value() ? &*def : nullptr;
+  }
+  SharedViewRegistryShard& shard = SharedViewShardFor(scope);
+  std::shared_ptr<SessionViewEntry> found_entry;
+  {
+    std::scoped_lock lk(shard.mu);
+    const auto it = shard.by_session.find(scope);
+    if (it != shard.by_session.end()) {
+      found_entry = it->second;
+    }
+  }
+  if (!found_entry) {
+    return nullptr;
+  }
+  PinnedViewRegistry& pinned = ThreadPinnedViewRegistry();
+  pinned.scope = scope;
+  pinned.entry = std::move(found_entry);
+  return pinned.entry.get();
+}
+
+SessionViewEntry& GetOrCreateSessionViewEntry(uint64_t scope) {
+  if (scope == 0) {
+    auto& def = DefaultScopeViewEntry();
+    if (!def.has_value()) {
+      def.emplace();
+    }
+    return *def;
+  }
+  SharedViewRegistryShard& shard = SharedViewShardFor(scope);
+  std::shared_ptr<SessionViewEntry> entry;
+  {
+    std::scoped_lock lk(shard.mu);
+    auto& slot = shard.by_session[scope];
+    if (!slot) {
+      slot = std::make_shared<SessionViewEntry>();
+    }
+    entry = slot;
+  }
+  PinnedViewRegistry& pinned = ThreadPinnedViewRegistry();
+  pinned.scope = scope;
+  pinned.entry = std::move(entry);
+  return *pinned.entry;
+}
+
+void EraseSessionViewEntry(uint64_t scope) {
+  if (scope == 0) {
+    DefaultScopeViewEntry().reset();
+    return;
+  }
+  std::shared_ptr<SessionViewEntry> dropped;
+  {
+    SharedViewRegistryShard& shard = SharedViewShardFor(scope);
+    std::scoped_lock lk(shard.mu);
+    if (auto it = shard.by_session.find(scope); it != shard.by_session.end()) {
+      dropped = std::move(it->second);
+      shard.by_session.erase(it);
+    }
+  }
+  PinnedViewRegistry& pinned = ThreadPinnedViewRegistry();
+  if (pinned.scope == scope) {
+    pinned.entry.reset();
+    pinned.scope = 0;
+  }
+}
+
+}  // namespace
+
+namespace ast_visitor_detail {
+void ResetPinnedViewRegistryForThread() noexcept {
+  PinnedViewRegistry& pinned = ThreadPinnedViewRegistry();
+  pinned.entry.reset();
+  pinned.scope = 0;
+}
+}  // namespace ast_visitor_detail
+
 ViewRegistryMap& ViewRegistry() {
-  // Key by session scope: sessions sharing an event-loop thread must not see
-  // or wipe each other's TEMP views.
-  return AllViewRegistries()[tinylamb::UdfSessionScope()];
+  return GetOrCreateSessionViewEntry(tinylamb::UdfSessionScope()).views;
 }
 
 const ViewRegistryMap* FindViewRegistry() {
-  const auto& registries = AllViewRegistries();
-  const auto found = registries.find(tinylamb::UdfSessionScope());
-  return found == registries.end() ? nullptr : &found->second;
+  const SessionViewEntry* entry =
+      FindSessionViewEntry(tinylamb::UdfSessionScope());
+  return entry == nullptr ? nullptr : &entry->views;
+}
+
+bool ViewRegistryRegisteredAt(uint64_t catalog_instance_id, uint64_t epoch) {
+  const SessionViewEntry* entry =
+      FindSessionViewEntry(tinylamb::UdfSessionScope());
+  return entry != nullptr && entry->has_registered_stamp &&
+         entry->registered_db_id == catalog_instance_id &&
+         entry->registered_epoch == epoch;
+}
+
+void SetViewRegistryRegisteredStamp(uint64_t catalog_instance_id,
+                                    uint64_t epoch) {
+  SessionViewEntry* entry = FindSessionViewEntry(tinylamb::UdfSessionScope());
+  if (entry == nullptr) {
+    return;
+  }
+  entry->registered_db_id = catalog_instance_id;
+  entry->registered_epoch = epoch;
+  entry->has_registered_stamp = true;
+}
+
+void ClearViewRegistryRegisteredStamp() {
+  SessionViewEntry* entry = FindSessionViewEntry(tinylamb::UdfSessionScope());
+  if (entry == nullptr) {
+    return;
+  }
+  entry->has_registered_stamp = false;
+  entry->registered_db_id = 0;
+  entry->registered_epoch = 0;
+}
+
+void EraseViewRegistryIfEmpty() {
+  const uint64_t scope = tinylamb::UdfSessionScope();
+  SessionViewEntry* entry = FindSessionViewEntry(scope);
+  if (entry != nullptr && entry->views.empty()) {
+    EraseSessionViewEntry(scope);
+  }
+}
+
+size_t ActiveSharedViewRegistryCountForTest() {
+  size_t total = 0;
+  for (SharedViewRegistryShard& shard : SharedViewRegistryShards()) {
+    std::scoped_lock lk(shard.mu);
+    total += shard.by_session.size();
+  }
+  return total;
 }
 
 bool HasSessionLocalDefinitions() {
@@ -5329,7 +5502,7 @@ void ClearSessionRegistries() {
   // thread must keep its own TEMP FUNCTION / VIEW / session constants.
   const uint64_t scope = ast_visitor_detail::UdfSessionScope();
   ast_visitor_detail::PurgeUdfSessionDefinitions(scope);
-  AllViewRegistries().erase(scope);
+  EraseSessionViewEntry(scope);
   ast_visitor_detail::ClearSessionConstantExpressionsForScope(scope);
   t_named_windows.clear();
   t_udf_frames.clear();
