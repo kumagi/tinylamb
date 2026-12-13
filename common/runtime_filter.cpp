@@ -257,6 +257,15 @@ BlockedBloomRuntimeFilter::BuildFromKeys(std::span<const int64_t> keys,
                                                      distinct_keys);
 }
 
+std::unique_ptr<BinaryFuseRuntimeFilter> BinaryFuseRuntimeFilter::BuildFromKeys(
+    std::span<const int64_t> sorted_distinct_keys) {
+  BinaryFuseFilter filter;
+  if (!filter.Build(sorted_distinct_keys)) {
+    return nullptr;
+  }
+  return std::make_unique<BinaryFuseRuntimeFilter>(std::move(filter));
+}
+
 RuntimeFilterGroup::RuntimeFilterGroup(
     std::vector<std::unique_ptr<RuntimeFilter>> parts,
     const std::vector<int64_t>* sorted_distinct_keys)
@@ -264,6 +273,7 @@ RuntimeFilterGroup::RuntimeFilterGroup(
   std::erase(parts_, nullptr);
   size_t non_minmax_parts = 0;
   const BlockedBloomRuntimeFilter* single_blocked = nullptr;
+  const BinaryFuseRuntimeFilter* single_binary_fuse = nullptr;
   const DynamicFlatRuntimeFilter* single_dff = nullptr;
   for (const auto& part : parts_) {
     switch (part->Kind()) {
@@ -310,6 +320,11 @@ RuntimeFilterGroup::RuntimeFilterGroup(
                 dynamic_cast<const BlockedBloomRuntimeFilter*>(part.get());
             bb != nullptr && !bb->disabled() && !bb->Blocks().empty()) {
           single_blocked = bb;
+        } else if (const auto* bf =
+                       dynamic_cast<const BinaryFuseRuntimeFilter*>(part.get());
+                   bf != nullptr && bf->RawFilter() != nullptr &&
+                   !bf->RawFilter()->Empty()) {
+          single_binary_fuse = bf;
         }
         break;
       }
@@ -328,6 +343,9 @@ RuntimeFilterGroup::RuntimeFilterGroup(
     blocked_bloom_words_ = single_blocked->Blocks().data();
     blocked_bloom_mask_ = single_blocked->BlockMask();
     blocked_bloom_only_ = true;
+  } else if (!reject_all_ && non_minmax_parts == 1 &&
+             single_binary_fuse != nullptr) {
+    binary_fuse_filter_ = single_binary_fuse->RawFilter();
   } else if (!reject_all_ && non_minmax_parts == 1 && single_dff != nullptr) {
     dynamic_flat_filter_ = single_dff->RawFilter();
   }
@@ -895,8 +913,15 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
   }
   parts.push_back(
       std::make_unique<MinMaxRuntimeFilter>(lo, hi, distinct.size()));
-  parts.push_back(
-      BlockedBloomRuntimeFilter::BuildFromKeys(distinct, distinct.size()));
+  std::unique_ptr<RuntimeFilter> membership;
+  if (distinct.size() >= 256 && BinaryFuseFilter::Enabled()) {
+    membership = BinaryFuseRuntimeFilter::BuildFromKeys(distinct);
+  }
+  if (!membership) {
+    membership =
+        BlockedBloomRuntimeFilter::BuildFromKeys(distinct, distinct.size());
+  }
+  parts.push_back(std::move(membership));
   return std::make_shared<const RuntimeFilterGroup>(std::move(parts),
                                                     &distinct);
 }

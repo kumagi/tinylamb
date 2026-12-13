@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/grafite_filter.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
@@ -2169,14 +2170,123 @@ StatusOr<std::vector<uint32_t>> SelectCandidateBlocks(
   const uint32_t groups = tlcs.DirGroupCount();
   const uint32_t group_size = tlcs.DirGroupSize();
   candidates.reserve(tlcs.BlockCount());
+
+  // Aggregate per-column integer/date range bounds for SIGMOD'24 Grafite
+  // optimal range filter pruning on sparse blocks.
+  struct ColRangeBound {
+    slot_t col{0};
+    int64_t lo{std::numeric_limits<int64_t>::min()};
+    int64_t hi{std::numeric_limits<int64_t>::max()};
+    bool empty{false};
+  };
+  std::vector<ColRangeBound> grafite_bounds;
+  const bool use_grafite = !preds.Empty() && GrafiteFilter::Enabled();
+  if (use_grafite) {
+    for (const TypedFilterCompare& cmp : preds.compares) {
+      if (!cmp.constant_payload || cmp.is_double || cmp.string_payload) {
+        continue;
+      }
+      if (cmp.op != BinaryOperation::kEquals &&
+          cmp.op != BinaryOperation::kGreaterThan &&
+          cmp.op != BinaryOperation::kGreaterThanEquals &&
+          cmp.op != BinaryOperation::kLessThan &&
+          cmp.op != BinaryOperation::kLessThanEquals) {
+        continue;
+      }
+      auto it = std::ranges::find_if(grafite_bounds,
+                                     [&](const ColRangeBound& rb) {
+                                       return rb.col == cmp.left;
+                                     });
+      if (it == grafite_bounds.end()) {
+        grafite_bounds.push_back({.col = cmp.left});
+        it = std::prev(grafite_bounds.end());
+      }
+      const int64_t c = cmp.int_constant;
+      switch (cmp.op) {
+        case BinaryOperation::kEquals:
+          it->lo = std::max(it->lo, c);
+          it->hi = std::min(it->hi, c);
+          break;
+        case BinaryOperation::kGreaterThanEquals:
+          it->lo = std::max(it->lo, c);
+          break;
+        case BinaryOperation::kGreaterThan:
+          if (c == std::numeric_limits<int64_t>::max()) {
+            it->empty = true;
+          } else {
+            it->lo = std::max(it->lo, c + 1);
+          }
+          break;
+        case BinaryOperation::kLessThanEquals:
+          it->hi = std::min(it->hi, c);
+          break;
+        case BinaryOperation::kLessThan:
+          if (c == std::numeric_limits<int64_t>::min()) {
+            it->empty = true;
+          } else {
+            it->hi = std::min(it->hi, c - 1);
+          }
+          break;
+        default:
+          break;
+      }
+      if (it->lo > it->hi) {
+        it->empty = true;
+      }
+    }
+  }
+
   for (uint32_t g = 0; g < groups; ++g) {
     ASSIGN_OR_RETURN(std::shared_ptr<const TlcsFile::DirGroup>, grp,
                      tlcs.GetDirGroup(g));
     const uint32_t base_idx = g * group_size;
     for (uint32_t b = 0; b < grp->blocks.size(); ++b) {
-      if (preds.Empty() || MayTlcsBlockMatch(grp->blocks[b], preds)) {
-        candidates.push_back(base_idx + b);
+      if (!preds.Empty() && !MayTlcsBlockMatch(grp->blocks[b], preds)) {
+        continue;
       }
+      const uint32_t block_idx = base_idx + b;
+      if (use_grafite) {
+        bool pruned = false;
+        for (const ColRangeBound& rb : grafite_bounds) {
+          if (rb.empty) {
+            pruned = true;
+            break;
+          }
+          const auto filter = tlcs.GetCachedGrafiteFilter(block_idx, rb.col);
+          if (filter != nullptr && !filter->MayContainRange(rb.lo, rb.hi)) {
+            GrafiteFilter::RecordBlockPruned();
+            pruned = true;
+            break;
+          }
+        }
+        if (!pruned) {
+          for (const TypedInListCompare& in : preds.inlists) {
+            if (in.is_string || in.is_double || in.int_values.empty()) {
+              continue;
+            }
+            const auto filter =
+                tlcs.GetCachedGrafiteFilter(block_idx, in.column);
+            if (filter != nullptr) {
+              bool any_hit = false;
+              for (const int64_t v : in.int_values) {
+                if (filter->MayContain(v)) {
+                  any_hit = true;
+                  break;
+                }
+              }
+              if (!any_hit) {
+                GrafiteFilter::RecordBlockPruned();
+                pruned = true;
+                break;
+              }
+            }
+          }
+        }
+        if (pruned) {
+          continue;
+        }
+      }
+      candidates.push_back(block_idx);
     }
   }
   return candidates;

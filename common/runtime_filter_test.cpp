@@ -780,8 +780,12 @@ TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
     build_keys.push_back(k);
     builder.Observe(k);
   }
+  // Explicitly exercise the BlockedBloom fallback path when BinaryFuse is
+  // disabled via environment opt-out.
+  ::setenv("TINYLAMB_DISABLE_BINARY_FUSE_FILTER", "1", 1);
   const auto group = builder.Build(/*allow_reject_all=*/true,
                                    /*max_exact_keys=*/1024);
+  ::unsetenv("TINYLAMB_DISABLE_BINARY_FUSE_FILTER");
   ASSERT_NE(group, nullptr);
   EXPECT_TRUE(group->Has(RuntimeFilterKind::kBloom));
   EXPECT_TRUE(group->Has(RuntimeFilterKind::kMinMax));

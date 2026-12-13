@@ -46,6 +46,7 @@
 namespace tinylamb {
 
 struct TlcsImportSource;
+class GrafiteFilter;
 class RuntimeFilterGroup;
 class Table;
 class Transaction;
@@ -102,6 +103,12 @@ enum class TlcsColumnEncoding : uint8_t {
   // FastLanes 16-lane interleaved bit-packed FOR (1024-value SIMD tiles,
   // Afroozeh & Boncz, PVLDB 2025).
   kFastLanesFor = 16,
+  // FastLanes two-vector bit-packed RLE (1024-value tiles with O(1) gather,
+  // Afroozeh & Boncz, PVLDB 2023/2025).
+  kFastLanesRle = 17,
+  // ADMS@VLDB'24 / FastLanes 16-lane transposed parallel delta encoding
+  // (1024-value SIMD tiles with O(1)-lane-bounded gather).
+  kFastLanesDelta = 18,
 };
 
 enum class TlcsDictKind : uint8_t {
@@ -420,6 +427,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] bool BlockIntBounds(uint32_t block_idx, slot_t col,
                                     int64_t* min_out,
                                     int64_t* max_out) const noexcept;
+
+  // SIGMOD'24 Grafite optimal range filter cache for sparse integer/date
+  // blocks (lazy-built on first full column decode, bounded at 16 MiB).
+  [[nodiscard]] std::shared_ptr<const GrafiteFilter> GetCachedGrafiteFilter(
+      uint32_t block_idx, slot_t col_idx) const noexcept;
+  void CacheGrafiteFilter(uint32_t block_idx, slot_t col_idx,
+                          std::shared_ptr<const GrafiteFilter> filter) const;
 
   // Streaming decode of only `column_ids` for `block_idx` into caller-owned
   // reusable buffers (`out`, optional `io_scratch`). Safe to call concurrently
@@ -759,6 +773,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       slot_t, std::shared_ptr<const std::vector<VarcharBlockBound>>>
       varchar_bounds_cache_;
   mutable size_t varchar_bounds_bytes_{0};
+
+  static constexpr size_t kMaxGrafiteCacheBytes = size_t{16} << 20;
+  mutable std::mutex grafite_mu_;
+  mutable std::unordered_map<uint64_t, std::shared_ptr<const GrafiteFilter>>
+      grafite_cache_;
+  mutable size_t grafite_cache_bytes_{0};
 
   // 2-hit admission-filtered sharded decoded-column-block cache for warm
   // streaming scans: 1st decode of `(block_idx, cid)` only flips a bit in

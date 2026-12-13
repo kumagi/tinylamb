@@ -435,8 +435,12 @@ tinylamb_add_layer(tinylamb_common
         common/sorted_distinct_runs.cpp
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
+        common/binary_fuse_filter.cpp
+        common/grafite_filter.cpp
         common/dynamic_flat_filter.cpp
         common/memento_filter.cpp
+        common/kll_sketch.cpp
+        common/ultraloglog.cpp
         common/sublime_sketch.cpp
         common/platform/cpu_affinity.cpp
         common/platform/range_selection.cpp
@@ -561,6 +565,8 @@ tinylamb_add_layer(tinylamb_table
         table/fastlanes_bitpack.cpp
         table/alp_compression.cpp
         table/fastlanes_for.cpp
+        table/fastlanes_delta.cpp
+        table/fastlanes_rle.cpp
         table/onpair16_compression.cpp
         table/tlcs_compression.cpp
         table/tlcs_file.cpp
@@ -761,6 +767,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/ooc/chunk_codec.cpp
         executor/detail/ooc/join_memory_planner.cpp
         executor/detail/ooc/spillable_store.cpp
+        executor/detail/ooc/crocsort_merge.cpp
         executor/detail/ooc/external_sorter.cpp
         executor/detail/ooc/recursive_partitioner.cpp
         executor/detail/pipeline/pipeline_ir.cpp
@@ -1438,8 +1445,13 @@ add_simple_test(common/decoder_test.cpp)
 add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
 add_simple_test(common/string_util_test.cpp)
+add_simple_test(common/binary_fuse_filter_test.cpp)
+add_simple_test(common/grafite_filter_test.cpp)
 add_simple_test(common/dynamic_flat_filter_test.cpp)
 add_simple_test(common/memento_filter_test.cpp)
+add_simple_test(common/sieve_cache_test.cpp)
+add_simple_test(common/kll_sketch_test.cpp)
+add_simple_test(common/ultraloglog_test.cpp)
 add_simple_test(common/sublime_sketch_test.cpp)
 add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(recovery/log_record_batch_test.cpp)
@@ -1596,6 +1608,8 @@ add_simple_test(table/table_statistics_test.cpp)
 add_simple_test(table/fastlanes_bitpack_test.cpp)
 add_simple_test(table/alp_compression_test.cpp)
 add_simple_test(table/fastlanes_for_test.cpp)
+add_simple_test(table/fastlanes_delta_test.cpp)
+add_simple_test(table/fastlanes_rle_test.cpp)
 add_simple_test(table/onpair16_compression_test.cpp)
 if(TINYLAMB_HAS_ZSTD)
     target_compile_definitions(onpair16_compression_test PRIVATE TINYLAMB_HAS_ZSTD=1)
@@ -1768,6 +1782,7 @@ if(TARGET tinylamb::flock)
     add_simple_test(cloud/flock/flock_cpp_test.cpp LIBS tinylamb::flock)
 endif()
 add_simple_test(executor/detail/ooc/ooc_primitives_test.cpp)
+add_simple_test(executor/detail/ooc/crocsort_merge_test.cpp)
 add_simple_test(executor/detail/ooc/join_memory_planner_test.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3a_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3a_test_part2.cpp)

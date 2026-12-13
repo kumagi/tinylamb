@@ -22,6 +22,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "query/statement.hpp"
+#include "common/kll_sketch.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -291,7 +292,15 @@ struct AggregateAccumulator {
   StatState stat_;
   bool saw_any_ = false;                // ANY_VALUE captured its value
   bool saw_null_param_ = false;         // KLL INIT: NULL precision seen
-  std::vector<Value> quantile_values_;  // APPROX_QUANTILES inputs
+  struct QuantileValueLess {
+    bool operator()(const Value& a, const Value& b) const {
+      return CompareForOrderBy(a, b) < 0;
+    }
+  };
+  static constexpr size_t kApproxQuantilesExactCap = 4096;
+  std::vector<Value> quantile_values_;  // APPROX_QUANTILES exact buffer
+  std::optional<KllSketch<Value, QuantileValueLess>> quantile_kll_;
+  std::string quantile_kll_element_type_;
   int64_t quantile_count_ = 0;
   bool quantile_count_valid_ = false;
   int64_t top_count_limit_ = 0;

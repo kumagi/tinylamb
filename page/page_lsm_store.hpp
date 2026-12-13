@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -186,6 +187,13 @@ class LsmBlockCache {
     return cached_bytes_.load(std::memory_order_relaxed);
   }
 
+  // NSDI'24 SIEVE eviction policy control & observability (opt-out via
+  // TINYLAMB_DISABLE_SIEVE_LSM_CACHE=1).
+  [[nodiscard]] static bool SieveEnabled() noexcept;
+  [[nodiscard]] static uint64_t SieveHits() noexcept;
+  [[nodiscard]] static uint64_t SieveEvictions() noexcept;
+  static void ResetSieveStats() noexcept;
+
  private:
   struct CacheKey {
     uint64_t run_id{0};
@@ -202,21 +210,31 @@ class LsmBlockCache {
       return static_cast<size_t>(h);
     }
   };
+  struct QueueNode {
+    explicit QueueNode(CacheKey k) noexcept : key(k) {}
+    CacheKey key;
+    bool visited{false};
+  };
   struct Entry {
     std::shared_ptr<const DecodedLsmBlock> block;
     size_t bytes{0};
     size_t normal_bytes{0};
     size_t emergency_bytes{0};
-    std::list<CacheKey>::iterator lru_it;
+    std::list<QueueNode>::iterator queue_it;
   };
 
   static void ReserveStorageBytes(size_t bytes, size_t* normal_out,
                                   size_t* emergency_out) noexcept;
   static void ReleaseStorageBytes(size_t normal_bytes,
                                   size_t emergency_bytes) noexcept;
+  // Evicts one victim under lock using SIEVE (or LRU fallback).
+  // Returns freed bytes (0 if queue was empty).
+  size_t EvictOneLocked(bool use_sieve) noexcept;
 
   mutable std::mutex mu_;
-  std::list<CacheKey> lru_;
+  // Front = head (newest), back = tail (oldest).
+  std::list<QueueNode> queue_;
+  std::list<QueueNode>::iterator hand_{queue_.end()};
   std::unordered_map<CacheKey, Entry, CacheKeyHash> map_;
   std::atomic<size_t> cached_bytes_{0};
   size_t normal_bytes_{0};

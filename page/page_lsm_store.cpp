@@ -730,6 +730,32 @@ const LsmRunEntry* DecodedLsmBlock::Find(std::string_view key) const noexcept {
   return nullptr;
 }
 
+namespace {
+std::atomic<uint64_t> g_sieve_lsm_hits{0};
+std::atomic<uint64_t> g_sieve_lsm_evictions{0};
+}  // namespace
+
+bool LsmBlockCache::SieveEnabled() noexcept {
+  const char* env = std::getenv("TINYLAMB_DISABLE_SIEVE_LSM_CACHE");
+  if (env == nullptr || env[0] == '\0') {
+    return true;
+  }
+  return !(env[0] == '1' || env[0] == 't' || env[0] == 'T');
+}
+
+uint64_t LsmBlockCache::SieveHits() noexcept {
+  return g_sieve_lsm_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t LsmBlockCache::SieveEvictions() noexcept {
+  return g_sieve_lsm_evictions.load(std::memory_order_relaxed);
+}
+
+void LsmBlockCache::ResetSieveStats() noexcept {
+  g_sieve_lsm_hits.store(0, std::memory_order_relaxed);
+  g_sieve_lsm_evictions.store(0, std::memory_order_relaxed);
+}
+
 LsmBlockCache::~LsmBlockCache() { Clear(); }
 
 void LsmBlockCache::ReserveStorageBytes(size_t bytes, size_t* normal_out,
@@ -763,14 +789,65 @@ void LsmBlockCache::ReleaseStorageBytes(size_t normal_bytes,
   }
 }
 
+size_t LsmBlockCache::EvictOneLocked(bool use_sieve) noexcept {
+  if (queue_.empty()) {
+    return 0;
+  }
+  std::list<QueueNode>::iterator victim_it;
+  if (use_sieve) {
+    auto o = (hand_ == queue_.end()) ? std::prev(queue_.end()) : hand_;
+    while (o->visited) {
+      o->visited = false;
+      o = (o == queue_.begin()) ? std::prev(queue_.end()) : std::prev(o);
+    }
+    hand_ = (o == queue_.begin()) ? queue_.end() : std::prev(o);
+    victim_it = o;
+    g_sieve_lsm_evictions.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    victim_it = std::prev(queue_.end());
+    if (hand_ == victim_it) {
+      hand_ = (victim_it == queue_.begin()) ? queue_.end() : std::prev(victim_it);
+    }
+  }
+  const CacheKey victim = victim_it->key;
+  queue_.erase(victim_it);
+  auto vit = map_.find(victim);
+  if (vit == map_.end()) {
+    return 0;
+  }
+  const size_t vb = vit->second.bytes;
+  const size_t norm_rel = std::min(vit->second.normal_bytes, normal_bytes_);
+  const size_t em_rel =
+      std::min(vit->second.emergency_bytes, emergency_bytes_);
+  map_.erase(vit);
+  cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
+  normal_bytes_ -= norm_rel;
+  emergency_bytes_ -= em_rel;
+  ReleaseStorageBytes(norm_rel, em_rel);
+  return vb;
+}
+
 StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
     int fd, std::mutex& file_mu, uint64_t run_id, uint32_t block_idx,
     const LsmRunBlockMeta& meta, size_t limit_bytes, bool populate_cache) try {
   const CacheKey key{.run_id = run_id, .block_idx = block_idx};
+  const bool use_sieve = SieveEnabled();
   {
     std::scoped_lock lk(mu_);
     if (auto it = map_.find(key); it != map_.end()) {
-      lru_.splice(lru_.end(), lru_, it->second.lru_it);
+      if (use_sieve) {
+        if (!it->second.queue_it->visited) {
+          it->second.queue_it->visited = true;
+        }
+        g_sieve_lsm_hits.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        if (hand_ == it->second.queue_it) {
+          hand_ = (it->second.queue_it == queue_.begin())
+                      ? queue_.end()
+                      : std::prev(it->second.queue_it);
+        }
+        queue_.splice(queue_.begin(), queue_, it->second.queue_it);
+      }
       return it->second.block;
     }
   }
@@ -783,28 +860,25 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
   const size_t entry_bytes = loaded->approx_bytes;
   std::scoped_lock lk(mu_);
   if (auto it = map_.find(key); it != map_.end()) {
-    lru_.splice(lru_.end(), lru_, it->second.lru_it);
+    if (use_sieve) {
+      it->second.queue_it->visited = true;
+      g_sieve_lsm_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      if (hand_ == it->second.queue_it) {
+        hand_ = (it->second.queue_it == queue_.begin())
+                    ? queue_.end()
+                    : std::prev(it->second.queue_it);
+      }
+      queue_.splice(queue_.begin(), queue_, it->second.queue_it);
+    }
     return it->second.block;
   }
   while (cached_bytes_.load(std::memory_order_relaxed) >
              limit_bytes - entry_bytes &&
-         !lru_.empty()) {
-    const CacheKey victim = lru_.front();
-    lru_.pop_front();
-    auto vit = map_.find(victim);
-    if (vit != map_.end()) {
-      const size_t vb = vit->second.bytes;
-      const size_t norm_rel = std::min(vit->second.normal_bytes, normal_bytes_);
-      const size_t em_rel =
-          std::min(vit->second.emergency_bytes, emergency_bytes_);
-      map_.erase(vit);
-      cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-      normal_bytes_ -= norm_rel;
-      emergency_bytes_ -= em_rel;
-      ReleaseStorageBytes(norm_rel, em_rel);
-    }
+         !queue_.empty()) {
+    EvictOneLocked(use_sieve);
   }
-  lru_.push_back(key);
+  queue_.emplace_front(key);
   std::unordered_map<CacheKey, Entry, CacheKeyHash>::iterator inserted_it;
   try {
     const auto [it, inserted] =
@@ -812,15 +886,19 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
                                 .bytes = entry_bytes,
                                 .normal_bytes = 0,
                                 .emergency_bytes = 0,
-                                .lru_it = std::prev(lru_.end())});
+                                .queue_it = queue_.begin()});
     if (!inserted) {
-      lru_.pop_back();
-      lru_.splice(lru_.end(), lru_, it->second.lru_it);
+      queue_.pop_front();
+      if (use_sieve) {
+        it->second.queue_it->visited = true;
+      } else {
+        queue_.splice(queue_.begin(), queue_, it->second.queue_it);
+      }
       return it->second.block;
     }
     inserted_it = it;
   } catch (...) {
-    lru_.pop_back();
+    queue_.pop_front();
     throw;
   }
   // Publish accounting only after both cache containers own the entry.
@@ -847,34 +925,23 @@ size_t LsmBlockCache::EvictToTarget(size_t target_bytes,
   } else {
     lk.lock();
   }
+  const bool use_sieve = SieveEnabled();
   size_t freed = 0;
   while (cached_bytes_.load(std::memory_order_relaxed) > target_bytes &&
-         !lru_.empty()) {
-    const CacheKey victim = lru_.front();
-    lru_.pop_front();
-    auto it = map_.find(victim);
-    if (it == map_.end()) {
-      continue;
-    }
-    const size_t vb = it->second.bytes;
-    const size_t norm_rel = std::min(it->second.normal_bytes, normal_bytes_);
-    const size_t em_rel =
-        std::min(it->second.emergency_bytes, emergency_bytes_);
-    map_.erase(it);
-    cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-    freed += vb;
-    normal_bytes_ -= norm_rel;
-    emergency_bytes_ -= em_rel;
-    ReleaseStorageBytes(norm_rel, em_rel);
+         !queue_.empty()) {
+    freed += EvictOneLocked(use_sieve);
   }
   return freed;
 }
 
 void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
   std::scoped_lock lk(mu_);
-  for (auto it = lru_.begin(); it != lru_.end();) {
-    if (it->run_id == run_id) {
-      auto mit = map_.find(*it);
+  for (auto it = queue_.begin(); it != queue_.end();) {
+    if (it->key.run_id == run_id) {
+      if (hand_ == it) {
+        hand_ = (it == queue_.begin()) ? queue_.end() : std::prev(it);
+      }
+      auto mit = map_.find(it->key);
       if (mit != map_.end()) {
         const size_t vb = mit->second.bytes;
         const size_t norm_rel =
@@ -887,7 +954,7 @@ void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
         emergency_bytes_ -= em_rel;
         ReleaseStorageBytes(norm_rel, em_rel);
       }
-      it = lru_.erase(it);
+      it = queue_.erase(it);
     } else {
       ++it;
     }
@@ -900,7 +967,8 @@ void LsmBlockCache::Clear() noexcept {
   const size_t norm = std::exchange(normal_bytes_, 0);
   const size_t em = std::exchange(emergency_bytes_, 0);
   map_.clear();
-  lru_.clear();
+  queue_.clear();
+  hand_ = queue_.end();
   ReleaseStorageBytes(norm, em);
 }
 
