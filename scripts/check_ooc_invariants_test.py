@@ -55,6 +55,54 @@ class CheckOocInvariantsTest(unittest.TestCase):
       self.assertIn("grant_blind_rows", errors[0])
       self.assertIn("4", errors[0])
 
+  def test_vector_and_chunk_reserve_do_not_bypass_grant_blind_rows(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      pipe = root / "executor" / "detail" / "pipeline"
+      pipe.mkdir(parents=True)
+      (pipe / "sneaky.cpp").write_text(
+          "void f(DataChunk& out) {\n"
+          "  std::vector<Row> rows;\n"
+          "  rows.reserve(1024);\n"
+          "  out.Reserve(1024);\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      (pipe / "budgeted.cpp").write_text(
+          "void g(QueryMemoryGrant* grant) {\n"
+          "  std::vector<Row> rows;\n"
+          "  grant->TryReserve(64);\n"
+          "}\n",
+          encoding="utf-8",
+      )
+
+      errors = check_ooc_invariants.check_repo(root, allowlist={})
+
+      self.assertEqual(len(errors), 1)
+      self.assertIn("sneaky.cpp", errors[0])
+      self.assertIn("grant_blind_rows", errors[0])
+
+  def test_detects_query_memory_charge_add_variants(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      (root / "executor").mkdir(parents=True)
+      (root / "executor" / "bypass.cpp").write_text(
+          "void f(QueryMemoryCharge* ptr) {\n"
+          "  QueryMemoryCharge charge;\n"
+          "  charge.Add(16);\n"
+          "  ptr->Add(32);\n"
+          "  QueryMemoryCharge::Add(64);\n"
+          "  other_vec.Add(1);\n"
+          "}\n",
+          encoding="utf-8",
+      )
+
+      errors = check_ooc_invariants.check_repo(root, allowlist={})
+
+      self.assertEqual(len(errors), 1)
+      self.assertIn("charge_add", errors[0])
+      self.assertIn("count 3", errors[0])
+
   def test_strip_comments_strings_and_line_splices(self):
     src = (
         '// ReserveForced(1)\n'

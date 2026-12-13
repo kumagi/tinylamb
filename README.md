@@ -18,14 +18,39 @@ produces its parser AST, a visitor converts that tree directly to tinylamb
 expressions and relational query nodes, and the resulting plan is executed by
 tinylamb.
 
-Install the ICU development libraries for `uc` and `i18n` before configuring
-(e.g. `libicu-dev` on Ubuntu or Debian).
+Install the required ICU development libraries (`uc` and `i18n`) and the
+recommended performance/compression/JIT dependencies before configuring
+(Ubuntu/Debian):
 
 ```console
-cmake -S . -B build
-cmake --build build -j
-printf 'CREATE TABLE t (k INT64, v VARCHAR); INSERT INTO t VALUES (1, %s);\nSELECT * FROM t WHERE k = 1;\n' "'hello'" | ./build/tinylamb /tmp/demo.db
+sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev llvm-19-dev libjemalloc-dev
 ```
+
+- **Required**: `libicu-dev` (Unicode collation and case folding).
+- **Recommended**: `libzstd-dev` (TLCS Zstandard compression), `libre2-dev`
+  (linear-time regex engine), `llvm-19-dev` (LLVM ORC / PAX compressed JIT
+  kernels), and `libjemalloc-dev` (per-thread allocator caches used by the
+  performance presets).
+
+Standard CMake presets are provided in [`CMakePresets.json`](CMakePresets.json):
+
+| Preset | Build type & key flags | Purpose |
+| --- | --- | --- |
+| `release-perf` | `Release` (`-O3`), `LTO=ON`, `jemalloc`, `ARCH=native`, `LLVM_JIT=ON` | Production / benchmark throughput |
+| `relwithdebinfo-prof` | `RelWithDebInfo`, `-fno-omit-frame-pointer`, `jemalloc`, `ARCH=native`, `LLVM_JIT=ON` | `perf` / flamegraph profiling & daily dev |
+| `debug-asan` | `Debug`, ASan + UBSan (`system` allocator) | Memory/UB safety verification |
+| `debug-tsan` | `Debug`, TSan + `detect_deadlocks=1` (`system` allocator) | Concurrency & lock-order verification |
+
+```console
+cmake --list-presets
+cmake --preset release-perf
+cmake --build --preset release-perf -j
+printf 'CREATE TABLE t (k INT64, v VARCHAR); INSERT INTO t VALUES (1, %s);\nSELECT * FROM t WHERE k = 1;\n' "'hello'" | ./build-release-perf/tinylamb /tmp/demo.db
+```
+
+A plain default build (`cmake -S . -B build && cmake --build build -j`) also
+works and leaves `TINYLAMB_ALLOCATOR=system`, `TINYLAMB_ENABLE_LTO=OFF`, and
+`TINYLAMB_ARCH=""` for portable builds.
 
 `tinylamb` creates the database file on first use; it bootstraps only the
 catalog, so create your tables with DDL before querying.

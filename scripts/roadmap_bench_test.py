@@ -205,5 +205,211 @@ class ComparisonAndCliTest(unittest.TestCase):
             self.assertIn("OOC Memory Footprint Audit", md_text)
 
 
+class SqlSessionLaneTest(unittest.TestCase):
+    def test_build_sql_fixture_script_scales_digit_joins_to_row_count(self):
+        script_20k = rb.build_sql_fixture_script(20000)
+        script_500k = rb.build_sql_fixture_script(500000)
+        script_2m = rb.build_sql_fixture_script(2000000)
+
+        self.assertIn("d4.x * 10000", script_20k)
+        self.assertNotIn("d5.x * 100000", script_20k)
+        self.assertIn("d5.x * 100000", script_500k)
+        self.assertNotIn("d6.x * 1000000", script_500k)
+        self.assertIn("d6.x * 1000000", script_2m)
+        self.assertIn("WHERE n < 2000000;", script_2m)
+
+    def test_parse_explain_analyze_timing_and_cli_session_output(self):
+        queries = rb.SQL_MICRO_QUERIES[:2]
+        lines = []
+        for q_name, _, _ in queries:
+            lines.append(f"[__RM_RES_BEGIN__{q_name}__]")
+            lines.append("[1, 42]")
+            lines.append(f"[__RM_RES_END__{q_name}__]")
+            for rep, ms in enumerate([99.0, 12.5, 10.5]):
+                lines.append(f"[__RM_EA_BEGIN__{q_name}__{rep}__]")
+                lines.append("[Pipeline dop=4 spill_bytes=0]")
+                lines.append("[Planning Time: 0.75 ms]")
+                lines.append("[Actual Rows: 16]")
+                lines.append(f"[Execution Time: {ms} ms]")
+                lines.append(f"[__RM_EA_END__{q_name}__{rep}__]")
+
+        parsed = rb.parse_cli_session_output("\n".join(lines), queries, warmup=1, repeats=2)
+
+        for q_name, _, _ in queries:
+            item = parsed[q_name]
+            self.assertIsNone(item["error"])
+            self.assertIsNotNone(item["digest"])
+            self.assertEqual(item["exec_samples_ms"], [12.5, 10.5])
+            self.assertEqual(item["plan_samples_ms"], [0.75, 0.75])
+            self.assertEqual(item["actual_rows"], 16)
+            self.assertEqual(item["telemetry"]["dop"], 4)
+
+    def test_sql_session_tpcds_compare_backend_scaling_and_compare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+
+            fake_cli = build_dir / "tinylamb"
+            fake_cli.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n")
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            fake_cmp = build_dir / "tinylamb_tpcds_compare"
+            fake_cmp.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "if len(sys.argv) >= 3 and sys.argv[2] == '--compact-all':\n"
+                "    sys.exit(0)\n"
+                "threads = int(sys.argv[4])\n"
+                "scale = float(os.environ.get('MOCK_SPEED_SCALE', '1.0'))\n"
+                "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "seen = {}\n"
+                "for line in sys.stdin:\n"
+                "    name = line.strip()\n"
+                "    if not name:\n"
+                "        continue\n"
+                "    seen[name] = seen.get(name, 0) + 1\n"
+                "    prep = 10.0 if seen[name] == 1 else 0.5\n"
+                "    pure = (80.0 / threads) * scale\n"
+                "    resp = {'ms': pure + prep, 'prepare_ms': prep, 'rows': [[1, name]]}\n"
+                "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            )
+            fake_cmp.chmod(fake_cmp.stat().st_mode | stat.S_IXUSR)
+
+            out_a = root / "base.json"
+            out_b = root / "cand.json"
+            diff_json = root / "diff.json"
+            diff_md = root / "diff.md"
+
+            rc_a = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "phase0",
+                "--lanes", "sql_session",
+                "--threads", "1,4",
+                "--session-rows", "5000",
+                "--session-compact",
+                "--quick",
+                "--out", str(out_a),
+            ])
+            self.assertEqual(rc_a, 0)
+            rep_a = json.loads(out_a.read_text())
+            sess_a = rep_a["lanes"]["sql_session"]
+            self.assertEqual(sess_a["status"], "ok")
+            self.assertEqual(sess_a["backend"], "tpcds_compare")
+            self.assertTrue(sess_a["compacted"])
+            self.assertAlmostEqual(sess_a["by_threads"]["1"]["geomean_ms"], 80.0, places=3)
+            self.assertAlmostEqual(sess_a["by_threads"]["4"]["geomean_ms"], 20.0, places=3)
+            self.assertAlmostEqual(sess_a["scaling"]["4"]["speedup_geomean"], 4.0, places=3)
+            self.assertAlmostEqual(sess_a["scaling"]["4"]["efficiency"], 1.0, places=3)
+
+            old_scale = rb.os.environ.get("MOCK_SPEED_SCALE")
+            rb.os.environ["MOCK_SPEED_SCALE"] = "0.5"
+            try:
+                rc_b = rb.main([
+                    "run",
+                    "--build-dir", str(build_dir),
+                    "--label", "phase1",
+                    "--lanes", "sql_session",
+                    "--threads", "1,4",
+                    "--session-rows", "5000",
+                    "--session-compact",
+                    "--quick",
+                    "--out", str(out_b),
+                ])
+            finally:
+                if old_scale is None:
+                    rb.os.environ.pop("MOCK_SPEED_SCALE", None)
+                else:
+                    rb.os.environ["MOCK_SPEED_SCALE"] = old_scale
+            self.assertEqual(rc_b, 0)
+
+            rc_cmp = rb.main([
+                "compare",
+                str(out_a),
+                str(out_b),
+                "--json", str(diff_json),
+                "--markdown", str(diff_md),
+            ])
+            self.assertEqual(rc_cmp, 0)
+            diff = json.loads(diff_json.read_text())
+            self.assertAlmostEqual(diff["lanes"]["sql_session"]["4"]["geomean_ratio"], 0.5, places=3)
+            self.assertIn("Warm In-Process SQL Session", diff_md.read_text())
+
+    def test_sql_session_cli_explain_fallback_and_mismatch_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+
+            fake_cli = build_dir / "tinylamb"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import os, re, sys\n"
+                "sql = sys.stdin.read()\n"
+                "if 'CREATE TABLE' in sql:\n"
+                "    sys.exit(0)\n"
+                "threads = int(os.environ.get('TINYLAMB_MAX_THREADS', '1'))\n"
+                "bad = os.environ.get('MOCK_BAD_4T') == '1' and threads > 1\n"
+                "for stmt in sql.split(';'):\n"
+                "    s = stmt.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    m = re.search(r\"'(__RM_[^']+)'\", s)\n"
+                "    if m:\n"
+                "        print(f'[{m.group(1)}]')\n"
+                "    elif s.startswith('EXPLAIN ANALYZE'):\n"
+                "        ms = 100.0 / threads\n"
+                "        print(f'[Pipeline dop={threads}]')\n"
+                "        print('[Planning Time: 0.40 ms]')\n"
+                "        print('[Actual Rows: 10]')\n"
+                "        print(f'[Execution Time: {ms:.2f} ms]')\n"
+                "    elif s.startswith('SELECT'):\n"
+                "        print('[wrong]' if bad else '[42]')\n"
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            out_ok = root / "cli_ok.json"
+            rc_ok = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "cli-fallback",
+                "--lanes", "sql_session",
+                "--threads", "1,4",
+                "--session-rows", "5000",
+                "--quick",
+                "--out", str(out_ok),
+            ])
+            self.assertEqual(rc_ok, 0)
+            rep_ok = json.loads(out_ok.read_text())
+            sess = rep_ok["lanes"]["sql_session"]
+            self.assertEqual(sess["backend"], "cli_explain")
+            self.assertAlmostEqual(sess["by_threads"]["1"]["geomean_ms"], 100.0, places=3)
+            self.assertAlmostEqual(sess["by_threads"]["4"]["geomean_ms"], 25.0, places=3)
+            self.assertAlmostEqual(sess["scaling"]["4"]["speedup_geomean"], 4.0, places=3)
+
+            out_bad = root / "cli_bad.json"
+            rb.os.environ["MOCK_BAD_4T"] = "1"
+            try:
+                rc_bad = rb.main([
+                    "run",
+                    "--build-dir", str(build_dir),
+                    "--label", "cli-mismatch",
+                    "--lanes", "sql_session",
+                    "--threads", "1,4",
+                    "--session-rows", "5000",
+                    "--quick",
+                    "--out", str(out_bad),
+                ])
+            finally:
+                rb.os.environ.pop("MOCK_BAD_4T", None)
+            self.assertEqual(rc_bad, 1)
+            rep_bad = json.loads(out_bad.read_text())
+            self.assertEqual(rep_bad["lanes"]["sql_session"]["status"], "validation_error")
+            self.assertTrue(rep_bad["lanes"]["sql_session"]["validation_errors"])
+
+
 if __name__ == "__main__":
     unittest.main()

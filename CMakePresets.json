@@ -1,0 +1,137 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release-perf",
+      "displayName": "Release Performance (O3 + LTO + jemalloc + native + LLVM JIT)",
+      "description": "High-throughput Release build matching benchmark configurations.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-release-perf",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+        "TINYLAMB_ENABLE_LTO": "ON",
+        "TINYLAMB_ALLOCATOR": "jemalloc",
+        "TINYLAMB_ARCH": "native",
+        "TINYLAMB_ENABLE_LLVM_JIT": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "relwithdebinfo-prof",
+      "displayName": "RelWithDebInfo Profiling (frame pointers + jemalloc + native + LLVM JIT)",
+      "description": "Optimized build with debug info and frame pointers for perf/flamegraph profiling.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-prof",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fno-omit-frame-pointer",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "TINYLAMB_ALLOCATOR": "jemalloc",
+        "TINYLAMB_ARCH": "native",
+        "TINYLAMB_ENABLE_LLVM_JIT": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "debug-asan",
+      "displayName": "Debug + ASan/UBSan",
+      "description": "Debug build with AddressSanitizer and UndefinedBehaviorSanitizer.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TINYLAMB_ENABLE_SANITIZERS": "ON",
+        "TINYLAMB_ALLOCATOR": "system",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "debug-tsan",
+      "displayName": "Debug + TSan (lock-order deadlock detection)",
+      "description": "Debug build with ThreadSanitizer and detect_deadlocks=1 enabled.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TINYLAMB_ENABLE_TSAN": "ON",
+        "TINYLAMB_TSAN_DETECT_DEADLOCKS": "ON",
+        "TINYLAMB_ALLOCATOR": "system",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release-perf",
+      "configurePreset": "release-perf"
+    },
+    {
+      "name": "relwithdebinfo-prof",
+      "configurePreset": "relwithdebinfo-prof"
+    },
+    {
+      "name": "debug-asan",
+      "configurePreset": "debug-asan"
+    },
+    {
+      "name": "debug-tsan",
+      "configurePreset": "debug-tsan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "release-perf",
+      "configurePreset": "release-perf",
+      "filter": {
+        "exclude": {
+          "label": "scale"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "relwithdebinfo-prof",
+      "configurePreset": "relwithdebinfo-prof",
+      "filter": {
+        "exclude": {
+          "label": "scale"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug-asan",
+      "configurePreset": "debug-asan",
+      "filter": {
+        "exclude": {
+          "label": "scale"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug-tsan",
+      "configurePreset": "debug-tsan",
+      "filter": {
+        "exclude": {
+          "label": "scale"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -12,11 +12,12 @@ jobs:
       # AGENTS.md mandatory gates: include-lint and OOC invariant lint must
       # exit 0 (the same checks scripts/verify_all.sh runs). Pure static
       # checks -- run them before the expensive build so violations fail fast.
-      - name: layering and OOC invariant lint
+      - name: layering, OOC invariant, and perf antipattern lint
         run: |
           python3 scripts/check_layering.py
           python3 scripts/check_ooc_invariants.py
-          python3 -m unittest -q scripts.bench_gate_test scripts.check_layering_test scripts.check_ooc_invariants_test
+          python3 scripts/check_perf_antipatterns.py
+          python3 -m unittest -q scripts.bench_gate_test scripts.check_layering_test scripts.check_ooc_invariants_test scripts.check_perf_antipatterns_test scripts.roadmap_bench_test
 
       - uses: actions/setup-python@v5
         with:
@@ -32,11 +33,11 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libicu-dev
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
           # The SQL tests assume the GoogleSQL frontend (GoogleSqlFrontend::
           # Available() is baked in at configure time); OFF would fail 300+
           # of them, so keep the default ON here.
-          CC=clang CXX=clang++ cmake -S . -B build \
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
             -DTINYLAMB_ENABLE_SANITIZERS=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DPython3_EXECUTABLE="$(which python3)"
@@ -45,6 +46,38 @@ jobs:
           # `ctest -L scale`; the default run excludes them so every
           # executed unit honors the 60-second contract.
           ctest --test-dir build -j"$(nproc)" --output-on-failure --no-tests=error -LE scale
+
+      - name: clean root artifacts
+        if: always()
+        run: python3 scripts/clean_root_artifacts.py
+
+  # Verifies optional production features (LLVM JIT, Zstd, RE2, jemalloc) are
+  # compiled and pass their targeted test suites in Release/RelWithDebInfo.
+  full-features:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: build and test full-feature targets (LLVM JIT + Zstd + RE2 + jemalloc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev llvm-dev libjemalloc-dev
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DTINYLAMB_ALLOCATOR=jemalloc \
+            -DTINYLAMB_ENABLE_LLVM_JIT=ON \
+            -DTINYLAMB_ENABLE_RE2=ON \
+            -DTINYLAMB_ENABLE_GOOGLESQL=ON \
+            -DBUILD_TESTING=ON | tee cmake-config.log
+          grep -q "LLVM ORC JIT: enabled" cmake-config.log
+          grep -q "TLCS compression: Zstandard enabled" cmake-config.log
+          grep -q "RE2" cmake-config.log
+          cmake --build build -j"$(nproc)" --target \
+            jit_test pax_jit_test onpair16_compression_test alp_compression_test \
+            tlcs_compression_test tlcs_file_test regex_guard_test
+          ctest --test-dir build -j"$(nproc)" --output-on-failure --no-tests=error \
+            -R '^(Jit|PaxJit|PaxCompressedJit|OnPair16|AlpCompression|Tlcs|RegexGuard)'
 
       - name: clean root artifacts
         if: always()
@@ -61,8 +94,8 @@ jobs:
       - name: build and run GoogleSQL compliance
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libicu-dev
-          cmake -S . -B build \
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
           cmake --build build -j"$(nproc)" --target googlesql_compliance_test

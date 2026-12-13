@@ -10,6 +10,7 @@ tests or benchmarks. No checks from .clang-tidy are overridden.
 import argparse
 import concurrent.futures
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -19,7 +20,10 @@ import sys
 
 
 DIAGNOSTIC = re.compile(r"^(.+?):(\d+):(\d+): (warning|error): (.*)$")
-LLVM_HEADER = re.compile(r"^/usr/lib/llvm-[0-9]+/include/")
+LLVM_HEADER = re.compile(
+    r"^(?:/usr/lib/llvm-[0-9]+|/opt/homebrew/opt/llvm|/usr/local/opt/llvm)/include/"
+)
+BUILD_DIR_RE = re.compile(r"^(?:cmake-)?build(?:$|[-_.])")
 PROMOTED_WARNINGS = re.compile(r"(?m)^(\d+) warnings? treated as errors?\s*\Z")
 
 
@@ -49,7 +53,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=pathlib.Path, default=pathlib.Path("build"))
     parser.add_argument("--output-dir", type=pathlib.Path)
-    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--clang-tidy", default="clang-tidy")
     parser.add_argument("--warnings-as-errors", action="store_true",
                         help="Fail if clang-tidy reports a warning")
@@ -92,7 +96,7 @@ def main():
         if not source.is_relative_to(root) or source.is_relative_to(build):
             continue
         relative = source.relative_to(root)
-        if relative.parts[0].startswith("build") or "_deps" in relative.parts:
+        if any(BUILD_DIR_RE.match(part) for part in relative.parts[:-1]) or "_deps" in relative.parts:
             continue
         sources.add(source)
         # A shared test helper appears once per executable in CMake's database.
@@ -149,7 +153,7 @@ def main():
                  "--header-filter=" + header_filter,
                  # Analyzer diagnostics inside LLVM's installed headers are
                  # third-party implementation details, not project findings.
-                 "--exclude-header-filter=^/usr/lib/llvm-[0-9]+/include/.*$"]
+                 "--exclude-header-filter=^(?:/usr/lib/llvm-[0-9]+|/opt/homebrew/opt/llvm|/usr/local/opt/llvm)/include/.*$"]
     if args.warnings_as_errors:
         tidy_args.append("--warnings-as-errors=*")
 

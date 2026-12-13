@@ -12,10 +12,10 @@ jobs:
           fetch-depth: 0
 
       - name: install deps
-        run: sudo apt-get update && sudo apt-get install -y cmake clang clang-tidy clang-tools libicu-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang clang-tidy clang-tools libicu-dev libzstd-dev libre2-dev
 
       - name: configure
-        run: CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DTINYLAMB_ENABLE_GOOGLESQL=OFF
+        run: CC=clang CXX=clang++ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DTINYLAMB_ENABLE_GOOGLESQL=ON
 
       - name: clang-tidy diff
         env:
@@ -57,5 +57,8 @@ jobs:
           # no a/ or b/ component. clang-tidy-diff defaults to -p1 and would
           # match none of them, reporting "No relevant changes found" with a
           # success exit code. -p0 keeps the CI job from passing vacuously.
+          # Promote new diagnostics in touched lines to errors (BLD-07) so
+          # Status/StatusOr ignores and analyzer warnings cannot sneak past CI.
           printf '%s\n' "$CHANGED" | \
-            python3 "$TIDY_DIFF" -p0 -path build -quiet -j "$(nproc)"
+            python3 "$TIDY_DIFF" -p0 -path build -quiet -j "$(nproc)" \
+              -warnings-as-errors='*'

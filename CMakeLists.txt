@@ -317,7 +317,17 @@ find_package(Threads REQUIRED)
 if(TINYLAMB_ENABLE_LLVM_JIT)
     find_package(LLVM CONFIG QUIET
                  HINTS /opt/homebrew/opt/llvm/lib/cmake/llvm
-                       /usr/local/opt/llvm/lib/cmake/llvm)
+                       /usr/local/opt/llvm/lib/cmake/llvm
+                       /usr/lib/llvm-22/lib/cmake/llvm
+                       /usr/lib/llvm-21/lib/cmake/llvm
+                       /usr/lib/llvm-20/lib/cmake/llvm
+                       /usr/lib/llvm-19/lib/cmake/llvm
+                       /usr/lib/llvm-18/lib/cmake/llvm)
+    if(LLVM_FOUND)
+        message(STATUS "LLVM ORC JIT: enabled (LLVM ${LLVM_PACKAGE_VERSION}, ${LLVM_DIR})")
+    else()
+        message(STATUS "LLVM ORC JIT: disabled (LLVM CONFIG package not found)")
+    endif()
 endif()
 
 if(TINYLAMB_ENABLE_SANITIZERS)

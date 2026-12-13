@@ -16,9 +16,19 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   by deleting lines, never extend it without rethinking placement**.
   Options: `--root DIR`, `--allowlist FILE`.
 - `check_ooc_invariants.py` — OOC static invariant lint. Enforces allowlists on
-  forced memory reservations (`ReserveForced`/`AddForced`), full result
-  materialization (`Collect`), and eager row reads (`ReadAllRows` /
-  `ReadAllPositioned`); `python3 scripts/check_ooc_invariants.py` must exit 0.
+  forced memory reservations (`ReserveForced`/`AddForced`), unconditional
+  `QueryMemoryCharge::Add(` calls, full result materialization (`Collect`),
+  eager row reads (`ReadAllRows` / `ReadAllPositioned`), and `grant_blind_rows`
+  with strict case-sensitive budget API vocabulary; `python3 scripts/check_ooc_invariants.py`
+  must exit 0.
+- `check_perf_antipatterns.py` — governance/hot-path antipattern lint. Enforces
+  allowlist upper bounds on self-referential `O(N²)` `X.reserve(X.size() + ...)`,
+  raw `std::getenv(` outside `common/platform/process.cpp`, raw `std::thread`/
+  `std::jthread`/`std::thread::hardware_concurrency()` outside permitted files,
+  test-only literals (`"TESTENUM"`, etc.) in production C++, and undocumented
+  `TINYLAMB_*` runtime env vars missing from `docs/environment_variables.md`;
+  `python3 scripts/check_perf_antipatterns.py` must exit 0 (`--strict-stale` /
+  `--print-allowlist` assist debt paydown).
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory
@@ -34,11 +44,14 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `BenchmarkHistory.md` baseline section; exits 1 past threshold.
 - `roadmap_bench.py` — fast reproducible Phase 0–3 A/B benchmark harness
   (`run` / `compare` / `list-lanes`) over built C++ binaries (`tinylamb`,
-  `tinylamb_tpcds_benchmark`, `tinylamb_tpcc_benchmark`,
-  `tinylamb_ooc_baseline_measure`, `tinylamb_expression_jit_benchmark`) for
-  1T–32T multicore scaling, OOC memory budgets (`512M`/`1G`/`always-spill`),
-  high-cardinality GROUP BY, multi-table JOIN, and OLTP; emits JSON and
-  Markdown tables with geomean, median, p90, win rate, and drop-best-1 metrics.
+  `tinylamb_tpcds_compare`, `tinylamb_tpcds_benchmark`,
+  `tinylamb_tpcc_benchmark`, `tinylamb_ooc_baseline_measure`,
+  `tinylamb_expression_jit_benchmark`) for warm in-process SQL sessions
+  (`sql_session`, 500k rows default, pure execution latency without per-query
+  parser startup), 1T–32T multicore scaling, OOC memory budgets
+  (`512M`/`1G`/`always-spill`), high-cardinality GROUP BY, multi-table JOIN,
+  and OLTP; emits JSON and Markdown tables with geomean, median, p90, win
+  rate, and drop-best-1 metrics.
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).

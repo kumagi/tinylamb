@@ -47,3 +47,12 @@ class ClangTidyReportTest(unittest.TestCase):
         log = f"{LLVM_WARNING}\n1 warning treated as error\n"
 
         self.assertEqual(read_result(log, -9), ([], -9))
+
+    def test_homebrew_llvm_warning_is_excluded(self):
+        brew_warn = (
+            "/opt/homebrew/opt/llvm/include/llvm/IR/User.h:12:3: error: "
+            "Out of bound access [clang-analyzer-security.ArrayBound,-warnings-as-errors]"
+        )
+        log = f"{brew_warn}\n1 warning treated as error\n"
+
+        self.assertEqual(read_result(log, 1), ([], 0))

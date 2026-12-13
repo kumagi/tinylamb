@@ -38,6 +38,7 @@ import argparse
 import json
 import math
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -52,9 +53,20 @@ SECTION_DISCLAIMER_RE = re.compile(
 )
 
 
+QUERY_KEY_RE = re.compile(r"^q0*(\d+)(?:_ms)?$")
+
+
 def normalize_key(name: str) -> str:
     key = re.sub(r"[^0-9a-z]+", "_", name.lower())
     return key.strip("_")
+
+
+def canonical_query_key(key: str) -> str | None:
+    """Map TPC-H query keys ('q01', 'q1', 'q1_ms') to a single canonical name."""
+    match = QUERY_KEY_RE.match(key)
+    if not match:
+        return None
+    return f"q{int(match.group(1))}_ms"
 
 
 def parse_number(text: str):
@@ -69,6 +81,8 @@ def parse_number(text: str):
 
 
 def extract_baseline(history_path: Path) -> dict:
+    if history_path.suffix == ".json":
+        return parse_results(history_path)
     sections = []
     current = None
     for line in history_path.read_text(encoding="utf-8").splitlines():
@@ -98,7 +112,11 @@ def extract_baseline(history_path: Path) -> dict:
                 body, re.MULTILINE):
             value = parse_number(match.group(2))
             if value is not None:
-                metrics[normalize_key(match.group(1))] = value
+                norm_key = normalize_key(match.group(1))
+                metrics[norm_key] = value
+                canon = canonical_query_key(norm_key)
+                if canon is not None:
+                    metrics[canon] = value
 
         # "- **Label:** **81.30 s**" / "- **Label:** 126.39 s total" bullets
         for match in re.finditer(
@@ -204,6 +222,7 @@ def main(argv=None) -> int:
 
     regressions = []
     comparable = 0
+    lower_is_better_ratios = []
     print(f"gate threshold: {args.threshold_pct:g}% "
           f"(history: {args.history}, results: {args.results})")
     for key in sorted(set(baseline) & set(results)):
@@ -222,12 +241,20 @@ def main(argv=None) -> int:
                  if not higher_better
                  else base_value * (1 - args.threshold_pct / 100.0))
         failed = new_value > limit if not higher_better else new_value < limit
+        if not higher_better and base_value > 0 and new_value > 0:
+            lower_is_better_ratios.append(new_value / base_value)
         direction = "higher-is-better" if higher_better else "lower-is-better"
         status = "FAIL" if failed else "ok"
         print(f"  [{status}] {key}: baseline={base_value:.4f} new={new_value:.4f} "
               f"({direction}, limit={limit:.4f})")
         if failed:
             regressions.append(key)
+
+    if lower_is_better_ratios:
+        geomean_ratio = math.exp(statistics.fmean(math.log(r) for r in lower_is_better_ratios))
+        median_ratio = statistics.median(lower_is_better_ratios)
+        print(f"summary: comparable={comparable} geomean_ratio={geomean_ratio:.4f}x "
+              f"median_ratio={median_ratio:.4f}x")
 
     if comparable == 0 and not args.allow_empty:
         print("error: no comparable metrics between baseline and results",

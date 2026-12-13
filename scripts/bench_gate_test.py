@@ -106,6 +106,42 @@ class BaselineAndMainTest(unittest.TestCase):
             neg_tsv.write_text("query_time\t-999\n", encoding="utf-8")
             self.assertEqual(main(["--history", str(history), "--results", str(neg_tsv)]), 1)
 
+    def test_tpch_query_key_canonicalization_and_json_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            history = root / "BenchmarkHistory.md"
+            history.write_text(
+                "## 2026-12-01\n"
+                "| Q01 | 10.0 |\n"
+                "| Q2 | 20.0 |\n"
+                "- **Query sum (Q1-Q22):** **0.220 s**\n",
+                encoding="utf-8",
+            )
+            baseline = extract_baseline(history)
+            self.assertEqual(baseline["q1_ms"], 10.0)
+            self.assertEqual(baseline["q2_ms"], 20.0)
+
+            res = root / "results.json"
+            res.write_text(
+                '{"q1_ms": 10.5, "q2_ms": 20.5, "query_sum_q1_q22": 0.225}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(main(["--history", str(history), "--results", str(res)]), 0)
+
+            # A regression on q1_ms must now be caught rather than skipped as an
+            # unmatched key (BLD-10).
+            reg = root / "reg.json"
+            reg.write_text(
+                '{"q1_ms": 15.0, "q2_ms": 20.0, "query_sum_q1_q22": 0.220}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(main(["--history", str(history), "--results", str(reg)]), 1)
+
+            # Structured JSON baselines are accepted directly.
+            base_json = root / "baseline.json"
+            base_json.write_text('{"q1_ms": 10.0, "geomean_ms": 12.0}\n', encoding="utf-8")
+            self.assertEqual(main(["--history", str(base_json), "--results", str(res)]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

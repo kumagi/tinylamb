@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Fast, reproducible Phase 0->3 A/B benchmark harness for tinylamb.
 
-Runs built C++ binaries (tinylamb, tinylamb_tpcds_benchmark,
-tinylamb_tpcc_benchmark, tinylamb_ooc_baseline_measure,
-tinylamb_expression_jit_benchmark) across:
-  - 1T / 4T / 8T / 16T / 32T multicore scaling sweeps
+Runs built C++ binaries (tinylamb, tinylamb_tpcds_compare,
+tinylamb_tpcds_benchmark, tinylamb_tpcc_benchmark,
+tinylamb_ooc_baseline_measure, tinylamb_expression_jit_benchmark) across:
+  - Warm in-process SQL sessions (`sql_session`: 500k rows default, 1T->32T
+    pure execution latency & scaling without per-query CLI/parser startup cost)
+  - 1T / 4T / 8T / 16T / 32T multicore scaling sweeps (`sql_micro`, `tpcds`)
   - Large-data OOC budgets (e.g. 512M / 1G / always-spill)
   - High-cardinality GROUP BY & Top-K aggregation
   - Multi-table star JOINs & Window/ORDER BY sorts
@@ -29,6 +31,7 @@ from pathlib import Path
 import platform
 import re
 import resource
+import selectors
 import shutil
 import statistics
 import subprocess
@@ -40,8 +43,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_THREADS = (1, 4, 8, 16, 32)
 DEFAULT_OOC_BUDGETS = ("512M", "1G")
-ALL_LANES = ("sql_micro", "ooc_sql", "ooc_measure", "tpcds", "tpcc", "jit")
-DEFAULT_LANES = ("sql_micro", "ooc_sql", "ooc_measure", "tpcds", "tpcc")
+ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_measure", "tpcds", "tpcc", "jit")
+DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_measure", "tpcds", "tpcc")
 
 _SIZE_UNITS = {
     "": 1,
@@ -290,14 +293,36 @@ def _host_info() -> dict[str, Any]:
 # SQL micro-benchmark fixture & queries (via build/tinylamb CLI)
 # ---------------------------------------------------------------------------
 
+def _gen_numbers_subquery(limit: int) -> str:
+    """Build minimal d10 cross-join subquery covering [0, limit)."""
+    if limit <= 0:
+        raise ValueError(f"row limit must be positive, got {limit}")
+    digits = 1
+    cap = 10
+    while cap < limit:
+        digits += 1
+        cap *= 10
+    aliases = [f"d{i}" for i in range(digits)]
+    expr = " + ".join(
+        f"{alias}.x" if i == 0 else f"{alias}.x * {10**i}"
+        for i, alias in enumerate(aliases)
+    )
+    joins = " CROSS JOIN ".join(f"d10 {alias}" for alias in aliases)
+    return f"SELECT {expr} AS n FROM {joins}"
+
+
 def build_sql_fixture_script(num_rows: int) -> str:
-    """Build deterministic SQL DDL + data load script for sql_micro and ooc_sql."""
-    # Generate digits 0..9 and combine via cross joins to populate N rows fast
-    # without exceeding the CLI 16 MiB stdin limit.
+    """Build deterministic SQL DDL + data load script for sql_session, sql_micro, and ooc_sql."""
+    # Generate digits 0..9 and combine via minimal cross joins to populate N rows
+    # fast without exceeding the CLI 16 MiB stdin limit.
     dim_a = max(64, min(4096, num_rows // 20))
     dim_b = max(64, min(2048, num_rows // 40))
     dim_c = max(32, min(1024, num_rows // 80))
     hi_card = max(1000, num_rows // 2)
+    dim_a_gen = _gen_numbers_subquery(dim_a)
+    dim_b_gen = _gen_numbers_subquery(dim_b)
+    dim_c_gen = _gen_numbers_subquery(dim_c)
+    fact_gen = _gen_numbers_subquery(num_rows)
     return f"""
 CREATE TABLE d10(x INT64);
 INSERT INTO d10 VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
@@ -306,8 +331,7 @@ CREATE TABLE dim_a(k INT64, cat INT64, weight INT64, label STRING(64));
 INSERT INTO dim_a
 SELECT n, MOD(n, 32), MOD(n * 17 + 3, 100), CONCAT('cat_', CAST(MOD(n, 64) AS STRING))
 FROM (
-  SELECT a.x + b.x * 10 + c.x * 100 + d.x * 1000 AS n
-  FROM d10 a CROSS JOIN d10 b CROSS JOIN d10 c CROSS JOIN d10 d
+  {dim_a_gen}
 ) nums
 WHERE n < {dim_a};
 
@@ -315,8 +339,7 @@ CREATE TABLE dim_b(k INT64, grp INT64, score FLOAT64);
 INSERT INTO dim_b
 SELECT n, MOD(n, 64), CAST(MOD(n * 31 + 7, 1000) AS FLOAT64) * 0.25
 FROM (
-  SELECT a.x + b.x * 10 + c.x * 100 + d.x * 1000 AS n
-  FROM d10 a CROSS JOIN d10 b CROSS JOIN d10 c CROSS JOIN d10 d
+  {dim_b_gen}
 ) nums
 WHERE n < {dim_b};
 
@@ -324,8 +347,7 @@ CREATE TABLE dim_c(k INT64, region INT64, tag STRING(32));
 INSERT INTO dim_c
 SELECT n, MOD(n, 16), CONCAT('reg_', CAST(MOD(n, 16) AS STRING))
 FROM (
-  SELECT a.x + b.x * 10 + c.x * 100 + d.x * 1000 AS n
-  FROM d10 a CROSS JOIN d10 b CROSS JOIN d10 c CROSS JOIN d10 d
+  {dim_c_gen}
 ) nums
 WHERE n < {dim_c};
 
@@ -352,8 +374,7 @@ SELECT
   CAST(MOD(n * 37 + 13, 10000) AS FLOAT64) * 0.125 AS val2,
   CONCAT('p_', CAST(MOD(n, 256) AS STRING), '_pad') AS payload
 FROM (
-  SELECT a.x + b.x * 10 + c.x * 100 + d.x * 1000 + e.x * 10000 + f.x * 100000 AS n
-  FROM d10 a CROSS JOIN d10 b CROSS JOIN d10 c CROSS JOIN d10 d CROSS JOIN d10 e CROSS JOIN d10 f
+  {fact_gen}
 ) nums
 WHERE n < {num_rows};
 
@@ -428,6 +449,108 @@ def parse_explain_analyze_ooc(text: str) -> dict[str, Any]:
             values = [int(m) for m in matches]
             metrics[key] = max(values) if key in ("op_peak_bytes", "dop") else sum(values)
     return metrics
+
+
+def parse_explain_analyze_timing(text: str) -> dict[str, Any]:
+    """Extract Execution Time, Planning Time, Actual Rows, and telemetry from EXPLAIN ANALYZE."""
+    out: dict[str, Any] = {}
+    m_exec = re.search(r"Execution Time:\s*([0-9]+(?:\.[0-9]+)?)\s*ms", text)
+    if m_exec:
+        out["execution_ms"] = float(m_exec.group(1))
+    m_plan = re.search(r"Planning Time:\s*([0-9]+(?:\.[0-9]+)?)\s*ms", text)
+    if m_plan:
+        out["planning_ms"] = float(m_plan.group(1))
+    m_rows = re.search(r"Actual Rows:\s*(\d+)", text)
+    if m_rows:
+        out["actual_rows"] = int(m_rows.group(1))
+    telemetry = parse_explain_analyze_ooc(text)
+    if telemetry:
+        out["telemetry"] = telemetry
+    return out
+
+
+def _build_cli_session_script(
+    queries: Sequence[tuple[str, str, str]],
+    warmup: int,
+    repeats: int,
+) -> str:
+    """Build one multi-statement warm-session script for build/tinylamb."""
+    lines = ["BEGIN READ ONLY;"]
+    for q_name, _, sql in queries:
+        stmt = sql.strip().rstrip(";")
+        lines.append(f"SELECT '__RM_RES_BEGIN__{q_name}__';")
+        lines.append(f"{stmt};")
+        lines.append(f"SELECT '__RM_RES_END__{q_name}__';")
+        for rep in range(warmup + repeats):
+            lines.append(f"SELECT '__RM_EA_BEGIN__{q_name}__{rep}__';")
+            lines.append(f"EXPLAIN ANALYZE {stmt};")
+            lines.append(f"SELECT '__RM_EA_END__{q_name}__{rep}__';")
+    lines.append("COMMIT;")
+    return "\n".join(lines) + "\n"
+
+
+def parse_cli_session_output(
+    stdout: str,
+    queries: Sequence[tuple[str, str, str]],
+    warmup: int,
+    repeats: int,
+) -> dict[str, dict[str, Any]]:
+    """Parse per-query result sections and EXPLAIN ANALYZE blocks from one CLI session."""
+    sections: dict[str, list[str]] = {}
+    active_key: str | None = None
+    begin_re = re.compile(r"__RM_(RES|EA)_BEGIN__([A-Za-z0-9_]+?)(?:__(\d+))?__")
+    end_re = re.compile(r"__RM_(RES|EA)_END__([A-Za-z0-9_]+?)(?:__(\d+))?__")
+
+    for line in stdout.splitlines():
+        m_begin = begin_re.search(line)
+        if m_begin:
+            kind, q_name, rep = m_begin.group(1), m_begin.group(2), m_begin.group(3)
+            active_key = f"{kind}:{q_name}" if rep is None else f"{kind}:{q_name}:{rep}"
+            sections[active_key] = []
+            continue
+        m_end = end_re.search(line)
+        if m_end:
+            active_key = None
+            continue
+        if active_key is not None:
+            sections[active_key].append(line)
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for q_name, category, _ in queries:
+        res_lines = sections.get(f"RES:{q_name}")
+        digest = _output_digest("\n".join(res_lines)) if res_lines is not None else None
+        exec_samples: list[float] = []
+        plan_samples: list[float] = []
+        actual_rows = None
+        telemetry: dict[str, Any] = {}
+        missing_rep = None
+        for rep in range(warmup + repeats):
+            ea_lines = sections.get(f"EA:{q_name}:{rep}")
+            if ea_lines is None:
+                missing_rep = f"missing EXPLAIN ANALYZE output for repeat {rep}"
+                break
+            info = parse_explain_analyze_timing("\n".join(ea_lines))
+            if "execution_ms" not in info:
+                missing_rep = f"missing Execution Time for repeat {rep}"
+                break
+            if rep >= warmup:
+                exec_samples.append(info["execution_ms"])
+                if "planning_ms" in info:
+                    plan_samples.append(info["planning_ms"])
+                if "actual_rows" in info:
+                    actual_rows = info["actual_rows"]
+                if "telemetry" in info:
+                    telemetry = info["telemetry"]
+        parsed[q_name] = {
+            "category": category,
+            "digest": digest,
+            "exec_samples_ms": exec_samples,
+            "plan_samples_ms": plan_samples,
+            "actual_rows": actual_rows,
+            "telemetry": telemetry,
+            "error": missing_rep,
+        }
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -715,6 +838,489 @@ def compare_timing_maps(
 # ---------------------------------------------------------------------------
 # Lane executors
 # ---------------------------------------------------------------------------
+
+def _read_line_with_timeout(fd: int, buf: bytearray, timeout_s: float) -> bytes | None:
+    """Read one newline-terminated line from raw fd with a strict deadline."""
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            return line
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout_s:.1f}s waiting for session response")
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            events = sel.select(timeout=remaining)
+        if not events:
+            raise TimeoutError(f"timed out after {timeout_s:.1f}s waiting for session response")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            if buf:
+                line = bytes(buf)
+                buf.clear()
+                return line
+            return None
+        buf.extend(chunk)
+
+
+def _compute_scaling(
+    threads_list: Sequence[int],
+    by_threads: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    base_t_int = threads_list[0]
+    base_entry = by_threads[str(base_t_int)]
+    scaling: dict[str, Any] = {}
+    for t in threads_list:
+        key = str(t)
+        cur = by_threads[key]
+        speedup_gm = None
+        speedup_tot = None
+        efficiency = None
+        if _is_pos(base_entry.get("geomean_ms")) and _is_pos(cur.get("geomean_ms")):
+            speedup_gm = base_entry["geomean_ms"] / cur["geomean_ms"]
+            efficiency = speedup_gm / (t / base_t_int)
+        if _is_pos(base_entry.get("total_ms")) and _is_pos(cur.get("total_ms")):
+            speedup_tot = base_entry["total_ms"] / cur["total_ms"]
+        scaling[key] = {
+            "speedup_geomean": speedup_gm,
+            "speedup_total": speedup_tot,
+            "efficiency": efficiency,
+        }
+    return scaling
+
+
+def _run_sql_session_tpcds_compare(
+    tpcds_compare_bin: Path,
+    db_prefix: Path,
+    work_dir: Path,
+    *,
+    threads_list: Sequence[int],
+    repeats: int,
+    warmup: int,
+    timeout_s: float,
+    cpus: Sequence[int],
+) -> tuple[dict[str, Any], list[str]]:
+    qdir = work_dir / "session_queries"
+    qdir.mkdir(parents=True, exist_ok=True)
+    for q_name, _, sql in SQL_MICRO_QUERIES:
+        (qdir / f"{q_name}.sql").write_text(sql.strip() + "\n")
+
+    by_threads: dict[str, Any] = {}
+    ref_digests: dict[str, str] = {}
+    validation_errors: list[str] = []
+
+    for t in threads_list:
+        pin = cpus[:t]
+        env = os.environ.copy()
+        env["TINYLAMB_MAX_THREADS"] = str(t)
+
+        preexec: Callable[[], None] | None = None
+        if pin and hasattr(os, "sched_setaffinity"):
+            cpu_set = set(pin)
+
+            def _pin(cs: set[int] = cpu_set) -> None:
+                try:
+                    os.sched_setaffinity(0, cs)
+                except OSError:
+                    pass
+
+            preexec = _pin
+
+        per_q_ms: dict[str, float | None] = {}
+        per_q_detail: dict[str, Any] = {}
+        session_error: str | None = None
+        peak_rss_mib: float | None = None
+
+        with tempfile.TemporaryFile(mode="w+b") as err_f:
+            proc = subprocess.Popen(
+                [str(tpcds_compare_bin), str(db_prefix), "--serve", str(qdir), str(t)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=err_f,
+                bufsize=0,
+                env=env,
+                preexec_fn=preexec,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            out_fd = proc.stdout.fileno()
+            buf = bytearray()
+            try:
+                ready_raw = _read_line_with_timeout(out_fd, buf, timeout_s)
+                if ready_raw is None:
+                    session_error = "session exited before ready handshake"
+                else:
+                    ready_obj = json.loads(ready_raw.decode("utf-8", errors="replace"))
+                    if not ready_obj.get("ready"):
+                        session_error = f"unexpected handshake: {ready_obj!r}"
+            except (TimeoutError, json.JSONDecodeError, OSError) as exc:
+                session_error = f"handshake failed: {exc}"
+
+            if session_error is None:
+                for q_name, category, _ in SQL_MICRO_QUERIES:
+                    exec_samples: list[float] = []
+                    total_samples: list[float] = []
+                    prepare_samples: list[float] = []
+                    digest: str | None = None
+                    row_count: int | None = None
+                    q_err: str | None = None
+                    for rep in range(warmup + repeats):
+                        try:
+                            proc.stdin.write(f"{q_name}.sql\n".encode("utf-8"))
+                            proc.stdin.flush()
+                            resp_raw = _read_line_with_timeout(out_fd, buf, timeout_s)
+                        except (TimeoutError, BrokenPipeError, OSError) as exc:
+                            q_err = f"session I/O error on rep {rep}: {exc}"
+                            session_error = q_err
+                            break
+                        if resp_raw is None:
+                            q_err = f"session EOF on rep {rep}"
+                            session_error = q_err
+                            break
+                        try:
+                            obj = json.loads(resp_raw.decode("utf-8", errors="replace"))
+                        except json.JSONDecodeError as exc:
+                            q_err = f"malformed JSON on rep {rep}: {exc}"
+                            break
+                        if "error" in obj:
+                            q_err = f"query error: {obj['error']}"
+                            break
+                        rows_val = obj.get("rows", [])
+                        canonical = json.dumps(rows_val, sort_keys=True, separators=(",", ":"))
+                        d = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                        if digest is None:
+                            digest = d
+                            row_count = len(rows_val)
+                        elif d != digest:
+                            q_err = f"nondeterministic repeat {rep}: {d[:12]} != {digest[:12]}"
+                            break
+                        if rep >= warmup:
+                            ms = float(obj["ms"])
+                            prep_ms = float(obj.get("prepare_ms", 0.0))
+                            pure_ms = max(0.0, ms - prep_ms) if prep_ms > 0.0 else ms
+                            total_samples.append(ms)
+                            prepare_samples.append(prep_ms)
+                            exec_samples.append(pure_ms)
+                    if q_err is None and digest is not None:
+                        if q_name not in ref_digests:
+                            ref_digests[q_name] = digest
+                        elif ref_digests[q_name] != digest:
+                            q_err = (
+                                f"thread-count mismatch vs {threads_list[0]}T: "
+                                f"{digest[:12]} != {ref_digests[q_name][:12]}"
+                            )
+                            validation_errors.append(f"{q_name}@{t}T: {q_err}")
+                    if q_err is not None or not exec_samples:
+                        per_q_ms[q_name] = None
+                        per_q_detail[q_name] = {
+                            "category": category,
+                            "error": q_err or "no samples",
+                        }
+                    else:
+                        med_exec = statistics.median(exec_samples)
+                        per_q_ms[q_name] = med_exec
+                        per_q_detail[q_name] = {
+                            "category": category,
+                            "median_ms": med_exec,
+                            "samples_ms": exec_samples,
+                            "total_median_ms": statistics.median(total_samples),
+                            "prepare_median_ms": statistics.median(prepare_samples),
+                            "row_count": row_count,
+                            "digest": digest[:16] if digest else None,
+                        }
+                    if session_error is not None:
+                        break
+
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            if hasattr(os, "wait4"):
+                deadline = time.perf_counter() + 10.0
+                rusage = None
+                while True:
+                    pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
+                    if pid == proc.pid:
+                        rusage = ru
+                        proc.returncode = os.waitstatus_to_exitcode(status)
+                        break
+                    if time.perf_counter() >= deadline:
+                        proc.kill()
+                        _, status, ru = os.wait4(proc.pid, 0)
+                        rusage = ru
+                        proc.returncode = os.waitstatus_to_exitcode(status)
+                        break
+                    time.sleep(0.005)
+                if rusage is not None:
+                    peak_rss_mib = _ru_maxrss_mib(rusage)
+            else:
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+            if session_error is not None:
+                err_f.seek(0)
+                stderr_tail = err_f.read().decode("utf-8", errors="replace")[-300:]
+                if stderr_tail:
+                    session_error = f"{session_error} (stderr: {stderr_tail})"
+                for q_name, category, _ in SQL_MICRO_QUERIES:
+                    if q_name not in per_q_ms:
+                        per_q_ms[q_name] = None
+                        per_q_detail[q_name] = {"category": category, "error": session_error}
+
+        valid = [v for v in per_q_ms.values() if _is_pos(v)]
+        complete = len(valid) == len(SQL_MICRO_QUERIES)
+        by_threads[str(t)] = {
+            "threads": t,
+            "ok": len(valid),
+            "total_q": len(SQL_MICRO_QUERIES),
+            "complete": complete,
+            "total_ms": math.fsum(valid) if complete else None,
+            "partial_total_ms": math.fsum(valid),
+            "geomean_ms": math.exp(statistics.fmean(math.log(v) for v in valid)) if valid else None,
+            "median_ms": statistics.median(valid) if valid else None,
+            "peak_rss_mib": peak_rss_mib,
+            "per_q_ms": per_q_ms,
+            "queries": per_q_detail,
+        }
+        if session_error is not None:
+            by_threads[str(t)]["session_error"] = session_error
+
+    return by_threads, validation_errors
+
+
+def _run_sql_session_cli_explain(
+    tinylamb_bin: Path,
+    db_prefix: Path,
+    *,
+    threads_list: Sequence[int],
+    repeats: int,
+    warmup: int,
+    timeout_s: float,
+    cpus: Sequence[int],
+) -> tuple[dict[str, Any], list[str]]:
+    script = _build_cli_session_script(SQL_MICRO_QUERIES, warmup=warmup, repeats=repeats)
+    by_threads: dict[str, Any] = {}
+    ref_digests: dict[str, str] = {}
+    validation_errors: list[str] = []
+
+    for t in threads_list:
+        pin = cpus[:t]
+        r = run_process_measured(
+            [str(tinylamb_bin), str(db_prefix)],
+            stdin_text=script,
+            env_overrides={"TINYLAMB_MAX_THREADS": str(t)},
+            cpus=pin,
+            timeout_s=max(timeout_s, timeout_s * max(1, len(SQL_MICRO_QUERIES) // 2)),
+        )
+        per_q_ms: dict[str, float | None] = {}
+        per_q_detail: dict[str, Any] = {}
+        session_error: str | None = None
+
+        if r["returncode"] != 0 or r["timed_out"]:
+            session_error = (
+                f"rc={r['returncode']} timeout={r['timed_out']}: {r['stderr'][-300:]}"
+            )
+            for q_name, category, _ in SQL_MICRO_QUERIES:
+                per_q_ms[q_name] = None
+                per_q_detail[q_name] = {"category": category, "error": session_error}
+        else:
+            parsed = parse_cli_session_output(
+                r["stdout"], SQL_MICRO_QUERIES, warmup=warmup, repeats=repeats
+            )
+            for q_name, category, _ in SQL_MICRO_QUERIES:
+                item = parsed[q_name]
+                q_err = item["error"]
+                digest = item["digest"]
+                if q_err is None and digest is not None:
+                    if q_name not in ref_digests:
+                        ref_digests[q_name] = digest
+                    elif ref_digests[q_name] != digest:
+                        q_err = (
+                            f"thread-count mismatch vs {threads_list[0]}T: "
+                            f"{digest[:12]} != {ref_digests[q_name][:12]}"
+                        )
+                        validation_errors.append(f"{q_name}@{t}T: {q_err}")
+                samples = item["exec_samples_ms"]
+                if q_err is not None or not samples:
+                    per_q_ms[q_name] = None
+                    per_q_detail[q_name] = {
+                        "category": category,
+                        "error": q_err or "no samples",
+                    }
+                else:
+                    med_exec = statistics.median(samples)
+                    per_q_ms[q_name] = med_exec
+                    plan_samples = item["plan_samples_ms"]
+                    per_q_detail[q_name] = {
+                        "category": category,
+                        "median_ms": med_exec,
+                        "samples_ms": samples,
+                        "planning_median_ms": (
+                            statistics.median(plan_samples) if plan_samples else None
+                        ),
+                        "actual_rows": item["actual_rows"],
+                        "telemetry": item["telemetry"],
+                        "digest": digest[:16] if digest else None,
+                    }
+
+        valid = [v for v in per_q_ms.values() if _is_pos(v)]
+        complete = len(valid) == len(SQL_MICRO_QUERIES)
+        by_threads[str(t)] = {
+            "threads": t,
+            "ok": len(valid),
+            "total_q": len(SQL_MICRO_QUERIES),
+            "complete": complete,
+            "total_ms": math.fsum(valid) if complete else None,
+            "partial_total_ms": math.fsum(valid),
+            "geomean_ms": math.exp(statistics.fmean(math.log(v) for v in valid)) if valid else None,
+            "median_ms": statistics.median(valid) if valid else None,
+            "peak_rss_mib": r["peak_rss_mib"],
+            "session_wall_ms": r["wall_ms"],
+            "per_q_ms": per_q_ms,
+            "queries": per_q_detail,
+        }
+        if session_error is not None:
+            by_threads[str(t)]["session_error"] = session_error
+
+    return by_threads, validation_errors
+
+
+def run_sql_session_lane(
+    tinylamb_bin: Path,
+    work_dir: Path,
+    *,
+    tpcds_compare_bin: Path | None,
+    backend: str,
+    compact: bool,
+    num_rows: int,
+    threads_list: Sequence[int],
+    repeats: int,
+    warmup: int,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Run warm in-process SQL scaling sweep (pure execution time without per-query fork)."""
+    cpus = available_cpus()
+    has_compare = tpcds_compare_bin is not None and tpcds_compare_bin.is_file()
+    if backend == "auto":
+        chosen_backend = "tpcds_compare" if has_compare else "cli_explain"
+    elif backend == "tpcds_compare":
+        if not has_compare:
+            return {
+                "status": "skipped",
+                "reason": (
+                    f"binary not found: {tpcds_compare_bin} "
+                    "(build with --target tinylamb_tpcds_compare or use --session-backend cli_explain)"
+                ),
+            }
+        chosen_backend = "tpcds_compare"
+    elif backend == "cli_explain":
+        chosen_backend = "cli_explain"
+    else:
+        raise ValueError(f"unknown session backend: {backend!r}")
+
+    db_prefix = work_dir / "sql_session_fixture"
+    fixture_sql = build_sql_fixture_script(num_rows)
+    load_run = run_process_measured(
+        [str(tinylamb_bin), str(db_prefix)],
+        stdin_text=fixture_sql,
+        cpus=cpus,
+        timeout_s=max(timeout_s, 600.0),
+    )
+    if load_run["returncode"] != 0 or load_run["timed_out"]:
+        return {
+            "status": "error",
+            "backend": chosen_backend,
+            "rows": num_rows,
+            "error": (
+                f"session fixture load failed (rc={load_run['returncode']}, "
+                f"timeout={load_run['timed_out']}): {load_run['stderr'][-400:]}"
+            ),
+            "load_wall_ms": load_run["wall_ms"],
+        }
+
+    compacted = False
+    compact_wall_ms: float | None = None
+    if compact:
+        if not has_compare or tpcds_compare_bin is None:
+            return {
+                "status": "error",
+                "backend": chosen_backend,
+                "rows": num_rows,
+                "error": "--session-compact requires tinylamb_tpcds_compare binary",
+                "load_wall_ms": load_run["wall_ms"],
+            }
+        comp_run = run_process_measured(
+            [str(tpcds_compare_bin), str(db_prefix), "--compact-all"],
+            cpus=cpus,
+            timeout_s=max(timeout_s, 600.0),
+        )
+        compact_wall_ms = comp_run["wall_ms"]
+        if comp_run["returncode"] != 0 or comp_run["timed_out"]:
+            return {
+                "status": "error",
+                "backend": chosen_backend,
+                "rows": num_rows,
+                "error": (
+                    f"session --compact-all failed (rc={comp_run['returncode']}, "
+                    f"timeout={comp_run['timed_out']}): {comp_run['stderr'][-400:]}"
+                ),
+                "load_wall_ms": load_run["wall_ms"],
+                "compact_wall_ms": compact_wall_ms,
+            }
+        compacted = True
+
+    if chosen_backend == "tpcds_compare":
+        assert tpcds_compare_bin is not None
+        by_threads, validation_errors = _run_sql_session_tpcds_compare(
+            tpcds_compare_bin,
+            db_prefix,
+            work_dir,
+            threads_list=threads_list,
+            repeats=repeats,
+            warmup=warmup,
+            timeout_s=timeout_s,
+            cpus=cpus,
+        )
+    else:
+        by_threads, validation_errors = _run_sql_session_cli_explain(
+            tinylamb_bin,
+            db_prefix,
+            threads_list=threads_list,
+            repeats=repeats,
+            warmup=warmup,
+            timeout_s=timeout_s,
+            cpus=cpus,
+        )
+
+    scaling = _compute_scaling(threads_list, by_threads)
+    any_session_error = any("session_error" in entry for entry in by_threads.values())
+    status = "ok"
+    if validation_errors:
+        status = "validation_error"
+    elif any_session_error:
+        status = "error"
+
+    return {
+        "status": status,
+        "backend": chosen_backend,
+        "compacted": compacted,
+        "rows": num_rows,
+        "load_wall_ms": load_run["wall_ms"],
+        "compact_wall_ms": compact_wall_ms,
+        "threads": list(threads_list),
+        "by_threads": by_threads,
+        "scaling": scaling,
+        "validation_errors": validation_errors,
+    }
 
 def run_sql_micro_and_ooc_lanes(
     tinylamb_bin: Path,
@@ -1154,6 +1760,58 @@ def format_run_markdown(report: Mapping[str, Any]) -> str:
 
     lanes = report.get("lanes", {})
 
+    sql_session = lanes.get("sql_session")
+    if sql_session and sql_session.get("status") in ("ok", "validation_error"):
+        backend = sql_session.get("backend", "unknown")
+        compacted = sql_session.get("compacted", False)
+        lines.append(
+            f"## Warm In-Process SQL Session Scaling "
+            f"({sql_session.get('rows', '?')} rows, backend={backend}, compacted={compacted})"
+        )
+        lines.append("")
+        t_list = [str(t) for t in sql_session.get("threads", [])]
+        hdr = ["Query", "Category", *[f"{t}T (ms)" for t in t_list], "1T->MaxT Speedup"]
+        lines.append("| " + " | ".join(hdr) + " |")
+        lines.append("| " + " | ".join(["---", "---"] + ["---:"] * (len(hdr) - 2)) + " |")
+        for q_name, cat, _ in SQL_MICRO_QUERIES:
+            vals = [sql_session["by_threads"][t]["per_q_ms"].get(q_name) for t in t_list]
+            spd = None
+            if vals and _is_pos(vals[0]) and _is_pos(vals[-1]):
+                spd = vals[0] / vals[-1]  # type: ignore[operator]
+            lines.append(
+                "| "
+                + " | ".join(
+                    [q_name, cat, *[_fmt(v, ".2f") for v in vals], _fmt(spd, ".2f", "x")]
+                )
+                + " |"
+            )
+        gm_vals = [sql_session["by_threads"][t].get("geomean_ms") for t in t_list]
+        gm_spd = sql_session["scaling"][t_list[-1]]["speedup_geomean"] if t_list else None
+        gm_eff = sql_session["scaling"][t_list[-1]]["efficiency"] if t_list else None
+        lines.append(
+            "| **Geomean** | — | "
+            + " | ".join([f"**{_fmt(v, '.2f')}**" for v in gm_vals] + [f"**{_fmt(gm_spd, '.2f', 'x')}**"])
+            + " |"
+        )
+        eff_vals = [
+            sql_session["scaling"][t].get("efficiency") for t in t_list
+        ]
+        lines.append(
+            "| **Efficiency** | — | "
+            + " | ".join(
+                [_fmt(v * 100.0 if v is not None else None, ".0f", "%") for v in eff_vals]
+                + [_fmt(gm_eff * 100.0 if gm_eff is not None else None, ".0f", "%")]
+            )
+            + " |"
+        )
+        rss_vals = [sql_session["by_threads"][t].get("peak_rss_mib") for t in t_list]
+        lines.append(
+            "| **Peak RSS (MiB)** | — | "
+            + " | ".join([_fmt(v, ".1f") for v in rss_vals] + ["—"])
+            + " |"
+        )
+        lines.append("")
+
     sql_micro = lanes.get("sql_micro")
     if sql_micro and sql_micro.get("status") in ("ok", "validation_error"):
         lines.append(f"## SQL Micro-Suite Scaling ({sql_micro.get('rows', '?')} rows)")
@@ -1263,6 +1921,24 @@ def compare_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -
         "candidate": candidate.get("meta", {}),
         "lanes": {},
     }
+
+    # 0. sql_session: compare pure in-process latency at every shared thread count.
+    if "sql_session" in base_lanes and "sql_session" in cand_lanes:
+        b_lane, c_lane = base_lanes["sql_session"], cand_lanes["sql_session"]
+        if b_lane.get("by_threads") and c_lane.get("by_threads"):
+            shared_t = sorted(
+                set(b_lane["by_threads"]) & set(c_lane["by_threads"]), key=int
+            )
+            sess_cmp: dict[str, Any] = {}
+            for t in shared_t:
+                be, ce = b_lane["by_threads"][t], c_lane["by_threads"][t]
+                cmp = compare_timing_maps(be["per_q_ms"], ce["per_q_ms"])
+                cmp["baseline_speedup_geomean"] = b_lane.get("scaling", {}).get(t, {}).get("speedup_geomean")
+                cmp["candidate_speedup_geomean"] = c_lane.get("scaling", {}).get(t, {}).get("speedup_geomean")
+                cmp["baseline_peak_rss_mib"] = be.get("peak_rss_mib")
+                cmp["candidate_peak_rss_mib"] = ce.get("peak_rss_mib")
+                sess_cmp[t] = cmp
+            diff["lanes"]["sql_session"] = sess_cmp
 
     # 1. sql_micro: compare at every shared thread count.
     if "sql_micro" in base_lanes and "sql_micro" in cand_lanes:
@@ -1401,6 +2077,12 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
             )
         lines.append("")
 
+    if "sql_session" in lanes:
+        _emit_latency_table(
+            "Warm In-Process SQL Session (Pure Execution Latency)",
+            {f"{k}T": v for k, v in lanes["sql_session"].items()},
+            "Threads",
+        )
     if "sql_micro" in lanes:
         _emit_latency_table(
             "SQL Micro-Suite (Scan / High-Card GROUP BY / 4-Way JOIN / Window)",
@@ -1467,6 +2149,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.quick:
         default_threads = [1, min(4, avail)]
         sql_rows = args.sql_rows if args.sql_rows is not None else 20000
+        session_rows = args.session_rows if args.session_rows is not None else 50000
         repeats = args.repeats if args.repeats is not None else 2
         warmup = args.warmup if args.warmup is not None else 1
         tpcds_scale = args.tpcds_scale if args.tpcds_scale is not None else 1
@@ -1477,6 +2160,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         default_threads = list(DEFAULT_THREADS)
         sql_rows = args.sql_rows if args.sql_rows is not None else 100000
+        session_rows = args.session_rows if args.session_rows is not None else 500000
         repeats = args.repeats if args.repeats is not None else 3
         warmup = args.warmup if args.warmup is not None else 1
         tpcds_scale = args.tpcds_scale if args.tpcds_scale is not None else 1
@@ -1497,6 +2181,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     bins = {
         "tinylamb": build_dir / "tinylamb",
+        "tpcds_compare": build_dir / "tinylamb_tpcds_compare",
         "tpcds": build_dir / "tinylamb_tpcds_benchmark",
         "tpcc": build_dir / "tinylamb_tpcc_benchmark",
         "ooc_measure": build_dir / "tinylamb_ooc_baseline_measure",
@@ -1520,6 +2205,29 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="tinylamb-roadmap-bench-") as tmp:
         work = Path(tmp)
+
+        if "sql_session" in lanes_requested:
+            if not bins["tinylamb"].is_file():
+                msg = f"binary not found: {bins['tinylamb']}"
+                if args.require_all:
+                    raise FileNotFoundError(msg)
+                report["lanes"]["sql_session"] = {"status": "skipped", "reason": msg}
+            else:
+                sess_res = run_sql_session_lane(
+                    bins["tinylamb"],
+                    work,
+                    tpcds_compare_bin=bins["tpcds_compare"],
+                    backend=args.session_backend,
+                    compact=bool(args.session_compact),
+                    num_rows=session_rows,
+                    threads_list=threads_list,
+                    repeats=repeats,
+                    warmup=warmup,
+                    timeout_s=args.timeout,
+                )
+                if sess_res.get("status") == "skipped" and args.require_all:
+                    raise FileNotFoundError(sess_res.get("reason", "sql_session skipped"))
+                report["lanes"]["sql_session"] = sess_res
 
         want_micro = "sql_micro" in lanes_requested
         want_ooc = "ooc_sql" in lanes_requested
@@ -1649,6 +2357,23 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--ooc-budgets", default=",".join(DEFAULT_OOC_BUDGETS),
                        help="Comma-separated memory budgets (e.g. 512M,1G,always-spill)")
     run_p.add_argument("--sql-rows", type=int, default=None, help="Fact table rows for sql_micro/ooc_sql")
+    run_p.add_argument(
+        "--session-rows",
+        type=int,
+        default=None,
+        help="Fact table rows for warm in-process sql_session lane (default: 500000, --quick: 50000)",
+    )
+    run_p.add_argument(
+        "--session-backend",
+        choices=("auto", "tpcds_compare", "cli_explain"),
+        default="auto",
+        help="Backend for sql_session lane (auto prefers tinylamb_tpcds_compare --serve, falls back to single-session tinylamb EXPLAIN ANALYZE)",
+    )
+    run_p.add_argument(
+        "--session-compact",
+        action="store_true",
+        help="Compact sql_session fixture tables to TLCS via tinylamb_tpcds_compare --compact-all before timing",
+    )
     run_p.add_argument("--repeats", type=int, default=None)
     run_p.add_argument("--warmup", type=int, default=None)
     run_p.add_argument("--tpcds-scale", type=int, default=None)
