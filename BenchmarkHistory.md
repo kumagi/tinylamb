@@ -6,6 +6,31 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-13 — Roadmap Phase 0–3 Overhaul (`roadmap-p0-p3`, `phase3-complete`)
+
+- **Host & build**: 48-CPU Xeon @ 2.60 GHz, 117.91 GiB RAM; Clang 19.1.7, `RelWithDebInfo`, `-march=native -fno-omit-frame-pointer`, jemalloc, Zstandard, LLVM 19.1.7 ORC JIT.
+- **Measured quiet-machine progression (`scripts/roadmap_bench.py`)**:
+  - **OOC Memory Footprint (`tinylamb_ooc_baseline_measure`, Peak Query RSS, 512M budget)**: Baseline `297.66 MiB` → Phase 0 `212.5 MiB` → Phase 1 `427.4 MiB` → Phase 2 `225.3 MiB` → **Phase 3 `197.8 MiB` (`-33.5%` vs Baseline; `1G` budget: `202.2 MiB`, unaccounted RSS `-245.8 MiB` vs Phase 1)**.
+  - **OLTP TPC-C (`W=4`, `24c`, real WAL, 3s)**: Phase 0 `2,479.3 TPS` (`New-Order TPM 69,000`) → Phase 1 `3,058.0 TPS` (`85,040`) → Phase 2 `3,214.0 TPS` (`89,640`) → **Phase 3 `3,284.7 TPS` (`+32.5%` vs Phase 0, `New-Order TPM 91,720`, `30,754.7 SQL QPS`)**.
+  - **TPC-DS Subset (`scale=1`, 94/94 queries, 2 runs)**:
+    - `1T`: Phase 0 `0.835s` (`586.9 MiB`) → Phase 1 `0.752s` (`472.7 MiB`) → Phase 2 `0.696s` (`479.6 MiB`) → **Phase 3 `0.714s` (`470.8 MiB`, `0.86×` sum / `0.92×` geomean / 80% win rate vs Phase 0)**.
+    - `16T`: Phase 0 `0.733s` → Phase 2 `0.697s` → **Phase 3 `0.686s` (`0.91×` sum / `0.94×` geomean / 67% win rate vs Phase 0)**.
+    - `32T`: Baseline `0.745s` → Phase 0 `0.748s` → Phase 1 `0.716s` → Phase 2 `0.717s` → **Phase 3 `0.698s` (`0.93×` sum / `0.95×` geomean vs Phase 0)**.
+  - **OOC SQL Lane (`512M` / `1G`)**: Phase 0 → Phase 3 **`0.85×` / `0.86×` sum (`0.87×` geomean, `join_star_4way` `0.68×`–`0.70×`)**.
+  - **True OOC Spill Lane (`ooc_spill`, 500k rows, 32T, `--require-spill`)**:
+    - `32M/8M`: **5/5 OK, 5/5 spilled** (`385.38 MiB` spilled, `Max Op Peak 19.00 MiB`, `Peak RSS 436.0 MiB` vs `656.8 MiB` pre-fix, geomean `927.25 ms`, `0.59×` vs Phase 2).
+    - `64M/8M`: **5/5 OK, 5/5 spilled** (`394.91 MiB` spilled, `Max Op Peak 19.00 MiB`, `Peak RSS 432.5 MiB`, geomean `954.87 ms`).
+  - **Warm In-Process `sql_session` (`500k rows`)**: `1T` geomean `31.77 ms` → `32T` **`10.85 ms` (`2.93×`; `scan_filter_agg` `5.33×`, `sort_window_topk` `5.92×`, `join_star_4way` `3.73×`, `groupby_high_card_topk` `2.56×`, `groupby_high_card_full` `2.13×`)**.
+  - **Unified OOC Pipeline (`TINYLAMB_GROUPED_ROUTE=cascades` + `TINYLAMB_ENABLE_GROUPED_PIPELINE=1`, 500k rows)**: `groupby_low_card` `204 ms (1T) / 20.2 ms (32T)` → **`32.6 ms (1T) / 2.38 ms (32T)` (`13.7×` scaling)**; `groupby_high_card_topk` `1,563 ms` (`4,228` spills) → **`38.5 ms (32T)` (`0` spills)**; `join_star_4way` `1,025 ms (1T) / 64.8 ms (32T)` → **`72.3 ms (1T) / 9.17 ms (32T)`**.
+- **Governance & slimming verification**:
+  - `scripts/check_layering.py`: `114 → 96` upward edges (`type->storage = 0`, `cloud/` & `tools/` registered in DAG).
+  - `scripts/check_ooc_invariants.py`: `99 → 82` allowlisted occurrences across 34 entries (`QueryMemoryCharge::Add` + case-sensitive `BUDGET_VOCAB`).
+  - `scripts/check_perf_antipatterns.py --strict-stale`: `236 → 41` allowlisted occurrences across 22 entries (`quadratic_reserve = 0`, `raw_hardware_concurrency = 0`).
+  - `scripts/check_code_budget.py --strict-stale`: 37 ADR-0006 frozen files locked at `126,271` lines (`-442` lines in Phase 3).
+  - `scripts/check_docs_links.py` (`292` md files, `0` broken links) and `scripts/check_tlaplus.py` (`11` modules, `63` configs): exit 0.
+  - 36 unreferenced Lean/decision bridge headers removed, `executor/detail/function_eval.cpp` slimmed `9,291 → 4,508` LOC, `libtinylamb_sql.a` reduced `-45.4 MiB` (`-33.2%`) via `tinylamb_fuzz_lib` split.
+  - Full `ctest -LE scale -j 32` (`7,423` tests): 0 functional failures (`SqlAggregateFuzzer` + `SqlJoinFuzzer` 19/19, `SqlOocFuzzer` 24/24 shards + fault sweeps, `python_*` 37/37).
+
 ## 2026-11-18 — TPC-H SF=1 full 22-query suite baseline (value-corrected)
 
 - This section is the current `query_sum_q1_q22` regression-gate baseline.
