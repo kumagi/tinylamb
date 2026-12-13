@@ -939,9 +939,6 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
                                             static_cast<uint64_t>(c_min)) +
                         1;
   std::vector<std::atomic<uint32_t>> c_cnt(c_span);
-  for (auto& a : c_cnt) {
-    a.store(0, std::memory_order_relaxed);
-  }
   std::atomic<size_t> c_matched{0};
   std::atomic<bool> c_timed_out{false};
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();

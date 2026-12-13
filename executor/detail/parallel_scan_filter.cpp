@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/exception_status.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
@@ -2296,7 +2297,7 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
     }
   }
   if (total_in_memory > 0) {
-    result->rows.reserve(result->rows.size() + total_in_memory);
+    ::tinylamb::ReserveGeometric(result->rows, total_in_memory);
   }
   for (size_t w = 0; w < workers; ++w) {
     record_error(shards[w].FinishSpill());

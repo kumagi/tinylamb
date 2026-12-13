@@ -11,7 +11,6 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
-#include "executor/detail/engine_decisions.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
@@ -168,41 +167,36 @@ void MergeJoin::Materialize() {
   }
   materialized_ = true;
   DataChunk batch;
-  while (left_->NextBatch(&batch) != 0) {
-    if (const Status st = Transaction::CheckThreadStatementTimeout();
-        st != Status::kSuccess) {
-      FailWith(st);
-      return;
+  size_t batch_bytes = 0;
+  auto consume_side = [&](ExecutorBase& exec, std::vector<Row>* dst,
+                          std::vector<RowPosition>* pos_dst) -> bool {
+    while (exec.NextBatch(&batch) != 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return false;
+      }
+      batch_bytes = 0;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        Row row = batch.RowAt(i);
+        batch_bytes += EstimateRowBytes(row);
+        dst->push_back(std::move(row));
+        if (pos_dst != nullptr) {
+          pos_dst->push_back(batch.PositionAt(i));
+        }
+      }
+      if (batch_bytes > 0) {
+        materialized_charge_.Add(batch_bytes);
+      }
     }
-    for (size_t i = 0; i < batch.Size(); ++i) {
-      Row row = batch.RowAt(i);
-      materialized_charge_.Add(EstimateRowBytes(row));
-      left_rows_.push_back(std::move(row));
-      left_positions_.push_back(batch.PositionAt(i));
+    if (FailWithChildOf(exec)) {
+      output_.clear();
+      return false;
     }
-  }
-  if (FailWithChildOf(*left_)) {
-    output_.clear();
-    return;
-  }
-  for (;;) {
-    const size_t fetched = right_->NextBatch(&batch);
-    if (const Status st = Transaction::CheckThreadStatementTimeout();
-        st != Status::kSuccess) {
-      FailWith(st);
-      return;
-    }
-    if (fetched == 0) {
-      break;
-    }
-    for (size_t i = 0; i < batch.Size(); ++i) {
-      Row row = batch.RowAt(i);
-      materialized_charge_.Add(EstimateRowBytes(row));
-      right_rows_.push_back(std::move(row));
-    }
-  }
-  if (FailWithChildOf(*right_)) {
-    output_.clear();
+    return true;
+  };
+  if (!consume_side(*left_, &left_rows_, &left_positions_) ||
+      !consume_side(*right_, &right_rows_, nullptr)) {
     return;
   }
 
@@ -388,92 +382,40 @@ void MergeJoin::Materialize() {
     }
     const size_t l_cnt = left_end - left_index;
     const size_t r_cnt = right_end - right_index;
-    // Lean proof:
-    // lean/TinylambOpt/ResearchProofs/EngineDecisions/Goal_Exec_HotRunTiles.lean
-    // (sound): split large equal-key runs in pair-ordinal tile space and
-    // reconstruct exact outer unmatched left/right indices from surviving hits.
-    if (l_cnt > 0 && r_cnt > 0 && l_cnt <= (SIZE_MAX / r_cnt) &&
-        (l_cnt * r_cnt) >= 4096) {
-      constexpr size_t kTileWidth = 2048;
-      const size_t n_tiles =
-          engine_decisions::HotRunTileCount(l_cnt, r_cnt, kTileWidth);
-      std::vector<std::pair<size_t, size_t>> hits;
-      size_t pair_evals = 0;
-      for (size_t t = 0; t < n_tiles && residual_error_ == Status::kSuccess;
-           ++t) {
-        for (const auto& [li, rj] :
-             engine_decisions::HotRunTilePairs(l_cnt, r_cnt, kTileWidth, t)) {
-          if (residual_error_ != Status::kSuccess) {
-            break;
-          }
-          if ((++pair_evals & 1023U) == 0) {
-            if (const Status st = Transaction::CheckThreadStatementTimeout();
-                st != Status::kSuccess) {
-              output_.clear();
-              FailWith(st);
-              return;
-            }
-          }
-          if (PairPasses(left_index + li, right_index + rj)) {
-            hits.emplace_back(li, rj);
+    std::vector<char> matched_left(l_cnt, 0);
+    std::vector<char> matched_right(r_cnt, 0);
+    size_t pair_evals = 0;
+    for (size_t i = left_index;
+         i < left_end && residual_error_ == Status::kSuccess; ++i) {
+      for (size_t j = right_index;
+           j < right_end && residual_error_ == Status::kSuccess; ++j) {
+        if ((++pair_evals & 1023U) == 0) {
+          if (const Status st = Transaction::CheckThreadStatementTimeout();
+              st != Status::kSuccess) {
+            output_.clear();
+            FailWith(st);
+            return;
           }
         }
-      }
-      if (residual_error_ != Status::kSuccess) {
-        return;
-      }
-      const engine_decisions::HotRunOuterResult res =
-          engine_decisions::FinishHotRunOuter(l_cnt, r_cnt, hits);
-      for (const auto& [li, rj] : hits) {
-        output_.push_back(left_rows_[left_index + li] +
-                          right_rows_[right_index + rj]);
-      }
-      if (left_outer) {
-        for (const size_t li : res.unmatched_left) {
-          emit_padded_left(left_index + li);
+        if (!PairPasses(i, j)) {
+          continue;
         }
+        matched_left[i - left_index] = 1;
+        matched_right[j - right_index] = 1;
+        output_.push_back(left_rows_[i] + right_rows_[j]);
       }
-      if (right_outer) {
-        for (const size_t rj : res.unmatched_right) {
-          emit_padded_right(right_rows_[right_index + rj]);
-        }
+    }
+    if (residual_error_ != Status::kSuccess) {
+      return;
+    }
+    for (size_t i = left_index; i < left_end; ++i) {
+      if (left_outer && matched_left[i - left_index] == 0) {
+        emit_padded_left(i);
       }
-    } else {
-      std::vector<char> matched_left(l_cnt, 0);
-      std::vector<char> matched_right(r_cnt, 0);
-      size_t pair_evals = 0;
-      for (size_t i = left_index;
-           i < left_end && residual_error_ == Status::kSuccess; ++i) {
-        for (size_t j = right_index;
-             j < right_end && residual_error_ == Status::kSuccess; ++j) {
-          if ((++pair_evals & 1023U) == 0) {
-            if (const Status st = Transaction::CheckThreadStatementTimeout();
-                st != Status::kSuccess) {
-              output_.clear();
-              FailWith(st);
-              return;
-            }
-          }
-          if (!PairPasses(i, j)) {
-            continue;
-          }
-          matched_left[i - left_index] = 1;
-          matched_right[j - right_index] = 1;
-          output_.push_back(left_rows_[i] + right_rows_[j]);
-        }
-      }
-      if (residual_error_ != Status::kSuccess) {
-        return;
-      }
-      for (size_t i = left_index; i < left_end; ++i) {
-        if (left_outer && matched_left[i - left_index] == 0) {
-          emit_padded_left(i);
-        }
-      }
-      for (size_t j = right_index; j < right_end; ++j) {
-        if (right_outer && matched_right[j - right_index] == 0) {
-          emit_padded_right(right_rows_[j]);
-        }
+    }
+    for (size_t j = right_index; j < right_end; ++j) {
+      if (right_outer && matched_right[j - right_index] == 0) {
+        emit_padded_right(right_rows_[j]);
       }
     }
     left_index = left_end;

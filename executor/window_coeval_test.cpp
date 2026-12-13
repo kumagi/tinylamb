@@ -320,5 +320,43 @@ TEST_F(WindowCoEvalTest, ExpiredStatementDeadlineCancelsWindowEvaluation) {
   EXPECT_EQ(legacy_status, StatusCode::kQueryCanceled);
 }
 
+TEST_F(WindowCoEvalTest, PipeDelimitedPartitionExpressionsStayDistinct) {
+  const Schema schema("pipe", {Column("a", ValueType::kVarChar),
+                               Column("b", ValueType::kVarChar),
+                               Column("v", ValueType::kInt64)});
+  std::vector<Row> rows = {
+      Row({Value("x"), Value("y"), Value(int64_t{10})}),
+      Row({Value("x|y"), Value(""), Value(int64_t{20})}),
+      Row({Value("x"), Value("y"), Value(int64_t{30})}),
+  };
+  auto w1 = MakeWindow("SUM", "v", false, false);
+  w1->partition_by = {FunctionCallExp("concat", {ColumnValueExp("a"),
+                                                 ConstantValueExp(Value("|"))}),
+                      ColumnValueExp("b")};
+  auto w2 = MakeWindow("SUM", "v", false, false);
+  w2->partition_by = {ColumnValueExp("a"),
+                      FunctionCallExp("concat", {ConstantValueExp(Value("|")),
+                                                 ColumnValueExp("b")})};
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {w1.get(),
+                                                                 w2.get()};
+
+  std::vector<std::vector<Value>> coeval_out;
+  std::vector<std::vector<Value>> legacy_out;
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+            Status::kSuccess);
+
+  ASSERT_EQ(coeval_out.size(), 2U);
+  EXPECT_EQ(coeval_out[0], legacy_out[0]);
+  EXPECT_EQ(coeval_out[1], legacy_out[1]);
+  EXPECT_EQ(coeval_out[0][0], Value(int64_t{40}));
+  EXPECT_EQ(coeval_out[0][1], Value(int64_t{20}));
+  EXPECT_EQ(coeval_out[1][0], Value(int64_t{40}));
+  EXPECT_EQ(coeval_out[1][1], Value(int64_t{20}));
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -22,6 +22,8 @@
 #include <limits>
 #include <vector>
 
+#include "common/container_util.hpp"
+
 namespace tinylamb {
 
 namespace {
@@ -139,7 +141,7 @@ void LinearChainedHashTable::CollectChainPayloads(
     return;
   }
   const Bucket& b = buckets_[idx];
-  out->reserve(out->size() + b.chain_len);
+  ::tinylamb::ReserveGeometric(*out, b.chain_len);
   uint32_t cur = b.head;
   while (cur != kInvalidIdx) {
     out->push_back(payloads_[cur]);
@@ -148,8 +150,7 @@ void LinearChainedHashTable::CollectChainPayloads(
 }
 
 uint64_t LinearChainedHashTable::CountChainIntersection(
-    uint64_t key_a, const LinearChainedHashTable& other,
-    uint64_t key_b) const {
+    uint64_t key_a, const LinearChainedHashTable& other, uint64_t key_b) const {
   const uint32_t ba = FindBucket(key_a);
   if (ba == kInvalidIdx) {
     return 0;

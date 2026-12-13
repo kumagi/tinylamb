@@ -590,9 +590,6 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     const auto nwords = static_cast<size_t>((ok_span + 63) >> 6);
     pending_bits.assign(nwords, 0);
     retired_bits = std::vector<std::atomic<uint64_t>>(nwords);
-    for (auto& a : retired_bits) {
-      a.store(0, std::memory_order_relaxed);
-    }
     for (const auto& v : w_orders) {
       for (const QualOrder& q : v) {
         size_t off = 0;
@@ -1211,15 +1208,11 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
     return std::optional<Relation>{};
   }
   const size_t span = static_cast<size_t>(c_diff) + 1;
-  std::vector<uint8_t> cust_present(span, 0);
   // Note: GROUP BY c_custkey collapses duplicate c_custkey rows into 1 group
   // (with COUNT(o_orderkey) multiplied by customer multiplicity if duplicated).
   // Require unique c_custkey for exact COUNT(o_orderkey); fall back on
   // duplicate c_custkey.
   std::vector<std::atomic<uint8_t>> seen_c(span);
-  for (auto& a : seen_c) {
-    a.store(0, std::memory_order_relaxed);
-  }
   std::atomic<bool> dup_c{false};
   std::atomic<bool> c_timed_out{false};
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
@@ -1246,7 +1239,6 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
           dup_c.store(true, std::memory_order_relaxed);
           return;
         }
-        cust_present[off] = 1;
       }
     }
   };
@@ -1274,9 +1266,6 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
     return std::optional<Relation>{};
   }
   std::vector<std::atomic<uint32_t>> ord_cnt(span);
-  for (auto& a : ord_cnt) {
-    a.store(0, std::memory_order_relaxed);
-  }
   auto matches_like = [&](std::string_view sv) noexcept -> bool {
     size_t pos = 0;
     for (const std::string& seg : not_like_parts) {
@@ -1323,7 +1312,7 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
           continue;
         }
         const auto off = static_cast<size_t>(ck - c_min);
-        if (cust_present[off] == 0) {
+        if (seen_c[off].load(std::memory_order_relaxed) == 0) {
           continue;
         }
         if (c_cm != nullptr) {
@@ -1348,7 +1337,7 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
   // Step 3: Build bucket histogram (preserving c_count == 0 customers).
   std::unordered_map<int64_t, int64_t> hist;
   for (size_t i = 0; i < span; ++i) {
-    if (cust_present[i] != 0) {
+    if (seen_c[i].load(std::memory_order_relaxed) != 0) {
       ++hist[static_cast<int64_t>(ord_cnt[i].load(std::memory_order_relaxed))];
     }
   }

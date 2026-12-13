@@ -1431,4 +1431,44 @@ TEST(ParallelMergeJoinTest, UnsupportedKindLatchesErrorOnMaterializePipeline) {
   EXPECT_NE(unsupported.GetStatus(), Status::kSuccess);
 }
 
+TEST(MergeJoinTest, LargeEqualKeyRunOuterJoinWithResidual) {
+  const Schema lschema(
+      "l", {Column("a", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rschema(
+      "r", {Column("b", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 70; ++i) {
+    left_rows.push_back(Row({Value(1), Value(i)}));
+    right_rows.push_back(Row({Value(1), Value(i == 69 ? -1 : i)}));
+  }
+  const Expression residual = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "lv")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "rv")));
+  MergeJoin join(Src(left_rows), {0}, Src(right_rows), {0},
+                 JoinKind::kFullOuter, 2, 2, residual, lschema + rschema);
+
+  const std::vector<Row> out = Drain(&join);
+
+  EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 71U);
+  size_t matched = 0;
+  size_t left_padded = 0;
+  size_t right_padded = 0;
+  for (const Row& row : out) {
+    if (!row[0].IsNull() && !row[2].IsNull()) {
+      ++matched;
+    } else if (!row[0].IsNull()) {
+      ++left_padded;
+      EXPECT_EQ(row[1], Value(69));
+    } else {
+      ++right_padded;
+      EXPECT_EQ(row[3], Value(-1));
+    }
+  }
+  EXPECT_EQ(matched, 69U);
+  EXPECT_EQ(left_padded, 1U);
+  EXPECT_EQ(right_padded, 1U);
+}
+
 }  // namespace tinylamb

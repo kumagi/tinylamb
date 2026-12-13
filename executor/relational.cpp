@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/exc_shim.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -2032,6 +2033,11 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     }
   }
   if (outer == nullptr && output_sink == nullptr) {
+    const size_t n_src = statement.Sources().size();
+    const size_t n_group = statement.GroupBy().size();
+    const bool no_with = statement.WithQueries().empty();
+    const bool no_union_setop = statement.UnionAll().empty() &&
+                                statement.GetSetOperationTree() == nullptr;
     if (const auto& prefix = statement.OrderedPrefixTrial();
         prefix && statement.HasLimit() &&
         prefix->Limit() == statement.Limit() &&
@@ -2043,23 +2049,31 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         return trial;
       }
     }
-    ASSIGN_OR_RETURN(std::optional<Relation>, banded,
-                     TryExecutePartitionBandedOrderByLimit(
-                         context, statement, inherited_ctes, columnar_output));
-    if (banded) {
-      return std::move(*banded);
-    }
-    ASSIGN_OR_RETURN(std::optional<Relation>, lex_prefix,
-                     TryExecuteLexicographicDimPrefixTopK(
-                         context, statement, inherited_ctes, columnar_output));
-    if (lex_prefix) {
-      return std::move(*lex_prefix);
-    }
-    ASSIGN_OR_RETURN(std::optional<Relation>, rollup_prefix,
-                     TryExecuteRollupPartitionPrefixTopK(
-                         context, statement, inherited_ctes, columnar_output));
-    if (rollup_prefix) {
-      return std::move(*rollup_prefix);
+    if (no_with && no_union_setop && n_group == 0 && statement.HasLimit() &&
+        !statement.OrderBy().empty()) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, banded,
+          TryExecutePartitionBandedOrderByLimit(
+              context, statement, inherited_ctes, columnar_output));
+      if (banded) {
+        return std::move(*banded);
+      }
+      if (n_src >= 2) {
+        ASSIGN_OR_RETURN(
+            std::optional<Relation>, lex_prefix,
+            TryExecuteLexicographicDimPrefixTopK(
+                context, statement, inherited_ctes, columnar_output));
+        if (lex_prefix) {
+          return std::move(*lex_prefix);
+        }
+        ASSIGN_OR_RETURN(
+            std::optional<Relation>, rollup_prefix,
+            TryExecuteRollupPartitionPrefixTopK(
+                context, statement, inherited_ctes, columnar_output));
+        if (rollup_prefix) {
+          return std::move(*rollup_prefix);
+        }
+      }
     }
   }
   // Apply relational boundary rewrites before loading sources.  Correlated
@@ -2078,125 +2092,191 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     }
   }
   if (outer == nullptr && output_sink == nullptr) {
-    ASSIGN_OR_RETURN(std::optional<Relation>, null_counts,
-                     TryExecuteColumnarNullMaskScalarCounts(context, statement,
+    const size_t n_src = statement.Sources().size();
+    const size_t n_group = statement.GroupBy().size();
+    const size_t n_sel = statement.SelectList().size();
+    const bool no_with = statement.WithQueries().empty();
+    const bool no_union_setop = statement.UnionAll().empty() &&
+                                statement.GetSetOperationTree() == nullptr;
+    const bool has_where = statement.WhereClause() != nullptr;
+    const bool has_limit = statement.HasLimit();
+    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && !has_where &&
+        n_sel > 0) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, null_counts,
+                       TryExecuteColumnarNullMaskScalarCounts(
+                           context, statement, inherited_ctes));
+      if (null_counts) {
+        return std::move(*null_counts);
+      }
+    }
+    if (no_with && no_union_setop && n_src >= 2 && n_src <= 16 &&
+        n_group == 0 && !has_where) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, multi_buckets,
+                       TryExecuteMultiBucketScalarCrossJoin(context, statement,
                                                             inherited_ctes));
-    if (null_counts) {
-      return std::move(*null_counts);
+      if (multi_buckets) {
+        return std::move(*multi_buckets);
+      }
     }
-    ASSIGN_OR_RETURN(std::optional<Relation>, multi_buckets,
-                     TryExecuteMultiBucketScalarCrossJoin(context, statement,
+    if (no_with && no_union_setop && n_src == 11 && n_group == 3 &&
+        n_sel == 6) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, promo_ret_thresh,
+                       TryExecutePromoReturnThresholdCounts(context, statement,
+                                                            inherited_ctes));
+      if (promo_ret_thresh) {
+        return std::move(*promo_ret_thresh);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 6 && n_group == 2 && n_sel == 3 &&
+        !has_limit) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, margin,
+          TryExecuteYearlyMargin(context, statement, inherited_ctes));
+      if (margin) {
+        return std::move(*margin);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 8 && n_group == 1 && n_sel == 2 &&
+        !has_limit) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, mkt_share,
+          TryExecuteMarketShareYearRoutes(context, statement, inherited_ctes));
+      if (mkt_share) {
+        return std::move(*mkt_share);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && has_limit &&
+        statement.OrderBy().size() == 1) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, ord_fetch,
+          TryExecuteOrderedFetchTopN(context, statement, inherited_ctes));
+      if (ord_fetch) {
+        return std::move(*ord_fetch);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && !has_where &&
+        n_sel == 1) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, surr_isect,
+                       TryExecuteSurrogateIntersectCount(context, statement,
+                                                         inherited_ctes));
+      if (surr_isect) {
+        return std::move(*surr_isect);
+      }
+    }
+    if (!no_with && no_union_setop && n_group == 0 && has_where && n_src >= 4 &&
+        (n_src % 2) == 0 && n_src <= 8 && n_sel > 0) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, surr_pivot,
+          TryExecuteSurrogateChannelPivot(context, statement, inherited_ctes));
+      if (surr_pivot) {
+        return std::move(*surr_pivot);
+      }
+    }
+    if (no_with && no_union_setop && has_where && n_src >= 2) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, two_pass_avg,
+          TryExecuteTwoPassGroupAvgThreshold(context, statement, inherited_ctes,
+                                             columnar_output));
+      if (two_pass_avg) {
+        return std::move(*two_pass_avg);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 6 && n_group == 3 && n_sel == 4 &&
+        !has_limit) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, dir_buckets,
+          TryExecuteDirectionBuckets(context, statement, inherited_ctes));
+      if (dir_buckets) {
+        return std::move(*dir_buckets);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 1 && n_group == 1 && n_sel == 2 &&
+        !has_limit && has_where) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, retire_exists,
+          TryExecuteRetireWitnessExists(context, statement, inherited_ctes));
+      if (retire_exists) {
+        return std::move(*retire_exists);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 6 && n_group == 1 && n_sel == 2 &&
+        has_where) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, distinct_witness_pair,
+                       TryExecuteDistinctWitnessPairCount(context, statement,
                                                           inherited_ctes));
-    if (multi_buckets) {
-      return std::move(*multi_buckets);
+      if (distinct_witness_pair) {
+        return std::move(*distinct_witness_pair);
+      }
     }
-    ASSIGN_OR_RETURN(std::optional<Relation>, promo_ret_thresh,
-                     TryExecutePromoReturnThresholdCounts(context, statement,
+    if (no_with && no_union_setop && n_src == 1 && n_group == 1 && n_sel == 2 &&
+        !has_limit && !has_where) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, rebucket_hist,
+          TryExecuteRebucketLeftJoinHist(context, statement, inherited_ctes));
+      if (rebucket_hist) {
+        return std::move(*rebucket_hist);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 3 && n_group == 3 && n_sel == 4 &&
+        has_limit && has_where) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, rev_runs,
+          TryExecuteContiguousRevenueRuns(context, statement, inherited_ctes));
+      if (rev_runs) {
+        return std::move(*rev_runs);
+      }
+    }
+    if (no_with && no_union_setop && n_src == 2 && n_group == 0 && n_sel == 1) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, radix_cnt,
+                       TryExecuteRadixPacked2x32JoinCount(context, statement,
                                                           inherited_ctes));
-    if (promo_ret_thresh) {
-      return std::move(*promo_ret_thresh);
+      if (radix_cnt) {
+        return std::move(*radix_cnt);
+      }
     }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, margin,
-        TryExecuteYearlyMargin(context, statement, inherited_ctes));
-    if (margin) {
-      return std::move(*margin);
+    if (no_with && no_union_setop && n_src == 2 && n_group == 0 && !has_where &&
+        n_sel > 0) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, posting_band_agg,
+                       TryExecutePostingBandJoinScalarAgg(context, statement,
+                                                          inherited_ctes));
+      if (posting_band_agg) {
+        return std::move(*posting_band_agg);
+      }
     }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, mkt_share,
-        TryExecuteMarketShareYearRoutes(context, statement, inherited_ctes));
-    if (mkt_share) {
-      return std::move(*mkt_share);
+    if (no_with && no_union_setop && n_src == 2 && n_group == 0 && !has_where &&
+        !has_limit) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, weighted_sum,
+                       TryExecuteFactLeftJoinWeightedSum(context, statement,
+                                                         inherited_ctes));
+      if (weighted_sum) {
+        return std::move(*weighted_sum);
+      }
     }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, ord_fetch,
-        TryExecuteOrderedFetchTopN(context, statement, inherited_ctes));
-    if (ord_fetch) {
-      return std::move(*ord_fetch);
+    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && has_where &&
+        !has_limit && n_sel >= 1 && n_sel <= 4) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, mem_scalar_agg,
+                       TryExecuteSingleTableMembershipScalarAgg(
+                           context, statement, inherited_ctes));
+      if (mem_scalar_agg) {
+        return std::move(*mem_scalar_agg);
+      }
     }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, surr_isect,
-        TryExecuteSurrogateIntersectCount(context, statement, inherited_ctes));
-    if (surr_isect) {
-      return std::move(*surr_isect);
+    if (n_src >= 2 && n_src <= 8) {
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, pushed,
+          TryPushGroupedCteJoins(context, statement, inherited_ctes));
+      if (pushed) {
+        return std::move(*pushed);
+      }
     }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, surr_pivot,
-        TryExecuteSurrogateChannelPivot(context, statement, inherited_ctes));
-    if (surr_pivot) {
-      return std::move(*surr_pivot);
-    }
-    ASSIGN_OR_RETURN(std::optional<Relation>, two_pass_avg,
-                     TryExecuteTwoPassGroupAvgThreshold(
-                         context, statement, inherited_ctes, columnar_output));
-    if (two_pass_avg) {
-      return std::move(*two_pass_avg);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, dir_buckets,
-        TryExecuteDirectionBuckets(context, statement, inherited_ctes));
-    if (dir_buckets) {
-      return std::move(*dir_buckets);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, retire_exists,
-        TryExecuteRetireWitnessExists(context, statement, inherited_ctes));
-    if (retire_exists) {
-      return std::move(*retire_exists);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, distinct_witness_pair,
-        TryExecuteDistinctWitnessPairCount(context, statement, inherited_ctes));
-    if (distinct_witness_pair) {
-      return std::move(*distinct_witness_pair);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, rebucket_hist,
-        TryExecuteRebucketLeftJoinHist(context, statement, inherited_ctes));
-    if (rebucket_hist) {
-      return std::move(*rebucket_hist);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, rev_runs,
-        TryExecuteContiguousRevenueRuns(context, statement, inherited_ctes));
-    if (rev_runs) {
-      return std::move(*rev_runs);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, radix_cnt,
-        TryExecuteRadixPacked2x32JoinCount(context, statement, inherited_ctes));
-    if (radix_cnt) {
-      return std::move(*radix_cnt);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, posting_band_agg,
-        TryExecutePostingBandJoinScalarAgg(context, statement, inherited_ctes));
-    if (posting_band_agg) {
-      return std::move(*posting_band_agg);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, weighted_sum,
-        TryExecuteFactLeftJoinWeightedSum(context, statement, inherited_ctes));
-    if (weighted_sum) {
-      return std::move(*weighted_sum);
-    }
-    ASSIGN_OR_RETURN(std::optional<Relation>, mem_scalar_agg,
-                     TryExecuteSingleTableMembershipScalarAgg(
-                         context, statement, inherited_ctes));
-    if (mem_scalar_agg) {
-      return std::move(*mem_scalar_agg);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, pushed,
-        TryPushGroupedCteJoins(context, statement, inherited_ctes));
-    if (pushed) {
-      return std::move(*pushed);
-    }
-    ASSIGN_OR_RETURN(std::optional<Relation>, qcount,
-                     TryExecuteQuotientGidDistinctSetOpCount(context, statement,
-                                                             inherited_ctes));
-    if (qcount) {
-      return std::move(*qcount);
+    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && !has_where &&
+        n_sel == 1) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, qcount,
+                       TryExecuteQuotientGidDistinctSetOpCount(
+                           context, statement, inherited_ctes));
+      if (qcount) {
+        return std::move(*qcount);
+      }
     }
   }
   CteMap ctes = inherited_ctes;
@@ -3794,8 +3874,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         }
       }
       if (!lifted_conjuncts.empty()) {
-        scan_predicates.reserve(scan_predicates.size() +
-                                lifted_conjuncts.size());
+        ::tinylamb::ReserveGeometric(scan_predicates, lifted_conjuncts.size());
         scan_predicates.insert(scan_predicates.end(), lifted_conjuncts.begin(),
                                lifted_conjuncts.end());
         having_residual = residual_conjuncts.empty()

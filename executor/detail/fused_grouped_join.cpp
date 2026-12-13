@@ -58,7 +58,6 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/hash_join_mode.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -77,7 +76,6 @@
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/statement.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -3765,14 +3763,6 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           static_cast<double>(total_left) * estimated_avg_depth);
     }
   }
-  const bool deferred_key_monotonic =
-      deferred_left_probe != nullptr && deferred_left_probe->store != nullptr &&
-      !left_columns.empty() &&
-      left_columns[0] < deferred_left_probe->projection.size() &&
-      deferred_left_probe->projection[left_columns[0]] <
-          deferred_left_probe->store->column_is_monotonic.size() &&
-      (deferred_left_probe->store->column_is_monotonic
-           [deferred_left_probe->projection[left_columns[0]]] != 0U);
   const size_t raw_workers =
       left.HasSpill()
           ? 1

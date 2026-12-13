@@ -833,12 +833,16 @@ Status SortExecutor::Materialize() {
         spans.clear();
         index = 0;
         PositionedRow item;
+        size_t window_bytes = 0;
         while (rows.size() < window_rows && reader->Next(&item)) {
-          charge.Add(EstimateRowBytes(item.first) + sizeof(RowPosition));
+          window_bytes += EstimateRowBytes(item.first) + sizeof(RowPosition);
           const size_t begin = keys.size();
           ord.AppendEncodedTo(item.first, &keys, error);
           spans.emplace_back(begin, keys.size() - begin);
           rows.push_back(std::move(item));
+        }
+        if (window_bytes > 0) {
+          charge.Add(window_bytes);
         }
         return !rows.empty();
       }
