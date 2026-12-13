@@ -760,4 +760,116 @@ TEST(MemoryBudgetTest, ParseTempLimitBytesFallsBackToFiniteCapOnMalformed) {
             fallback);
 }
 
+TEST(MemoryBudgetTest, ExplicitLargeLimitScalesPoolsAndEliminatesDeadMemory) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  const auto saved_limit =
+      platform::GetEnvString("TINYLAMB_MEMORY_LIMIT_BYTES");
+  const auto saved_bp = platform::GetEnvString("TINYLAMB_BUFFER_POOL_BYTES");
+  const auto saved_col =
+      platform::GetEnvString("TINYLAMB_COLUMNAR_CACHE_BYTES");
+  struct RestoreEnv {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::optional<std::string> limit;
+    std::optional<std::string> bp;
+    std::optional<std::string> col;
+    ~RestoreEnv() {
+      auto restore = [](const char* name,
+                        const std::optional<std::string>& val) {
+        if (val.has_value()) {
+          (void)platform::SetEnv(name, val->c_str(), 1);
+        } else {
+          (void)platform::UnsetEnv(name);
+        }
+      };
+      restore("TINYLAMB_MEMORY_LIMIT_BYTES", limit);
+      restore("TINYLAMB_BUFFER_POOL_BYTES", bp);
+      restore("TINYLAMB_COLUMNAR_CACHE_BYTES", col);
+    }
+  } restore_env{saved_limit, saved_bp, saved_col};
+
+  constexpr size_t kLimit64GiB = size_t{64} << 30;
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MEMORY_LIMIT_BYTES",
+                             std::to_string(kLimit64GiB).c_str(), 1),
+            0);
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_BUFFER_POOL_BYTES"), 0);
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_COLUMNAR_CACHE_BYTES"), 0);
+
+  const auto cfg = ProcessMemoryBudget::ComputeConfigFromEnv();
+  EXPECT_EQ(cfg.limit, kLimit64GiB);
+  EXPECT_EQ(cfg.storage_limit, kLimit64GiB / 4);
+  EXPECT_EQ(cfg.columnar_limit, kLimit64GiB / 2);
+  EXPECT_LE(cfg.storage_floor, cfg.storage_limit);
+  EXPECT_LE(cfg.columnar_floor, cfg.columnar_limit);
+
+  b.ApplyConfigForTest(cfg, /*check_rss_pressure=*/false);
+  const size_t soft = b.SoftLimit();
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, cfg.storage_limit));
+  const size_t q_room = soft - cfg.storage_limit - cfg.tx_floor;
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery, q_room));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kTx, cfg.tx_floor));
+  EXPECT_EQ(b.TotalUsed(), soft);
+  b.Release(MemoryPoolKind::kStorage, cfg.storage_limit);
+  b.Release(MemoryPoolKind::kQuery, q_room);
+  b.Release(MemoryPoolKind::kTx, cfg.tx_floor);
+
+  constexpr size_t kSmallStorage = size_t{2} << 30;
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_BUFFER_POOL_BYTES",
+                             std::to_string(kSmallStorage).c_str(), 1),
+            0);
+  const auto clamped_cfg = ProcessMemoryBudget::ComputeConfigFromEnv();
+  EXPECT_EQ(clamped_cfg.storage_limit, kSmallStorage);
+  EXPECT_LE(clamped_cfg.storage_floor, kSmallStorage);
+
+  b.ApplyConfigForTest(clamped_cfg, /*check_rss_pressure=*/false);
+  EXPECT_LE(b.PoolFloorBytes(MemoryPoolKind::kStorage), kSmallStorage);
+  const size_t query_max = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  EXPECT_EQ(query_max, soft - clamped_cfg.storage_floor - clamped_cfg.tx_floor);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kStorage, kSmallStorage));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kQuery,
+                           soft - kSmallStorage - clamped_cfg.tx_floor));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kTx, clamped_cfg.tx_floor));
+  EXPECT_EQ(b.TotalUsed(), soft);
+
+  b.SetStoragePoolLimitForTest(0);
+  b.SetColumnarPoolLimitForTest(0);
+  EXPECT_EQ(b.StoragePoolLimit(), kLimit64GiB / 4);
+  EXPECT_EQ(b.ColumnarPoolLimit(), kLimit64GiB / 2);
+}
+
+TEST(MemoryBudgetTest, WaiterGatedReleaseListenerSkipsWhenNoWaitersActive) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(0);
+  std::atomic<uint64_t> gated_hits{0};
+  std::atomic<uint64_t> always_hits{0};
+  const uint64_t gated_id = b.RegisterReleaseListener(
+      [&] { gated_hits.fetch_add(1, std::memory_order_relaxed); },
+      /*only_when_waiters_active=*/true);
+  const ScopedReleaseListener gated_guard(b, gated_id);
+
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+  for (int i = 0; i < 64; ++i) {
+    b.Release(MemoryPoolKind::kQuery, 1);
+  }
+  EXPECT_EQ(gated_hits.load(), 0U);
+
+  const uint64_t always_id = b.RegisterReleaseListener(
+      [&] { always_hits.fetch_add(1, std::memory_order_relaxed); },
+      /*only_when_waiters_active=*/false);
+  const ScopedReleaseListener always_guard(b, always_id);
+  b.Release(MemoryPoolKind::kQuery, 1);
+  EXPECT_EQ(always_hits.load(), 1U);
+  EXPECT_EQ(gated_hits.load(), 0U);
+
+  {
+    ProcessMemoryBudget::ScopedReleaseWait wait_guard(&b);
+    EXPECT_EQ(b.ActiveReleaseWaiters(), 1U);
+    b.Release(MemoryPoolKind::kQuery, 1);
+  }
+
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+  EXPECT_EQ(always_hits.load(), 2U);
+  EXPECT_EQ(gated_hits.load(), 1U);
+}
+
 }  // namespace tinylamb

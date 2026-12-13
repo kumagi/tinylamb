@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <charconv>
 #include <condition_variable>
 #include <deque>
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -16,10 +18,43 @@
 #include "common/exception_status.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/cpu_affinity.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 
 namespace tinylamb {
 namespace {
+constexpr size_t kDefaultMaxPoolWorkers = 256;
+constexpr size_t kHardMaxPoolWorkers = 1024;
+
+size_t ConfiguredMaxThreads() noexcept {
+  thread_local uint64_t cached_gen = 0;
+  thread_local size_t cached_val = kDefaultMaxPoolWorkers;
+  const uint64_t gen = platform::EnvGeneration();
+  if (cached_gen != gen) [[unlikely]] {
+    size_t val = kDefaultMaxPoolWorkers;
+    if (const char* raw = platform::GetEnv("TINYLAMB_MAX_THREADS");
+        raw != nullptr && raw[0] != '\0') {
+      std::string_view sv(raw);
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1);
+      }
+      size_t parsed = 0;
+      const auto res =
+          std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+      if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() &&
+          parsed > 0) {
+        val = std::min<size_t>(parsed, kHardMaxPoolWorkers);
+      }
+    }
+    cached_val = val;
+    cached_gen = gen;
+  }
+  return cached_val;
+}
+
 thread_local bool running_parallel_task = false;
 
 class TaskScope {
@@ -59,7 +94,7 @@ struct TaskBatch {
   const std::function<void(size_t)>& task;
   size_t count;
   size_t next{1};  // guarded by the pool mutex
-  std::atomic<size_t> remaining;
+  alignas(64) std::atomic<size_t> remaining;
   QueryParallelismBudget budget{query_parallelism_budget};
   OocQueryScope* ooc_scope{OocQueryScope::CurrentScope()};
   // One sched_getaffinity snapshot per submission (P67): helper threads
@@ -91,8 +126,14 @@ class ParallelPool {
   }
 
   bool Submit(TaskBatch* batch) {
-    if (batch->count < 2) {
+    const size_t max_threads = ConfiguredMaxThreads();
+    if (batch->count < 2 || max_threads <= 1) {
       return false;
+    }
+    size_t cpu_cap = std::max(1U, std::thread::hardware_concurrency());
+    if (batch->affinity && batch->affinity->Count() > 0) {
+      cpu_cap =
+          std::min(cpu_cap, static_cast<size_t>(batch->affinity->Count()));
     }
     size_t helpers = 0;
     bool wake_all = false;
@@ -101,12 +142,14 @@ class ParallelPool {
       if (stopping_) {
         return false;
       }
-      // Cap the shared pool so many concurrent queries cannot each spawn an
-      // unbounded number of threads, while still scaling across 16C/32T+ CPUs.
-      constexpr size_t kMaxPoolWorkers = 64;
-      helpers =
-          std::min<size_t>({batch->count - 1, kMaxPoolWorkers,
-                            std::max(1U, std::thread::hardware_concurrency())});
+      // Cap the shared pool (default 256, configurable via
+      // TINYLAMB_MAX_THREADS) so many concurrent queries cannot each spawn an
+      // unbounded number of threads while scaling across high-core-count CPUs.
+      const size_t max_helpers = max_threads - 1;
+      helpers = std::min<size_t>({batch->count - 1, max_helpers, cpu_cap});
+      if (helpers == 0) {
+        return false;
+      }
       // Grow the pool before publishing the batch. A worker that has already
       // claimed an index must never observe a Submit() failure: the caller
       // would take the serial path and destroy the stack-allocated TaskBatch
@@ -199,7 +242,9 @@ class ParallelPool {
 }  // namespace
 
 size_t ParallelWorkerCount(size_t tasks) {
-  size_t available = std::max(1U, std::thread::hardware_concurrency());
+  const size_t max_threads = ConfiguredMaxThreads();
+  size_t available = std::min<size_t>(
+      max_threads, std::max(1U, std::thread::hardware_concurrency()));
   if (const auto cpus = platform::CpuSet::CurrentThread();
       cpus && cpus->Count() > 0) {
     available = std::min(available, static_cast<size_t>(cpus->Count()));

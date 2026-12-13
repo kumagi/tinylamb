@@ -10,11 +10,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "common/container_util.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
@@ -823,6 +826,59 @@ TEST(SpillStoreTest, ReaderRejectsNullDestinationOnBufferedPath) {
   EXPECT_EQ(zero_up_to.Value(), 0U);
   EXPECT_EQ(reader.ReadUpTo(nullptr, 4).GetStatus().GetCode(),
             StatusCode::kInvalidArgument);
+  store.DropSegment(seg);
+}
+
+TEST(SpillStoreTest, ReserveGeometricGrowsLogarithmicallyAndChecksOverflow) {
+  std::vector<uint32_t> values;
+  size_t reallocs = 0;
+  size_t prev_cap = values.capacity();
+  constexpr size_t kItems = 10000;
+
+  for (size_t i = 0; i < kItems; ++i) {
+    ReserveGeometric(values, 1);
+    if (values.capacity() != prev_cap) {
+      ++reallocs;
+      prev_cap = values.capacity();
+    }
+    values.push_back(static_cast<uint32_t>(i));
+  }
+
+  EXPECT_EQ(values.size(), kItems);
+  EXPECT_LE(reallocs, 20U);
+  EXPECT_THROW(ReserveGeometric(values, std::numeric_limits<size_t>::max()),
+               std::length_error);
+  EXPECT_THROW(ReserveGeometric(values, values.max_size() - values.size() + 1),
+               std::length_error);
+}
+
+TEST(SpillStoreTest, RepeatedSingleBlockAppendsReadBackExact) {
+  TempDirGuard dir("spill_store_geom");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto seg_or = store.AllocateSegment();
+  ASSERT_TRUE(seg_or.HasValue());
+  const SpillSegmentId seg = seg_or.Value();
+  constexpr size_t kBlocks = 128;
+  std::vector<uint8_t> block(SpillStore::kBlockSize, 0);
+
+  for (size_t i = 0; i < kBlocks; ++i) {
+    block[0] = static_cast<uint8_t>(i & 0xFFU);
+    block[SpillStore::kBlockSize - 1] = static_cast<uint8_t>((i * 7U) & 0xFFU);
+    ASSERT_EQ(store.Append(seg, block.data(), block.size()), Status::kSuccess);
+  }
+
+  const auto seg_size = store.SegmentSize(seg);
+  ASSERT_TRUE(seg_size.HasValue());
+  EXPECT_EQ(seg_size.Value(), kBlocks * SpillStore::kBlockSize);
+  std::vector<uint8_t> read_buf(SpillStore::kBlockSize, 0);
+  for (size_t i : {size_t{0}, size_t{63}, size_t{kBlocks - 1}}) {
+    ASSERT_EQ(store.Read(seg, i * SpillStore::kBlockSize, read_buf.data(),
+                         read_buf.size()),
+              Status::kSuccess);
+    EXPECT_EQ(read_buf[0], static_cast<uint8_t>(i & 0xFFU));
+    EXPECT_EQ(read_buf[SpillStore::kBlockSize - 1],
+              static_cast<uint8_t>((i * 7U) & 0xFFU));
+  }
   store.DropSegment(seg);
 }
 

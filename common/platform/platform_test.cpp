@@ -1311,5 +1311,56 @@ TEST(PlatformEnvTest, GetEnvPointerSurvivesConcurrentSetEnv) {
   EXPECT_FALSE(GetEnvString(kVar).has_value());
 }
 
+TEST(PlatformEnvTest, GenerationCacheTracksMutationsAndPreservesOtherPointers) {
+  const std::string suffix = tinylamb::RandomString(8);
+  const std::string var_a = "TINYLAMB_ENV_GEN_A_" + suffix;
+  const std::string var_b = "TINYLAMB_ENV_GEN_B_" + suffix;
+  const uint64_t g0 = EnvGeneration();
+
+  EXPECT_EQ(GetEnv(var_a.c_str()), nullptr);
+  EXPECT_FALSE(GetEnvString(var_a.c_str()).has_value());
+  EXPECT_EQ(EnvGeneration(), g0);
+
+  ASSERT_EQ(SetEnv(var_a.c_str(), "alpha", 1), 0);
+  const uint64_t g1 = EnvGeneration();
+  EXPECT_GT(g1, g0);
+  const char* ptr_a = GetEnv(var_a.c_str());
+  ASSERT_NE(ptr_a, nullptr);
+  EXPECT_STREQ(ptr_a, "alpha");
+  EXPECT_EQ(GetEnvString(var_a.c_str()), std::optional<std::string>("alpha"));
+  EXPECT_EQ(EnvGeneration(), g1);
+
+  std::thread mutator([&] { ASSERT_EQ(SetEnv(var_b.c_str(), "beta", 1), 0); });
+  mutator.join();
+  const uint64_t g2 = EnvGeneration();
+  EXPECT_GT(g2, g1);
+
+  const char* ptr_b = GetEnv(var_b.c_str());
+  ASSERT_NE(ptr_b, nullptr);
+  EXPECT_STREQ(ptr_b, "beta");
+  EXPECT_STREQ(ptr_a, "alpha");
+
+  ASSERT_EQ(UnsetEnv(var_a.c_str()), 0);
+  ASSERT_EQ(UnsetEnv(var_b.c_str()), 0);
+  EXPECT_GT(EnvGeneration(), g2);
+  EXPECT_EQ(GetEnv(var_a.c_str()), nullptr);
+  EXPECT_EQ(GetEnv(var_b.c_str()), nullptr);
+}
+
+TEST(PlatformProcessTest, PhysicalMemoryAndRssStayConsistentAcrossCalls) {
+  const uint64_t phys1 = PhysicalMemoryBytes();
+  const uint64_t phys2 = PhysicalMemoryBytes();
+  const uint64_t rss1 = CurrentProcessRssBytes();
+  const uint64_t rss2 = CurrentProcessRssBytes();
+
+  EXPECT_EQ(phys1, phys2);
+#if defined(__linux__) || defined(__APPLE__)
+  EXPECT_GT(phys1, 0U);
+#endif
+  if (rss1 > 0) {
+    EXPECT_GT(rss2, 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::platform

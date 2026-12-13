@@ -1303,11 +1303,12 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
       return true;
     }
     bool canceled = false;
+    bool notify_waiters = false;
+    auto& shard =
+        transaction_manager_
+            ->version_shards_[tinylamb::TransactionManager::VersionShardIndex(
+                rp)];
     {
-      auto& shard =
-          transaction_manager_
-              ->version_shards_[tinylamb::TransactionManager::VersionShardIndex(
-                  rp)];
       std::scoped_lock lock(shard.mutex);
       const auto found = shard.versions.find(rp);
       if (found == shard.versions.end()) {
@@ -1322,13 +1323,16 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
         transaction_manager_->ReleaseVersionPayloadBytes(
             found->second.pending->payload.InlineBytes());
         found->second.pending.reset();
-        shard.write_intent_released.notify_all();
+        notify_waiters = shard.waiter_count.load(std::memory_order_relaxed) > 0;
         canceled = true;
         if (found->second.committed.empty()) {
           shard.versions.erase(found);
           transaction_manager_->ForgetVersionChain(rp);
         }
       }
+    }
+    if (notify_waiters) {
+      shard.write_intent_released.notify_all();
     }
     if (!canceled) {
       return false;

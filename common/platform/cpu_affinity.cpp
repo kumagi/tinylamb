@@ -22,12 +22,33 @@ namespace tinylamb::platform {
 
 #ifdef __linux__
 
+namespace {
+
+struct ThreadAffinityCache {
+  bool valid{false};
+  std::optional<CpuSet> cpus;
+};
+
+ThreadAffinityCache& CurrentThreadAffinityCache() noexcept {
+  thread_local ThreadAffinityCache cache;
+  return cache;
+}
+
+}  // namespace
+
 std::optional<CpuSet> CpuSet::CurrentThread() {
+  ThreadAffinityCache& cache = CurrentThreadAffinityCache();
+  if (cache.valid) {
+    return cache.cpus;
+  }
   CpuSet result;
   if (::sched_getaffinity(0, sizeof(result.set_), &result.set_) != 0) {
-    return std::nullopt;
+    cache.cpus = std::nullopt;
+  } else {
+    cache.cpus = result;
   }
-  return result;
+  cache.valid = true;
+  return cache.cpus;
 }
 
 CpuSet CpuSet::Single(int cpu) {
@@ -40,7 +61,13 @@ CpuSet CpuSet::Single(int cpu) {
 }
 
 bool CpuSet::ApplyToCurrentThread() const {
-  return ::sched_setaffinity(0, sizeof(set_), &set_) == 0;
+  const bool ok = ::sched_setaffinity(0, sizeof(set_), &set_) == 0;
+  if (ok) {
+    // Invalidate so the next CurrentThread() observes the exact mask accepted
+    // by the kernel (e.g. minus any offline CPUs).
+    CurrentThreadAffinityCache().valid = false;
+  }
+  return ok;
 }
 
 int CpuSet::Count() const { return CPU_COUNT(&set_); }

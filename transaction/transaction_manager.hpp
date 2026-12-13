@@ -434,8 +434,8 @@ class TransactionManager {
     if (fail_stop_.load(std::memory_order_acquire)) {
       return true;
     }
-    return std::ranges::any_of(page_chain_counts_, [](const auto& count) {
-      return count.load(std::memory_order_acquire) != 0;
+    return std::ranges::any_of(page_chain_counts_, [](const auto& slot) {
+      return slot.value.load(std::memory_order_acquire) != 0;
     });
   }
   void SweepCommittedVersionChains() {
@@ -684,7 +684,7 @@ class TransactionManager {
   friend class Transaction;
 
   std::unordered_map<txn_id_t, Transaction*> active_transactions_;
-  std::atomic<txn_id_t> next_txn_id_ = 1;
+  alignas(64) std::atomic<txn_id_t> next_txn_id_{1};
   struct SpilledVersionSegment {
     std::shared_ptr<SpillStore> store;
     uint64_t segment_id{0};
@@ -774,9 +774,19 @@ class TransactionManager {
 
   static constexpr size_t kVersionShardCount = 256;
 
-  struct VersionShard {
+  template <typename T>
+  struct alignas(64) CacheLineSlot {
+    T value{};
+  };
+
+  struct alignas(64) VersionShard {
     mutable std::mutex mutex;
     std::condition_variable write_intent_released;
+    // Active threads currently waiting on write_intent_released. Updated
+    // under `mutex` via ShardWaiterGuard so CommitVersions / AbortVersions /
+    // ReleaseWriteIntent skip notify_all() when 0, and checked lock-free by
+    // DeadlockDetectorLoop / Wound-Wait to avoid waking idle shards.
+    std::atomic<uint32_t> waiter_count{0};
     std::unordered_map<RowPosition, VersionChain> versions;
   };
 
@@ -795,7 +805,7 @@ class TransactionManager {
   // probe (which would take the shard mutex just to confirm what the caller
   // resolves again in TransactionManager::ReadVersion).
   [[nodiscard]] bool VersionShardIdle(const RowPosition& rp) const {
-    return page_chain_counts_[PageChainShardIndex(rp.page_id)].load(
+    return page_chain_counts_[PageChainShardIndex(rp.page_id)].value.load(
                std::memory_order_acquire) == 0;
   }
   // Sharded outstanding index-undo reservations, keyed by exact page id and
@@ -803,7 +813,7 @@ class TransactionManager {
   // the mutex is a leaf lock (admission paths hold it under a page latch,
   // release paths hold no page latch).
   static constexpr size_t kIndexReservationShardCount = 64;
-  struct IndexReservationShard {
+  struct alignas(64) IndexReservationShard {
     mutable std::mutex mutex;
     // Signaled whenever a reservation on this shard is released; the drain
     // wait (WaitForIndexReservationDrain) sleeps on it.
@@ -823,12 +833,12 @@ class TransactionManager {
   // Lets HasForeignIndexReservations fast-path the drained (empty) case with
   // a single acquire load instead of locking all 64 shard mutexes -- the hot
   // path for drain waiters re-evaluating every 25 ms slice.
-  mutable std::atomic<size_t> index_reservation_owner_entries_{0};
+  alignas(64) mutable std::atomic<size_t> index_reservation_owner_entries_{0};
   // Monotonic counter bumped whenever ReleaseIndexUndoReservations removes an
   // owner entry from any shard. Lets WaitForAllIndexReservationsDrain skip
   // re-locking all 64 shards on 25 ms timer wakeups when no release occurred
   // since the last scan.
-  std::atomic<uint64_t> reservation_release_epoch_{0};
+  alignas(64) std::atomic<uint64_t> reservation_release_epoch_{0};
   // Signaled after any reservation release for the coarse drain wait. The
   // notify takes this mutex alone (never nested with a shard mutex), so the
   // wait path's drain_mu_ -> shard-mutex order has no inverse.
@@ -872,9 +882,9 @@ class TransactionManager {
     return last_published_commit_lsn_.load(std::memory_order_acquire);
   }
 
-  // Byte-sized state flags share one aligned block.
-  std::atomic<lsn_t> last_published_commit_lsn_{0};
-  std::atomic<bool> index_key_tracking_complete_{true};
+  // Read-mostly byte-sized state flags share one aligned block, isolated from
+  // hot per-commit write atomics below.
+  alignas(64) std::atomic<bool> index_key_tracking_complete_{true};
   std::atomic<bool> synchronous_commit_{true};
   // mutable: const observers (e.g. ForEachPendingLsmWriteViaWal) may detect
   // an unrecoverable state and must be able to request process fail-stop.
@@ -885,21 +895,24 @@ class TransactionManager {
       static_cast<uint8_t>(DeadlockPolicy::kDeadlockDetect)};
   std::atomic<bool> deadlock_detector_stop_{false};
 
-  std::atomic<uint64_t> commit_timestamp_{0};
-  std::atomic<uint64_t> stable_timestamp_{0};
-  mutable std::mutex pending_commits_mutex_;
+  alignas(64) std::atomic<lsn_t> last_published_commit_lsn_{0};
+  alignas(64) std::atomic<uint64_t> commit_timestamp_{0};
+  alignas(64) std::atomic<uint64_t> stable_timestamp_{0};
+  alignas(64) mutable std::mutex pending_commits_mutex_;
   std::set<uint64_t> unpublished_commits_;
-  std::atomic<uint64_t> max_committed_begin_ts_{0};
+  alignas(64) std::atomic<uint64_t> max_committed_begin_ts_{0};
   // Conservative per-index mutation epochs. Hash collisions only cause an
   // unnecessary fallback; they can never expose a stale key. This avoids a
   // mutex on every OLTP index probe while preventing an unrelated table's
   // delete from degrading all indexes to full scans.
-  std::array<std::atomic<uint64_t>, kIndexMutationShardCount>
-      max_index_mutation_ts_{};
-  std::array<std::atomic<uint64_t>, kIndexMutationShardCount>
-      pending_index_mutations_{};
-  std::atomic<uint64_t> pending_index_mutation_count_{0};
-  mutable std::array<std::shared_mutex, kIndexMutationShardCount>
+  struct alignas(64) IndexMutationShardState {
+    std::atomic<uint64_t> max_ts{0};
+    std::atomic<uint64_t> pending{0};
+  };
+  std::array<IndexMutationShardState, kIndexMutationShardCount>
+      index_mutation_shards_{};
+  alignas(64) std::atomic<uint64_t> pending_index_mutation_count_{0};
+  mutable std::array<CacheLineSlot<std::shared_mutex>, kIndexMutationShardCount>
       index_gates_{};
   struct PendingIndexKeys {
     txn_id_t owner;
@@ -938,7 +951,8 @@ class TransactionManager {
   };
   std::array<IndexKeyHistory, kIndexMutationShardCount> index_key_history_{};
   mutable std::array<VersionShard, kVersionShardCount> version_shards_;
-  std::array<std::atomic<int64_t>, kPageChainShardCount> page_chain_counts_{};
+  std::array<CacheLineSlot<std::atomic<int64_t>>, kPageChainShardCount>
+      page_chain_counts_{};
   // Exact per-page version-chain presence, sharded by page id (the same
   // sharding as page_chain_counts_). The atomic counters above only bound a
   // whole shard ("some page here has a chain"), which poisons every page in
@@ -948,7 +962,7 @@ class TransactionManager {
   // while any chain exists anywhere in the shard. Mutations hold the shard
   // mutex as a leaf lock; it nests only under a VersionShard::mutex (see
   // docs/lock_order.md).
-  struct PageChainShard {
+  struct alignas(64) PageChainShard {
     mutable std::mutex mutex;
     std::unordered_map<page_id_t, uint32_t> counts;
   };
@@ -957,23 +971,23 @@ class TransactionManager {
   PageManager* const page_manager_;
   Logger* const logger_;
   RecoveryManager* const recovery_;
-  mutable std::mutex transaction_table_lock;
+  alignas(64) mutable std::mutex transaction_table_lock;
   // WAL chain serialization lives on Transaction::chain_mu_ (one mutex per
   // transaction); the former manager-wide chain_publish_mu_ serialized every
   // append of every transaction on a single contended lock.
-  std::atomic<uint64_t> wal_wait_count_{0};
+  alignas(64) std::atomic<uint64_t> wal_wait_count_{0};
   std::atomic<uint64_t> wal_wait_ns_{0};
   // mutable: AcquireIndexWriteGuard is const and records sampled waits.
-  mutable std::atomic<uint64_t> index_gate_contended_acquires_{0};
+  alignas(64) mutable std::atomic<uint64_t> index_gate_contended_acquires_{0};
   mutable std::atomic<uint64_t> index_gate_wait_ns_{0};
   mutable std::atomic<uint64_t> index_gate_long_waits_{0};
   // Rows served by the index-only visibility-map fast path (see
   // RecordIndexOnlyVisibleServe).
-  mutable std::atomic<uint64_t> index_only_visible_serves_{0};
+  alignas(64) mutable std::atomic<uint64_t> index_only_visible_serves_{0};
   // Row pages warmed by the index-scan prefetcher (see
   // RecordIndexScanPrefetch).
-  mutable std::atomic<uint64_t> index_scan_prefetch_pages_{0};
-  std::atomic<uint64_t> write_intent_attempts_{0};
+  alignas(64) mutable std::atomic<uint64_t> index_scan_prefetch_pages_{0};
+  alignas(64) std::atomic<uint64_t> write_intent_attempts_{0};
   std::atomic<uint64_t> write_intent_conflicts_{0};
   std::atomic<uint64_t> write_intent_mutex_wait_ns_{0};
   std::atomic<uint64_t> commit_shard_mutex_wait_ns_{0};
@@ -997,9 +1011,9 @@ class TransactionManager {
   static constexpr size_t kVersionSpillSegmentBytes = size_t{256} << 10;
   std::atomic<size_t> version_spill_threshold_bytes_{
       kDefaultVersionSpillThresholdBytes};
-  std::atomic<uint64_t> next_version_payload_seq_{1};
-  std::atomic<uint64_t> version_payload_resident_bytes_{0};
-  std::atomic<size_t> version_payload_kTx_charged_{0};
+  alignas(64) std::atomic<uint64_t> next_version_payload_seq_{1};
+  alignas(64) std::atomic<uint64_t> version_payload_resident_bytes_{0};
+  alignas(64) std::atomic<size_t> version_payload_kTx_charged_{0};
   std::atomic<uint64_t> version_spills_{0};
   std::atomic<uint64_t> version_spill_bytes_{0};
   std::atomic<bool> version_spill_running_{false};
@@ -1066,10 +1080,10 @@ class TransactionManager {
 
   // Background GC (declared last so the worker thread only starts after
   // every member it may touch is fully constructed).
-  std::atomic<uint64_t> commits_since_gc_{0};
+  alignas(64) std::atomic<uint64_t> commits_since_gc_{0};
   // Both the background worker and explicit columnar rebuild sweeps reserve
   // incremental windows. Version contents remain protected by shard mutexes.
-  std::atomic<size_t> gc_cursor_{0};
+  alignas(64) std::atomic<size_t> gc_cursor_{0};
   std::mutex gc_mutex_;
   std::condition_variable gc_cv_;
   std::thread gc_worker_;
@@ -1090,7 +1104,7 @@ class TransactionManager {
   // Write-intent wait escalation limit; see SetWriteIntentWaitLimit.
   std::atomic<int64_t> write_intent_wait_limit_ms_{5'000};
   std::atomic<size_t> max_concurrent_intent_waiters_{0};
-  mutable std::atomic<size_t> active_intent_waiters_{0};
+  alignas(64) mutable std::atomic<size_t> active_intent_waiters_{0};
 
   class IntentWaiterSlotGuard {
    public:
@@ -1173,7 +1187,7 @@ class TransactionManager {
   // together with the map, read relaxed by the detector. count == 0 implies
   // the map is empty, so the detector can block indefinitely instead of
   // polling the map every tick.
-  std::atomic<int64_t> wait_for_edge_count_{0};
+  alignas(64) std::atomic<int64_t> wait_for_edge_count_{0};
   // Bumped under wait_for_mu_ on every edge insert and removal; the detector
   // skips an analysis pass when this has not moved since the last one. Under
   // sustained contention waiters are always present, so the edge count alone
