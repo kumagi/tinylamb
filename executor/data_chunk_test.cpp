@@ -1729,4 +1729,71 @@ TEST(DataChunkTest, AppendFromNullWithMismatchedCollationPreservesTags) {
   EXPECT_TRUE(dst.ValueAt(1).IsNull());
 }
 
+TEST(DataChunkTest, ResetAndRebindReusesColumnBuffersWhenTypesMatch) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar)});
+  DataChunk dst(schema, 64);
+  DataChunk src(schema, 32);
+  for (int64_t i = 0; i < 32; ++i) {
+    src.Append(Row({Value(i), Value("row_" + std::to_string(i))}),
+               RowPosition());
+  }
+  dst.AppendChunk(src);
+  const int64_t* initial_int_ptr = dst.ColumnAt(0).IntegerData().data();
+  const size_t initial_int_cap = dst.ColumnAt(0).IntegerData().capacity();
+  const size_t initial_str_cap = dst.ColumnAt(1).StringData().capacity();
+
+  dst.Reset();
+  dst.AppendChunk(src);
+  const int64_t* after_append_ptr = dst.ColumnAt(0).IntegerData().data();
+  const size_t after_append_int_cap = dst.ColumnAt(0).IntegerData().capacity();
+  const size_t after_append_str_cap = dst.ColumnAt(1).StringData().capacity();
+
+  dst.Reset(schema, 32);
+  dst.AppendChunk(src);
+  const int64_t* after_schema_reset_ptr = dst.ColumnAt(0).IntegerData().data();
+
+  EXPECT_EQ(after_append_ptr, initial_int_ptr);
+  EXPECT_EQ(after_append_int_cap, initial_int_cap);
+  EXPECT_EQ(after_append_str_cap, initial_str_cap);
+  EXPECT_EQ(after_schema_reset_ptr, initial_int_ptr);
+  EXPECT_EQ(dst.Size(), 32U);
+  EXPECT_EQ(dst.RowAt(15)[0], Value(int64_t{15}));
+  EXPECT_EQ(dst.RowAt(15)[1], Value("row_15"));
+
+  const Schema other_schema(
+      "u", {Column("x", ValueType::kDouble), Column("y", ValueType::kInt64)});
+  DataChunk other(other_schema, 4);
+  other.Append(Row({Value(3.5), Value(int64_t{7})}), RowPosition());
+
+  dst.Reset();
+  dst.AppendChunk(other);
+
+  ASSERT_EQ(dst.Size(), 1U);
+  EXPECT_EQ(dst.ColumnAt(0).Type(), ValueType::kDouble);
+  EXPECT_EQ(dst.ColumnAt(1).Type(), ValueType::kInt64);
+  EXPECT_DOUBLE_EQ(dst.RowAt(0)[0].AsDouble(), 3.5);
+  EXPECT_EQ(dst.RowAt(0)[1], Value(int64_t{7}));
+}
+
+TEST(DataChunkTest, AppendGatherRunsAccumulatesAcrossCalls) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  DataChunk src(schema, 64);
+  for (int64_t i = 0; i < 64; ++i) {
+    src.Append(Row({Value(i)}), RowPosition());
+  }
+  const std::vector<uint32_t> sel = {0,  1,  2,  3,  4,  5,  6,  7,
+                                     16, 17, 18, 19, 20, 21, 22, 23};
+  DataChunk dst(schema, 8);
+
+  for (int round = 0; round < 20; ++round) {
+    dst.AppendGather(src, sel.data(), sel.size());
+  }
+
+  ASSERT_EQ(dst.Size(), 20U * sel.size());
+  EXPECT_EQ(dst.RowAt(0)[0], Value(int64_t{0}));
+  EXPECT_EQ(dst.RowAt(8)[0], Value(int64_t{16}));
+  EXPECT_EQ(dst.RowAt(dst.Size() - 1)[0], Value(int64_t{23}));
+}
+
 }  // namespace tinylamb

@@ -175,8 +175,8 @@ bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
 }
 
 Status CheckPipelineCancel(PipelineContext* ctx) noexcept {
-  if (ctx != nullptr && ctx->txn != nullptr) {
-    return ctx->txn->txn_.CheckStatementTimeout();
+  if (ctx != nullptr) {
+    return ctx->CheckCancelled();
   }
   return Transaction::CheckThreadStatementTimeout();
 }
@@ -204,12 +204,19 @@ StatusOr<bool> PullStreamChunk(
       if (cur.Empty()) {
         break;
       }
+      if (op->IsPassThrough()) {
+        continue;
+      }
       next.Reset();
       bool op_exhausted = false;
-      RETURN_IF_FAIL(op->Process(ctx, cur, &next, &op_exhausted));
-      // Swap so `next` keeps the consumed chunk's storage for the next
-      // operator's `Reset` reuse path instead of moving into a husk.
-      std::swap(cur, next);
+      bool passed_through = false;
+      RETURN_IF_FAIL(op->ProcessPassThrough(ctx, cur, &next, &op_exhausted,
+                                            &passed_through));
+      if (!passed_through) {
+        // Swap so `next` keeps the consumed chunk's storage for the next
+        // operator's `Reset` reuse path instead of moving into a husk.
+        std::swap(cur, next);
+      }
       if (op_exhausted) {
         *stream_eof = true;
       }
@@ -503,7 +510,11 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
     // 2. Active probe of one left row across `right_run_store_`.
     if (scan_right_active_) {
       bool done_with_left_row = false;
+      size_t probe_iter = 0;
       while (out->Size() < max_rows) {
+        if ((probe_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         if (active_right_idx_ >= active_right_chunk_.Size()) {
           active_right_chunk_.Reset();
           active_right_idx_ = 0;
@@ -3664,6 +3675,10 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   bool converged = recursive_branches.empty();
   for (size_t iteration = 0; !converged && iteration < kMaxIterations;
        ++iteration) {
+    if (const Status cancel_st = CheckPipelineCancel(ctx); !cancel_st.ok()) {
+      cleanup_reached();
+      return cancel_st;
+    }
     if (delta->TotalRows() == 0) {
       converged = true;
       break;
@@ -3736,7 +3751,11 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         sopts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
         auto resorted = std::make_unique<ExternalSorter>(std::move(sopts));
         Row rr;
+        size_t resort_iter = 0;
         while (true) {
+          if ((resort_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+          }
           ASSIGN_OR_RETURN(bool, got, cand_sorter->NextRow(&rr));
           if (!got) {
             break;
@@ -3760,7 +3779,11 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
           RETURN_IF_FAIL(rdr.Open());
           RowBlockStreamReader stream(&rdr);
           Row rr;
+          size_t read_iter = 0;
           while (true) {
+            if ((read_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+            }
             ASSIGN_OR_RETURN(bool, got, stream.NextRow(&rr));
             if (!got) {
               break;
@@ -3775,7 +3798,11 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         std::vector<Row> out_blk;
         std::string scratch;
         Row rr;
+        size_t write_iter = 0;
         while (true) {
+          if ((write_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+          }
           ASSIGN_OR_RETURN(bool, got, resort.NextRow(&rr));
           if (!got) {
             break;
@@ -4017,6 +4044,7 @@ Status OocApplySource::Open(PipelineContext* ctx) {
     grant_cache_->Release(lru_bytes_);
   }
   lru_cache_.clear();
+  lru_index_.clear();
   lru_bytes_ = 0;
   outer_chunk_.Reset();
   outer_idx_ = 0;
@@ -4136,17 +4164,13 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                 ? relational_detail::GroupKeyTransparentHash{}(cur_outer_row_)
                 : 0;
         if (allow_lru_cache_) {
-          for (size_t i = lru_cache_.size(); i > 0; --i) {
-            if (lru_cache_[i - 1].key_hash != probe_hash) {
-              continue;
-            }
-            if (EqualRowsExact(lru_cache_[i - 1].key, cur_outer_row_)) {
-              active_inner_view_ = lru_cache_[i - 1].rows;
-              if (i != lru_cache_.size()) {
-                LruEntry moved = std::move(lru_cache_[i - 1]);
-                lru_cache_.erase(lru_cache_.begin() +
-                                 static_cast<ptrdiff_t>(i - 1));
-                lru_cache_.push_back(std::move(moved));
+          auto [first, last] = lru_index_.equal_range(probe_hash);
+          for (auto map_it = first; map_it != last; ++map_it) {
+            auto list_it = map_it->second;
+            if (EqualRowsExact(list_it->key, cur_outer_row_)) {
+              active_inner_view_ = list_it->rows;
+              if (std::next(list_it) != lru_cache_.end()) {
+                lru_cache_.splice(lru_cache_.end(), lru_cache_, list_it);
               }
               cache_hit = true;
               break;
@@ -4238,12 +4262,21 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                 EstimateRowMemoryBytes(cur_outer_row_) + res_bytes + 64;
             while (!lru_cache_.empty() &&
                    lru_bytes_ + entry_bytes > cache_budget_bytes_) {
-              const size_t evicted = lru_cache_.front().bytes;
+              auto victim = lru_cache_.begin();
+              const size_t evicted = victim->bytes;
+              const size_t victim_hash = victim->key_hash;
               lru_bytes_ -= evicted;
               if (grant_cache_.has_value()) {
                 grant_cache_->Release(evicted);
               }
-              lru_cache_.erase(lru_cache_.begin());
+              auto [vfirst, vlast] = lru_index_.equal_range(victim_hash);
+              for (auto mit = vfirst; mit != vlast; ++mit) {
+                if (mit->second == victim) {
+                  lru_index_.erase(mit);
+                  break;
+                }
+              }
+              lru_cache_.pop_front();
             }
             // Move the freshly built rows into one immutable shared view:
             // both the LRU entry and the active reader own this same buffer.
@@ -4260,6 +4293,7 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                             .rows = std::move(shared_rows),
                                             .bytes = entry_bytes,
                                             .key_hash = probe_hash});
+              lru_index_.emplace(probe_hash, std::prev(lru_cache_.end()));
             } else {
               if (grant_cache_.has_value() && res_bytes > 0) {
                 grant_cache_->Release(res_bytes);
@@ -4320,7 +4354,11 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                   ? active_inner_spill_.get()
                                   : static_inner_store_.get();
       bool stop_outer = false;
+      size_t inner_iter = 0;
       while (out->Size() < max_rows) {
+        if ((inner_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         if (active_inner_chunk_idx_ >= active_inner_chunk_.Size()) {
           active_inner_chunk_.Reset();
           active_inner_chunk_idx_ = 0;
@@ -4342,8 +4380,12 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
       }
     } else {
       bool stop_outer = false;
+      size_t inner_iter = 0;
       while (out->Size() < max_rows && active_inner_view_ != nullptr &&
              active_inner_idx_ < active_inner_view_->size()) {
+        if ((inner_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         const Row& ir = (*active_inner_view_)[active_inner_idx_++];
         ASSIGN_OR_RETURN(bool, handled, consume_inner_row(ir));
         if (handled) {

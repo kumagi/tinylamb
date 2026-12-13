@@ -23,6 +23,7 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "transaction/transaction.hpp"
 
 namespace tinylamb {
 namespace {
@@ -492,15 +493,14 @@ TEST(OocPrimitivesSorterTest, InMemoryFastPathAndTopNBoundedHeap) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 4ULL << 20,
-      .keys =
-          {
-              OocSortKey{.column_index = 0,
-                         .ascending = true,
-                         .nulls_first = false,
-                         .collation = Collation::kCaseInsensitive},
-              OocSortKey{
-                  .column_index = 1, .ascending = false, .nulls_first = true},
-          },
+      .keys = {
+          OocSortKey{.column_index = 0,
+                     .ascending = true,
+                     .nulls_first = false,
+                     .collation = Collation::kCaseInsensitive},
+          OocSortKey{
+              .column_index = 1, .ascending = false, .nulls_first = true},
+      },
       .limit = std::nullopt,
   });
 
@@ -1435,12 +1435,10 @@ TEST(OocPrimitivesSorterTest, MissingColumnAndPresentNullCompareAsEqualPeers) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 256ULL,
-      .keys =
-          {
-              OocSortKey{
-                  .column_index = 1, .ascending = true, .nulls_first = true},
-              OocSortKey{.column_index = 0, .ascending = true},
-          },
+      .keys = {
+          OocSortKey{.column_index = 1, .ascending = true, .nulls_first = true},
+          OocSortKey{.column_index = 0, .ascending = true},
+      },
       .limit = std::nullopt,
       .force_spill = true,
   });
@@ -1998,13 +1996,14 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
   constexpr size_t kRows = 8192;
   for (size_t i = 0; i < kRows; ++i) {
     // High-cardinality join keys (>256 distinct) where dict/RLE both miss.
-    const int64_t customer_sk = 100000 + static_cast<int64_t>((i * 7919) % 50000);
+    const int64_t customer_sk =
+        100000 + static_cast<int64_t>((i * 7919) % 50000);
     const int64_t item_sk = 5000 + static_cast<int64_t>((i * 104729) % 12000);
     const int64_t date_sk = 2451000 + static_cast<int64_t>((i * 13) % 1825);
     const Value nullable_key =
         (i % 17 == 0) ? Value() : Value(static_cast<int64_t>(i * 3));
-    chunk.Append(Row({Value(customer_sk), Value(item_sk), Value(date_sk),
-                      nullable_key}));
+    chunk.Append(Row(
+        {Value(customer_sk), Value(item_sk), Value(date_sk), nullable_key}));
   }
 
   // Baseline without FOR+BitPack.
@@ -2038,11 +2037,112 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
   }
 
   std::cout << "OOC_FOR_BP_BENCH base_bytes=" << base_buf.size()
-            << " opt_bytes=" << opt_buf.size()
-            << " ratio=" << (static_cast<double>(base_buf.size()) /
-                             static_cast<double>(opt_buf.size()))
+            << " opt_bytes=" << opt_buf.size() << " ratio="
+            << (static_cast<double>(base_buf.size()) /
+                static_cast<double>(opt_buf.size()))
             << "x base_ms=" << base_ms << " opt_ms=" << opt_ms << "\n";
   EXPECT_LT(opt_buf.size() * 2, base_buf.size());
+}
+
+TEST(ChunkCodecTest, DisableForBpParsesZeroAndFalseAsEnabled) {
+  DataChunk chunk;
+  for (int64_t i = 0; i < 4096; ++i) {
+    chunk.Append(Row({Value(100000 + ((i * 7919) % 50000))}));
+  }
+
+  std::string disabled_buf;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "1");
+    ASSERT_EQ(EncodeDataChunk(chunk, &disabled_buf), Status::kSuccess);
+  }
+  std::string zero_buf;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "0");
+    ASSERT_EQ(EncodeDataChunk(chunk, &zero_buf), Status::kSuccess);
+  }
+  std::string false_buf;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "false");
+    ASSERT_EQ(EncodeDataChunk(chunk, &false_buf), Status::kSuccess);
+  }
+
+  EXPECT_LT(zero_buf.size() * 2, disabled_buf.size());
+  EXPECT_EQ(zero_buf.size(), false_buf.size());
+}
+
+TEST(ExternalSorterTest, MultiPassMergePreservesMultiKeyOrderAndHonorsTimeout) {
+  TempDirGuard dir("ooc_sorter_multipass");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ExternalSorter::Options opts;
+  opts.spill_store = &store;
+  opts.memory_budget_bytes = 32768;
+  opts.keys = {OocSortKey{.column_index = 0, .ascending = true},
+               OocSortKey{.column_index = 1, .ascending = false}};
+  opts.force_spill = true;
+  ExternalSorter sorter(opts);
+
+  for (int64_t i = 0; i < 3000; ++i) {
+    const int64_t k0 = (i * 37) % 100;
+    const Value k1 = (i % 13 == 0)
+                         ? Value()
+                         : Value("val_" + std::to_string((i * 19) % 500));
+    ASSERT_EQ(sorter.AddRow(Row({Value(k0), k1, Value(i)})), Status::kSuccess);
+  }
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+
+  std::vector<Row> out;
+  Row r;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&r));
+    if (!has) {
+      break;
+    }
+    out.push_back(std::move(r));
+  }
+
+  EXPECT_GE(sorter.RunCount(), 2U);
+  ASSERT_EQ(out.size(), 3000U);
+  for (size_t i = 1; i < out.size(); ++i) {
+    EXPECT_LE(out[i - 1][0].AsInt64(), out[i][0].AsInt64());
+  }
+
+  ExternalSorter timeout_sorter(opts);
+  for (int64_t i = 0; i < 200; ++i) {
+    ASSERT_EQ(timeout_sorter.AddRow(Row({Value(i), Value("x"), Value(i)})),
+              Status::kSuccess);
+  }
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  const Status st = timeout_sorter.Finish();
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST(RecursivePartitionerTest, FinalizeCancelsOnExpiredThreadDeadline) {
+  TempDirGuard dir("ooc_part_timeout");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  RecursivePartitioner::Options opts;
+  opts.spill_store = &store;
+  opts.memory_budget_bytes = 16384;
+  opts.force_spill = true;
+  RecursivePartitioner part(opts, [](const Row& r) -> uint64_t {
+    return static_cast<uint64_t>(r[0].AsInt64()) * 0x9e3779b97f4a7c15ULL;
+  });
+
+  for (int64_t i = 0; i < 500; ++i) {
+    ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(64, 'a'))})),
+              Status::kSuccess);
+  }
+  PartitionLeafSet leaves;
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  const Status st = part.Finalize(&leaves);
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
 }
 
 }  // namespace

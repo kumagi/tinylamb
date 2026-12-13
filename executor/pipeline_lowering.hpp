@@ -59,6 +59,11 @@ struct PipelineLoweringOptions {
   std::vector<NamedExpression> post_projection;
   Schema post_projection_schema;
   bool keep_plan_explain_text{false};
+  // When true (default for EXPLAIN ANALYZE / Dump() parity), blocking stages
+  // capture stage summaries and DumpExplain snapshots before releasing stage
+  // state. Callers that never call Dump()/ExplainPipeline() may set false to
+  // skip all blocking-stage explain string formatting.
+  bool capture_explain{true};
   size_t requested_dop{1};
   CustomPlanLowerer custom_plan_lowerer{};
 };

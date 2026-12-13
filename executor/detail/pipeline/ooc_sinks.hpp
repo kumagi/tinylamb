@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -107,7 +108,7 @@ class OocSortSink final : public PipelineSink {
   }
 
  private:
-  struct WorkerState {
+  struct alignas(64) WorkerState {
     std::unique_ptr<ExternalSorter> sorter;
     std::vector<OocSortKey> sorter_keys;
     size_t payload_cols{0};
@@ -171,11 +172,12 @@ class OocDistinctSink final : public PipelineSink {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
-  struct WorkerState {
+  struct alignas(64) WorkerState {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
     relational_detail::GroupKeyMap index_map;
     std::vector<Row> unique_rows;
     size_t mem_bytes{0};
+    size_t last_reported_peak_bytes{0};
     size_t budget_bytes{0};
     bool spilled{false};
     uint64_t next_seq{0};
@@ -332,6 +334,7 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t int64_fast_key_rows_{0};
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
+  size_t last_reported_peak_bytes_{0};
   size_t flushed_groups_{0};
   std::unique_ptr<RecursivePartitioner> partitioner_;
   // Sticky error from the partitioner's hash functor (uint64_t-only signature):
@@ -378,7 +381,7 @@ class OocFusedFilterAggSink final : public PipelineSink {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
-  struct WorkerState {
+  struct alignas(64) WorkerState {
     std::vector<JitStageAggState> jit_states;
     std::vector<relational_detail::AggregateAccumulator> fallback_accs;
     bool has_fallback_data{false};
@@ -621,6 +624,7 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   size_t budget_bytes_{0};
   size_t max_domain_keys_{size_t{1} << 20};
   size_t domain_bytes_{0};
+  size_t last_reported_peak_bytes_{0};
   size_t domain_keys_{0};
   bool domain_capped_{false};
   std::unique_ptr<JoinHashIndex> domain_;
@@ -669,7 +673,7 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
-  struct WorkerState {
+  struct alignas(64) WorkerState {
     std::vector<Row> build_rows;
     std::vector<RowPosition> build_positions;
     std::vector<uint8_t> build_key_ci;
@@ -678,6 +682,7 @@ class OocHashBuildSink final : public PipelineSink {
     bool build_has_null_key{false};
     size_t budget_bytes{0};
     size_t mem_bytes{0};
+    size_t last_reported_peak_bytes{0};
     bool spilled{false};
     std::unique_ptr<QueryMemoryGrant::LocalBatchCache> grant_cache;
     std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers;
@@ -703,6 +708,7 @@ class OocHashBuildSink final : public PipelineSink {
   size_t budget_bytes_{0};
   size_t worker_count_{1};
   size_t mem_bytes_{0};
+  size_t last_reported_peak_bytes_{0};
   bool spilled_{false};
   std::vector<WorkerState> workers_;
   std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers_;
@@ -980,7 +986,7 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
     int64_t int_sum{0};
   };
 
-  struct WorkerState {
+  struct alignas(64) WorkerState {
     DataChunk joined_scratch;
     DataChunk post_scratch;
     std::vector<std::shared_ptr<PipelineOperator>> post_ops;
@@ -1284,6 +1290,9 @@ class IncrementalSortSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override {
     return "IncrementalSort";
   }
@@ -1900,7 +1909,8 @@ class OocApplySource final : public PipelineSource {
   // Bounded LRU cache for correlated inner queries
   // (max(kMinJoinMemBudget, B_op / 2)):
   bool allow_lru_cache_{true};
-  std::vector<LruEntry> lru_cache_;
+  std::list<LruEntry> lru_cache_;
+  std::unordered_multimap<size_t, std::list<LruEntry>::iterator> lru_index_;
   size_t lru_bytes_{0};
   size_t active_inner_res_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> grant_guard_;

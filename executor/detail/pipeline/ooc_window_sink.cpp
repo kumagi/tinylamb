@@ -39,6 +39,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -4067,6 +4068,9 @@ class SkewCallStream {
         // INT64 overflow raised here is a real frame overflow (matching the
         // canonical row-wise evaluator), not a transient from holding both.
         while (lo_pos_ < target_lo) {
+          if ((lo_pos_ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           Row r;
           ASSIGN_OR_RETURN(bool, lok, lo_reader_->Next(&r));
           if (!lok) {
@@ -4165,7 +4169,11 @@ class SkewCallStream {
                 rebuild_agg_->Reset();
               }
               StreamingWindowAggState& st = *rebuild_agg_;
+              size_t frame_iter = 0;
               for (uint64_t idx = target_lo; idx <= target_hi; ++idx) {
+                if ((frame_iter++ & 4095U) == 0) {
+                  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                }
                 const auto d = static_cast<size_t>(idx - deque_lo_);
                 if (d < window_deque_.size()) {
                   RETURN_IF_FAIL(st.AddRow(window_deque_[d]));
@@ -4205,6 +4213,9 @@ class SkewCallStream {
         // Same remove-first ordering as the ROWS sliding mode: keep every
         // intermediate sum inside the real frame to avoid transient overflow.
         while (lo_pos_ < target_lo) {
+          if ((lo_pos_ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           Row r;
           ASSIGN_OR_RETURN(bool, lok, lo_reader_->Next(&r));
           if (!lok) {
@@ -4304,7 +4315,11 @@ class SkewCallStream {
                 rebuild_agg_->Reset();
               }
               StreamingWindowAggState& st = *rebuild_agg_;
+              size_t frame_iter = 0;
               for (uint64_t idx = target_lo; idx <= target_hi; ++idx) {
+                if ((frame_iter++ & 4095U) == 0) {
+                  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                }
                 const auto d = static_cast<size_t>(idx - deque_lo_);
                 if (d < window_deque_.size()) {
                   RETURN_IF_FAIL(st.AddRow(window_deque_[d]));
@@ -5377,7 +5392,11 @@ class SkewCallStream {
     }
     std::vector<Row> slice_rows;
     slice_rows.reserve(static_cast<size_t>(slice_hi - slice_lo + 1));
+    size_t slice_iter = 0;
     for (uint64_t idx = slice_lo; idx <= slice_hi; ++idx) {
+      if ((slice_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       slice_rows.push_back(window_deque_[static_cast<size_t>(idx - deque_lo_)]);
     }
     ASSIGN_OR_RETURN(Value, res,
@@ -6680,6 +6699,7 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
       std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
 
   for (size_t g = 0; g + 1 < groups_.size(); ++g) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
     ExternalSorter::Options next_opts;
     next_opts.spill_store = &ctx->spill_store;
     next_opts.memory_budget_bytes = half_budget;
@@ -6943,7 +6963,40 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
     return Status::kSuccess;
   }
 
-  const size_t chunk_bytes = EstimateChunkMemoryBytes(input);
+  // OocWindowSink buffers materialized `Row` objects in `in_mem_rows_`, which
+  // are 4-8x larger than packed columnar `DataChunk` storage; charge the
+  // materialized row footprint so tight grants trigger `TransitionToOoc`
+  // before over-allocating.
+  const size_t chunk_bytes = [&input]() noexcept -> size_t {
+    const size_t n = input.Size();
+    if (n == 0) {
+      return 0;
+    }
+    const size_t cols = input.ColumnCount();
+    size_t total = n * (sizeof(Row) + (cols * sizeof(Value)));
+    for (size_t c = 0; c < cols; ++c) {
+      const ColumnVector& cv = input.ColumnAt(c);
+      if (cv.IsHeterogeneous() || cv.Type() == ValueType::kArray ||
+          cv.Type() == ValueType::kStruct || cv.Type() == ValueType::kNumeric) {
+        for (size_t r = 0; r < n; ++r) {
+          if (!cv.IsNull(r)) {
+            const size_t vb = EstimateValueMemoryBytes(cv.ValueAt(r));
+            if (vb > sizeof(Value)) {
+              total += (vb - sizeof(Value));
+            }
+          }
+        }
+      } else if (cv.Type() == ValueType::kVarChar ||
+                 cv.Type() == ValueType::kBytes) {
+        const auto& strs = cv.StringData();
+        const size_t lim = std::min(n, strs.size());
+        for (size_t r = 0; r < lim; ++r) {
+          total += strs[r].size();
+        }
+      }
+    }
+    return total;
+  }();
   if (!ooc_mode_ &&
       (always_spill ||
        chunk_bytes >
@@ -7112,6 +7165,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
       std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
 
   for (size_t g = 0; g + 1 < groups_.size(); ++g) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
     ExternalSorter::Options next_opts;
     next_opts.spill_store = &ctx->spill_store;
     next_opts.memory_budget_bytes = half_budget;

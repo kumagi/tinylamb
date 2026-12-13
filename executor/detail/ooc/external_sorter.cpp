@@ -15,6 +15,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value_type.hpp"
@@ -25,6 +26,25 @@ namespace {
 constexpr size_t kWriteBatchRows = 256;
 constexpr size_t kWriteBatchMaxBytes = 16ULL
                                        << 10;  // 16 KiB bounded decode unit
+constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
+
+template <typename Vec>
+void ReserveGeometric(Vec& vec, size_t extra) {
+  if (extra == 0) {
+    return;
+  }
+  const size_t cur = vec.size();
+  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
+                            ? std::numeric_limits<size_t>::max()
+                            : cur + extra;
+  if (needed <= vec.capacity()) {
+    return;
+  }
+  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
+                             ? std::numeric_limits<size_t>::max()
+                             : vec.capacity() * 2;
+  vec.reserve(std::max(needed, doubled));
+}
 
 // Encodes `rows[order_slice[i]]` directly into a `ReadRowBlock`-compatible
 // framed block without copying or permuting `Row` payloads. Leaves `rows`
@@ -203,7 +223,9 @@ ExternalSorter::ExternalSorter(Options options)
   for (const OocSortKey& k : options_.keys) {
     key_orders_.push_back(MakeSortKeyOrder(k));
   }
-  consumer_guard_.emplace(options_.grant);
+  if (options_.register_consumer_guard) {
+    consumer_guard_.emplace(options_.grant);
+  }
   if (options_.grant != nullptr) {
     const size_t refill =
         options_.memory_budget_bytes > 0
@@ -656,23 +678,30 @@ int ExternalSorter::CompareKeyCells(const MergeStream& lhs,
 Status ExternalSorter::RefreshStreamKey(MergeStream* stream) noexcept {
   try {
     const size_t nk = key_orders_.size();
-    // Build into locals and commit only on success: the loser tree compares
-    // stream->key_cells directly, so a partially written cache would corrupt
-    // ordering for every later comparison, not just this stream's.
-    std::vector<Value> cells(nk);
-    std::vector<uint8_t> present(nk, 0);
+    // Populate persistent scratch buffers and swap only on success: the loser
+    // tree compares stream->key_cells directly, so a partially written cache
+    // would corrupt ordering for every later comparison, while swapping avoids
+    // two fresh std::vector heap allocations per merged row.
+    key_refresh_cells_.resize(nk);
+    key_refresh_present_.assign(nk, 0);
     if (!stream->eof && stream->has_row) {
       const Row& row = stream->current_row;
       for (size_t i = 0; i < nk; ++i) {
         const size_t col_idx = options_.keys[i].column_index;
         if (col_idx < row.Count()) {
-          present[i] = 1;
-          cells[i] = row[col_idx];
+          key_refresh_present_[i] = 1;
+          key_refresh_cells_[i] = row[col_idx];
+        } else {
+          key_refresh_cells_[i] = Value{};
         }
       }
+    } else {
+      for (size_t i = 0; i < nk; ++i) {
+        key_refresh_cells_[i] = Value{};
+      }
     }
-    stream->key_cells = std::move(cells);
-    stream->key_present = std::move(present);
+    stream->key_cells.swap(key_refresh_cells_);
+    stream->key_present.swap(key_refresh_present_);
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "ExternalSorter key refresh out of memory");
@@ -826,7 +855,17 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
 void ExternalSorter::ObservePeakMemory(size_t bytes) noexcept {
   if (bytes > peak_mem_bytes_) {
     peak_mem_bytes_ = bytes;
-    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(bytes);
+    if (peak_mem_bytes_ >= last_reported_peak_bytes_ + kPeakReportStepBytes) {
+      last_reported_peak_bytes_ = peak_mem_bytes_;
+      ProcessMemoryBudget::Global().RecordOperatorPeakBytes(peak_mem_bytes_);
+    }
+  }
+}
+
+void ExternalSorter::FlushPeakMemoryMetric() noexcept {
+  if (peak_mem_bytes_ > last_reported_peak_bytes_) {
+    last_reported_peak_bytes_ = peak_mem_bytes_;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(peak_mem_bytes_);
   }
 }
 
@@ -839,11 +878,16 @@ void ExternalSorter::DropRunSegments() noexcept {
 }
 
 void ExternalSorter::Reset() noexcept {
+  FlushPeakMemoryMetric();
   for (size_t i = 0; i < key_orders_.size(); ++i) {
     key_orders_[i] = MakeSortKeyOrder(options_.keys[i]);
   }
   final_merge_.reset();
   final_streams_.clear();
+  key_refresh_cells_.clear();
+  std::vector<Value>().swap(key_refresh_cells_);
+  key_refresh_present_.clear();
+  std::vector<uint8_t>().swap(key_refresh_present_);
   next_chunk_pushback_.clear();
   std::vector<Row>().swap(next_chunk_pushback_);
   next_chunk_pushback_idx_ = 0;
@@ -855,6 +899,7 @@ void ExternalSorter::Reset() noexcept {
   in_mem_order_.clear();
   std::vector<uint32_t>().swap(in_mem_order_);
   run_bytes_ = 0;
+  last_reported_peak_bytes_ = 0;
   in_limit_heap_ = false;
   in_mem_cursor_ = 0;
   total_rows_ = 0;
@@ -935,6 +980,9 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
           std::span<const uint32_t>(order.data() + idx, batch_end - idx),
           &scratch));
       idx = batch_end;
+      if ((idx & 4095U) < kWriteBatchRows) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
     }
   } else {
     size_t idx = 0;
@@ -959,6 +1007,9 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
           &writer, std::span<const Row>(rows->data() + idx, batch_end - idx),
           &scratch));
       idx = batch_end;
+      if ((idx & 4095U) < kWriteBatchRows) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
     }
   }
   ASSIGN_OR_RETURN(SpillSegmentId, id, writer.Finish(true));
@@ -971,11 +1022,12 @@ Status ExternalSorter::FlushCurrentRun() {
   if (run_rows_.empty()) {
     return Status::kSuccess;
   }
+  FlushPeakMemoryMetric();
   if (in_limit_heap_) {
     in_limit_heap_ = false;
   }
   try {
-    run_segments_.reserve(run_segments_.size() + 1);
+    ReserveGeometric(run_segments_, 1);
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "ExternalSorter run directory out of memory");
@@ -1283,6 +1335,9 @@ Status ExternalSorter::MergeRunGroup(std::span<const SpillSegmentId> inputs,
     size_t written = 0;
 
     while (tree.Top() >= 0) {
+      if ((written & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (options_.limit.has_value() && written >= *options_.limit) {
         // Top-N pruning: only the first `limit` rows of a merge can hold the
         // global top-N, so leaving the rest unread is intentional. The limit is
@@ -1363,6 +1418,8 @@ Status ExternalSorter::Finish() {
   if (finished_) {
     return Status::kSuccess;
   }
+  FlushPeakMemoryMetric();
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (options_.spill_store != nullptr && spill_store_alive_.expired()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "spill store is no longer alive");
@@ -1419,8 +1476,10 @@ Status ExternalSorter::Finish() {
               .subspan(i, std::min(merge_fan_in, run_segments_.size() - i));
       SpillSegmentId output = group.front();
       if (group.size() > 1) {
-        const Status merged =
-            MergeRunGroup(group, reader_buf, writer_buf, &output);
+        Status merged = Transaction::CheckThreadStatementTimeout();
+        if (merged == Status::kSuccess) {
+          merged = MergeRunGroup(group, reader_buf, writer_buf, &output);
+        }
         if (merged != Status::kSuccess) {
           run_segments_.erase(
               run_segments_.begin() + static_cast<ptrdiff_t>(completed),
@@ -1461,6 +1520,9 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
   }
   if (!finished_) {
     RETURN_IF_FAIL(Finish());
+  }
+  if ((emitted_rows_ & 4095U) == 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (options_.limit.has_value() && emitted_rows_ >= *options_.limit) {
     final_streams_.clear();

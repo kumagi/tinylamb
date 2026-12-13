@@ -2,6 +2,7 @@
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <new>
 #include <ranges>
 #include <stdexcept>
@@ -9,6 +10,7 @@
 
 #include "common/exception_status.hpp"
 #include "common/memory_budget.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
@@ -16,6 +18,25 @@ namespace {
 
 constexpr size_t kPartitionWriteBatchRows = 128;
 constexpr size_t kPartitionWriteBatchBytes = 16ULL << 10;
+constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
+
+template <typename Vec>
+void ReserveGeometric(Vec& vec, size_t extra) {
+  if (extra == 0) {
+    return;
+  }
+  const size_t cur = vec.size();
+  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
+                            ? std::numeric_limits<size_t>::max()
+                            : cur + extra;
+  if (needed <= vec.capacity()) {
+    return;
+  }
+  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
+                             ? std::numeric_limits<size_t>::max()
+                             : vec.capacity() * 2;
+  vec.reserve(std::max(needed, doubled));
+}
 
 uint64_t MixHashWithDepth(uint64_t hash, uint64_t depth) noexcept {
   uint64_t x = hash ^ (depth * 0x9e3779b97f4a7c15ULL);
@@ -130,7 +151,15 @@ size_t RecursivePartitioner::EffectiveBudgetBytes() const noexcept {
   return b;
 }
 
+void RecursivePartitioner::FlushPeakMemoryMetric() noexcept {
+  if (peak_mem_bytes_ > last_reported_peak_bytes_) {
+    last_reported_peak_bytes_ = peak_mem_bytes_;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(peak_mem_bytes_);
+  }
+}
+
 void RecursivePartitioner::CleanupInternal() noexcept {
+  FlushPeakMemoryMetric();
   for (BucketWriter& bw : root_writers_) {
     if (bw.writer != nullptr) {
       bw.writer->Abort();  // NOLINT(bugprone-unused-return-value): best-effort
@@ -154,6 +183,7 @@ void RecursivePartitioner::CleanupInternal() noexcept {
 void RecursivePartitioner::Reset() noexcept {
   CleanupInternal();
   peak_mem_bytes_ = 0;
+  last_reported_peak_bytes_ = 0;
   total_rows_ = 0;
   max_observed_depth_ = 0;
   skew_fallback_count_ = 0;
@@ -246,7 +276,12 @@ Status RecursivePartitioner::TransitionToSpill() try {
   }
   // Keep the original rows until every pending writer has flushed. A failed
   // transition destroys its private segments and leaves the rows retryable.
+  FlushPeakMemoryMetric();
+  size_t spill_idx = 0;
   for (const Row& row : mem_rows_) {
+    if ((spill_idx++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     ASSIGN_OR_RETURN(uint64_t, row_hash, HashRow(row));
     const uint32_t bucket = RadixBucket(row_hash, 0, fanout_bits);
     BucketWriter& writer = pending[bucket];
@@ -326,7 +361,12 @@ Status RecursivePartitioner::AddRow(Row&& row) {
       mem_bytes_ += row_bytes;
       if (mem_bytes_ > peak_mem_bytes_) {
         peak_mem_bytes_ = mem_bytes_;
-        ProcessMemoryBudget::Global().RecordOperatorPeakBytes(peak_mem_bytes_);
+        if (peak_mem_bytes_ >=
+            last_reported_peak_bytes_ + kPeakReportStepBytes) {
+          last_reported_peak_bytes_ = peak_mem_bytes_;
+          ProcessMemoryBudget::Global().RecordOperatorPeakBytes(
+              peak_mem_bytes_);
+        }
       }
       return Status::kSuccess;
     }
@@ -367,7 +407,11 @@ Status RecursivePartitioner::SplitOversizedPartition(
   const uint32_t next_depth = part.depth + 1;
 
   Row row;
+  size_t split_rows = 0;
   while (true) {
+    if ((split_rows++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     ASSIGN_OR_RETURN(bool, has_more, stream.NextRow(&row));
     if (!has_more) {
       break;
@@ -381,7 +425,7 @@ Status RecursivePartitioner::SplitOversizedPartition(
 
   // Reserve up front: a push_back reallocation throwing bad_alloc after a
   // writer's Finish() would orphan its segment (written but never registered).
-  children_out->reserve(children_out->size() + writers.size());
+  ReserveGeometric(*children_out, writers.size());
   for (BucketWriter& bw : writers) {
     if (bw.row_count == 0) {
       continue;
@@ -426,6 +470,8 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) try {
     completed_leaves_.store_alive_ = store_alive_;
     finalization_started_ = true;
   }
+  FlushPeakMemoryMetric();
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
 
   if (!spilled_) {
     if (!mem_rows_.empty()) {
@@ -502,6 +548,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) try {
   }
 
   while (!pending_partitions_.empty()) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const PendingPartition part = pending_partitions_.back();
     max_observed_depth_ = std::max(max_observed_depth_, part.depth);
     ProcessMemoryBudget::Global().RecordPartitionDepth(part.depth);
@@ -535,7 +582,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) try {
     }
 
     const size_t child_fanout = size_t{1} << child_fanout_bits;
-    pending_partitions_.reserve(pending_partitions_.size() - 1 + child_fanout);
+    ReserveGeometric(pending_partitions_, child_fanout);
     std::vector<PendingPartition> children;
     children.reserve(child_fanout);
     const Status split_st = SplitOversizedPartition(
@@ -569,7 +616,11 @@ Status RecursivePartitioner::ReadLeafRows(
     SpillStore* store, const PartitionLeaf& leaf,
     const std::function<Status(Row&&)>& on_row, size_t reader_buf_bytes) try {
   if (leaf.in_memory) {
+    size_t row_idx = 0;
     for (const Row& r : leaf.memory_rows) {
+      if ((row_idx++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row copy = r;
       RETURN_IF_FAIL(on_row(std::move(copy)));
     }
@@ -581,7 +632,11 @@ Status RecursivePartitioner::ReadLeafRows(
   SpillSegmentReader reader(store, leaf.segment_id, reader_buf_bytes);
   RowBlockStreamReader stream(&reader);
   Row r;
+  size_t row_idx = 0;
   while (true) {
+    if ((row_idx++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     ASSIGN_OR_RETURN(bool, has_more, stream.NextRow(&r));
     if (!has_more) {
       break;

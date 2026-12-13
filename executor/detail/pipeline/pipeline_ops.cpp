@@ -155,9 +155,22 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema)
   }
 }
 
-Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
+Status FilterOp::Process(PipelineContext* ctx, const DataChunk& input,
                          DataChunk* output, bool* exhausted) {
+  bool passed_through = false;
+  RETURN_IF_FAIL(
+      ProcessPassThrough(ctx, input, output, exhausted, &passed_through));
+  if (passed_through) {
+    *output = input;
+  }
+  return Status::kSuccess;
+}
+
+Status FilterOp::ProcessPassThrough(PipelineContext* /*ctx*/,
+                                    const DataChunk& input, DataChunk* output,
+                                    bool* exhausted, bool* passed_through) {
   (void)exhausted;
+  *passed_through = false;
   output->Reset();
   if (input.Empty()) {
     return Status::kSuccess;
@@ -173,7 +186,7 @@ Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
     return Status::kSuccess;
   }
   if (always_true_ && matching_width) {
-    *output = input;
+    *passed_through = true;
     ++all_pass_batches_;
     if (selection_ != nullptr) {
       selection_->RecordEvaluated(n, n);
@@ -218,7 +231,7 @@ Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
         return Status::kSuccess;
       }
       if (selection_vector_.size() == n) {
-        *output = input;
+        *passed_through = true;
         ++all_pass_batches_;
         return Status::kSuccess;
       }
@@ -341,9 +354,11 @@ FusedFilterProjectOp::FusedFilterProjectOp(
         proj_exprs.push_back(named.expression);
       }
       if (all_nonnull) {
-        stage_jit_ = JitStageProgram::TryCompileFilterProject(
-            predicate_, proj_exprs, input_schema_);
-        if (stage_jit_.has_value()) {
+        if (auto compiled = JitStageProgram::TryCompileFilterProject(
+                predicate_, proj_exprs, input_schema_);
+            compiled.has_value()) {
+          stage_jit_ =
+              std::make_shared<const JitStageProgram>(std::move(*compiled));
           if (output_schema_.ColumnCount() == expressions_.size()) {
             jit_output_schema_ = output_schema_;
           } else {
@@ -363,9 +378,35 @@ FusedFilterProjectOp::FusedFilterProjectOp(
   }
 }
 
+FusedFilterProjectOp::FusedFilterProjectOp(
+    Expression predicate, std::vector<NamedExpression> expressions,
+    std::vector<size_t> needed_cols, Schema input_schema, Schema narrow_schema,
+    Schema output_schema, bool evaluate_expressions,
+    std::shared_ptr<const JitStageProgram> shared_jit, Schema jit_output_schema)
+    : predicate_(std::move(predicate)),
+      expressions_(std::move(expressions)),
+      projected_cols_(std::move(needed_cols)),
+      input_schema_(std::move(input_schema)),
+      narrow_schema_(std::move(narrow_schema)),
+      output_schema_(std::move(output_schema)),
+      evaluate_expressions_(evaluate_expressions),
+      selection_(
+          std::make_unique<Selection>(predicate_, input_schema_, nullptr)),
+      projection_(std::make_unique<Projection>(
+          expressions_, evaluate_expressions_ ? narrow_schema_ : input_schema_,
+          nullptr)),
+      stage_jit_(std::move(shared_jit)),
+      jit_output_schema_(std::move(jit_output_schema)) {}
+
+std::unique_ptr<PipelineOperator> FusedFilterProjectOp::CloneForWorker() const {
+  return std::unique_ptr<FusedFilterProjectOp>(new FusedFilterProjectOp(
+      predicate_, expressions_, projected_cols_, input_schema_, narrow_schema_,
+      output_schema_, evaluate_expressions_, stage_jit_, jit_output_schema_));
+}
+
 bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
                                          DataChunk* output) {
-  if (!stage_jit_.has_value() ||
+  if (stage_jit_ == nullptr ||
       input.ColumnCount() < input_schema_.ColumnCount()) {
     return false;
   }
@@ -377,7 +418,7 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
   if (jit_in_nulls_.size() < k) {
     jit_in_nulls_.resize(k);
   }
-  std::vector<JitColumnInput> col_inputs(k);
+  jit_col_inputs_.resize(k);
   for (size_t u = 0; u < k; ++u) {
     const uint16_t col_idx = refs[u];
     if (col_idx >= input.ColumnCount()) {
@@ -400,7 +441,7 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
       ci.nulls = nullptr;
       ci.has_nulls = false;
     }
-    col_inputs[u] = ci;
+    jit_col_inputs_[u] = ci;
   }
 
   if (jit_out_values_.size() < m) {
@@ -408,8 +449,8 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
     jit_out_nulls_.resize(m);
   }
   jit_any_nulls_.assign(m, 0);
-  std::vector<int64_t*> out_val_ptrs(m);
-  std::vector<uint8_t*> out_null_ptrs(m);
+  jit_out_val_ptrs_.resize(m);
+  jit_out_null_ptrs_.resize(m);
   for (size_t j = 0; j < m; ++j) {
     if (jit_out_values_[j].size() < n) {
       jit_out_values_[j].resize(n);
@@ -417,8 +458,8 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
     if (jit_out_nulls_[j].size() < n) {
       jit_out_nulls_[j].resize(n);
     }
-    out_val_ptrs[j] = jit_out_values_[j].data();
-    out_null_ptrs[j] = jit_out_nulls_[j].data();
+    jit_out_val_ptrs_[j] = jit_out_values_[j].data();
+    jit_out_null_ptrs_[j] = jit_out_nulls_[j].data();
   }
 
   bool has_valid_positions = false;
@@ -428,16 +469,15 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
       break;
     }
   }
-  std::vector<uint32_t> selected_indices;
-  if (has_valid_positions) {
-    selected_indices.resize(n);
+  if (has_valid_positions && jit_selected_indices_.size() < n) {
+    jit_selected_indices_.resize(n);
   }
 
   size_t out_count = 0;
   if (!stage_jit_->ExecuteFilterProject(
-          col_inputs, n, out_val_ptrs, out_null_ptrs, &out_count,
+          jit_col_inputs_, n, jit_out_val_ptrs_, jit_out_null_ptrs_, &out_count,
           jit_any_nulls_,
-          has_valid_positions ? selected_indices.data() : nullptr)) {
+          has_valid_positions ? jit_selected_indices_.data() : nullptr)) {
     return false;
   }
   output->Reset(jit_output_schema_, out_count);
@@ -453,7 +493,7 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
     output->CommitBatchAppend(out_count);
     if (has_valid_positions) {
       for (size_t i = 0; i < out_count; ++i) {
-        output->SetPositionAt(i, input.PositionAt(selected_indices[i]));
+        output->SetPositionAt(i, input.PositionAt(jit_selected_indices_[i]));
       }
     }
   }
@@ -469,7 +509,7 @@ Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  if (stage_jit_.has_value() && TryProcessJit(input, output)) {
+  if (stage_jit_ != nullptr && TryProcessJit(input, output)) {
     selection_->RecordEvaluated(input.Size(), output->Size());
     return Status::kSuccess;
   }
@@ -482,16 +522,15 @@ Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
     }
     return Status::kSuccess;
   }
-  DataChunk narrow;
-  narrow.Reset(narrow_schema_, input.Size());
-  selection_->AppendSelectedProjected(input, projected_cols_, &narrow);
+  narrow_scratch_.Reset(narrow_schema_, input.Size());
+  selection_->AppendSelectedProjected(input, projected_cols_, &narrow_scratch_);
   if (selection_->GetStatus() != Status::kSuccess) {
     return selection_->GetStatus();
   }
-  if (narrow.Empty()) {
+  if (narrow_scratch_.Empty()) {
     return Status::kSuccess;
   }
-  projection_->ProjectChunk(narrow, output);
+  projection_->ProjectChunk(narrow_scratch_, output);
   if (projection_->GetStatus() != Status::kSuccess) {
     return projection_->GetStatus();
   }
@@ -526,8 +565,21 @@ Status LimitOp::Open(PipelineContext* /*ctx*/) {
   return Status::kSuccess;
 }
 
-Status LimitOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
+Status LimitOp::Process(PipelineContext* ctx, const DataChunk& input,
                         DataChunk* output, bool* exhausted) {
+  bool passed_through = false;
+  RETURN_IF_FAIL(
+      ProcessPassThrough(ctx, input, output, exhausted, &passed_through));
+  if (passed_through) {
+    *output = input;
+  }
+  return Status::kSuccess;
+}
+
+Status LimitOp::ProcessPassThrough(PipelineContext* /*ctx*/,
+                                   const DataChunk& input, DataChunk* output,
+                                   bool* exhausted, bool* passed_through) {
+  *passed_through = false;
   output->Reset();
   if (has_limit_ && emitted_ >= limit_) {
     early_stop_ = true;
@@ -557,7 +609,7 @@ Status LimitOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
     }
   }
   if (start == 0 && take == in_rows) {
-    *output = input;
+    *passed_through = true;
   } else {
     for (size_t i = 0; i < take; ++i) {
       output->AppendFrom(input, start + i);

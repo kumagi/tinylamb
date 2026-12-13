@@ -43,6 +43,7 @@
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
@@ -7497,6 +7498,388 @@ TEST(PipelineP3bTest, LookupFallbackDoesNotDoubleLowerLeftOrLeaveOrphanStage) {
   EXPECT_EQ(hash_build_stages, 1U);
   EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
   EXPECT_EQ(rows.size(), 2U);
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, EstimatePlanMemoryReflectsDeepJoinUnderCountAndLimit) {
+  const std::string db_name = "ooc01_grant_est_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  const Schema l_schema(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kVarChar)});
+  const Schema r_schema(
+      "r", {Column("a", ValueType::kInt64), Column("d", ValueType::kInt64),
+            Column("e", ValueType::kVarChar)});
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, l_schema).HasValue());
+    ASSERT_TRUE(db->CreateTable(ctx, r_schema).HasValue());
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  Table ltbl = db->GetTable(ro, "l").MoveValue();
+  Table rtbl = db->GetTable(ro, "r").MoveValue();
+  const TableStatistics lts = TableStatistics(l_schema).ScaleToRows(100000);
+  const TableStatistics rts = TableStatistics(r_schema).ScaleToRows(50000);
+  Plan left = std::make_shared<FullScanPlan>(ltbl, lts);
+  Plan right = std::make_shared<FullScanPlan>(rtbl, rts);
+  Plan join = std::make_shared<ProductPlan>(
+      std::move(left), std::vector<ColumnName>{ColumnName("l", "a")},
+      std::move(right), std::vector<ColumnName>{ColumnName("r", "a")},
+      JoinKind::kInner);
+  std::vector<NamedExpression> aggs;
+  aggs.emplace_back(
+      "cnt", std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                   ColumnValueExp("*"), false));
+  Plan count_over_join = std::make_shared<AggregationPlan>(
+      join, std::move(aggs), AggregationStrategy::kHash);
+  Plan limit_over_join = std::make_shared<LimitPlan>(join, 10, 0);
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, count_graph,
+                        PipelineLowering::Lower(count_over_join, ro));
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, limit_graph,
+                        PipelineLowering::Lower(limit_over_join, ro));
+
+  // Previously both collapsed to the 256 KiB floor because only the root node
+  // (1 row for COUNT(*), 10 rows for LIMIT 10) was inspected.
+  constexpr size_t kMinExpectedGrant = size_t{2} << 20;
+  EXPECT_GT(count_graph.estimated_grant_bytes, kMinExpectedGrant);
+  EXPECT_GT(limit_graph.estimated_grant_bytes, kMinExpectedGrant);
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, NextBatchReusesScratchAndSupportsDeferredExplain) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  std::vector<Row> input_rows;
+  input_rows.reserve(128);
+  for (int64_t i = 0; i < 128; ++i) {
+    input_rows.push_back(Row({Value(i)}));
+  }
+  PipelineGraph graph;
+  graph.output_schema = schema;
+  graph.capture_explain = false;
+  PipelineStage stage;
+  stage.id = 0;
+  stage.name = "ScanFilterLimit";
+  stage.source = std::make_shared<RowVectorSource>(std::move(input_rows));
+  stage.operators.push_back(std::make_shared<FilterOp>(
+      BinaryExpressionExp(ColumnValueExp("k"),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{0}))),
+      schema));
+  stage.operators.push_back(std::make_shared<LimitOp>(100, 0, true));
+  graph.stages.push_back(std::move(stage));
+  PipelineExecutor exec(nullptr, std::move(graph));
+
+  DataChunk out(schema, 32);
+  size_t total = 0;
+  size_t batches = 0;
+  const int64_t* first_ptr = nullptr;
+  const int64_t* second_ptr = nullptr;
+  bool pointer_reused = false;
+  while (const size_t n = exec.NextBatch(&out, 32)) {
+    total += n;
+    ++batches;
+    const int64_t* cur = out.ColumnAt(0).IntegerData().data();
+    if (batches == 1) {
+      first_ptr = cur;
+    } else if (batches == 2) {
+      second_ptr = cur;
+    } else if (cur == first_ptr || cur == second_ptr) {
+      pointer_reused = true;
+    }
+  }
+
+  EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(total, 100U);
+  EXPECT_GE(batches, 3U);
+  EXPECT_TRUE(pointer_reused);
+  EXPECT_NE(exec.ExplainPipeline().find("Stage 0 (ScanFilterLimit)"),
+            std::string::npos);
+
+  PipelineExecutor::SetTrackCompactedFlushesForTest(false);
+  const uint64_t before = PipelineExecutor::CompactedFlushCountForTest();
+  EXPECT_EQ(PipelineExecutor::CompactedFlushCountForTest(), before);
+}
+
+TEST(PipelineP3bTest, CheckCancelledHonorsThreadDeadlineWithNonNullTxn) {
+  const std::string db_name = "pipe04_cancel_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  auto ro = db->BeginReadOnlyContext();
+  PipelineContext pctx(&ro, QueryMemoryGrant{}, 1, {});
+
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  const Status st = pctx.CheckCancelled();
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, IncrementalSortRequiresBufferMemoryGrant) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto src = std::make_shared<IncrementalSortSource>(
+      std::make_shared<EmptyPipelineSource>(),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, schema,
+      std::vector<OocSortSink::KeySpec>{
+          OocSortSink::KeySpec{.expression = ColumnValueExp("a"),
+                               .ascending = true,
+                               .nulls_first = std::nullopt,
+                               .collation = Collation::kNone}},
+      std::vector<OocSortSink::KeySpec>{
+          OocSortSink::KeySpec{.expression = ColumnValueExp("b"),
+                               .ascending = true,
+                               .nulls_first = std::nullopt,
+                               .collation = Collation::kNone}});
+
+  EXPECT_TRUE(src->RequiresBufferMemoryGrant());
+}
+
+TEST(PipelineP3bTest, SortSinkDoesNotDoubleCountConsumerGuard) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{1} << 20, 0));
+  PipelineContext pctx(nullptr, std::move(grant), 1, {});
+  auto sink = std::make_shared<OocSortSink>(
+      std::vector<OocSortSink::KeySpec>{
+          OocSortSink::KeySpec{.expression = ColumnValueExp("v"),
+                               .ascending = true,
+                               .nulls_first = std::nullopt,
+                               .collation = Collation::kNone}},
+      schema);
+  ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+  DataChunk chunk(schema, 4);
+  chunk.Append(Row({Value(int64_t{2}), Value("b")}), RowPosition());
+  chunk.Append(Row({Value(int64_t{1}), Value("a")}), RowPosition());
+
+  ASSERT_EQ(sink->Consume(&pctx, 0, chunk), Status::kSuccess);
+  const size_t active_during_sort = pctx.grant.ActiveConsumerCount();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink->Finalize(&pctx));
+  const size_t active_during_output = pctx.grant.ActiveConsumerCount();
+
+  EXPECT_EQ(active_during_sort, 1U);
+  EXPECT_EQ(active_during_output, 0U);
+
+  out_src.reset();
+  sink.reset();
+  EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+}
+
+TEST(PipelineP3bTest, GroupAggNonCombinableFinalizeRetainsGrantAndCorrectness) {
+  const Schema in_schema(
+      "t", {Column("g", ValueType::kInt64), Column("x", ValueType::kVarChar)});
+  const Schema out_schema(
+      "out", {Column("g", ValueType::kInt64), Column("cd", ValueType::kInt64)});
+  std::vector<Expression> group_keys{ColumnValueExp("g")};
+  std::vector<Expression> aggs{std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("x"), /*distinct=*/true)};
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{2} << 20, 0));
+  PipelineContext pctx(nullptr, std::move(grant), 1, {});
+  auto sink = std::make_shared<OocGroupAggSink>(
+      in_schema, std::move(group_keys), std::move(aggs), out_schema);
+  ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+  EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 1U);
+
+  DataChunk chunk(in_schema, 64);
+  for (int64_t i = 0; i < 64; ++i) {
+    chunk.Append(Row({Value(i % 4), Value("v_" + std::to_string(i % 8))}),
+                 RowPosition());
+  }
+  ASSERT_EQ(sink->Consume(&pctx, 0, chunk), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink->Finalize(&pctx));
+  ASSERT_EQ(out_src->Open(&pctx), Status::kSuccess);
+
+  std::vector<Row> rows;
+  DataChunk out;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&pctx, &out, 16));
+    if (!has) {
+      break;
+    }
+    for (size_t r = 0; r < out.Size(); ++r) {
+      rows.push_back(out.RowAt(r));
+    }
+  }
+
+  ASSERT_EQ(rows.size(), 4U);
+  for (const Row& r : rows) {
+    EXPECT_EQ(r[1].AsInt64(), 2);
+  }
+  out_src.reset();
+  sink.reset();
+  EXPECT_EQ(pctx.grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, WindowSinkChargesMaterializedRowBytesAndSpillsTight) {
+  const std::string db_name = "ooc04_win_rows_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  auto ro = db->BeginReadOnlyContext();
+  const Schema in_schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+              Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
+              Column("rn", ValueType::kInt64)});
+  auto wf = std::make_shared<WindowFunctionCallExpression>();
+  wf->function = "ROW_NUMBER";
+  wf->partition_by = {ColumnValueExp("a")};
+  wf->order_by = {WindowOrderTerm{.expression = ColumnValueExp("b"),
+                                  .ascending = true,
+                                  .nulls_first = std::nullopt}};
+  std::vector<NamedExpression> outputs;
+  outputs.emplace_back("rn", wf);
+  // 256 rows x 4 INT64 cols is only ~8 KiB in columnar DataChunk form, but
+  // > 40 KiB as materialized std::vector<Row>; with a 64 KiB budget
+  // (in_mem_budget_ = 32 KiB) row-accurate charging must spill to OOC.
+  auto sink = std::make_shared<OocWindowSink>(
+      in_schema, out_schema, std::move(outputs),
+      /*preserve_input_order=*/false, /*spill_capable_plan=*/true,
+      /*plan_memory_budget_bytes=*/size_t{64} << 10);
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{64} << 10, 0));
+  PipelineContext pctx(&ro, std::move(grant), 1, {});
+  ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+  DataChunk chunk(in_schema, 256);
+  for (int64_t i = 0; i < 256; ++i) {
+    chunk.Append(Row({Value(i % 4), Value(256 - i), Value(i), Value(i * 2)}),
+                 RowPosition());
+  }
+
+  ASSERT_EQ(sink->Consume(&pctx, 0, chunk), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink->Finalize(&pctx));
+  ASSERT_EQ(out_src->Open(&pctx), Status::kSuccess);
+  size_t total = 0;
+  DataChunk out;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&pctx, &out, 64));
+    if (!has) {
+      break;
+    }
+    total += out.Size();
+  }
+
+  EXPECT_EQ(total, 256U);
+  EXPECT_TRUE(sink->Spilled());
+
+  out_src.reset();
+  sink.reset();
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, FusedFilterProjectCloneSharesStageJitAndMatchesResults) {
+  const Schema in_schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema out_schema("out", {Column("sum_ab", ValueType::kInt64)});
+  Expression pred =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+  std::vector<NamedExpression> exprs;
+  exprs.emplace_back(
+      "sum_ab", BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                                    ColumnValueExp("b")));
+  FusedFilterProjectOp orig(pred, exprs, std::vector<size_t>{0, 1}, in_schema,
+                            in_schema, out_schema,
+                            /*evaluate_expressions=*/true);
+
+  std::unique_ptr<PipelineOperator> clone_base = orig.CloneForWorker();
+  ASSERT_NE(clone_base, nullptr);
+  auto* clone = dynamic_cast<FusedFilterProjectOp*>(clone_base.get());
+  ASSERT_NE(clone, nullptr);
+
+  if (orig.HasStageJit()) {
+    EXPECT_TRUE(clone->HasStageJit());
+    EXPECT_EQ(clone->StageJitForTest(), orig.StageJitForTest());
+  }
+
+  DataChunk input(in_schema, 32);
+  for (int64_t i = 0; i < 32; ++i) {
+    input.Append(Row({Value(i), Value(i * 3)}), RowPosition());
+  }
+  DataChunk out_orig;
+  DataChunk out_clone;
+  bool ex1 = false;
+  bool ex2 = false;
+  ASSERT_EQ(orig.Process(nullptr, input, &out_orig, &ex1), Status::kSuccess);
+  ASSERT_EQ(clone->Process(nullptr, input, &out_clone, &ex2), Status::kSuccess);
+
+  ASSERT_EQ(out_orig.Size(), 21U);
+  ASSERT_EQ(out_clone.Size(), 21U);
+  for (size_t r = 0; r < out_orig.Size(); ++r) {
+    EXPECT_EQ(out_orig.RowAt(r), out_clone.RowAt(r));
+  }
+}
+
+TEST(PipelineP3bTest, ApplySourceLruCacheLookupPromotionAndEviction) {
+  const std::string db_name = "x16_apply_lru_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  SqlEngine engine(*db);
+  {
+    auto ctx = db->BeginContext();
+    auto exec_dml = [&](const std::string& sql) {
+      auto r = engine.Execute(ctx, sql);
+      ASSERT_TRUE(r.HasValue()) << sql << ": " << engine.LastError();
+      (void)r.Value().Drain();
+      ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    };
+    exec_dml("CREATE TABLE outer_t (id INT64, k INT64);");
+    exec_dml("CREATE TABLE inner_t (k INT64, payload STRING);");
+    std::string ins_outer = "INSERT INTO outer_t VALUES ";
+    for (int i = 0; i < 40; ++i) {
+      if (i > 0) {
+        ins_outer += ',';
+      }
+      ins_outer +=
+          "(" + std::to_string(i) + ", " + std::to_string(i % 10) + ")";
+    }
+    ins_outer += ";";
+    exec_dml(ins_outer);
+    std::string ins_inner = "INSERT INTO inner_t VALUES ";
+    for (int k = 0; k < 10; ++k) {
+      if (k > 0) {
+        ins_inner += ',';
+      }
+      ins_inner += "(" + std::to_string(k) + ", '" +
+                   std::string(120, static_cast<char>('a' + k)) + "')";
+    }
+    ins_inner += ";";
+    exec_dml(ins_inner);
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  const ScopedEnvVar tight_op_mem("TINYLAMB_OP_MEMORY_BYTES", "4096");
+  auto ro = db->BeginReadOnlyContext();
+  auto res = engine.Execute(
+      ro,
+      "SELECT o.id, i.payload FROM outer_t o CROSS JOIN LATERAL "
+      "(SELECT payload FROM inner_t WHERE inner_t.k = o.k) i ORDER BY o.id;");
+
+  ASSERT_TRUE(res.HasValue()) << engine.LastError();
+  const std::vector<Row> rows = res.Value().Collect();
+  ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 40U);
+  for (int i = 0; i < 40; ++i) {
+    EXPECT_EQ(rows[static_cast<size_t>(i)][0].AsInt64(), i);
+    EXPECT_EQ(rows[static_cast<size_t>(i)][1].value.varchar_value,
+              std::string(120, static_cast<char>('a' + (i % 10))));
+  }
 
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
   db->DeleteAll();

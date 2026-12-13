@@ -55,8 +55,8 @@ class QueryMemoryBudget {
   std::atomic<size_t> limit_;
   // 80% of limit_, precomputed: CanReserve runs once per buffered row.
   std::atomic<size_t> soft_{0};
-  std::atomic<size_t> used_{0};
-  std::atomic<bool> test_isolated_{false};
+  alignas(64) std::atomic<size_t> used_{0};
+  alignas(64) std::atomic<bool> test_isolated_{false};
   static constexpr size_t kSoftFractionNum = 4;
   static constexpr size_t kSoftFractionDen = 5;  // spill at 80%
 };
