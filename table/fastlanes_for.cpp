@@ -23,8 +23,30 @@
 #include <limits>
 #include <utility>
 
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
+#define TINYLAMB_FLS_FOR_NEON 1
+#else
+#define TINYLAMB_FLS_FOR_NEON 0
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(_M_IX86)) &&                                           \
+    (defined(__AVX512F__) || defined(__AVX2__))
+#include <immintrin.h>
+#if defined(__AVX512F__)
+#define TINYLAMB_FLS_FOR_AVX512 1
+#else
+#define TINYLAMB_FLS_FOR_AVX512 0
+#endif
+#if defined(__AVX2__)
+#define TINYLAMB_FLS_FOR_AVX2 1
+#else
+#define TINYLAMB_FLS_FOR_AVX2 0
+#endif
+#else
+#define TINYLAMB_FLS_FOR_AVX512 0
+#define TINYLAMB_FLS_FOR_AVX2 0
 #endif
 
 namespace tinylamb {
@@ -32,7 +54,9 @@ namespace tinylamb {
 namespace {
 
 constexpr std::array<uint8_t, 4> kMagic{'F', 'L', 'S', '4'};
-constexpr size_t kStepsPerVector = kFastLanesVectorSize / kFastLanesLanes;  // 64
+constexpr size_t kStepsPerVector =
+    kFastLanesVectorSize / kFastLanesLanes;                           // 64
+constexpr size_t kLaneRowBytes = kFastLanesLanes * sizeof(uint32_t);  // 64
 
 inline void AppendU32(std::vector<uint8_t>* out, uint32_t v) {
   const size_t pos = out->size();
@@ -52,6 +76,10 @@ inline uint32_t ReadU32(const uint8_t* p) noexcept {
   return v;
 }
 
+[[maybe_unused]] inline void WriteU32(uint8_t* p, uint32_t v) noexcept {
+  std::memcpy(p, &v, 4);
+}
+
 inline int64_t ReadI64(const uint8_t* p) noexcept {
   int64_t v = 0;
   std::memcpy(&v, p, 8);
@@ -62,143 +90,577 @@ inline bool IsNullBit(const uint8_t* bitmap, size_t idx) noexcept {
   return ((bitmap[idx >> 3] >> (idx & 7U)) & 1U) != 0;
 }
 
-// Packs 1024 uint32_t deltas into 16-lane interleaved 32-bit words
-// (bw * 32 uint32_t words = bw * 128 bytes).
-void PackVector16Lane(const uint32_t* deltas, uint8_t bw, uint32_t* dst) {
+// Packs 1024 uint32_t deltas directly into unaligned byte destination `dst`
+// (bw * 64 bytes for 16-lane interleaved 32-bit words; total bw * 128 bytes).
+void PackVector16LaneBytes(const uint32_t* deltas, uint8_t bw,
+                           uint8_t* dst) noexcept {
   if (bw == 0) {
     return;
   }
-  const size_t total_words = static_cast<size_t>(bw) * 32U;
-  std::memset(dst, 0, total_words * sizeof(uint32_t));
+  const size_t total_bytes = static_cast<size_t>(bw) * 128U;
   if (bw == 32) {
     std::memcpy(dst, deltas, kFastLanesVectorSize * sizeof(uint32_t));
     return;
   }
+  std::memset(dst, 0, total_bytes);
   const uint32_t mask = (uint32_t{1} << bw) - 1U;
+#if TINYLAMB_FLS_FOR_AVX512
+  const __m512i vmask = _mm512_set1_epi32(static_cast<int>(mask));
+  for (size_t step = 0; step < kStepsPerVector; ++step) {
+    const size_t bit_pos = step * bw;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const __m512i v = _mm512_and_si512(
+        _mm512_loadu_si512(deltas + (step * kFastLanesLanes)), vmask);
+    uint8_t* w0 = dst + (word_idx * kLaneRowBytes);
+    const __m128i voff = _mm_cvtsi32_si128(static_cast<int>(bit_off));
+    const __m512i cur0 = _mm512_loadu_si512(w0);
+    _mm512_storeu_si512(w0, _mm512_or_si512(cur0, _mm512_sll_epi32(v, voff)));
+    if (bit_off + bw > 32U) {
+      uint8_t* w1 = w0 + kLaneRowBytes;
+      const __m128i vhi = _mm_cvtsi32_si128(static_cast<int>(32U - bit_off));
+      const __m512i cur1 = _mm512_loadu_si512(w1);
+      _mm512_storeu_si512(w1, _mm512_or_si512(cur1, _mm512_srl_epi32(v, vhi)));
+    }
+  }
+#elif TINYLAMB_FLS_FOR_AVX2
+  const __m256i vmask = _mm256_set1_epi32(static_cast<int>(mask));
+  for (size_t step = 0; step < kStepsPerVector; ++step) {
+    const size_t bit_pos = step * bw;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint32_t* srow = deltas + (step * kFastLanesLanes);
+    uint8_t* w0 = dst + (word_idx * kLaneRowBytes);
+    const __m128i voff = _mm_cvtsi32_si128(static_cast<int>(bit_off));
+    const __m128i vhi = _mm_cvtsi32_si128(static_cast<int>(32U - bit_off));
+    for (size_t g = 0; g < kFastLanesLanes; g += 8U) {
+      const __m256i v = _mm256_and_si256(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srow + g)),
+          vmask);
+      uint8_t* p0 = w0 + (g * sizeof(uint32_t));
+      const __m256i cur0 =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0),
+                          _mm256_or_si256(cur0, _mm256_sll_epi32(v, voff)));
+      if (bit_off + bw > 32U) {
+        uint8_t* p1 = p0 + kLaneRowBytes;
+        const __m256i cur1 =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1),
+                            _mm256_or_si256(cur1, _mm256_srl_epi32(v, vhi)));
+      }
+    }
+  }
+#else
   for (size_t step = 0; step < kStepsPerVector; ++step) {
     const size_t bit_pos = step * bw;
     const size_t word_idx = bit_pos >> 5;
     const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
     const uint32_t* src_row = deltas + (step * kFastLanesLanes);
-    uint32_t* dst_w0 = dst + (word_idx * kFastLanesLanes);
+    uint8_t* dst_w0 = dst + (word_idx * kLaneRowBytes);
     if (bit_off + bw <= 32U) {
       for (size_t l = 0; l < kFastLanesLanes; ++l) {
-        dst_w0[l] |= (src_row[l] & mask) << bit_off;
+        const uint32_t cur = ReadU32(dst_w0 + (l * 4U));
+        WriteU32(dst_w0 + (l * 4U), cur | ((src_row[l] & mask) << bit_off));
       }
     } else {
-      uint32_t* dst_w1 = dst_w0 + kFastLanesLanes;
+      uint8_t* dst_w1 = dst_w0 + kLaneRowBytes;
       const unsigned hi_shift = 32U - bit_off;
       for (size_t l = 0; l < kFastLanesLanes; ++l) {
         const uint32_t v = src_row[l] & mask;
-        dst_w0[l] |= v << bit_off;
-        dst_w1[l] |= v >> hi_shift;
-      }
-    }
-  }
-}
-
-// Unpacks 1024 uint32_t deltas from 16-lane interleaved packed words using
-// ARM64 NEON when available, or auto-vectorized 16-wide loops.
-void UnpackVector16LaneU32(const uint32_t* src, uint8_t bw, uint32_t* out) {
-  if (bw == 0) {
-    std::memset(out, 0, kFastLanesVectorSize * sizeof(uint32_t));
-    return;
-  }
-  if (bw == 32) {
-    std::memcpy(out, src, kFastLanesVectorSize * sizeof(uint32_t));
-    return;
-  }
-  const uint32_t mask = (uint32_t{1} << bw) - 1U;
-#ifdef __ARM_NEON
-  const uint32x4_t vmask = vdupq_n_u32(mask);
-  for (size_t step = 0; step < kStepsPerVector; ++step) {
-    const size_t bit_pos = step * bw;
-    const size_t word_idx = bit_pos >> 5;
-    const int bit_off = static_cast<int>(bit_pos & 31U);
-    const uint32_t* w0 = src + word_idx * kFastLanesLanes;
-    uint32_t* dst = out + step * kFastLanesLanes;
-    const int32x4_t rshift0 = vdupq_n_s32(-bit_off);
-    if (bit_off + static_cast<int>(bw) <= 32) {
-      for (size_t q = 0; q < 16; q += 4) {
-        const uint32x4_t a = vld1q_u32(w0 + q);
-        const uint32x4_t u = vandq_u32(vshlq_u32(a, rshift0), vmask);
-        vst1q_u32(dst + q, u);
-      }
-    } else {
-      const uint32_t* w1 = w0 + kFastLanesLanes;
-      const int32x4_t lshift1 = vdupq_n_s32(32 - bit_off);
-      for (size_t q = 0; q < 16; q += 4) {
-        const uint32x4_t a = vld1q_u32(w0 + q);
-        const uint32x4_t b = vld1q_u32(w1 + q);
-        const uint32x4_t combined =
-            vorrq_u32(vshlq_u32(a, rshift0), vshlq_u32(b, lshift1));
-        vst1q_u32(dst + q, vandq_u32(combined, vmask));
-      }
-    }
-  }
-#else
-  for (size_t step = 0; step < kStepsPerVector; ++step) {
-    const size_t bit_pos = step * bw;
-    const size_t word_idx = bit_pos >> 5;
-    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
-    const uint32_t* w0 = src + (word_idx * kFastLanesLanes);
-    uint32_t* dst = out + (step * kFastLanesLanes);
-    if (bit_off + bw <= 32U) {
-      for (size_t l = 0; l < kFastLanesLanes; ++l) {
-        dst[l] = (w0[l] >> bit_off) & mask;
-      }
-    } else {
-      const uint32_t* w1 = w0 + kFastLanesLanes;
-      const unsigned hi_shift = 32U - bit_off;
-      for (size_t l = 0; l < kFastLanesLanes; ++l) {
-        dst[l] = ((w0[l] >> bit_off) | (w1[l] << hi_shift)) & mask;
+        WriteU32(dst_w0 + (l * 4U),
+                 ReadU32(dst_w0 + (l * 4U)) | (v << bit_off));
+        WriteU32(dst_w1 + (l * 4U),
+                 ReadU32(dst_w1 + (l * 4U)) | (v >> hi_shift));
       }
     }
   }
 #endif
 }
 
-// Unpacks and adds `base` directly into `out[0..valid_count-1]` as int64_t.
-void UnpackVector16LaneI64(const uint32_t* src, uint8_t bw, int64_t base,
-                           size_t valid_count, int64_t* out) {
+#if TINYLAMB_FLS_FOR_NEON
+inline uint32x4_t LoadU32x4Neon(const uint8_t* p) noexcept {
+  alignas(16) uint32_t tmp[4];
+  std::memcpy(tmp, p, sizeof(tmp));
+  return vld1q_u32(tmp);
+}
+#endif
+
+// Single-pass 16-lane unpack + Frame-of-Reference `base + delta` directly from
+// unaligned packed bytes `src` into `out[0..valid_count-1]` (zero 4 KiB staging
+// array, zero `aligned_words` copy).
+template <unsigned BW>
+void UnpackVector16LaneI64Fixed(const uint8_t* __restrict src, int64_t base,
+                                size_t valid_count,
+                                int64_t* __restrict out) noexcept {
+  const uint64_t base_u = static_cast<uint64_t>(base);
+  const uint32_t mask_s =
+      (BW == 32U) ? 0xFFFFFFFFU : ((uint32_t{1} << BW) - 1U);
+  const size_t full_steps = valid_count / kFastLanesLanes;
+  const size_t rem = valid_count % kFastLanesLanes;
+
+#if TINYLAMB_FLS_FOR_AVX512
+  const __m512i vmask = _mm512_set1_epi32(static_cast<int>(mask_s));
+  const __m512i vbase = _mm512_set1_epi64(static_cast<long long>(base_u));
+  auto unpack_step = [&](size_t step) noexcept -> __m512i {
+    const size_t bit_pos = step * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    if constexpr (BW == 32U) {
+      return _mm512_loadu_si512(w0);
+    } else {
+      const __m128i voff = _mm_cvtsi32_si128(static_cast<int>(bit_off));
+      const __m512i lo = _mm512_srl_epi32(_mm512_loadu_si512(w0), voff);
+      if (bit_off + BW <= 32U) {
+        return _mm512_and_si512(lo, vmask);
+      }
+      const __m128i vhi = _mm_cvtsi32_si128(static_cast<int>(32U - bit_off));
+      const __m512i hi =
+          _mm512_sll_epi32(_mm512_loadu_si512(w0 + kLaneRowBytes), vhi);
+      return _mm512_and_si512(_mm512_or_si512(lo, hi), vmask);
+    }
+  };
+  for (size_t step = 0; step < full_steps; ++step) {
+    const __m512i v = unpack_step(step);
+    const __m512i lo64 = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(v));
+    const __m512i hi64 = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(v, 1));
+    int64_t* dst = out + (step * kFastLanesLanes);
+    _mm512_storeu_si512(dst, _mm512_add_epi64(vbase, lo64));
+    _mm512_storeu_si512(dst + 8, _mm512_add_epi64(vbase, hi64));
+  }
+  if (rem > 0) {
+    const __m512i v = unpack_step(full_steps);
+    alignas(64) uint32_t tail[kFastLanesLanes];
+    _mm512_store_si512(tail, v);
+    int64_t* dst = out + (full_steps * kFastLanesLanes);
+    for (size_t l = 0; l < rem; ++l) {
+      dst[l] = static_cast<int64_t>(base_u + static_cast<uint64_t>(tail[l]));
+    }
+  }
+#elif TINYLAMB_FLS_FOR_AVX2
+  const __m256i vmask = _mm256_set1_epi32(static_cast<int>(mask_s));
+  const __m256i vbase = _mm256_set1_epi64x(static_cast<long long>(base_u));
+  auto unpack_half = [&](const uint8_t* w0,
+                         unsigned bit_off) noexcept -> __m256i {
+    if constexpr (BW == 32U) {
+      return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0));
+    } else {
+      const __m128i voff = _mm_cvtsi32_si128(static_cast<int>(bit_off));
+      const __m256i lo = _mm256_srl_epi32(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0)), voff);
+      if (bit_off + BW <= 32U) {
+        return _mm256_and_si256(lo, vmask);
+      }
+      const __m128i vhi = _mm_cvtsi32_si128(static_cast<int>(32U - bit_off));
+      const __m256i hi = _mm256_sll_epi32(
+          _mm256_loadu_si256(
+              reinterpret_cast<const __m256i*>(w0 + kLaneRowBytes)),
+          vhi);
+      return _mm256_and_si256(_mm256_or_si256(lo, hi), vmask);
+    }
+  };
+  for (size_t step = 0; step < full_steps; ++step) {
+    const size_t bit_pos = step * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    int64_t* dst = out + (step * kFastLanesLanes);
+    for (size_t g = 0; g < kFastLanesLanes; g += 8U) {
+      const __m256i v = unpack_half(w0 + (g * 4U), bit_off);
+      const __m256i lo64 = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
+      const __m256i hi64 =
+          _mm256_cvtepu32_epi64(_mm256_extracti128_si256(v, 1));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + g),
+                          _mm256_add_epi64(vbase, lo64));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + g + 4),
+                          _mm256_add_epi64(vbase, hi64));
+    }
+  }
+  if (rem > 0) {
+    const size_t bit_pos = full_steps * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    int64_t* dst = out + (full_steps * kFastLanesLanes);
+    for (size_t l = 0; l < rem; ++l) {
+      uint32_t d = ReadU32(w0 + (l * 4U)) >> bit_off;
+      if (bit_off + BW > 32U) {
+        d |= ReadU32(w0 + kLaneRowBytes + (l * 4U)) << (32U - bit_off);
+      }
+      dst[l] = static_cast<int64_t>(base_u + static_cast<uint64_t>(d & mask_s));
+    }
+  }
+#elif TINYLAMB_FLS_FOR_NEON
+  const uint32x4_t vmask = vdupq_n_u32(mask_s);
+  const uint64x2_t vbase = vdupq_n_u64(base_u);
+  for (size_t step = 0; step < full_steps; ++step) {
+    const size_t bit_pos = step * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const int bit_off = static_cast<int>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    int64_t* dst = out + (step * kFastLanesLanes);
+    const int32x4_t rshift0 = vdupq_n_s32(-bit_off);
+    const int32x4_t lshift1 = vdupq_n_s32(32 - bit_off);
+    for (size_t q = 0; q < kFastLanesLanes; q += 4U) {
+      uint32x4_t d;
+      if constexpr (BW == 32U) {
+        d = LoadU32x4Neon(w0 + (q * 4U));
+      } else if (bit_off + static_cast<int>(BW) <= 32) {
+        d = vandq_u32(vshlq_u32(LoadU32x4Neon(w0 + (q * 4U)), rshift0), vmask);
+      } else {
+        const uint32x4_t lo = vshlq_u32(LoadU32x4Neon(w0 + (q * 4U)), rshift0);
+        const uint32x4_t hi =
+            vshlq_u32(LoadU32x4Neon(w0 + kLaneRowBytes + (q * 4U)), lshift1);
+        d = vandq_u32(vorrq_u32(lo, hi), vmask);
+      }
+      const uint64x2_t lo64 = vaddq_u64(vmovl_u32(vget_low_u32(d)), vbase);
+      const uint64x2_t hi64 = vaddq_u64(vmovl_u32(vget_high_u32(d)), vbase);
+      vst1q_s64(dst + q, vreinterpretq_s64_u64(lo64));
+      vst1q_s64(dst + q + 2, vreinterpretq_s64_u64(hi64));
+    }
+  }
+  if (rem > 0) {
+    const size_t bit_pos = full_steps * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    int64_t* dst = out + (full_steps * kFastLanesLanes);
+    for (size_t l = 0; l < rem; ++l) {
+      uint32_t d = ReadU32(w0 + (l * 4U)) >> bit_off;
+      if (bit_off + BW > 32U) {
+        d |= ReadU32(w0 + kLaneRowBytes + (l * 4U)) << (32U - bit_off);
+      }
+      dst[l] = static_cast<int64_t>(base_u + static_cast<uint64_t>(d & mask_s));
+    }
+  }
+#else
+  for (size_t step = 0; step < full_steps; ++step) {
+    const size_t bit_pos = step * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    int64_t* dst = out + (step * kFastLanesLanes);
+    if (bit_off + BW <= 32U) {
+      for (size_t l = 0; l < kFastLanesLanes; ++l) {
+        const uint32_t d = (ReadU32(w0 + (l * 4U)) >> bit_off) & mask_s;
+        dst[l] = static_cast<int64_t>(base_u + static_cast<uint64_t>(d));
+      }
+    } else {
+      const uint8_t* w1 = w0 + kLaneRowBytes;
+      const unsigned hi_shift = 32U - bit_off;
+      for (size_t l = 0; l < kFastLanesLanes; ++l) {
+        const uint32_t d = ((ReadU32(w0 + (l * 4U)) >> bit_off) |
+                            (ReadU32(w1 + (l * 4U)) << hi_shift)) &
+                           mask_s;
+        dst[l] = static_cast<int64_t>(base_u + static_cast<uint64_t>(d));
+      }
+    }
+  }
+  if (rem > 0) {
+    const size_t bit_pos = full_steps * BW;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    int64_t* dst = out + (full_steps * kFastLanesLanes);
+    for (size_t l = 0; l < rem; ++l) {
+      uint32_t d = ReadU32(w0 + (l * 4U)) >> bit_off;
+      if (bit_off + BW > 32U) {
+        d |= ReadU32(w0 + kLaneRowBytes + (l * 4U)) << (32U - bit_off);
+      }
+      dst[l] = static_cast<int64_t>(base_u + static_cast<uint64_t>(d & mask_s));
+    }
+  }
+#endif
+}
+
+void UnpackVector16LaneI64(const uint8_t* src, uint8_t bw, int64_t base,
+                           size_t valid_count, int64_t* out) noexcept {
+  if (valid_count == 0) {
+    return;
+  }
   if (bw == 0) {
     std::fill(out, out + valid_count, base);
     return;
   }
-  alignas(64) std::array<uint32_t, kFastLanesVectorSize> tmp{};
-  UnpackVector16LaneU32(src, bw, tmp.data());
-#ifdef __ARM_NEON
-  const uint64x2_t vbase = vdupq_n_u64(static_cast<uint64_t>(base));
-  size_t i = 0;
-  for (; i + 4 <= valid_count; i += 4) {
-    const uint32x4_t d = vld1q_u32(tmp.data() + i);
-    const uint64x2_t lo = vaddq_u64(vmovl_u32(vget_low_u32(d)), vbase);
-    const uint64x2_t hi = vaddq_u64(vmovl_u32(vget_high_u32(d)), vbase);
-    vst1q_s64(out + i, vreinterpretq_s64_u64(lo));
-    vst1q_s64(out + i + 2, vreinterpretq_s64_u64(hi));
+  switch (bw) {
+    case 1:
+      UnpackVector16LaneI64Fixed<1>(src, base, valid_count, out);
+      return;
+    case 2:
+      UnpackVector16LaneI64Fixed<2>(src, base, valid_count, out);
+      return;
+    case 3:
+      UnpackVector16LaneI64Fixed<3>(src, base, valid_count, out);
+      return;
+    case 4:
+      UnpackVector16LaneI64Fixed<4>(src, base, valid_count, out);
+      return;
+    case 5:
+      UnpackVector16LaneI64Fixed<5>(src, base, valid_count, out);
+      return;
+    case 6:
+      UnpackVector16LaneI64Fixed<6>(src, base, valid_count, out);
+      return;
+    case 7:
+      UnpackVector16LaneI64Fixed<7>(src, base, valid_count, out);
+      return;
+    case 8:
+      UnpackVector16LaneI64Fixed<8>(src, base, valid_count, out);
+      return;
+    case 9:
+      UnpackVector16LaneI64Fixed<9>(src, base, valid_count, out);
+      return;
+    case 10:
+      UnpackVector16LaneI64Fixed<10>(src, base, valid_count, out);
+      return;
+    case 11:
+      UnpackVector16LaneI64Fixed<11>(src, base, valid_count, out);
+      return;
+    case 12:
+      UnpackVector16LaneI64Fixed<12>(src, base, valid_count, out);
+      return;
+    case 13:
+      UnpackVector16LaneI64Fixed<13>(src, base, valid_count, out);
+      return;
+    case 14:
+      UnpackVector16LaneI64Fixed<14>(src, base, valid_count, out);
+      return;
+    case 15:
+      UnpackVector16LaneI64Fixed<15>(src, base, valid_count, out);
+      return;
+    case 16:
+      UnpackVector16LaneI64Fixed<16>(src, base, valid_count, out);
+      return;
+    case 17:
+      UnpackVector16LaneI64Fixed<17>(src, base, valid_count, out);
+      return;
+    case 18:
+      UnpackVector16LaneI64Fixed<18>(src, base, valid_count, out);
+      return;
+    case 19:
+      UnpackVector16LaneI64Fixed<19>(src, base, valid_count, out);
+      return;
+    case 20:
+      UnpackVector16LaneI64Fixed<20>(src, base, valid_count, out);
+      return;
+    case 21:
+      UnpackVector16LaneI64Fixed<21>(src, base, valid_count, out);
+      return;
+    case 22:
+      UnpackVector16LaneI64Fixed<22>(src, base, valid_count, out);
+      return;
+    case 23:
+      UnpackVector16LaneI64Fixed<23>(src, base, valid_count, out);
+      return;
+    case 24:
+      UnpackVector16LaneI64Fixed<24>(src, base, valid_count, out);
+      return;
+    case 25:
+      UnpackVector16LaneI64Fixed<25>(src, base, valid_count, out);
+      return;
+    case 26:
+      UnpackVector16LaneI64Fixed<26>(src, base, valid_count, out);
+      return;
+    case 27:
+      UnpackVector16LaneI64Fixed<27>(src, base, valid_count, out);
+      return;
+    case 28:
+      UnpackVector16LaneI64Fixed<28>(src, base, valid_count, out);
+      return;
+    case 29:
+      UnpackVector16LaneI64Fixed<29>(src, base, valid_count, out);
+      return;
+    case 30:
+      UnpackVector16LaneI64Fixed<30>(src, base, valid_count, out);
+      return;
+    case 31:
+      UnpackVector16LaneI64Fixed<31>(src, base, valid_count, out);
+      return;
+    case 32:
+      UnpackVector16LaneI64Fixed<32>(src, base, valid_count, out);
+      return;
+    default:
+      return;
   }
-  for (; i < valid_count; ++i) {
-    out[i] = static_cast<int64_t>(static_cast<uint64_t>(base) +
-                                  static_cast<uint64_t>(tmp[i]));
+}
+
+// Single-pass SIMD range filter directly over unaligned 16-lane packed bytes.
+void FilterVector16LaneBetween(const uint8_t* src, uint8_t bw, uint32_t u_lo,
+                               uint32_t u_hi, size_t start, size_t valid_count,
+                               bool has_nulls, const uint8_t* null_bm,
+                               std::vector<uint32_t>* matches_out) {
+  const uint32_t mask_s = (bw == 32) ? 0xFFFFFFFFU : ((uint32_t{1} << bw) - 1U);
+  const size_t steps = (valid_count + kFastLanesLanes - 1U) / kFastLanesLanes;
+
+#if TINYLAMB_FLS_FOR_AVX512
+  const __m512i vmask = _mm512_set1_epi32(static_cast<int>(mask_s));
+  const __m512i vlo = _mm512_set1_epi32(static_cast<int>(u_lo));
+  const __m512i vspan = _mm512_set1_epi32(static_cast<int>(u_hi - u_lo));
+  for (size_t step = 0; step < steps; ++step) {
+    const size_t step_base = step * kFastLanesLanes;
+    const size_t limit = std::min(kFastLanesLanes, valid_count - step_base);
+    const size_t bit_pos = step * bw;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    __m512i v;
+    if (bw == 32) {
+      v = _mm512_loadu_si512(w0);
+    } else {
+      const __m128i voff = _mm_cvtsi32_si128(static_cast<int>(bit_off));
+      const __m512i lo = _mm512_srl_epi32(_mm512_loadu_si512(w0), voff);
+      if (bit_off + bw <= 32U) {
+        v = _mm512_and_si512(lo, vmask);
+      } else {
+        const __m128i vhi = _mm_cvtsi32_si128(static_cast<int>(32U - bit_off));
+        const __m512i hi =
+            _mm512_sll_epi32(_mm512_loadu_si512(w0 + kLaneRowBytes), vhi);
+        v = _mm512_and_si512(_mm512_or_si512(lo, hi), vmask);
+      }
+    }
+    uint32_t m = static_cast<uint32_t>(
+        _mm512_cmp_epu32_mask(_mm512_sub_epi32(v, vlo), vspan, _MM_CMPINT_LE));
+    if (limit < kFastLanesLanes) {
+      m &= (uint32_t{1} << limit) - 1U;
+    }
+    while (m != 0U) {
+      const auto bit = static_cast<size_t>(std::countr_zero(m));
+      m &= m - 1U;
+      const size_t row = start + step_base + bit;
+      if (!has_nulls || !IsNullBit(null_bm, row)) {
+        matches_out->push_back(static_cast<uint32_t>(row));
+      }
+    }
+  }
+#elif TINYLAMB_FLS_FOR_AVX2
+  const __m256i vmask = _mm256_set1_epi32(static_cast<int>(mask_s));
+  const __m256i vlo = _mm256_set1_epi32(static_cast<int>(u_lo));
+  const __m256i vsign = _mm256_set1_epi32(static_cast<int>(0x80000000U));
+  const __m256i vspan_signed =
+      _mm256_set1_epi32(static_cast<int>((u_hi - u_lo) ^ 0x80000000U));
+  for (size_t step = 0; step < steps; ++step) {
+    const size_t step_base = step * kFastLanesLanes;
+    const size_t limit = std::min(kFastLanesLanes, valid_count - step_base);
+    const size_t bit_pos = step * bw;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    const __m128i voff = _mm_cvtsi32_si128(static_cast<int>(bit_off));
+    const __m128i vhi = _mm_cvtsi32_si128(static_cast<int>(32U - bit_off));
+    for (size_t g = 0; g < limit; g += 8U) {
+      const uint8_t* p0 = w0 + (g * 4U);
+      __m256i v;
+      if (bw == 32) {
+        v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0));
+      } else {
+        const __m256i lo = _mm256_srl_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0)), voff);
+        if (bit_off + bw <= 32U) {
+          v = _mm256_and_si256(lo, vmask);
+        } else {
+          const __m256i hi = _mm256_sll_epi32(
+              _mm256_loadu_si256(
+                  reinterpret_cast<const __m256i*>(p0 + kLaneRowBytes)),
+              vhi);
+          v = _mm256_and_si256(_mm256_or_si256(lo, hi), vmask);
+        }
+      }
+      const __m256i diff_signed =
+          _mm256_xor_si256(_mm256_sub_epi32(v, vlo), vsign);
+      const __m256i gt = _mm256_cmpgt_epi32(diff_signed, vspan_signed);
+      uint32_t m = (~static_cast<uint32_t>(
+                       _mm256_movemask_ps(_mm256_castsi256_ps(gt)))) &
+                   0xFFU;
+      const size_t chunk_lim = std::min<size_t>(8U, limit - g);
+      if (chunk_lim < 8U) {
+        m &= (uint32_t{1} << chunk_lim) - 1U;
+      }
+      while (m != 0U) {
+        const auto bit = static_cast<size_t>(std::countr_zero(m));
+        m &= m - 1U;
+        const size_t row = start + step_base + g + bit;
+        if (!has_nulls || !IsNullBit(null_bm, row)) {
+          matches_out->push_back(static_cast<uint32_t>(row));
+        }
+      }
+    }
+  }
+#elif TINYLAMB_FLS_FOR_NEON
+  const uint32x4_t vmask = vdupq_n_u32(mask_s);
+  const uint32x4_t vlo = vdupq_n_u32(u_lo);
+  const uint32x4_t vhi = vdupq_n_u32(u_hi);
+  for (size_t step = 0; step < steps; ++step) {
+    const size_t step_base = step * kFastLanesLanes;
+    const size_t limit = std::min(kFastLanesLanes, valid_count - step_base);
+    const size_t bit_pos = step * bw;
+    const size_t word_idx = bit_pos >> 5;
+    const int bit_off = static_cast<int>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    const int32x4_t rshift0 = vdupq_n_s32(-bit_off);
+    const int32x4_t lshift1 = vdupq_n_s32(32 - bit_off);
+    for (size_t q = 0; q < limit; q += 4U) {
+      uint32x4_t d;
+      if (bw == 32) {
+        d = LoadU32x4Neon(w0 + (q * 4U));
+      } else if (bit_off + static_cast<int>(bw) <= 32) {
+        d = vandq_u32(vshlq_u32(LoadU32x4Neon(w0 + (q * 4U)), rshift0), vmask);
+      } else {
+        const uint32x4_t lo = vshlq_u32(LoadU32x4Neon(w0 + (q * 4U)), rshift0);
+        const uint32x4_t hi =
+            vshlq_u32(LoadU32x4Neon(w0 + kLaneRowBytes + (q * 4U)), lshift1);
+        d = vandq_u32(vorrq_u32(lo, hi), vmask);
+      }
+      const uint32x4_t cmp = vandq_u32(vcgeq_u32(d, vlo), vcleq_u32(d, vhi));
+      if (vmaxvq_u32(cmp) != 0U) {
+        alignas(16) uint32_t m[4];
+        vst1q_u32(m, cmp);
+        const size_t chunk_lim = std::min<size_t>(4U, limit - q);
+        for (size_t k = 0; k < chunk_lim; ++k) {
+          if (m[k] != 0U) {
+            const size_t row = start + step_base + q + k;
+            if (!has_nulls || !IsNullBit(null_bm, row)) {
+              matches_out->push_back(static_cast<uint32_t>(row));
+            }
+          }
+        }
+      }
+    }
   }
 #else
-  for (size_t i = 0; i < valid_count; ++i) {
-    out[i] = static_cast<int64_t>(static_cast<uint64_t>(base) +
-                                  static_cast<uint64_t>(tmp[i]));
+  for (size_t step = 0; step < steps; ++step) {
+    const size_t step_base = step * kFastLanesLanes;
+    const size_t limit = std::min(kFastLanesLanes, valid_count - step_base);
+    const size_t bit_pos = step * bw;
+    const size_t word_idx = bit_pos >> 5;
+    const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
+    const uint8_t* w0 = src + (word_idx * kLaneRowBytes);
+    for (size_t l = 0; l < limit; ++l) {
+      uint32_t d = ReadU32(w0 + (l * 4U)) >> bit_off;
+      if (bit_off + bw > 32U) {
+        d |= ReadU32(w0 + kLaneRowBytes + (l * 4U)) << (32U - bit_off);
+      }
+      d &= mask_s;
+      const size_t row = start + step_base + l;
+      if (d >= u_lo && d <= u_hi && (!has_nulls || !IsNullBit(null_bm, row))) {
+        matches_out->push_back(static_cast<uint32_t>(row));
+      }
+    }
   }
 #endif
 }
 
-// Extracts a single element `local_idx` in [0..1023] in O(1) without unpacking
-// the whole vector.
-inline int64_t UnpackSingle16LaneI64(const uint32_t* src, uint8_t bw,
+// Extracts a single element `local_idx` in [0..1023] in O(1) directly from
+// unaligned packed bytes without copying or unpacking the whole vector.
+inline int64_t UnpackSingle16LaneI64(const uint8_t* src, uint8_t bw,
                                      int64_t base, size_t local_idx) noexcept {
   if (bw == 0) {
     return base;
   }
   if (bw == 32) {
-    return static_cast<int64_t>(static_cast<uint64_t>(base) +
-                                static_cast<uint64_t>(src[local_idx]));
+    return static_cast<int64_t>(
+        static_cast<uint64_t>(base) +
+        static_cast<uint64_t>(ReadU32(src + (local_idx * 4U))));
   }
   const size_t step = local_idx >> 4;
   const size_t lane = local_idx & 15U;
@@ -206,12 +668,13 @@ inline int64_t UnpackSingle16LaneI64(const uint32_t* src, uint8_t bw,
   const size_t word_idx = bit_pos >> 5;
   const auto bit_off = static_cast<unsigned>(bit_pos & 31U);
   const uint32_t mask = (uint32_t{1} << bw) - 1U;
+  const uint8_t* w0_ptr = src + (word_idx * kLaneRowBytes) + (lane * 4U);
+  const uint32_t w0 = ReadU32(w0_ptr);
   uint32_t delta = 0;
-  const uint32_t w0 = src[(word_idx * kFastLanesLanes) + lane];
   if (bit_off + bw <= 32U) {
     delta = (w0 >> bit_off) & mask;
   } else {
-    const uint32_t w1 = src[((word_idx + 1) * kFastLanesLanes) + lane];
+    const uint32_t w1 = ReadU32(w0_ptr + kLaneRowBytes);
     delta = ((w0 >> bit_off) | (w1 << (32U - bit_off))) & mask;
   }
   return static_cast<int64_t>(static_cast<uint64_t>(base) +
@@ -255,7 +718,6 @@ bool TryEncodeFastLanesForInt64(const int64_t* values, const uint8_t* nulls,
   AppendU32(out, static_cast<uint32_t>(num_vecs));
 
   alignas(64) std::array<uint32_t, kFastLanesVectorSize> deltas{};
-  std::vector<uint32_t> packed_words;
   for (size_t v = 0; v < num_vecs; ++v) {
     const size_t start = v * kFastLanesVectorSize;
     const size_t n = std::min(kFastLanesVectorSize, count - start);
@@ -286,10 +748,9 @@ bool TryEncodeFastLanesForInt64(const int64_t* values, const uint8_t* nulls,
       out->clear();
       return false;
     }
-    const uint8_t bw =
-        (range == 0) ? uint8_t{0}
-                     : static_cast<uint8_t>(
-                           std::bit_width(static_cast<uint32_t>(range)));
+    const uint8_t bw = (range == 0) ? uint8_t{0}
+                                    : static_cast<uint8_t>(std::bit_width(
+                                          static_cast<uint32_t>(range)));
     AppendI64(out, mn);
     out->push_back(bw);
     if (bw == 0) {
@@ -300,17 +761,15 @@ bool TryEncodeFastLanesForInt64(const int64_t* values, const uint8_t* nulls,
       if (has_nulls && nulls[start + i] != 0) {
         deltas[i] = 0;
       } else {
-        deltas[i] = static_cast<uint32_t>(static_cast<uint64_t>(values[start + i]) -
-                                          static_cast<uint64_t>(mn));
+        deltas[i] =
+            static_cast<uint32_t>(static_cast<uint64_t>(values[start + i]) -
+                                  static_cast<uint64_t>(mn));
       }
     }
-    const size_t words = static_cast<size_t>(bw) * 32U;
-    packed_words.resize(words);
-    PackVector16Lane(deltas.data(), bw, packed_words.data());
     const size_t pos = out->size();
-    const size_t bytes = words * sizeof(uint32_t);
+    const size_t bytes = static_cast<size_t>(bw) * 128U;
     out->resize(pos + bytes);
-    std::memcpy(out->data() + pos, packed_words.data(), bytes);
+    PackVector16LaneBytes(deltas.data(), bw, out->data() + pos);
   }
   return true;
 }
@@ -365,7 +824,6 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
         }
       }
     }
-    std::vector<uint32_t> aligned_words;
     for (size_t v = 0; v < num_vecs; ++v) {
       if (static_cast<size_t>(end - p) < 9) {
         return false;
@@ -382,22 +840,14 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
       }
       const size_t start = v * kFastLanesVectorSize;
       const size_t n = std::min(kFastLanesVectorSize, count - start);
-      if (bw == 0) {
-        std::fill(values_out->data() + start, values_out->data() + start + n,
-                  base);
-      } else {
-        aligned_words.resize(static_cast<size_t>(bw) * 32U);
-        std::memcpy(aligned_words.data(), p, bytes);
-        UnpackVector16LaneI64(aligned_words.data(), bw, base, n,
-                              values_out->data() + start);
-      }
+      UnpackVector16LaneI64(p, bw, base, n, values_out->data() + start);
       p += bytes;
     }
     return true;
   }
 
   // Selective / random-access decode: index vector offsets once, then decode
-  // only touched vectors (using O(1) single-element unpack for sparse hits).
+  // only touched elements in O(1) directly from unaligned packed bytes.
   struct VecSlice {
     int64_t base{0};
     uint8_t bw{0};
@@ -425,8 +875,6 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
   const size_t sel_n = selected_rows.size();
   values_out->resize(sel_n);
   nulls_out->assign(sel_n, 0);
-  std::vector<uint32_t> aligned_words;
-  size_t cached_vec = std::numeric_limits<size_t>::max();
   for (size_t i = 0; i < sel_n; ++i) {
     const uint32_t row = selected_rows[i];
     if (row >= count) {
@@ -440,18 +888,7 @@ bool DecodeFastLanesForInt64(std::span<const uint8_t> encoded,
     const size_t v = row / kFastLanesVectorSize;
     const size_t local = row % kFastLanesVectorSize;
     const auto& sl = slices[v];
-    if (sl.bw == 0) {
-      (*values_out)[i] = sl.base;
-      continue;
-    }
-    if (cached_vec != v) {
-      aligned_words.resize(static_cast<size_t>(sl.bw) * 32U);
-      std::memcpy(aligned_words.data(), sl.data,
-                  static_cast<size_t>(sl.bw) * 128U);
-      cached_vec = v;
-    }
-    (*values_out)[i] =
-        UnpackSingle16LaneI64(aligned_words.data(), sl.bw, sl.base, local);
+    (*values_out)[i] = UnpackSingle16LaneI64(sl.data, sl.bw, sl.base, local);
   }
   return true;
 }
@@ -499,8 +936,6 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
     return false;
   }
 
-  std::vector<uint32_t> aligned_words;
-  alignas(64) std::array<uint32_t, kFastLanesVectorSize> deltas{};
   for (size_t v = 0; v < num_vecs; ++v) {
     if (static_cast<size_t>(end - p) < 9) {
       return false;
@@ -531,8 +966,9 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
     const uint64_t hi_rel =
         static_cast<uint64_t>(hi) - static_cast<uint64_t>(base);
     const uint64_t lo_rel =
-        (lo <= base) ? 0ULL
-                     : (static_cast<uint64_t>(lo) - static_cast<uint64_t>(base));
+        (lo <= base)
+            ? 0ULL
+            : (static_cast<uint64_t>(lo) - static_cast<uint64_t>(base));
     if (lo_rel > max_delta) {
       continue;
     }
@@ -549,16 +985,8 @@ bool FilterBetweenFastLanesForInt64(std::span<const uint8_t> encoded,
     const auto u_lo = static_cast<uint32_t>(lo_rel);
     const uint32_t u_hi = static_cast<uint32_t>(
         std::min<uint64_t>(hi_rel, std::numeric_limits<uint32_t>::max()));
-    aligned_words.resize(static_cast<size_t>(bw) * 32U);
-    std::memcpy(aligned_words.data(), vec_ptr, bytes);
-    UnpackVector16LaneU32(aligned_words.data(), bw, deltas.data());
-    for (size_t i = 0; i < n; ++i) {
-      const uint32_t d = deltas[i];
-      if (d >= u_lo && d <= u_hi &&
-          (!has_nulls || !IsNullBit(null_bm, start + i))) {
-        matches_out->push_back(static_cast<uint32_t>(start + i));
-      }
-    }
+    FilterVector16LaneBetween(vec_ptr, bw, u_lo, u_hi, start, n, has_nulls,
+                              null_bm, matches_out);
   }
   return true;
 }

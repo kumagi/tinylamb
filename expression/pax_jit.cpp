@@ -10,8 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -26,6 +24,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/pax_jit_internal.hpp"
 #include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
@@ -35,9 +34,6 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
 #include <llvm/Config/llvm-config.h>
-#include <llvm/ExecutionEngine/Orc/LLJIT.h>
-#include <llvm/ExecutionEngine/Orc/ObjectTransformLayer.h>
-#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -46,12 +42,6 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
-#include <llvm/IR/Verifier.h>
-#include <llvm/Passes/PassBuilder.h>
-#include <llvm/Support/Error.h>
-#include <llvm/Support/TargetSelect.h>
-#include <llvm/Support/raw_ostream.h>
-#include <llvm/Target/TargetMachine.h>
 #pragma GCC diagnostic pop
 #endif
 
@@ -670,6 +660,50 @@ Status RunPaxParallelTasks(size_t nworkers,
 }
 
 #ifdef TINYLAMB_HAS_LLVM
+struct KernelOwner {
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> module;
+  void* fn_ptr{nullptr};
+  double compile_ms{0.0};
+
+  [[nodiscard]] size_t MemoryBytes() const noexcept {
+    return module ? module->ChargedBytes() : sizeof(KernelOwner);
+  }
+};
+#else
+struct KernelOwner {
+  void* fn_ptr{nullptr};
+  double compile_ms{0.0};
+};
+#endif
+
+using KernelOwnerPtr = std::shared_ptr<KernelOwner>;
+
+template <typename Fn>
+struct KernelLease {
+  KernelOwnerPtr owner;
+  Fn fn{nullptr};
+
+  KernelLease() = default;
+  KernelLease(std::nullptr_t) noexcept {}
+  explicit KernelLease(KernelOwnerPtr o) noexcept
+      : owner(std::move(o)),
+        fn(owner ? reinterpret_cast<Fn>(owner->fn_ptr) : nullptr) {}
+
+  explicit operator bool() const noexcept { return fn != nullptr; }
+  bool operator==(std::nullptr_t) const noexcept { return fn == nullptr; }
+  bool operator!=(std::nullptr_t) const noexcept { return fn != nullptr; }
+
+  template <typename... Args>
+  decltype(auto) operator()(Args&&... args) const {
+    return fn(std::forward<Args>(args)...);
+  }
+};
+
+#ifdef TINYLAMB_HAS_LLVM
+
+inline size_t KernelOwnerBytes(const KernelOwnerPtr& owner) noexcept {
+  return owner ? owner->MemoryBytes() : 0;
+}
 
 llvm::Function* IntrinsicDecl(llvm::Module* module, llvm::Intrinsic::ID id,
                               llvm::ArrayRef<llvm::Type*> tys) {
@@ -680,131 +714,33 @@ llvm::Function* IntrinsicDecl(llvm::Module* module, llvm::Intrinsic::ID id,
 #endif
 }
 
-void InitializeLlvmOnce() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    llvm::InitializeNativeTarget();
-    llvm::InitializeNativeTargetAsmPrinter();
-  });
-}
-
-const llvm::DataLayout& GetHostDataLayout() {
-  static const llvm::DataLayout dl = []() {
-    InitializeLlvmOnce();
-    auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
-    if (target) {
-      auto machine = target->createTargetMachine();
-      if (machine) {
-        return (*machine)->createDataLayout();
-      }
-      llvm::consumeError(machine.takeError());
-    } else {
-      llvm::consumeError(target.takeError());
-    }
-    return llvm::DataLayout("");
-  }();
-  return dl;
-}
-
 std::unique_ptr<llvm::Module> CreateJitModule(llvm::StringRef name,
                                               llvm::LLVMContext& ctx) {
   auto mod = std::make_unique<llvm::Module>(name, ctx);
-  mod->setDataLayout(GetHostDataLayout());
+  mod->setDataLayout(jit_detail::SharedOrcJitEngine::Global().HostDataLayout());
   return mod;
 }
 
-std::unique_ptr<llvm::orc::LLJIT> CompileModuleO3(
-    std::unique_ptr<llvm::Module> module,
-    std::unique_ptr<llvm::LLVMContext> context,
-    std::string_view dump_tag = {}) {
-  InitializeLlvmOnce();
-  auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
-  if (!target) {
-    llvm::consumeError(target.takeError());
+KernelOwnerPtr CompileKernelOwner(std::unique_ptr<llvm::Module> module,
+                                  std::unique_ptr<llvm::LLVMContext> context,
+                                  std::string_view symbol_name,
+                                  std::string_view dump_tag = {}) {
+  const auto t0 = Clock::now();
+  auto handle = jit_detail::SharedOrcJitEngine::Global().CompileModule(
+      std::move(module), std::move(context), dump_tag);
+  if (!handle) {
     return nullptr;
   }
-#if LLVM_VERSION_MAJOR >= 18
-  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
-#else
-  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
-#endif
-  auto machine = target->createTargetMachine();
-  if (!machine) {
-    llvm::consumeError(machine.takeError());
+  void* ptr = handle->LookupRaw(symbol_name);
+  if (ptr == nullptr) {
     return nullptr;
   }
-  module->setDataLayout((*machine)->createDataLayout());
-#if LLVM_VERSION_MAJOR >= 21
-  module->setTargetTriple(target->getTargetTriple());
-#else
-  module->setTargetTriple(target->getTargetTriple().str());
-#endif
-  for (auto& fn : *module) {
-    if (!fn.isDeclaration()) {
-      fn.addFnAttr("target-cpu", target->getCPU());
-      fn.addFnAttr("target-features", target->getFeatures().getString());
-    }
-  }
-  if (llvm::verifyModule(*module, &llvm::errs())) {
-    return nullptr;
-  }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_JIT_DISABLE_OPT") == nullptr) {
-    llvm::LoopAnalysisManager lam;
-    llvm::FunctionAnalysisManager fam;
-    llvm::CGSCCAnalysisManager cgam;
-    llvm::ModuleAnalysisManager mam;
-    llvm::PassBuilder pb(machine->get());
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    auto mpm = pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-    mpm.run(*module, mam);
-  }
-  auto jit = llvm::orc::LLJITBuilder()
-                 .setJITTargetMachineBuilder(std::move(*target))
-                 .create();
-  if (!jit) {
-    llvm::consumeError(jit.takeError());
-    return nullptr;
-  }
-  if (const char* directory =
-          ::tinylamb::platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
-    static std::atomic<uint64_t> sequence{0};
-    std::error_code error;
-    std::filesystem::create_directories(directory, error);
-    if (!error) {
-      const std::string_view tag =
-          !dump_tag.empty() ? dump_tag
-                            : (!module->getName().empty()
-                                   ? std::string_view(module->getName().data(),
-                                                      module->getName().size())
-                                   : std::string_view("pax"));
-      const auto prefix =
-          (std::filesystem::path(directory) /
-           (std::string(tag) + "-" + std::to_string(sequence.fetch_add(1))))
-              .string();
-      llvm::raw_fd_ostream ir(prefix + ".ll", error);
-      if (!error) {
-        module->print(ir, nullptr);
-      }
-      (*jit)->getObjTransformLayer().setTransform(
-          [prefix](std::unique_ptr<llvm::MemoryBuffer> object)
-              -> llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> {
-            std::ofstream file(prefix + ".o", std::ios::binary);
-            file.write(object->getBufferStart(),
-                       static_cast<std::streamsize>(object->getBufferSize()));
-            return object;
-          });
-    }
-  }
-  if (llvm::Error err = (*jit)->addIRModule(
-          llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
-    llvm::consumeError(std::move(err));
-    return nullptr;
-  }
-  return std::move(*jit);
+  auto owner = std::make_shared<KernelOwner>();
+  owner->module = std::move(handle);
+  owner->fn_ptr = ptr;
+  owner->compile_ms =
+      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return owner;
 }
 
 // Emit fast MSB-first bit unpack of compile-time constant width `w` (1..56)
@@ -1000,17 +936,6 @@ llvm::Value* EmitHorizontalSumV4I64(llvm::IRBuilder<>& b, llvm::Value* v) {
 // Each kernel operates directly on compressed bytes without materializing an
 // int64_t array, and writes (count, sum_lo, sum_hi) via out pointers.
 
-struct KernelOwner {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  void* fn_ptr{nullptr};
-  double compile_ms{0.0};
-};
-
-// Process-lifetime mutex & caches (intentionally leaked to avoid LLVM ORC
-// static-destruction ordering issues, mirroring expression/jit.cpp).
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-std::mutex& g_pax_jit_mu = *new std::mutex;
-
 // --- 1A. BitWeave Filter+Count+Sum (specialized on bit width `w`) ---
 // Returns matching count; writes sum of matching offsets (uint64_t) to
 // *out_off_sum. Caller computes total_sum = (int128)count * base +
@@ -1022,108 +947,103 @@ using BitWeaveFilterSumFn = uint64_t (*)(const uint8_t* payload, uint32_t n,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_bitweave_filter_sum_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        128, 4ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetBitWeaveFilterSumKernel(uint32_t w,
-                                                        double* compile_ms) {
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_bitweave_filter_sum_cache.find(w);
-      it != g_bitweave_filter_sum_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_bw_fsum", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty =
-      llvm::FunctionType::get(i64, {ptr_ty, i32, i32, i64, i64, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "bw_fsum", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
+KernelOwnerPtr GetBitWeaveFilterSumKernel(uint32_t w, double* compile_ms) {
+  bool cache_hit = false;
+  auto owner = g_bitweave_filter_sum_cache.GetOrCompile(
+      w,
+      [w]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_bw_fsum", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i64, {ptr_ty, i32, i32, i64, i64, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "bw_fsum", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
-  auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
-  auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
-  auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+        auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+        auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+        auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_payload = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_ulo = fn->getArg(3);
-  auto* arg_uspan = fn->getArg(4);
-  auto* arg_out = fn->getArg(5);
-  b.CreateBr(fast_hdr);
+        b.SetInsertPoint(entry);
+        auto* arg_payload = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_ulo = fn->getArg(3);
+        auto* arg_uspan = fn->getArg(4);
+        auto* arg_out = fn->getArg(5);
+        b.CreateBr(fast_hdr);
 
-  b.SetInsertPoint(fast_hdr);
-  auto* i_fast = b.CreatePHI(i64, 2);
-  auto* cnt_fast = b.CreatePHI(i64, 2);
-  auto* sum_fast = b.CreatePHI(i64, 2);
-  i_fast->addIncoming(b.getInt64(0), entry);
-  cnt_fast->addIncoming(b.getInt64(0), entry);
-  sum_fast->addIncoming(b.getInt64(0), entry);
-  b.CreateCondBr(b.CreateICmpULT(i_fast, arg_safe_n), fast_body, tail_hdr);
+        b.SetInsertPoint(fast_hdr);
+        auto* i_fast = b.CreatePHI(i64, 2);
+        auto* cnt_fast = b.CreatePHI(i64, 2);
+        auto* sum_fast = b.CreatePHI(i64, 2);
+        i_fast->addIncoming(b.getInt64(0), entry);
+        cnt_fast->addIncoming(b.getInt64(0), entry);
+        sum_fast->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(i_fast, arg_safe_n), fast_body,
+                       tail_hdr);
 
-  b.SetInsertPoint(fast_body);
-  llvm::Value* off_f = EmitFastUnpackMsb(b, mod.get(), arg_payload, i_fast, w);
-  llvm::Value* hit_f = b.CreateICmpULE(b.CreateSub(off_f, arg_ulo), arg_uspan);
-  llvm::Value* next_cnt_f = b.CreateAdd(cnt_fast, b.CreateZExt(hit_f, i64));
-  llvm::Value* next_sum_f =
-      b.CreateAdd(sum_fast, b.CreateSelect(hit_f, off_f, b.getInt64(0)));
-  llvm::Value* next_i_f = b.CreateAdd(i_fast, b.getInt64(1));
-  i_fast->addIncoming(next_i_f, fast_body);
-  cnt_fast->addIncoming(next_cnt_f, fast_body);
-  sum_fast->addIncoming(next_sum_f, fast_body);
-  b.CreateBr(fast_hdr);
+        b.SetInsertPoint(fast_body);
+        llvm::Value* off_f =
+            EmitFastUnpackMsb(b, mod.get(), arg_payload, i_fast, w);
+        llvm::Value* hit_f =
+            b.CreateICmpULE(b.CreateSub(off_f, arg_ulo), arg_uspan);
+        llvm::Value* next_cnt_f =
+            b.CreateAdd(cnt_fast, b.CreateZExt(hit_f, i64));
+        llvm::Value* next_sum_f =
+            b.CreateAdd(sum_fast, b.CreateSelect(hit_f, off_f, b.getInt64(0)));
+        llvm::Value* next_i_f = b.CreateAdd(i_fast, b.getInt64(1));
+        i_fast->addIncoming(next_i_f, fast_body);
+        cnt_fast->addIncoming(next_cnt_f, fast_body);
+        sum_fast->addIncoming(next_sum_f, fast_body);
+        b.CreateBr(fast_hdr);
 
-  b.SetInsertPoint(tail_hdr);
-  auto* i_tail = b.CreatePHI(i64, 2);
-  auto* cnt_tail = b.CreatePHI(i64, 2);
-  auto* sum_tail = b.CreatePHI(i64, 2);
-  i_tail->addIncoming(i_fast, fast_hdr);
-  cnt_tail->addIncoming(cnt_fast, fast_hdr);
-  sum_tail->addIncoming(sum_fast, fast_hdr);
-  b.CreateCondBr(b.CreateICmpULT(i_tail, arg_n), tail_body, exit_bb);
+        b.SetInsertPoint(tail_hdr);
+        auto* i_tail = b.CreatePHI(i64, 2);
+        auto* cnt_tail = b.CreatePHI(i64, 2);
+        auto* sum_tail = b.CreatePHI(i64, 2);
+        i_tail->addIncoming(i_fast, fast_hdr);
+        cnt_tail->addIncoming(cnt_fast, fast_hdr);
+        sum_tail->addIncoming(sum_fast, fast_hdr);
+        b.CreateCondBr(b.CreateICmpULT(i_tail, arg_n), tail_body, exit_bb);
 
-  b.SetInsertPoint(tail_body);
-  llvm::Value* off_t = EmitSafeUnpackMsb(b, arg_payload, i_tail, w);
-  llvm::BasicBlock* tail_latch = b.GetInsertBlock();
-  llvm::Value* hit_t = b.CreateICmpULE(b.CreateSub(off_t, arg_ulo), arg_uspan);
-  llvm::Value* next_cnt_t = b.CreateAdd(cnt_tail, b.CreateZExt(hit_t, i64));
-  llvm::Value* next_sum_t =
-      b.CreateAdd(sum_tail, b.CreateSelect(hit_t, off_t, b.getInt64(0)));
-  llvm::Value* next_i_t = b.CreateAdd(i_tail, b.getInt64(1));
-  i_tail->addIncoming(next_i_t, tail_latch);
-  cnt_tail->addIncoming(next_cnt_t, tail_latch);
-  sum_tail->addIncoming(next_sum_t, tail_latch);
-  b.CreateBr(tail_hdr);
+        b.SetInsertPoint(tail_body);
+        llvm::Value* off_t = EmitSafeUnpackMsb(b, arg_payload, i_tail, w);
+        llvm::BasicBlock* tail_latch = b.GetInsertBlock();
+        llvm::Value* hit_t =
+            b.CreateICmpULE(b.CreateSub(off_t, arg_ulo), arg_uspan);
+        llvm::Value* next_cnt_t =
+            b.CreateAdd(cnt_tail, b.CreateZExt(hit_t, i64));
+        llvm::Value* next_sum_t =
+            b.CreateAdd(sum_tail, b.CreateSelect(hit_t, off_t, b.getInt64(0)));
+        llvm::Value* next_i_t = b.CreateAdd(i_tail, b.getInt64(1));
+        i_tail->addIncoming(next_i_t, tail_latch);
+        cnt_tail->addIncoming(next_cnt_t, tail_latch);
+        sum_tail->addIncoming(next_sum_t, tail_latch);
+        b.CreateBr(tail_hdr);
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateStore(sum_tail, arg_out);
-  b.CreateRet(cnt_tail);
+        b.SetInsertPoint(exit_bb);
+        b.CreateStore(sum_tail, arg_out);
+        b.CreateRet(cnt_tail);
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("bw_fsum")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_fsum");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_bitweave_filter_sum_cache.emplace(w, owner);
   return owner;
 }
 
@@ -1134,166 +1054,164 @@ using ForBpFilterSumFn = uint64_t (*)(const uint8_t* payload, uint32_t n,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_forbp_filter_sum_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        64, 2ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetForBpFilterSumKernel(uint32_t bpv,
-                                                     double* compile_ms) {
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_forbp_filter_sum_cache.find(bpv);
-      it != g_forbp_filter_sum_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_forbp_fsum", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty =
-      llvm::FunctionType::get(i64, {ptr_ty, i32, i64, i64, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "forbp_fsum", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(4, llvm::Attribute::NoAlias);
+KernelOwnerPtr GetForBpFilterSumKernel(uint32_t bpv, double* compile_ms) {
+  bool cache_hit = false;
+  auto owner = g_forbp_filter_sum_cache.GetOrCompile(
+      bpv,
+      [bpv]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_forbp_fsum", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i64, {ptr_ty, i32, i64, i64, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "forbp_fsum", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
-  auto* loop_body = llvm::BasicBlock::Create(*ctx, "loop.body", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
+        auto* loop_body = llvm::BasicBlock::Create(*ctx, "loop.body", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_payload = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_ulo = fn->getArg(2);
-  auto* arg_uspan = fn->getArg(3);
-  auto* arg_out = fn->getArg(4);
-  // For non-power-of-two widths (bpv in {3,5,6,7}), leave the last element for
-  // a byte-safe tail so the fast loop can use unaligned 32/64-bit loads.
-  // For power-of-two widths (bpv in {1,2,4,8}), emit explicit `<4 x i64>`
-  // vector IR for the bulk loop and a clean scalar tail for `n % 4`.
-  const bool needs_tail = (bpv == 3 || bpv == 5 || bpv == 6 || bpv == 7);
-  const bool use_vec4 = (bpv == 1 || bpv == 2 || bpv == 4 || bpv == 8);
-  llvm::Value* fast_limit =
-      needs_tail
-          ? b.CreateSelect(b.CreateICmpUGT(arg_n, b.getInt64(0)),
-                           b.CreateSub(arg_n, b.getInt64(1)), b.getInt64(0))
-          : arg_n;
+        b.SetInsertPoint(entry);
+        auto* arg_payload = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_ulo = fn->getArg(2);
+        auto* arg_uspan = fn->getArg(3);
+        auto* arg_out = fn->getArg(4);
+        // For non-power-of-two widths (bpv in {3,5,6,7}), leave the last
+        // element for a byte-safe tail so the fast loop can use unaligned
+        // 32/64-bit loads. For power-of-two widths (bpv in {1,2,4,8}), emit
+        // explicit `<4 x i64>` vector IR for the bulk loop and a clean scalar
+        // tail for `n % 4`.
+        const bool needs_tail = (bpv == 3 || bpv == 5 || bpv == 6 || bpv == 7);
+        const bool use_vec4 = (bpv == 1 || bpv == 2 || bpv == 4 || bpv == 8);
+        llvm::Value* fast_limit =
+            needs_tail ? b.CreateSelect(b.CreateICmpUGT(arg_n, b.getInt64(0)),
+                                        b.CreateSub(arg_n, b.getInt64(1)),
+                                        b.getInt64(0))
+                       : arg_n;
 
-  llvm::BasicBlock* scalar_pred = entry;
-  llvm::Value* init_idx = b.getInt64(0);
-  llvm::Value* init_cnt = b.getInt64(0);
-  llvm::Value* init_sum = b.getInt64(0);
-  if (use_vec4) {
-    auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
-    auto* vloop_hdr = llvm::BasicBlock::Create(*ctx, "vloop.hdr", fn, loop_hdr);
-    auto* vloop_body =
-        llvm::BasicBlock::Create(*ctx, "vloop.body", fn, loop_hdr);
-    auto* vloop_done =
-        llvm::BasicBlock::Create(*ctx, "vloop.done", fn, loop_hdr);
-    llvm::Value* vec_limit = b.CreateAnd(arg_n, b.getInt64(~uint64_t{3}));
-    llvm::Value* v_ulo = b.CreateVectorSplat(4, arg_ulo);
-    llvm::Value* v_uspan = b.CreateVectorSplat(4, arg_uspan);
-    llvm::Value* v_zero = llvm::ConstantInt::get(v4i64, 0);
-    b.CreateBr(vloop_hdr);
+        llvm::BasicBlock* scalar_pred = entry;
+        llvm::Value* init_idx = b.getInt64(0);
+        llvm::Value* init_cnt = b.getInt64(0);
+        llvm::Value* init_sum = b.getInt64(0);
+        if (use_vec4) {
+          auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
+          auto* vloop_hdr =
+              llvm::BasicBlock::Create(*ctx, "vloop.hdr", fn, loop_hdr);
+          auto* vloop_body =
+              llvm::BasicBlock::Create(*ctx, "vloop.body", fn, loop_hdr);
+          auto* vloop_done =
+              llvm::BasicBlock::Create(*ctx, "vloop.done", fn, loop_hdr);
+          llvm::Value* vec_limit = b.CreateAnd(arg_n, b.getInt64(~uint64_t{3}));
+          llvm::Value* v_ulo = b.CreateVectorSplat(4, arg_ulo);
+          llvm::Value* v_uspan = b.CreateVectorSplat(4, arg_uspan);
+          llvm::Value* v_zero = llvm::ConstantInt::get(v4i64, 0);
+          b.CreateBr(vloop_hdr);
 
-    b.SetInsertPoint(vloop_hdr);
-    auto* v_idx = b.CreatePHI(i64, 2);
-    auto* v_cnt = b.CreatePHI(v4i64, 2);
-    auto* v_sum = b.CreatePHI(v4i64, 2);
-    v_idx->addIncoming(b.getInt64(0), entry);
-    v_cnt->addIncoming(v_zero, entry);
-    v_sum->addIncoming(v_zero, entry);
-    b.CreateCondBr(b.CreateICmpULT(v_idx, vec_limit), vloop_body, vloop_done);
+          b.SetInsertPoint(vloop_hdr);
+          auto* v_idx = b.CreatePHI(i64, 2);
+          auto* v_cnt = b.CreatePHI(v4i64, 2);
+          auto* v_sum = b.CreatePHI(v4i64, 2);
+          v_idx->addIncoming(b.getInt64(0), entry);
+          v_cnt->addIncoming(v_zero, entry);
+          v_sum->addIncoming(v_zero, entry);
+          b.CreateCondBr(b.CreateICmpULT(v_idx, vec_limit), vloop_body,
+                         vloop_done);
 
-    b.SetInsertPoint(vloop_body);
-    llvm::Value* off4 = EmitLoadForBpOffsetVec4(b, arg_payload, v_idx, bpv);
-    llvm::Value* hit4 = b.CreateICmpULE(b.CreateSub(off4, v_ulo), v_uspan);
-    llvm::Value* next_v_cnt = b.CreateAdd(v_cnt, b.CreateZExt(hit4, v4i64));
-    llvm::Value* next_v_sum =
-        b.CreateAdd(v_sum, b.CreateSelect(hit4, off4, v_zero));
-    llvm::Value* next_v_idx = b.CreateAdd(v_idx, b.getInt64(4));
-    v_idx->addIncoming(next_v_idx, vloop_body);
-    v_cnt->addIncoming(next_v_cnt, vloop_body);
-    v_sum->addIncoming(next_v_sum, vloop_body);
-    b.CreateBr(vloop_hdr);
+          b.SetInsertPoint(vloop_body);
+          llvm::Value* off4 =
+              EmitLoadForBpOffsetVec4(b, arg_payload, v_idx, bpv);
+          llvm::Value* hit4 =
+              b.CreateICmpULE(b.CreateSub(off4, v_ulo), v_uspan);
+          llvm::Value* next_v_cnt =
+              b.CreateAdd(v_cnt, b.CreateZExt(hit4, v4i64));
+          llvm::Value* next_v_sum =
+              b.CreateAdd(v_sum, b.CreateSelect(hit4, off4, v_zero));
+          llvm::Value* next_v_idx = b.CreateAdd(v_idx, b.getInt64(4));
+          v_idx->addIncoming(next_v_idx, vloop_body);
+          v_cnt->addIncoming(next_v_cnt, vloop_body);
+          v_sum->addIncoming(next_v_sum, vloop_body);
+          b.CreateBr(vloop_hdr);
 
-    b.SetInsertPoint(vloop_done);
-    init_idx = v_idx;
-    init_cnt = EmitHorizontalSumV4I64(b, v_cnt);
-    init_sum = EmitHorizontalSumV4I64(b, v_sum);
-    scalar_pred = vloop_done;
-    b.CreateBr(loop_hdr);
-  } else {
-    b.CreateBr(loop_hdr);
-  }
+          b.SetInsertPoint(vloop_done);
+          init_idx = v_idx;
+          init_cnt = EmitHorizontalSumV4I64(b, v_cnt);
+          init_sum = EmitHorizontalSumV4I64(b, v_sum);
+          scalar_pred = vloop_done;
+          b.CreateBr(loop_hdr);
+        } else {
+          b.CreateBr(loop_hdr);
+        }
 
-  b.SetInsertPoint(loop_hdr);
-  auto* idx = b.CreatePHI(i64, 2);
-  auto* cnt = b.CreatePHI(i64, 2);
-  auto* sum = b.CreatePHI(i64, 2);
-  idx->addIncoming(init_idx, scalar_pred);
-  cnt->addIncoming(init_cnt, scalar_pred);
-  sum->addIncoming(init_sum, scalar_pred);
-  b.CreateCondBr(b.CreateICmpULT(idx, fast_limit), loop_body, exit_bb);
+        b.SetInsertPoint(loop_hdr);
+        auto* idx = b.CreatePHI(i64, 2);
+        auto* cnt = b.CreatePHI(i64, 2);
+        auto* sum = b.CreatePHI(i64, 2);
+        idx->addIncoming(init_idx, scalar_pred);
+        cnt->addIncoming(init_cnt, scalar_pred);
+        sum->addIncoming(init_sum, scalar_pred);
+        b.CreateCondBr(b.CreateICmpULT(idx, fast_limit), loop_body, exit_bb);
 
-  b.SetInsertPoint(loop_body);
-  llvm::Value* off = EmitLoadForBpOffset(b, arg_payload, idx, bpv, true);
-  llvm::Value* hit = b.CreateICmpULE(b.CreateSub(off, arg_ulo), arg_uspan);
-  llvm::Value* next_cnt = b.CreateAdd(cnt, b.CreateZExt(hit, i64));
-  llvm::Value* next_sum =
-      b.CreateAdd(sum, b.CreateSelect(hit, off, b.getInt64(0)));
-  llvm::Value* next_idx = b.CreateAdd(idx, b.getInt64(1));
-  idx->addIncoming(next_idx, loop_body);
-  cnt->addIncoming(next_cnt, loop_body);
-  sum->addIncoming(next_sum, loop_body);
-  b.CreateBr(loop_hdr);
+        b.SetInsertPoint(loop_body);
+        llvm::Value* off = EmitLoadForBpOffset(b, arg_payload, idx, bpv, true);
+        llvm::Value* hit =
+            b.CreateICmpULE(b.CreateSub(off, arg_ulo), arg_uspan);
+        llvm::Value* next_cnt = b.CreateAdd(cnt, b.CreateZExt(hit, i64));
+        llvm::Value* next_sum =
+            b.CreateAdd(sum, b.CreateSelect(hit, off, b.getInt64(0)));
+        llvm::Value* next_idx = b.CreateAdd(idx, b.getInt64(1));
+        idx->addIncoming(next_idx, loop_body);
+        cnt->addIncoming(next_cnt, loop_body);
+        sum->addIncoming(next_sum, loop_body);
+        b.CreateBr(loop_hdr);
 
-  b.SetInsertPoint(exit_bb);
-  llvm::Value* final_cnt = cnt;
-  llvm::Value* final_sum = sum;
-  if (needs_tail) {
-    auto* tail_bb = llvm::BasicBlock::Create(*ctx, "tail", fn);
-    auto* ret_bb = llvm::BasicBlock::Create(*ctx, "ret", fn);
-    b.CreateCondBr(b.CreateICmpULT(idx, arg_n), tail_bb, ret_bb);
+        b.SetInsertPoint(exit_bb);
+        llvm::Value* final_cnt = cnt;
+        llvm::Value* final_sum = sum;
+        if (needs_tail) {
+          auto* tail_bb = llvm::BasicBlock::Create(*ctx, "tail", fn);
+          auto* ret_bb = llvm::BasicBlock::Create(*ctx, "ret", fn);
+          b.CreateCondBr(b.CreateICmpULT(idx, arg_n), tail_bb, ret_bb);
 
-    b.SetInsertPoint(tail_bb);
-    llvm::Value* toff = EmitLoadForBpOffset(b, arg_payload, idx, bpv, false);
-    llvm::Value* thit = b.CreateICmpULE(b.CreateSub(toff, arg_ulo), arg_uspan);
-    llvm::Value* tcnt = b.CreateAdd(cnt, b.CreateZExt(thit, i64));
-    llvm::Value* tsum =
-        b.CreateAdd(sum, b.CreateSelect(thit, toff, b.getInt64(0)));
-    b.CreateBr(ret_bb);
+          b.SetInsertPoint(tail_bb);
+          llvm::Value* toff =
+              EmitLoadForBpOffset(b, arg_payload, idx, bpv, false);
+          llvm::Value* thit =
+              b.CreateICmpULE(b.CreateSub(toff, arg_ulo), arg_uspan);
+          llvm::Value* tcnt = b.CreateAdd(cnt, b.CreateZExt(thit, i64));
+          llvm::Value* tsum =
+              b.CreateAdd(sum, b.CreateSelect(thit, toff, b.getInt64(0)));
+          b.CreateBr(ret_bb);
 
-    b.SetInsertPoint(ret_bb);
-    auto* pcnt = b.CreatePHI(i64, 2);
-    auto* psum = b.CreatePHI(i64, 2);
-    pcnt->addIncoming(cnt, exit_bb);
-    pcnt->addIncoming(tcnt, tail_bb);
-    psum->addIncoming(sum, exit_bb);
-    psum->addIncoming(tsum, tail_bb);
-    final_cnt = pcnt;
-    final_sum = psum;
-  }
-  b.CreateStore(final_sum, arg_out);
-  b.CreateRet(final_cnt);
+          b.SetInsertPoint(ret_bb);
+          auto* pcnt = b.CreatePHI(i64, 2);
+          auto* psum = b.CreatePHI(i64, 2);
+          pcnt->addIncoming(cnt, exit_bb);
+          pcnt->addIncoming(tcnt, tail_bb);
+          psum->addIncoming(sum, exit_bb);
+          psum->addIncoming(tsum, tail_bb);
+          final_cnt = pcnt;
+          final_sum = psum;
+        }
+        b.CreateStore(final_sum, arg_out);
+        b.CreateRet(final_cnt);
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("forbp_fsum")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "forbp_fsum");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_forbp_filter_sum_cache.emplace(bpv, owner);
   return owner;
 }
 
@@ -1307,125 +1225,116 @@ using Dict64FilterSumFn = uint64_t (*)(const uint8_t* codes, uint32_t n,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_dict64_filter_sum_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        64, 2ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetDict64FilterSumKernel(uint32_t cw,
-                                                      bool need_sum,
-                                                      double* compile_ms) {
+KernelOwnerPtr GetDict64FilterSumKernel(uint32_t cw, bool need_sum,
+                                        double* compile_ms) {
   const uint32_t key = (cw << 1U) | (need_sum ? 1U : 0U);
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_dict64_filter_sum_cache.find(key);
-      it != g_dict64_filter_sum_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_dict64_fsum", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty = llvm::FunctionType::get(
-      i64, {ptr_ty, i32, i32, i64, ptr_ty, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "dict64_fsum", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(4, llvm::Attribute::NoAlias);
-  fn->addParamAttr(4, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
+  bool cache_hit = false;
+  auto owner = g_dict64_filter_sum_cache.GetOrCompile(
+      key,
+      [cw, need_sum]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_dict64_fsum", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i64, {ptr_ty, i32, i32, i64, ptr_ty, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "dict64_fsum", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
+        fn->addParamAttr(4, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
-  auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
-  auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
-  auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+        auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+        auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+        auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_codes = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_pmask = fn->getArg(3);
-  auto* arg_dict = fn->getArg(4);
-  auto* arg_out = fn->getArg(5);
-  b.CreateBr(fast_hdr);
+        b.SetInsertPoint(entry);
+        auto* arg_codes = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_pmask = fn->getArg(3);
+        auto* arg_dict = fn->getArg(4);
+        auto* arg_out = fn->getArg(5);
+        b.CreateBr(fast_hdr);
 
-  auto emit_step =
-      [&](llvm::Value* code, llvm::Value* cur_cnt,
-          llvm::Value* cur_sum) -> std::pair<llvm::Value*, llvm::Value*> {
-    llvm::Value* bit =
-        b.CreateAnd(b.CreateLShr(arg_pmask, code), b.getInt64(1));
-    llvm::Value* hit = b.CreateICmpNE(bit, b.getInt64(0));
-    llvm::Value* ncnt = b.CreateAdd(cur_cnt, bit);
-    if (!need_sum) {
-      return {ncnt, cur_sum};
-    }
-    llvm::Value* val_ptr = b.CreateInBoundsGEP(i64, arg_dict, code);
-    llvm::Value* val = b.CreateLoad(i64, val_ptr);
-    llvm::Value* nsum =
-        b.CreateAdd(cur_sum, b.CreateSelect(hit, val, b.getInt64(0)));
-    return {ncnt, nsum};
-  };
+        auto emit_step =
+            [&](llvm::Value* code, llvm::Value* cur_cnt,
+                llvm::Value* cur_sum) -> std::pair<llvm::Value*, llvm::Value*> {
+          llvm::Value* bit =
+              b.CreateAnd(b.CreateLShr(arg_pmask, code), b.getInt64(1));
+          llvm::Value* hit = b.CreateICmpNE(bit, b.getInt64(0));
+          llvm::Value* ncnt = b.CreateAdd(cur_cnt, bit);
+          if (!need_sum) {
+            return {ncnt, cur_sum};
+          }
+          llvm::Value* val_ptr = b.CreateInBoundsGEP(i64, arg_dict, code);
+          llvm::Value* val = b.CreateLoad(i64, val_ptr);
+          llvm::Value* nsum =
+              b.CreateAdd(cur_sum, b.CreateSelect(hit, val, b.getInt64(0)));
+          return {ncnt, nsum};
+        };
 
-  b.SetInsertPoint(fast_hdr);
-  auto* i_f = b.CreatePHI(i64, 2);
-  auto* c_f = b.CreatePHI(i64, 2);
-  auto* s_f = b.CreatePHI(i64, 2);
-  i_f->addIncoming(b.getInt64(0), entry);
-  c_f->addIncoming(b.getInt64(0), entry);
-  s_f->addIncoming(b.getInt64(0), entry);
-  b.CreateCondBr(b.CreateICmpULT(i_f, arg_safe_n), fast_body, tail_hdr);
+        b.SetInsertPoint(fast_hdr);
+        auto* i_f = b.CreatePHI(i64, 2);
+        auto* c_f = b.CreatePHI(i64, 2);
+        auto* s_f = b.CreatePHI(i64, 2);
+        i_f->addIncoming(b.getInt64(0), entry);
+        c_f->addIncoming(b.getInt64(0), entry);
+        s_f->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(i_f, arg_safe_n), fast_body, tail_hdr);
 
-  b.SetInsertPoint(fast_body);
-  llvm::Value* code_f = EmitFastUnpackMsb(b, mod.get(), arg_codes, i_f, cw);
-  auto [nc_f, ns_f] = emit_step(code_f, c_f, s_f);
-  llvm::Value* ni_f = b.CreateAdd(i_f, b.getInt64(1));
-  i_f->addIncoming(ni_f, fast_body);
-  c_f->addIncoming(nc_f, fast_body);
-  s_f->addIncoming(ns_f, fast_body);
-  b.CreateBr(fast_hdr);
+        b.SetInsertPoint(fast_body);
+        llvm::Value* code_f =
+            EmitFastUnpackMsb(b, mod.get(), arg_codes, i_f, cw);
+        auto [nc_f, ns_f] = emit_step(code_f, c_f, s_f);
+        llvm::Value* ni_f = b.CreateAdd(i_f, b.getInt64(1));
+        i_f->addIncoming(ni_f, fast_body);
+        c_f->addIncoming(nc_f, fast_body);
+        s_f->addIncoming(ns_f, fast_body);
+        b.CreateBr(fast_hdr);
 
-  b.SetInsertPoint(tail_hdr);
-  auto* i_t = b.CreatePHI(i64, 2);
-  auto* c_t = b.CreatePHI(i64, 2);
-  auto* s_t = b.CreatePHI(i64, 2);
-  i_t->addIncoming(i_f, fast_hdr);
-  c_t->addIncoming(c_f, fast_hdr);
-  s_t->addIncoming(s_f, fast_hdr);
-  b.CreateCondBr(b.CreateICmpULT(i_t, arg_n), tail_body, exit_bb);
+        b.SetInsertPoint(tail_hdr);
+        auto* i_t = b.CreatePHI(i64, 2);
+        auto* c_t = b.CreatePHI(i64, 2);
+        auto* s_t = b.CreatePHI(i64, 2);
+        i_t->addIncoming(i_f, fast_hdr);
+        c_t->addIncoming(c_f, fast_hdr);
+        s_t->addIncoming(s_f, fast_hdr);
+        b.CreateCondBr(b.CreateICmpULT(i_t, arg_n), tail_body, exit_bb);
 
-  b.SetInsertPoint(tail_body);
-  llvm::Value* code_t = EmitSafeUnpackMsb(b, arg_codes, i_t, cw);
-  llvm::BasicBlock* tail_latch = b.GetInsertBlock();
-  auto [nc_t, ns_t] = emit_step(code_t, c_t, s_t);
-  llvm::Value* ni_t = b.CreateAdd(i_t, b.getInt64(1));
-  i_t->addIncoming(ni_t, tail_latch);
-  c_t->addIncoming(nc_t, tail_latch);
-  s_t->addIncoming(ns_t, tail_latch);
-  b.CreateBr(tail_hdr);
+        b.SetInsertPoint(tail_body);
+        llvm::Value* code_t = EmitSafeUnpackMsb(b, arg_codes, i_t, cw);
+        llvm::BasicBlock* tail_latch = b.GetInsertBlock();
+        auto [nc_t, ns_t] = emit_step(code_t, c_t, s_t);
+        llvm::Value* ni_t = b.CreateAdd(i_t, b.getInt64(1));
+        i_t->addIncoming(ni_t, tail_latch);
+        c_t->addIncoming(nc_t, tail_latch);
+        s_t->addIncoming(ns_t, tail_latch);
+        b.CreateBr(tail_hdr);
 
-  b.SetInsertPoint(exit_bb);
-  if (need_sum) {
-    b.CreateStore(s_t, arg_out);
-  }
-  b.CreateRet(c_t);
+        b.SetInsertPoint(exit_bb);
+        if (need_sum) {
+          b.CreateStore(s_t, arg_out);
+        }
+        b.CreateRet(c_t);
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("dict64_fsum")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "dict64_fsum");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_dict64_filter_sum_cache.emplace(key, owner);
   return owner;
 }
 
@@ -1439,167 +1348,161 @@ using EliasFanoFilterSumFn = uint64_t (*)(const uint8_t* hbmp,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_ef_filter_sum_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        128, 4ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetEliasFanoFilterSumKernel(uint32_t l,
-                                                         double* compile_ms) {
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_ef_filter_sum_cache.find(l);
-      it != g_ef_filter_sum_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_ef_fsum", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i8 = b.getInt8Ty();
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty = llvm::FunctionType::get(
-      i64, {ptr_ty, ptr_ty, i32, i32, i64, i64, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "ef_fsum", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(6, llvm::Attribute::NoAlias);
+KernelOwnerPtr GetEliasFanoFilterSumKernel(uint32_t l, double* compile_ms) {
+  bool cache_hit = false;
+  auto owner = g_ef_filter_sum_cache.GetOrCompile(
+      l,
+      [l]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_ef_fsum", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i8 = b.getInt8Ty();
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i64, {ptr_ty, ptr_ty, i32, i32, i64, i64, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "ef_fsum", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(1, llvm::Attribute::NoAlias);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(6, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* byte_hdr = llvm::BasicBlock::Create(*ctx, "byte.hdr", fn);
-  auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "bit.hdr", fn);
-  auto* bit_body = llvm::BasicBlock::Create(*ctx, "bit.body", fn);
-  auto* low_fast = llvm::BasicBlock::Create(*ctx, "low.fast", fn);
-  auto* low_safe = llvm::BasicBlock::Create(*ctx, "low.safe", fn);
-  auto* low_merge = llvm::BasicBlock::Create(*ctx, "low.merge", fn);
-  auto* byte_next = llvm::BasicBlock::Create(*ctx, "byte.next", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* byte_hdr = llvm::BasicBlock::Create(*ctx, "byte.hdr", fn);
+        auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "bit.hdr", fn);
+        auto* bit_body = llvm::BasicBlock::Create(*ctx, "bit.body", fn);
+        auto* low_fast = llvm::BasicBlock::Create(*ctx, "low.fast", fn);
+        auto* low_safe = llvm::BasicBlock::Create(*ctx, "low.safe", fn);
+        auto* low_merge = llvm::BasicBlock::Create(*ctx, "low.merge", fn);
+        auto* byte_next = llvm::BasicBlock::Create(*ctx, "byte.next", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_hbmp = fn->getArg(0);
-  auto* arg_low = fn->getArg(1);
-  auto* arg_n = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_safe_low = b.CreateZExt(fn->getArg(3), i64);
-  auto* arg_ulo = fn->getArg(4);
-  auto* arg_uhi = fn->getArg(5);
-  auto* arg_out = fn->getArg(6);
-  llvm::Function* ctlz_i8 =
-      IntrinsicDecl(mod.get(), llvm::Intrinsic::ctlz, {i8});
-  b.CreateBr(byte_hdr);
+        b.SetInsertPoint(entry);
+        auto* arg_hbmp = fn->getArg(0);
+        auto* arg_low = fn->getArg(1);
+        auto* arg_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_safe_low = b.CreateZExt(fn->getArg(3), i64);
+        auto* arg_ulo = fn->getArg(4);
+        auto* arg_uhi = fn->getArg(5);
+        auto* arg_out = fn->getArg(6);
+        llvm::Function* ctlz_i8 =
+            IntrinsicDecl(mod.get(), llvm::Intrinsic::ctlz, {i8});
+        b.CreateBr(byte_hdr);
 
-  // Outer loop over bytes of hbmp (safe for any hlen without OOB word loads)
-  b.SetInsertPoint(byte_hdr);
-  auto* byte_idx = b.CreatePHI(i64, 2);
-  auto* row_idx = b.CreatePHI(i64, 2);
-  auto* cnt_outer = b.CreatePHI(i64, 2);
-  auto* sum_outer = b.CreatePHI(i64, 2);
-  byte_idx->addIncoming(b.getInt64(0), entry);
-  row_idx->addIncoming(b.getInt64(0), entry);
-  cnt_outer->addIncoming(b.getInt64(0), entry);
-  sum_outer->addIncoming(b.getInt64(0), entry);
+        // Outer loop over bytes of hbmp (safe for any hlen without OOB word
+        // loads)
+        b.SetInsertPoint(byte_hdr);
+        auto* byte_idx = b.CreatePHI(i64, 2);
+        auto* row_idx = b.CreatePHI(i64, 2);
+        auto* cnt_outer = b.CreatePHI(i64, 2);
+        auto* sum_outer = b.CreatePHI(i64, 2);
+        byte_idx->addIncoming(b.getInt64(0), entry);
+        row_idx->addIncoming(b.getInt64(0), entry);
+        cnt_outer->addIncoming(b.getInt64(0), entry);
+        sum_outer->addIncoming(b.getInt64(0), entry);
 
-  llvm::Value* cur_byte =
-      b.CreateLoad(i8, b.CreateInBoundsGEP(i8, arg_hbmp, byte_idx));
-  b.CreateBr(bit_hdr);
+        llvm::Value* cur_byte =
+            b.CreateLoad(i8, b.CreateInBoundsGEP(i8, arg_hbmp, byte_idx));
+        b.CreateBr(bit_hdr);
 
-  // Inner loop over set bits in cur_byte (MSB-first)
-  b.SetInsertPoint(bit_hdr);
-  auto* bits = b.CreatePHI(i8, 2);
-  auto* r_in = b.CreatePHI(i64, 2);
-  auto* c_in = b.CreatePHI(i64, 2);
-  auto* s_in = b.CreatePHI(i64, 2);
-  bits->addIncoming(cur_byte, byte_hdr);
-  r_in->addIncoming(row_idx, byte_hdr);
-  c_in->addIncoming(cnt_outer, byte_hdr);
-  s_in->addIncoming(sum_outer, byte_hdr);
+        // Inner loop over set bits in cur_byte (MSB-first)
+        b.SetInsertPoint(bit_hdr);
+        auto* bits = b.CreatePHI(i8, 2);
+        auto* r_in = b.CreatePHI(i64, 2);
+        auto* c_in = b.CreatePHI(i64, 2);
+        auto* s_in = b.CreatePHI(i64, 2);
+        bits->addIncoming(cur_byte, byte_hdr);
+        r_in->addIncoming(row_idx, byte_hdr);
+        c_in->addIncoming(cnt_outer, byte_hdr);
+        s_in->addIncoming(sum_outer, byte_hdr);
 
-  llvm::Value* has_bit = b.CreateICmpNE(bits, b.getInt8(0));
-  llvm::Value* more_rows = b.CreateICmpULT(r_in, arg_n);
-  b.CreateCondBr(b.CreateAnd(has_bit, more_rows), bit_body, byte_next);
+        llvm::Value* has_bit = b.CreateICmpNE(bits, b.getInt8(0));
+        llvm::Value* more_rows = b.CreateICmpULT(r_in, arg_n);
+        b.CreateCondBr(b.CreateAnd(has_bit, more_rows), bit_body, byte_next);
 
-  b.SetInsertPoint(bit_body);
-  llvm::Value* lz = b.CreateCall(ctlz_i8, {bits, b.getTrue()});
-  llvm::Value* lz64 = b.CreateZExt(lz, i64);
-  llvm::Value* clear_mask = b.CreateNot(b.CreateLShr(b.getInt8(0x80U), lz));
-  llvm::Value* rem_bits = b.CreateAnd(bits, clear_mask);
-  llvm::Value* pos = b.CreateAdd(b.CreateShl(byte_idx, b.getInt64(3)), lz64);
-  llvm::Value* h = b.CreateSub(pos, r_in);
-  llvm::Value* hpart = (l == 0) ? h : b.CreateShl(h, b.getInt64(l));
-  if (l == 0) {
-    b.CreateBr(low_merge);
-  } else {
-    b.CreateCondBr(b.CreateICmpULT(r_in, arg_safe_low), low_fast, low_safe);
-  }
+        b.SetInsertPoint(bit_body);
+        llvm::Value* lz = b.CreateCall(ctlz_i8, {bits, b.getTrue()});
+        llvm::Value* lz64 = b.CreateZExt(lz, i64);
+        llvm::Value* clear_mask =
+            b.CreateNot(b.CreateLShr(b.getInt8(0x80U), lz));
+        llvm::Value* rem_bits = b.CreateAnd(bits, clear_mask);
+        llvm::Value* pos =
+            b.CreateAdd(b.CreateShl(byte_idx, b.getInt64(3)), lz64);
+        llvm::Value* h = b.CreateSub(pos, r_in);
+        llvm::Value* hpart = (l == 0) ? h : b.CreateShl(h, b.getInt64(l));
+        if (l == 0) {
+          b.CreateBr(low_merge);
+        } else {
+          b.CreateCondBr(b.CreateICmpULT(r_in, arg_safe_low), low_fast,
+                         low_safe);
+        }
 
-  b.SetInsertPoint(low_fast);
-  llvm::Value* lval_fast =
-      (l == 0) ? b.getInt64(0)
-               : EmitFastUnpackMsb(b, mod.get(), arg_low, r_in, l);
-  b.CreateBr(low_merge);
+        b.SetInsertPoint(low_fast);
+        llvm::Value* lval_fast =
+            (l == 0) ? b.getInt64(0)
+                     : EmitFastUnpackMsb(b, mod.get(), arg_low, r_in, l);
+        b.CreateBr(low_merge);
 
-  b.SetInsertPoint(low_safe);
-  llvm::Value* lval_safe =
-      (l == 0) ? b.getInt64(0) : EmitSafeUnpackMsb(b, arg_low, r_in, l);
-  llvm::BasicBlock* low_safe_latch = b.GetInsertBlock();
-  b.CreateBr(low_merge);
+        b.SetInsertPoint(low_safe);
+        llvm::Value* lval_safe =
+            (l == 0) ? b.getInt64(0) : EmitSafeUnpackMsb(b, arg_low, r_in, l);
+        llvm::BasicBlock* low_safe_latch = b.GetInsertBlock();
+        b.CreateBr(low_merge);
 
-  b.SetInsertPoint(low_merge);
-  llvm::Value* off = nullptr;
-  if (l == 0) {
-    off = hpart;
-  } else {
-    auto* lphi = b.CreatePHI(i64, 2);
-    lphi->addIncoming(lval_fast, low_fast);
-    lphi->addIncoming(lval_safe, low_safe_latch);
-    off = b.CreateOr(hpart, lphi);
-  }
-  // Monotone early exit: if off > u_hi, no subsequent row can match!
-  llvm::Value* past_hi = b.CreateICmpUGT(off, arg_uhi);
-  llvm::Value* ge_lo = b.CreateICmpUGE(off, arg_ulo);
-  llvm::Value* hit = b.CreateAnd(ge_lo, b.CreateNot(past_hi));
-  llvm::Value* nc = b.CreateAdd(c_in, b.CreateZExt(hit, i64));
-  llvm::Value* ns = b.CreateAdd(s_in, b.CreateSelect(hit, off, b.getInt64(0)));
-  llvm::Value* nr = b.CreateAdd(r_in, b.getInt64(1));
-  bits->addIncoming(rem_bits, low_merge);
-  r_in->addIncoming(nr, low_merge);
-  c_in->addIncoming(nc, low_merge);
-  s_in->addIncoming(ns, low_merge);
-  b.CreateCondBr(past_hi, exit_bb, bit_hdr);
+        b.SetInsertPoint(low_merge);
+        llvm::Value* off = nullptr;
+        if (l == 0) {
+          off = hpart;
+        } else {
+          auto* lphi = b.CreatePHI(i64, 2);
+          lphi->addIncoming(lval_fast, low_fast);
+          lphi->addIncoming(lval_safe, low_safe_latch);
+          off = b.CreateOr(hpart, lphi);
+        }
+        // Monotone early exit: if off > u_hi, no subsequent row can match!
+        llvm::Value* past_hi = b.CreateICmpUGT(off, arg_uhi);
+        llvm::Value* ge_lo = b.CreateICmpUGE(off, arg_ulo);
+        llvm::Value* hit = b.CreateAnd(ge_lo, b.CreateNot(past_hi));
+        llvm::Value* nc = b.CreateAdd(c_in, b.CreateZExt(hit, i64));
+        llvm::Value* ns =
+            b.CreateAdd(s_in, b.CreateSelect(hit, off, b.getInt64(0)));
+        llvm::Value* nr = b.CreateAdd(r_in, b.getInt64(1));
+        bits->addIncoming(rem_bits, low_merge);
+        r_in->addIncoming(nr, low_merge);
+        c_in->addIncoming(nc, low_merge);
+        s_in->addIncoming(ns, low_merge);
+        b.CreateCondBr(past_hi, exit_bb, bit_hdr);
 
-  b.SetInsertPoint(byte_next);
-  llvm::Value* next_byte = b.CreateAdd(byte_idx, b.getInt64(1));
-  byte_idx->addIncoming(next_byte, byte_next);
-  row_idx->addIncoming(r_in, byte_next);
-  cnt_outer->addIncoming(c_in, byte_next);
-  sum_outer->addIncoming(s_in, byte_next);
-  b.CreateCondBr(b.CreateICmpULT(r_in, arg_n), byte_hdr, exit_bb);
+        b.SetInsertPoint(byte_next);
+        llvm::Value* next_byte = b.CreateAdd(byte_idx, b.getInt64(1));
+        byte_idx->addIncoming(next_byte, byte_next);
+        row_idx->addIncoming(r_in, byte_next);
+        cnt_outer->addIncoming(c_in, byte_next);
+        sum_outer->addIncoming(s_in, byte_next);
+        b.CreateCondBr(b.CreateICmpULT(r_in, arg_n), byte_hdr, exit_bb);
 
-  b.SetInsertPoint(exit_bb);
-  auto* final_c = b.CreatePHI(i64, 2);
-  auto* final_s = b.CreatePHI(i64, 2);
-  final_c->addIncoming(c_in, low_merge);
-  final_c->addIncoming(c_in, byte_next);
-  final_s->addIncoming(s_in, low_merge);
-  final_s->addIncoming(s_in, byte_next);
-  b.CreateStore(final_s, arg_out);
-  b.CreateRet(final_c);
+        b.SetInsertPoint(exit_bb);
+        auto* final_c = b.CreatePHI(i64, 2);
+        auto* final_s = b.CreatePHI(i64, 2);
+        final_c->addIncoming(c_in, low_merge);
+        final_c->addIncoming(c_in, byte_next);
+        final_s->addIncoming(s_in, low_merge);
+        final_s->addIncoming(s_in, byte_next);
+        b.CreateStore(final_s, arg_out);
+        b.CreateRet(final_c);
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("ef_fsum")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "ef_fsum");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_ef_filter_sum_cache.emplace(l, owner);
   return owner;
 }
 
@@ -1611,127 +1514,121 @@ using LaneFilterSumFn = uint64_t (*)(const int64_t* lane_bases,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_lane_filter_sum_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        64, 2ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetLaneFilterSumKernel(uint32_t nd,
-                                                    double* compile_ms) {
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_lane_filter_sum_cache.find(nd);
-      it != g_lane_filter_sum_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_lane_fsum", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty = llvm::FunctionType::get(
-      i64, {ptr_ty, ptr_ty, i32, i64, i64, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "lane_fsum", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
+KernelOwnerPtr GetLaneFilterSumKernel(uint32_t nd, double* compile_ms) {
+  bool cache_hit = false;
+  auto owner = g_lane_filter_sum_cache.GetOrCompile(
+      nd,
+      [nd]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_lane_fsum", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i64, {ptr_ty, ptr_ty, i32, i64, i64, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "lane_fsum", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(1, llvm::Attribute::NoAlias);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
-  auto* loop_body = llvm::BasicBlock::Create(*ctx, "loop.body", fn);
-  auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
-  auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
+        auto* loop_body = llvm::BasicBlock::Create(*ctx, "loop.body", fn);
+        auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+        auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_bases = fn->getArg(0);
-  auto* arg_steps = fn->getArg(1);
-  auto* arg_n = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_lo = fn->getArg(3);
-  auto* arg_hi = fn->getArg(4);
-  auto* arg_out = fn->getArg(5);
-  // Load all `nd` lane bases and steps into SSA registers before the loop!
-  std::vector<llvm::Value*> bases(nd);
-  std::vector<llvm::Value*> steps(nd);
-  for (uint32_t k = 0; k < nd; ++k) {
-    bases[k] =
-        b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_bases, b.getInt64(k)));
-    steps[k] =
-        b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_steps, b.getInt64(k)));
-  }
-  llvm::Value* full_ticks = b.CreateUDiv(arg_n, b.getInt64(nd));
-  llvm::Value* tail_rem = b.CreateURem(arg_n, b.getInt64(nd));
-  b.CreateBr(loop_hdr);
+        b.SetInsertPoint(entry);
+        auto* arg_bases = fn->getArg(0);
+        auto* arg_steps = fn->getArg(1);
+        auto* arg_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_lo = fn->getArg(3);
+        auto* arg_hi = fn->getArg(4);
+        auto* arg_out = fn->getArg(5);
+        // Load all `nd` lane bases and steps into SSA registers before the
+        // loop!
+        std::vector<llvm::Value*> bases(nd);
+        std::vector<llvm::Value*> steps(nd);
+        for (uint32_t k = 0; k < nd; ++k) {
+          bases[k] = b.CreateLoad(
+              i64, b.CreateInBoundsGEP(i64, arg_bases, b.getInt64(k)));
+          steps[k] = b.CreateLoad(
+              i64, b.CreateInBoundsGEP(i64, arg_steps, b.getInt64(k)));
+        }
+        llvm::Value* full_ticks = b.CreateUDiv(arg_n, b.getInt64(nd));
+        llvm::Value* tail_rem = b.CreateURem(arg_n, b.getInt64(nd));
+        b.CreateBr(loop_hdr);
 
-  // Full ticks: completely unrolled across all `nd` lanes with zero memory
-  // loads
-  b.SetInsertPoint(loop_hdr);
-  auto* tick = b.CreatePHI(i64, 2);
-  auto* cnt_f = b.CreatePHI(i64, 2);
-  auto* sum_f = b.CreatePHI(i64, 2);
-  tick->addIncoming(b.getInt64(0), entry);
-  cnt_f->addIncoming(b.getInt64(0), entry);
-  sum_f->addIncoming(b.getInt64(0), entry);
-  b.CreateCondBr(b.CreateICmpULT(tick, full_ticks), loop_body, tail_hdr);
+        // Full ticks: completely unrolled across all `nd` lanes with zero
+        // memory loads
+        b.SetInsertPoint(loop_hdr);
+        auto* tick = b.CreatePHI(i64, 2);
+        auto* cnt_f = b.CreatePHI(i64, 2);
+        auto* sum_f = b.CreatePHI(i64, 2);
+        tick->addIncoming(b.getInt64(0), entry);
+        cnt_f->addIncoming(b.getInt64(0), entry);
+        sum_f->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(tick, full_ticks), loop_body, tail_hdr);
 
-  b.SetInsertPoint(loop_body);
-  llvm::Value* cur_c = cnt_f;
-  llvm::Value* cur_s = sum_f;
-  for (uint32_t k = 0; k < nd; ++k) {
-    llvm::Value* val = b.CreateAdd(bases[k], b.CreateMul(tick, steps[k]));
-    llvm::Value* hit =
-        b.CreateAnd(b.CreateICmpSGE(val, arg_lo), b.CreateICmpSLE(val, arg_hi));
-    cur_c = b.CreateAdd(cur_c, b.CreateZExt(hit, i64));
-    cur_s = b.CreateAdd(cur_s, b.CreateSelect(hit, val, b.getInt64(0)));
-  }
-  llvm::Value* next_tick = b.CreateAdd(tick, b.getInt64(1));
-  tick->addIncoming(next_tick, loop_body);
-  cnt_f->addIncoming(cur_c, loop_body);
-  sum_f->addIncoming(cur_s, loop_body);
-  b.CreateBr(loop_hdr);
+        b.SetInsertPoint(loop_body);
+        llvm::Value* cur_c = cnt_f;
+        llvm::Value* cur_s = sum_f;
+        for (uint32_t k = 0; k < nd; ++k) {
+          llvm::Value* val = b.CreateAdd(bases[k], b.CreateMul(tick, steps[k]));
+          llvm::Value* hit = b.CreateAnd(b.CreateICmpSGE(val, arg_lo),
+                                         b.CreateICmpSLE(val, arg_hi));
+          cur_c = b.CreateAdd(cur_c, b.CreateZExt(hit, i64));
+          cur_s = b.CreateAdd(cur_s, b.CreateSelect(hit, val, b.getInt64(0)));
+        }
+        llvm::Value* next_tick = b.CreateAdd(tick, b.getInt64(1));
+        tick->addIncoming(next_tick, loop_body);
+        cnt_f->addIncoming(cur_c, loop_body);
+        sum_f->addIncoming(cur_s, loop_body);
+        b.CreateBr(loop_hdr);
 
-  // Tail rows (< nd)
-  b.SetInsertPoint(tail_hdr);
-  auto* k_t = b.CreatePHI(i64, 2);
-  auto* cnt_t = b.CreatePHI(i64, 2);
-  auto* sum_t = b.CreatePHI(i64, 2);
-  k_t->addIncoming(b.getInt64(0), loop_hdr);
-  cnt_t->addIncoming(cnt_f, loop_hdr);
-  sum_t->addIncoming(sum_f, loop_hdr);
-  b.CreateCondBr(b.CreateICmpULT(k_t, tail_rem), tail_body, exit_bb);
+        // Tail rows (< nd)
+        b.SetInsertPoint(tail_hdr);
+        auto* k_t = b.CreatePHI(i64, 2);
+        auto* cnt_t = b.CreatePHI(i64, 2);
+        auto* sum_t = b.CreatePHI(i64, 2);
+        k_t->addIncoming(b.getInt64(0), loop_hdr);
+        cnt_t->addIncoming(cnt_f, loop_hdr);
+        sum_t->addIncoming(sum_f, loop_hdr);
+        b.CreateCondBr(b.CreateICmpULT(k_t, tail_rem), tail_body, exit_bb);
 
-  b.SetInsertPoint(tail_body);
-  llvm::Value* tb = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_bases, k_t));
-  llvm::Value* ts = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_steps, k_t));
-  llvm::Value* tval = b.CreateAdd(tb, b.CreateMul(full_ticks, ts));
-  llvm::Value* thit =
-      b.CreateAnd(b.CreateICmpSGE(tval, arg_lo), b.CreateICmpSLE(tval, arg_hi));
-  k_t->addIncoming(b.CreateAdd(k_t, b.getInt64(1)), tail_body);
-  cnt_t->addIncoming(b.CreateAdd(cnt_t, b.CreateZExt(thit, i64)), tail_body);
-  sum_t->addIncoming(
-      b.CreateAdd(sum_t, b.CreateSelect(thit, tval, b.getInt64(0))), tail_body);
-  b.CreateBr(tail_hdr);
+        b.SetInsertPoint(tail_body);
+        llvm::Value* tb =
+            b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_bases, k_t));
+        llvm::Value* ts =
+            b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_steps, k_t));
+        llvm::Value* tval = b.CreateAdd(tb, b.CreateMul(full_ticks, ts));
+        llvm::Value* thit = b.CreateAnd(b.CreateICmpSGE(tval, arg_lo),
+                                        b.CreateICmpSLE(tval, arg_hi));
+        k_t->addIncoming(b.CreateAdd(k_t, b.getInt64(1)), tail_body);
+        cnt_t->addIncoming(b.CreateAdd(cnt_t, b.CreateZExt(thit, i64)),
+                           tail_body);
+        sum_t->addIncoming(
+            b.CreateAdd(sum_t, b.CreateSelect(thit, tval, b.getInt64(0))),
+            tail_body);
+        b.CreateBr(tail_hdr);
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateStore(sum_t, arg_out);
-  b.CreateRet(cnt_t);
+        b.SetInsertPoint(exit_bb);
+        b.CreateStore(sum_t, arg_out);
+        b.CreateRet(cnt_t);
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("lane_fsum")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "lane_fsum");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_lane_filter_sum_cache.emplace(nd, owner);
   return owner;
 }
 
@@ -1857,239 +1754,239 @@ using BitWeaveMaskFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_bw_mask_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        256, 4ULL * 1024 * 1024);
 
-BitWeaveMaskFn GetBitWeaveMaskKernel(uint32_t w, bool and_mode,
-                                     double* compile_ms) {
+KernelLease<BitWeaveMaskFn> GetBitWeaveMaskKernel(uint32_t w, bool and_mode,
+                                                  double* compile_ms) {
   const uint32_t key = (w << 1U) | (and_mode ? 1U : 0U);
-  static thread_local std::unordered_map<uint32_t, BitWeaveMaskFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
+  static thread_local jit_detail::BoundedTlsJitCache<uint32_t, KernelOwnerPtr,
+                                                     64>
+      tl_cache;
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<BitWeaveMaskFn>(std::move(hit));
   }
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_bw_mask_cache.find(key); it != g_bw_mask_cache.end()) {
-    auto fn = reinterpret_cast<BitWeaveMaskFn>(it->second ? it->second->fn_ptr
-                                                          : nullptr);
-    if (fn != nullptr) {
-      tl_cache.emplace(key, fn);
-    }
-    return fn;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_bw_mask", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty =
-      llvm::FunctionType::get(i32, {ptr_ty, i32, i32, i64, i64, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "bw_mask", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
+  bool cache_hit = false;
+  auto owner = g_bw_mask_cache.GetOrCompile(
+      key,
+      [w, and_mode]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_bw_mask", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i32, {ptr_ty, i32, i32, i64, i64, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "bw_mask", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
-  auto* word_check = llvm::BasicBlock::Create(*ctx, "word.check", fn);
-  auto* word_mode = llvm::BasicBlock::Create(*ctx, "word.mode", fn);
-  const bool use_swar_fast = (w == 1 || w == 2 || w == 4 || w == 8);
-  auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
-  llvm::BasicBlock* fast_body =
-      use_swar_fast ? nullptr : llvm::BasicBlock::Create(*ctx, "fast.body", fn);
-  auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "bit.hdr", fn);
-  auto* bit_disp = llvm::BasicBlock::Create(*ctx, "bit.disp", fn);
-  auto* bit_fast = llvm::BasicBlock::Create(*ctx, "bit.fast", fn);
-  auto* bit_safe = llvm::BasicBlock::Create(*ctx, "bit.safe", fn);
-  auto* bit_merge = llvm::BasicBlock::Create(*ctx, "bit.merge", fn);
-  auto* word_store = llvm::BasicBlock::Create(*ctx, "word.store", fn);
-  auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
+        auto* word_check = llvm::BasicBlock::Create(*ctx, "word.check", fn);
+        auto* word_mode = llvm::BasicBlock::Create(*ctx, "word.mode", fn);
+        const bool use_swar_fast = (w == 1 || w == 2 || w == 4 || w == 8);
+        auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+        llvm::BasicBlock* fast_body =
+            use_swar_fast ? nullptr
+                          : llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+        auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "bit.hdr", fn);
+        auto* bit_disp = llvm::BasicBlock::Create(*ctx, "bit.disp", fn);
+        auto* bit_fast = llvm::BasicBlock::Create(*ctx, "bit.fast", fn);
+        auto* bit_safe = llvm::BasicBlock::Create(*ctx, "bit.safe", fn);
+        auto* bit_merge = llvm::BasicBlock::Create(*ctx, "bit.merge", fn);
+        auto* word_store = llvm::BasicBlock::Create(*ctx, "word.store", fn);
+        auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_payload = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_ulo = fn->getArg(3);
-  auto* arg_uspan = fn->getArg(4);
-  auto* arg_mask = fn->getArg(5);
-  llvm::Function* ctpop64 =
-      IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
-  llvm::Value* nwords =
-      b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
-  b.CreateBr(word_hdr);
+        b.SetInsertPoint(entry);
+        auto* arg_payload = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_ulo = fn->getArg(3);
+        auto* arg_uspan = fn->getArg(4);
+        auto* arg_mask = fn->getArg(5);
+        llvm::Function* ctpop64 =
+            IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
+        llvm::Value* nwords =
+            b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+        b.CreateBr(word_hdr);
 
-  b.SetInsertPoint(word_hdr);
-  auto* wi = b.CreatePHI(i64, 2);
-  auto* total_alive = b.CreatePHI(i64, 2);
-  wi->addIncoming(b.getInt64(0), entry);
-  total_alive->addIncoming(b.getInt64(0), entry);
-  b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_check, exit_bb);
+        b.SetInsertPoint(word_hdr);
+        auto* wi = b.CreatePHI(i64, 2);
+        auto* total_alive = b.CreatePHI(i64, 2);
+        wi->addIncoming(b.getInt64(0), entry);
+        total_alive->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_check, exit_bb);
 
-  b.SetInsertPoint(word_check);
-  llvm::Value* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
-  llvm::Value* old_word =
-      and_mode ? static_cast<llvm::Value*>(b.CreateLoad(i64, wptr))
-               : static_cast<llvm::Value*>(b.getInt64(~0ULL));
-  llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
-  llvm::Value* rem = b.CreateSub(arg_n, row_base);
-  llvm::Value* wlen =
-      b.CreateSelect(b.CreateICmpULT(rem, b.getInt64(64)), rem, b.getInt64(64));
-  if (and_mode) {
-    // Skip entire 64-row word if previous predicate cleared all its bits!
-    b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
-                   word_mode);
-  } else {
-    b.CreateBr(word_mode);
-  }
+        b.SetInsertPoint(word_check);
+        llvm::Value* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
+        llvm::Value* old_word =
+            and_mode ? static_cast<llvm::Value*>(b.CreateLoad(i64, wptr))
+                     : static_cast<llvm::Value*>(b.getInt64(~0ULL));
+        llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
+        llvm::Value* rem = b.CreateSub(arg_n, row_base);
+        llvm::Value* wlen = b.CreateSelect(b.CreateICmpULT(rem, b.getInt64(64)),
+                                           rem, b.getInt64(64));
+        if (and_mode) {
+          // Skip entire 64-row word if previous predicate cleared all its bits!
+          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
+                         word_mode);
+        } else {
+          b.CreateBr(word_mode);
+        }
 
-  // Hoist the safe-bounds check once per 64-row word so the inner 64-row loop
-  // is completely branchless and vectorizable by LLVM O3!
-  b.SetInsertPoint(word_mode);
-  llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
-  llvm::Value* is_fast_word = b.CreateAnd(b.CreateICmpULE(word_end, arg_safe_n),
-                                          b.CreateICmpULE(word_end, arg_n));
-  b.CreateCondBr(is_fast_word, fast_hdr, bit_hdr);
+        // Hoist the safe-bounds check once per 64-row word so the inner 64-row
+        // loop is completely branchless and vectorizable by LLVM O3!
+        b.SetInsertPoint(word_mode);
+        llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
+        llvm::Value* is_fast_word =
+            b.CreateAnd(b.CreateICmpULE(word_end, arg_safe_n),
+                        b.CreateICmpULE(word_end, arg_n));
+        b.CreateCondBr(is_fast_word, fast_hdr, bit_hdr);
 
-  b.SetInsertPoint(fast_hdr);
-  llvm::Value* facc = nullptr;
-  if (w == 1) {
-    llvm::Value* p0 =
-        b.CreateICmpULE(b.CreateSub(b.getInt64(0), arg_ulo), arg_uspan);
-    llvm::Value* p1 =
-        b.CreateICmpULE(b.CreateSub(b.getInt64(1), arg_ulo), arg_uspan);
-    facc = EmitSwarMask64W1(b, mod.get(), arg_payload, wi, p0, p1);
-    b.CreateBr(word_store);
-  } else if (w == 2) {
-    llvm::Value* p0 =
-        b.CreateICmpULE(b.CreateSub(b.getInt64(0), arg_ulo), arg_uspan);
-    llvm::Value* p1 =
-        b.CreateICmpULE(b.CreateSub(b.getInt64(1), arg_ulo), arg_uspan);
-    llvm::Value* p2 =
-        b.CreateICmpULE(b.CreateSub(b.getInt64(2), arg_ulo), arg_uspan);
-    llvm::Value* p3 =
-        b.CreateICmpULE(b.CreateSub(b.getInt64(3), arg_ulo), arg_uspan);
-    facc = EmitSwarMask64W2(b, mod.get(), arg_payload, wi, p0, p1, p2, p3);
-    b.CreateBr(word_store);
-  } else if (w == 4) {
-    facc = EmitSimdMask64W4Range(b, arg_payload, wi, arg_ulo, arg_uspan);
-    b.CreateBr(word_store);
-  } else if (w == 8) {
-    facc = EmitSimdMask64W8Range(b, arg_payload, wi, arg_ulo, arg_uspan);
-    b.CreateBr(word_store);
-  } else if (and_mode) {
-    llvm::Function* cttz64 =
-        IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-    auto* cur_w = b.CreatePHI(i64, 2);
-    auto* facc_phi = b.CreatePHI(i64, 2);
-    facc = facc_phi;
-    cur_w->addIncoming(old_word, word_mode);
-    facc_phi->addIncoming(b.getInt64(0), word_mode);
-    b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), fast_body, word_store);
+        b.SetInsertPoint(fast_hdr);
+        llvm::Value* facc = nullptr;
+        if (w == 1) {
+          llvm::Value* p0 =
+              b.CreateICmpULE(b.CreateSub(b.getInt64(0), arg_ulo), arg_uspan);
+          llvm::Value* p1 =
+              b.CreateICmpULE(b.CreateSub(b.getInt64(1), arg_ulo), arg_uspan);
+          facc = EmitSwarMask64W1(b, mod.get(), arg_payload, wi, p0, p1);
+          b.CreateBr(word_store);
+        } else if (w == 2) {
+          llvm::Value* p0 =
+              b.CreateICmpULE(b.CreateSub(b.getInt64(0), arg_ulo), arg_uspan);
+          llvm::Value* p1 =
+              b.CreateICmpULE(b.CreateSub(b.getInt64(1), arg_ulo), arg_uspan);
+          llvm::Value* p2 =
+              b.CreateICmpULE(b.CreateSub(b.getInt64(2), arg_ulo), arg_uspan);
+          llvm::Value* p3 =
+              b.CreateICmpULE(b.CreateSub(b.getInt64(3), arg_ulo), arg_uspan);
+          facc =
+              EmitSwarMask64W2(b, mod.get(), arg_payload, wi, p0, p1, p2, p3);
+          b.CreateBr(word_store);
+        } else if (w == 4) {
+          facc = EmitSimdMask64W4Range(b, arg_payload, wi, arg_ulo, arg_uspan);
+          b.CreateBr(word_store);
+        } else if (w == 8) {
+          facc = EmitSimdMask64W8Range(b, arg_payload, wi, arg_ulo, arg_uspan);
+          b.CreateBr(word_store);
+        } else if (and_mode) {
+          llvm::Function* cttz64 =
+              IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          auto* cur_w = b.CreatePHI(i64, 2);
+          auto* facc_phi = b.CreatePHI(i64, 2);
+          facc = facc_phi;
+          cur_w->addIncoming(old_word, word_mode);
+          facc_phi->addIncoming(b.getInt64(0), word_mode);
+          b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), fast_body,
+                         word_store);
 
-    b.SetInsertPoint(fast_body);
-    llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
-    llvm::Value* next_w = b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
-    llvm::Value* frow = b.CreateAdd(row_base, tz);
-    llvm::Value* foff = EmitFastUnpackMsb(b, mod.get(), arg_payload, frow, w);
-    llvm::Value* fhit = b.CreateICmpULE(b.CreateSub(foff, arg_ulo), arg_uspan);
-    llvm::Value* fbit = b.CreateShl(b.CreateZExt(fhit, i64), tz);
-    cur_w->addIncoming(next_w, fast_body);
-    facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
-    b.CreateBr(fast_hdr);
-  } else {
-    auto* fbi = b.CreatePHI(i64, 2);
-    auto* facc_phi = b.CreatePHI(i64, 2);
-    facc = facc_phi;
-    fbi->addIncoming(b.getInt64(0), word_mode);
-    facc_phi->addIncoming(b.getInt64(0), word_mode);
-    b.CreateCondBr(b.CreateICmpULT(fbi, b.getInt64(64)), fast_body, word_store);
+          b.SetInsertPoint(fast_body);
+          llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
+          llvm::Value* next_w =
+              b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
+          llvm::Value* frow = b.CreateAdd(row_base, tz);
+          llvm::Value* foff =
+              EmitFastUnpackMsb(b, mod.get(), arg_payload, frow, w);
+          llvm::Value* fhit =
+              b.CreateICmpULE(b.CreateSub(foff, arg_ulo), arg_uspan);
+          llvm::Value* fbit = b.CreateShl(b.CreateZExt(fhit, i64), tz);
+          cur_w->addIncoming(next_w, fast_body);
+          facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
+          b.CreateBr(fast_hdr);
+        } else {
+          auto* fbi = b.CreatePHI(i64, 2);
+          auto* facc_phi = b.CreatePHI(i64, 2);
+          facc = facc_phi;
+          fbi->addIncoming(b.getInt64(0), word_mode);
+          facc_phi->addIncoming(b.getInt64(0), word_mode);
+          b.CreateCondBr(b.CreateICmpULT(fbi, b.getInt64(64)), fast_body,
+                         word_store);
 
-    b.SetInsertPoint(fast_body);
-    llvm::Value* frow = b.CreateAdd(row_base, fbi);
-    llvm::Value* foff = EmitFastUnpackMsb(b, mod.get(), arg_payload, frow, w);
-    llvm::Value* fhit = b.CreateICmpULE(b.CreateSub(foff, arg_ulo), arg_uspan);
-    llvm::Value* fbit = b.CreateShl(b.CreateZExt(fhit, i64), fbi);
-    fbi->addIncoming(b.CreateAdd(fbi, b.getInt64(1)), fast_body);
-    facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
-    b.CreateBr(fast_hdr);
-  }
+          b.SetInsertPoint(fast_body);
+          llvm::Value* frow = b.CreateAdd(row_base, fbi);
+          llvm::Value* foff =
+              EmitFastUnpackMsb(b, mod.get(), arg_payload, frow, w);
+          llvm::Value* fhit =
+              b.CreateICmpULE(b.CreateSub(foff, arg_ulo), arg_uspan);
+          llvm::Value* fbit = b.CreateShl(b.CreateZExt(fhit, i64), fbi);
+          fbi->addIncoming(b.CreateAdd(fbi, b.getInt64(1)), fast_body);
+          facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
+          b.CreateBr(fast_hdr);
+        }
 
-  b.SetInsertPoint(bit_hdr);
-  auto* bi = b.CreatePHI(i64, 2);
-  auto* acc_word = b.CreatePHI(i64, 2);
-  bi->addIncoming(b.getInt64(0), word_mode);
-  acc_word->addIncoming(b.getInt64(0), word_mode);
-  llvm::Value* row = b.CreateAdd(row_base, bi);
-  b.CreateCondBr(b.CreateICmpULT(bi, wlen), bit_disp, word_store);
+        b.SetInsertPoint(bit_hdr);
+        auto* bi = b.CreatePHI(i64, 2);
+        auto* acc_word = b.CreatePHI(i64, 2);
+        bi->addIncoming(b.getInt64(0), word_mode);
+        acc_word->addIncoming(b.getInt64(0), word_mode);
+        llvm::Value* row = b.CreateAdd(row_base, bi);
+        b.CreateCondBr(b.CreateICmpULT(bi, wlen), bit_disp, word_store);
 
-  b.SetInsertPoint(bit_disp);
-  b.CreateCondBr(b.CreateICmpULT(row, arg_safe_n), bit_fast, bit_safe);
+        b.SetInsertPoint(bit_disp);
+        b.CreateCondBr(b.CreateICmpULT(row, arg_safe_n), bit_fast, bit_safe);
 
-  b.SetInsertPoint(bit_fast);
-  llvm::Value* off_f = EmitFastUnpackMsb(b, mod.get(), arg_payload, row, w);
-  b.CreateBr(bit_merge);
+        b.SetInsertPoint(bit_fast);
+        llvm::Value* off_f =
+            EmitFastUnpackMsb(b, mod.get(), arg_payload, row, w);
+        b.CreateBr(bit_merge);
 
-  b.SetInsertPoint(bit_safe);
-  llvm::Value* off_s = EmitSafeUnpackMsb(b, arg_payload, row, w);
-  llvm::BasicBlock* bit_safe_latch = b.GetInsertBlock();
-  b.CreateBr(bit_merge);
+        b.SetInsertPoint(bit_safe);
+        llvm::Value* off_s = EmitSafeUnpackMsb(b, arg_payload, row, w);
+        llvm::BasicBlock* bit_safe_latch = b.GetInsertBlock();
+        b.CreateBr(bit_merge);
 
-  b.SetInsertPoint(bit_merge);
-  auto* off = b.CreatePHI(i64, 2);
-  off->addIncoming(off_f, bit_fast);
-  off->addIncoming(off_s, bit_safe_latch);
-  llvm::Value* hit = b.CreateICmpULE(b.CreateSub(off, arg_ulo), arg_uspan);
-  llvm::Value* bit = b.CreateShl(b.CreateZExt(hit, i64), bi);
-  llvm::Value* next_acc = b.CreateOr(acc_word, bit);
-  bi->addIncoming(b.CreateAdd(bi, b.getInt64(1)), bit_merge);
-  acc_word->addIncoming(next_acc, bit_merge);
-  b.CreateBr(bit_hdr);
+        b.SetInsertPoint(bit_merge);
+        auto* off = b.CreatePHI(i64, 2);
+        off->addIncoming(off_f, bit_fast);
+        off->addIncoming(off_s, bit_safe_latch);
+        llvm::Value* hit =
+            b.CreateICmpULE(b.CreateSub(off, arg_ulo), arg_uspan);
+        llvm::Value* bit = b.CreateShl(b.CreateZExt(hit, i64), bi);
+        llvm::Value* next_acc = b.CreateOr(acc_word, bit);
+        bi->addIncoming(b.CreateAdd(bi, b.getInt64(1)), bit_merge);
+        acc_word->addIncoming(next_acc, bit_merge);
+        b.CreateBr(bit_hdr);
 
-  b.SetInsertPoint(word_store);
-  auto* final_acc = b.CreatePHI(i64, 2);
-  final_acc->addIncoming(facc, fast_hdr);
-  final_acc->addIncoming(acc_word, bit_hdr);
-  llvm::Value* out_word =
-      and_mode ? b.CreateAnd(old_word, final_acc) : final_acc;
-  b.CreateStore(out_word, wptr);
-  llvm::Value* pop = b.CreateCall(ctpop64, {out_word});
-  b.CreateBr(word_next);
+        b.SetInsertPoint(word_store);
+        auto* final_acc = b.CreatePHI(i64, 2);
+        final_acc->addIncoming(facc, fast_hdr);
+        final_acc->addIncoming(acc_word, bit_hdr);
+        llvm::Value* out_word =
+            and_mode ? b.CreateAnd(old_word, final_acc) : final_acc;
+        b.CreateStore(out_word, wptr);
+        llvm::Value* pop = b.CreateCall(ctpop64, {out_word});
+        b.CreateBr(word_next);
 
-  b.SetInsertPoint(word_next);
-  auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
-  if (and_mode) {
-    add_alive->addIncoming(b.getInt64(0), word_check);
-  }
-  add_alive->addIncoming(pop, word_store);
-  wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
-  total_alive->addIncoming(b.CreateAdd(total_alive, add_alive), word_next);
-  b.CreateBr(word_hdr);
+        b.SetInsertPoint(word_next);
+        auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
+        if (and_mode) {
+          add_alive->addIncoming(b.getInt64(0), word_check);
+        }
+        add_alive->addIncoming(pop, word_store);
+        wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+        total_alive->addIncoming(b.CreateAdd(total_alive, add_alive),
+                                 word_next);
+        b.CreateBr(word_hdr);
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateRet(b.CreateTrunc(total_alive, i32));
+        b.SetInsertPoint(exit_bb);
+        b.CreateRet(b.CreateTrunc(total_alive, i32));
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("bw_mask")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_mask");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_bw_mask_cache.emplace(key, owner);
-  auto fn_out = reinterpret_cast<BitWeaveMaskFn>(owner->fn_ptr);
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
   }
-  return fn_out;
+  return KernelLease<BitWeaveMaskFn>(std::move(owner));
 }
 
 // Dict/OpDict (INT64 or VARCHAR, ncodes <= 64) -> 1024-bit selection mask JIT.
@@ -2099,223 +1996,223 @@ using Dict64MaskFn = uint32_t (*)(const uint8_t* codes, uint32_t n,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_dict64_mask_cache =
-    *new std::unordered_map<uint32_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint32_t, KernelOwnerPtr>(
+        64, 2ULL * 1024 * 1024);
 
-Dict64MaskFn GetDict64MaskKernel(uint32_t cw, bool and_mode,
-                                 double* compile_ms) {
+KernelLease<Dict64MaskFn> GetDict64MaskKernel(uint32_t cw, bool and_mode,
+                                              double* compile_ms) {
   const uint32_t key = (cw << 1U) | (and_mode ? 1U : 0U);
-  static thread_local std::unordered_map<uint32_t, Dict64MaskFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
+  static thread_local jit_detail::BoundedTlsJitCache<uint32_t, KernelOwnerPtr,
+                                                     64>
+      tl_cache;
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<Dict64MaskFn>(std::move(hit));
   }
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_dict64_mask_cache.find(key);
-      it != g_dict64_mask_cache.end()) {
-    auto fn = reinterpret_cast<Dict64MaskFn>(it->second ? it->second->fn_ptr
-                                                        : nullptr);
-    if (fn != nullptr) {
-      tl_cache.emplace(key, fn);
-    }
-    return fn;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_dict64_mask", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  auto* fn_ty =
-      llvm::FunctionType::get(i32, {ptr_ty, i32, i32, i64, ptr_ty}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "dict64_mask", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(4, llvm::Attribute::NoAlias);
+  bool cache_hit = false;
+  auto owner = g_dict64_mask_cache.GetOrCompile(
+      key,
+      [cw, and_mode]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_dict64_mask", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i32, {ptr_ty, i32, i32, i64, ptr_ty}, false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "dict64_mask", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
-  auto* word_check = llvm::BasicBlock::Create(*ctx, "word.check", fn);
-  auto* word_mode = llvm::BasicBlock::Create(*ctx, "word.mode", fn);
-  const bool use_swar_fast = (cw == 1 || cw == 2);
-  auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
-  llvm::BasicBlock* fast_body =
-      use_swar_fast ? nullptr : llvm::BasicBlock::Create(*ctx, "fast.body", fn);
-  auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "bit.hdr", fn);
-  auto* bit_disp = llvm::BasicBlock::Create(*ctx, "bit.disp", fn);
-  auto* bit_fast = llvm::BasicBlock::Create(*ctx, "bit.fast", fn);
-  auto* bit_safe = llvm::BasicBlock::Create(*ctx, "bit.safe", fn);
-  auto* bit_merge = llvm::BasicBlock::Create(*ctx, "bit.merge", fn);
-  auto* word_store = llvm::BasicBlock::Create(*ctx, "word.store", fn);
-  auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
+        auto* word_check = llvm::BasicBlock::Create(*ctx, "word.check", fn);
+        auto* word_mode = llvm::BasicBlock::Create(*ctx, "word.mode", fn);
+        const bool use_swar_fast = (cw == 1 || cw == 2);
+        auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+        llvm::BasicBlock* fast_body =
+            use_swar_fast ? nullptr
+                          : llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+        auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "bit.hdr", fn);
+        auto* bit_disp = llvm::BasicBlock::Create(*ctx, "bit.disp", fn);
+        auto* bit_fast = llvm::BasicBlock::Create(*ctx, "bit.fast", fn);
+        auto* bit_safe = llvm::BasicBlock::Create(*ctx, "bit.safe", fn);
+        auto* bit_merge = llvm::BasicBlock::Create(*ctx, "bit.merge", fn);
+        auto* word_store = llvm::BasicBlock::Create(*ctx, "word.store", fn);
+        auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_codes = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_pmask = fn->getArg(3);
-  auto* arg_mask = fn->getArg(4);
-  llvm::Function* ctpop64 =
-      IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
-  llvm::Value* nwords =
-      b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
-  b.CreateBr(word_hdr);
+        b.SetInsertPoint(entry);
+        auto* arg_codes = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_pmask = fn->getArg(3);
+        auto* arg_mask = fn->getArg(4);
+        llvm::Function* ctpop64 =
+            IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
+        llvm::Value* nwords =
+            b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+        b.CreateBr(word_hdr);
 
-  b.SetInsertPoint(word_hdr);
-  auto* wi = b.CreatePHI(i64, 2);
-  auto* total_alive = b.CreatePHI(i64, 2);
-  wi->addIncoming(b.getInt64(0), entry);
-  total_alive->addIncoming(b.getInt64(0), entry);
-  b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_check, exit_bb);
+        b.SetInsertPoint(word_hdr);
+        auto* wi = b.CreatePHI(i64, 2);
+        auto* total_alive = b.CreatePHI(i64, 2);
+        wi->addIncoming(b.getInt64(0), entry);
+        total_alive->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_check, exit_bb);
 
-  b.SetInsertPoint(word_check);
-  llvm::Value* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
-  llvm::Value* old_word =
-      and_mode ? static_cast<llvm::Value*>(b.CreateLoad(i64, wptr))
-               : static_cast<llvm::Value*>(b.getInt64(~0ULL));
-  llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
-  llvm::Value* rem = b.CreateSub(arg_n, row_base);
-  llvm::Value* wlen =
-      b.CreateSelect(b.CreateICmpULT(rem, b.getInt64(64)), rem, b.getInt64(64));
-  if (and_mode) {
-    b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
-                   word_mode);
-  } else {
-    b.CreateBr(word_mode);
-  }
+        b.SetInsertPoint(word_check);
+        llvm::Value* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
+        llvm::Value* old_word =
+            and_mode ? static_cast<llvm::Value*>(b.CreateLoad(i64, wptr))
+                     : static_cast<llvm::Value*>(b.getInt64(~0ULL));
+        llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
+        llvm::Value* rem = b.CreateSub(arg_n, row_base);
+        llvm::Value* wlen = b.CreateSelect(b.CreateICmpULT(rem, b.getInt64(64)),
+                                           rem, b.getInt64(64));
+        if (and_mode) {
+          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
+                         word_mode);
+        } else {
+          b.CreateBr(word_mode);
+        }
 
-  b.SetInsertPoint(word_mode);
-  llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
-  llvm::Value* is_fast_word = b.CreateAnd(b.CreateICmpULE(word_end, arg_safe_n),
-                                          b.CreateICmpULE(word_end, arg_n));
-  b.CreateCondBr(is_fast_word, fast_hdr, bit_hdr);
+        b.SetInsertPoint(word_mode);
+        llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
+        llvm::Value* is_fast_word =
+            b.CreateAnd(b.CreateICmpULE(word_end, arg_safe_n),
+                        b.CreateICmpULE(word_end, arg_n));
+        b.CreateCondBr(is_fast_word, fast_hdr, bit_hdr);
 
-  b.SetInsertPoint(fast_hdr);
-  llvm::Value* facc = nullptr;
-  if (cw == 1) {
-    llvm::Value* p0 = b.CreateTrunc(arg_pmask, b.getInt1Ty());
-    llvm::Value* p1 = b.CreateTrunc(b.CreateLShr(arg_pmask, 1), b.getInt1Ty());
-    facc = EmitSwarMask64W1(b, mod.get(), arg_codes, wi, p0, p1);
-    b.CreateBr(word_store);
-  } else if (cw == 2) {
-    llvm::Value* p0 = b.CreateTrunc(arg_pmask, b.getInt1Ty());
-    llvm::Value* p1 = b.CreateTrunc(b.CreateLShr(arg_pmask, 1), b.getInt1Ty());
-    llvm::Value* p2 = b.CreateTrunc(b.CreateLShr(arg_pmask, 2), b.getInt1Ty());
-    llvm::Value* p3 = b.CreateTrunc(b.CreateLShr(arg_pmask, 3), b.getInt1Ty());
-    facc = EmitSwarMask64W2(b, mod.get(), arg_codes, wi, p0, p1, p2, p3);
-    b.CreateBr(word_store);
-  } else if (and_mode) {
-    llvm::Function* cttz64 =
-        IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-    auto* cur_w = b.CreatePHI(i64, 2);
-    auto* facc_phi = b.CreatePHI(i64, 2);
-    facc = facc_phi;
-    cur_w->addIncoming(old_word, word_mode);
-    facc_phi->addIncoming(b.getInt64(0), word_mode);
-    b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), fast_body, word_store);
+        b.SetInsertPoint(fast_hdr);
+        llvm::Value* facc = nullptr;
+        if (cw == 1) {
+          llvm::Value* p0 = b.CreateTrunc(arg_pmask, b.getInt1Ty());
+          llvm::Value* p1 =
+              b.CreateTrunc(b.CreateLShr(arg_pmask, 1), b.getInt1Ty());
+          facc = EmitSwarMask64W1(b, mod.get(), arg_codes, wi, p0, p1);
+          b.CreateBr(word_store);
+        } else if (cw == 2) {
+          llvm::Value* p0 = b.CreateTrunc(arg_pmask, b.getInt1Ty());
+          llvm::Value* p1 =
+              b.CreateTrunc(b.CreateLShr(arg_pmask, 1), b.getInt1Ty());
+          llvm::Value* p2 =
+              b.CreateTrunc(b.CreateLShr(arg_pmask, 2), b.getInt1Ty());
+          llvm::Value* p3 =
+              b.CreateTrunc(b.CreateLShr(arg_pmask, 3), b.getInt1Ty());
+          facc = EmitSwarMask64W2(b, mod.get(), arg_codes, wi, p0, p1, p2, p3);
+          b.CreateBr(word_store);
+        } else if (and_mode) {
+          llvm::Function* cttz64 =
+              IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          auto* cur_w = b.CreatePHI(i64, 2);
+          auto* facc_phi = b.CreatePHI(i64, 2);
+          facc = facc_phi;
+          cur_w->addIncoming(old_word, word_mode);
+          facc_phi->addIncoming(b.getInt64(0), word_mode);
+          b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), fast_body,
+                         word_store);
 
-    b.SetInsertPoint(fast_body);
-    llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
-    llvm::Value* next_w = b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
-    llvm::Value* frow = b.CreateAdd(row_base, tz);
-    llvm::Value* fcode = EmitFastUnpackMsb(b, mod.get(), arg_codes, frow, cw);
-    llvm::Value* fbit = b.CreateShl(
-        b.CreateAnd(b.CreateLShr(arg_pmask, fcode), b.getInt64(1)), tz);
-    cur_w->addIncoming(next_w, fast_body);
-    facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
-    b.CreateBr(fast_hdr);
-  } else {
-    auto* fbi = b.CreatePHI(i64, 2);
-    auto* facc_phi = b.CreatePHI(i64, 2);
-    facc = facc_phi;
-    fbi->addIncoming(b.getInt64(0), word_mode);
-    facc_phi->addIncoming(b.getInt64(0), word_mode);
-    b.CreateCondBr(b.CreateICmpULT(fbi, b.getInt64(64)), fast_body, word_store);
+          b.SetInsertPoint(fast_body);
+          llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
+          llvm::Value* next_w =
+              b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
+          llvm::Value* frow = b.CreateAdd(row_base, tz);
+          llvm::Value* fcode =
+              EmitFastUnpackMsb(b, mod.get(), arg_codes, frow, cw);
+          llvm::Value* fbit = b.CreateShl(
+              b.CreateAnd(b.CreateLShr(arg_pmask, fcode), b.getInt64(1)), tz);
+          cur_w->addIncoming(next_w, fast_body);
+          facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
+          b.CreateBr(fast_hdr);
+        } else {
+          auto* fbi = b.CreatePHI(i64, 2);
+          auto* facc_phi = b.CreatePHI(i64, 2);
+          facc = facc_phi;
+          fbi->addIncoming(b.getInt64(0), word_mode);
+          facc_phi->addIncoming(b.getInt64(0), word_mode);
+          b.CreateCondBr(b.CreateICmpULT(fbi, b.getInt64(64)), fast_body,
+                         word_store);
 
-    b.SetInsertPoint(fast_body);
-    llvm::Value* frow = b.CreateAdd(row_base, fbi);
-    llvm::Value* fcode = EmitFastUnpackMsb(b, mod.get(), arg_codes, frow, cw);
-    llvm::Value* fbit = b.CreateShl(
-        b.CreateAnd(b.CreateLShr(arg_pmask, fcode), b.getInt64(1)), fbi);
-    fbi->addIncoming(b.CreateAdd(fbi, b.getInt64(1)), fast_body);
-    facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
-    b.CreateBr(fast_hdr);
-  }
+          b.SetInsertPoint(fast_body);
+          llvm::Value* frow = b.CreateAdd(row_base, fbi);
+          llvm::Value* fcode =
+              EmitFastUnpackMsb(b, mod.get(), arg_codes, frow, cw);
+          llvm::Value* fbit = b.CreateShl(
+              b.CreateAnd(b.CreateLShr(arg_pmask, fcode), b.getInt64(1)), fbi);
+          fbi->addIncoming(b.CreateAdd(fbi, b.getInt64(1)), fast_body);
+          facc_phi->addIncoming(b.CreateOr(facc_phi, fbit), fast_body);
+          b.CreateBr(fast_hdr);
+        }
 
-  b.SetInsertPoint(bit_hdr);
-  auto* bi = b.CreatePHI(i64, 2);
-  auto* acc_word = b.CreatePHI(i64, 2);
-  bi->addIncoming(b.getInt64(0), word_mode);
-  acc_word->addIncoming(b.getInt64(0), word_mode);
-  llvm::Value* row = b.CreateAdd(row_base, bi);
-  b.CreateCondBr(b.CreateICmpULT(bi, wlen), bit_disp, word_store);
+        b.SetInsertPoint(bit_hdr);
+        auto* bi = b.CreatePHI(i64, 2);
+        auto* acc_word = b.CreatePHI(i64, 2);
+        bi->addIncoming(b.getInt64(0), word_mode);
+        acc_word->addIncoming(b.getInt64(0), word_mode);
+        llvm::Value* row = b.CreateAdd(row_base, bi);
+        b.CreateCondBr(b.CreateICmpULT(bi, wlen), bit_disp, word_store);
 
-  b.SetInsertPoint(bit_disp);
-  b.CreateCondBr(b.CreateICmpULT(row, arg_safe_n), bit_fast, bit_safe);
+        b.SetInsertPoint(bit_disp);
+        b.CreateCondBr(b.CreateICmpULT(row, arg_safe_n), bit_fast, bit_safe);
 
-  b.SetInsertPoint(bit_fast);
-  llvm::Value* code_f = EmitFastUnpackMsb(b, mod.get(), arg_codes, row, cw);
-  b.CreateBr(bit_merge);
+        b.SetInsertPoint(bit_fast);
+        llvm::Value* code_f =
+            EmitFastUnpackMsb(b, mod.get(), arg_codes, row, cw);
+        b.CreateBr(bit_merge);
 
-  b.SetInsertPoint(bit_safe);
-  llvm::Value* code_s = EmitSafeUnpackMsb(b, arg_codes, row, cw);
-  llvm::BasicBlock* bit_safe_latch = b.GetInsertBlock();
-  b.CreateBr(bit_merge);
+        b.SetInsertPoint(bit_safe);
+        llvm::Value* code_s = EmitSafeUnpackMsb(b, arg_codes, row, cw);
+        llvm::BasicBlock* bit_safe_latch = b.GetInsertBlock();
+        b.CreateBr(bit_merge);
 
-  b.SetInsertPoint(bit_merge);
-  auto* code = b.CreatePHI(i64, 2);
-  code->addIncoming(code_f, bit_fast);
-  code->addIncoming(code_s, bit_safe_latch);
-  llvm::Value* bit = b.CreateShl(
-      b.CreateAnd(b.CreateLShr(arg_pmask, code), b.getInt64(1)), bi);
-  bi->addIncoming(b.CreateAdd(bi, b.getInt64(1)), bit_merge);
-  acc_word->addIncoming(b.CreateOr(acc_word, bit), bit_merge);
-  b.CreateBr(bit_hdr);
+        b.SetInsertPoint(bit_merge);
+        auto* code = b.CreatePHI(i64, 2);
+        code->addIncoming(code_f, bit_fast);
+        code->addIncoming(code_s, bit_safe_latch);
+        llvm::Value* bit = b.CreateShl(
+            b.CreateAnd(b.CreateLShr(arg_pmask, code), b.getInt64(1)), bi);
+        bi->addIncoming(b.CreateAdd(bi, b.getInt64(1)), bit_merge);
+        acc_word->addIncoming(b.CreateOr(acc_word, bit), bit_merge);
+        b.CreateBr(bit_hdr);
 
-  b.SetInsertPoint(word_store);
-  auto* final_acc = b.CreatePHI(i64, 2);
-  final_acc->addIncoming(facc, fast_hdr);
-  final_acc->addIncoming(acc_word, bit_hdr);
-  llvm::Value* out_word =
-      and_mode ? b.CreateAnd(old_word, final_acc) : final_acc;
-  b.CreateStore(out_word, wptr);
-  llvm::Value* pop = b.CreateCall(ctpop64, {out_word});
-  b.CreateBr(word_next);
+        b.SetInsertPoint(word_store);
+        auto* final_acc = b.CreatePHI(i64, 2);
+        final_acc->addIncoming(facc, fast_hdr);
+        final_acc->addIncoming(acc_word, bit_hdr);
+        llvm::Value* out_word =
+            and_mode ? b.CreateAnd(old_word, final_acc) : final_acc;
+        b.CreateStore(out_word, wptr);
+        llvm::Value* pop = b.CreateCall(ctpop64, {out_word});
+        b.CreateBr(word_next);
 
-  b.SetInsertPoint(word_next);
-  auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
-  if (and_mode) {
-    add_alive->addIncoming(b.getInt64(0), word_check);
-  }
-  add_alive->addIncoming(pop, word_store);
-  wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
-  total_alive->addIncoming(b.CreateAdd(total_alive, add_alive), word_next);
-  b.CreateBr(word_hdr);
+        b.SetInsertPoint(word_next);
+        auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
+        if (and_mode) {
+          add_alive->addIncoming(b.getInt64(0), word_check);
+        }
+        add_alive->addIncoming(pop, word_store);
+        wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+        total_alive->addIncoming(b.CreateAdd(total_alive, add_alive),
+                                 word_next);
+        b.CreateBr(word_hdr);
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateRet(b.CreateTrunc(total_alive, i32));
+        b.SetInsertPoint(exit_bb);
+        b.CreateRet(b.CreateTrunc(total_alive, i32));
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("dict64_mask")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "dict64_mask");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_dict64_mask_cache.emplace(key, owner);
-  auto fn_out = reinterpret_cast<Dict64MaskFn>(owner->fn_ptr);
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
   }
-  return fn_out;
+  return KernelLease<Dict64MaskFn>(std::move(owner));
 }
 
 // ============================================================================
@@ -2555,239 +2452,241 @@ using SparseMonoAggFn = void (*)(const uint64_t* mask_words, uint32_t n,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_mono_agg_cache =
-    *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint64_t, KernelOwnerPtr>(
+        256, 8ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetCompressedMonoAggKernel(
-    uint8_t mode, ColReadKind k0, uint8_t w0, ColReadKind k1, uint8_t w1,
-    bool all_inside, bool use_i64, double* compile_ms) {
+KernelOwnerPtr GetCompressedMonoAggKernel(uint8_t mode, ColReadKind k0,
+                                          uint8_t w0, ColReadKind k1,
+                                          uint8_t w1, bool all_inside,
+                                          bool use_i64, double* compile_ms) {
   const uint64_t key =
       (static_cast<uint64_t>(mode) << 40U) |
       (static_cast<uint64_t>(k0) << 32U) | (static_cast<uint64_t>(w0) << 24U) |
       (static_cast<uint64_t>(k1) << 16U) | (static_cast<uint64_t>(w1) << 8U) |
       (all_inside ? 2ULL : 0ULL) | (use_i64 ? 1ULL : 0ULL);
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_mono_agg_cache.find(key); it != g_mono_agg_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_mono_agg", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
-  llvm::Type* acc_ty = use_i64 ? i64 : i128;
-  llvm::Value* zero_acc = llvm::ConstantInt::get(acc_ty, 0);
+  bool cache_hit = false;
+  auto owner = g_mono_agg_cache.GetOrCompile(
+      key,
+      [mode, k0, w0, k1, w1, all_inside, use_i64]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_mono_agg", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
+        llvm::Type* acc_ty = use_i64 ? i64 : i128;
+        llvm::Value* zero_acc = llvm::ConstantInt::get(acc_ty, 0);
 
-  auto* fn_ty =
-      llvm::FunctionType::get(b.getVoidTy(),
-                              {ptr_ty, i32, ptr_ty, i64, i32, ptr_ty, ptr_ty,
-                               i64, i32, ptr_ty, i64, i64, ptr_ty, ptr_ty},
-                              false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "mono_agg", mod.get());
-  for (unsigned idx : {0U, 2U, 5U, 6U, 9U}) {
-    fn->addParamAttr(idx, llvm::Attribute::NoAlias);
-    fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
-  }
-  fn->addParamAttr(12, llvm::Attribute::NoAlias);
-  fn->addParamAttr(13, llvm::Attribute::NoAlias);
+        auto* fn_ty = llvm::FunctionType::get(
+            b.getVoidTy(),
+            {ptr_ty, i32, ptr_ty, i64, i32, ptr_ty, ptr_ty, i64, i32, ptr_ty,
+             i64, i64, ptr_ty, ptr_ty},
+            false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "mono_agg", mod.get());
+        for (unsigned idx : {0U, 2U, 5U, 6U, 9U}) {
+          fn->addParamAttr(idx, llvm::Attribute::NoAlias);
+          fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
+        }
+        fn->addParamAttr(12, llvm::Attribute::NoAlias);
+        fn->addParamAttr(13, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_mask = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_p0 = fn->getArg(2);
-  auto* arg_b0 = fn->getArg(3);
-  auto* arg_sn0 = b.CreateZExt(fn->getArg(4), i64);
-  auto* arg_d0 = fn->getArg(5);
-  auto* arg_p1 = fn->getArg(6);
-  auto* arg_b1 = fn->getArg(7);
-  auto* arg_sn1 = b.CreateZExt(fn->getArg(8), i64);
-  auto* arg_d1 = fn->getArg(9);
-  llvm::Value* arg_c0 = use_i64 ? static_cast<llvm::Value*>(fn->getArg(10))
-                                : b.CreateSExt(fn->getArg(10), i128);
-  llvm::Value* arg_c1 = use_i64 ? static_cast<llvm::Value*>(fn->getArg(11))
-                                : b.CreateSExt(fn->getArg(11), i128);
-  auto* arg_out_lo = fn->getArg(12);
-  auto* arg_out_hi = fn->getArg(13);
+        b.SetInsertPoint(entry);
+        auto* arg_mask = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_p0 = fn->getArg(2);
+        auto* arg_b0 = fn->getArg(3);
+        auto* arg_sn0 = b.CreateZExt(fn->getArg(4), i64);
+        auto* arg_d0 = fn->getArg(5);
+        auto* arg_p1 = fn->getArg(6);
+        auto* arg_b1 = fn->getArg(7);
+        auto* arg_sn1 = b.CreateZExt(fn->getArg(8), i64);
+        auto* arg_d1 = fn->getArg(9);
+        llvm::Value* arg_c0 = use_i64
+                                  ? static_cast<llvm::Value*>(fn->getArg(10))
+                                  : b.CreateSExt(fn->getArg(10), i128);
+        llvm::Value* arg_c1 = use_i64
+                                  ? static_cast<llvm::Value*>(fn->getArg(11))
+                                  : b.CreateSExt(fn->getArg(11), i128);
+        auto* arg_out_lo = fn->getArg(12);
+        auto* arg_out_hi = fn->getArg(13);
 
-  const bool need_sn0 = ColNeedsSafeTail(k0, w0);
-  const bool need_sn1 = (mode != 0) && ColNeedsSafeTail(k1, w1);
-  const bool any_need_sn = need_sn0 || need_sn1;
-  llvm::Value* safe_limit = arg_n;
-  if (need_sn0) {
-    safe_limit = b.CreateSelect(b.CreateICmpULT(arg_sn0, safe_limit), arg_sn0,
-                                safe_limit);
-  }
-  if (need_sn1) {
-    safe_limit = b.CreateSelect(b.CreateICmpULT(arg_sn1, safe_limit), arg_sn1,
-                                safe_limit);
-  }
+        const bool need_sn0 = ColNeedsSafeTail(k0, w0);
+        const bool need_sn1 = (mode != 0) && ColNeedsSafeTail(k1, w1);
+        const bool any_need_sn = need_sn0 || need_sn1;
+        llvm::Value* safe_limit = arg_n;
+        if (need_sn0) {
+          safe_limit = b.CreateSelect(b.CreateICmpULT(arg_sn0, safe_limit),
+                                      arg_sn0, safe_limit);
+        }
+        if (need_sn1) {
+          safe_limit = b.CreateSelect(b.CreateICmpULT(arg_sn1, safe_limit),
+                                      arg_sn1, safe_limit);
+        }
 
-  auto emit_accum = [&](llvm::Value* row, llvm::Value* acc,
-                        bool assume_safe) -> llvm::Value* {
-    llvm::Value* v0 =
-        EmitReadCompressedValue(b, mod.get(), k0, w0, arg_p0, arg_b0, arg_sn0,
-                                arg_d0, row, assume_safe);
-    llvm::Value* v0_acc = use_i64 ? v0 : b.CreateSExt(v0, i128);
-    if (mode == 0) {
-      return b.CreateAdd(acc, b.CreateMul(arg_c0, v0_acc));
-    }
-    llvm::Value* v1 =
-        EmitReadCompressedValue(b, mod.get(), k1, w1, arg_p1, arg_b1, arg_sn1,
-                                arg_d1, row, assume_safe);
-    llvm::Value* v1_acc = use_i64 ? v1 : b.CreateSExt(v1, i128);
-    if (mode == 1) {
-      return b.CreateAdd(acc, b.CreateMul(arg_c0, b.CreateMul(v0_acc, v1_acc)));
-    }
-    // mode == 2: coeff0 * v0 + coeff1 * v0 * v1 = v0 * (coeff0 + coeff1 * v1)
-    llvm::Value* factor = b.CreateAdd(arg_c0, b.CreateMul(arg_c1, v1_acc));
-    return b.CreateAdd(acc, b.CreateMul(v0_acc, factor));
-  };
+        auto emit_accum = [&](llvm::Value* row, llvm::Value* acc,
+                              bool assume_safe) -> llvm::Value* {
+          llvm::Value* v0 =
+              EmitReadCompressedValue(b, mod.get(), k0, w0, arg_p0, arg_b0,
+                                      arg_sn0, arg_d0, row, assume_safe);
+          llvm::Value* v0_acc = use_i64 ? v0 : b.CreateSExt(v0, i128);
+          if (mode == 0) {
+            return b.CreateAdd(acc, b.CreateMul(arg_c0, v0_acc));
+          }
+          llvm::Value* v1 =
+              EmitReadCompressedValue(b, mod.get(), k1, w1, arg_p1, arg_b1,
+                                      arg_sn1, arg_d1, row, assume_safe);
+          llvm::Value* v1_acc = use_i64 ? v1 : b.CreateSExt(v1, i128);
+          if (mode == 1) {
+            return b.CreateAdd(
+                acc, b.CreateMul(arg_c0, b.CreateMul(v0_acc, v1_acc)));
+          }
+          // mode == 2: coeff0 * v0 + coeff1 * v0 * v1 = v0 * (coeff0 + coeff1 *
+          // v1)
+          llvm::Value* factor =
+              b.CreateAdd(arg_c0, b.CreateMul(arg_c1, v1_acc));
+          return b.CreateAdd(acc, b.CreateMul(v0_acc, factor));
+        };
 
-  llvm::Value* final_acc = nullptr;
-  if (all_inside) {
-    auto emit_dense_range = [&](llvm::Value* start_row, llvm::Value* end_row,
-                                llvm::Value* init_acc, bool assume_safe,
-                                llvm::BasicBlock* done_bb,
-                                const char* tag) -> llvm::Value* {
-      llvm::BasicBlock* pred_bb = b.GetInsertBlock();
-      auto* hdr = llvm::BasicBlock::Create(*ctx, std::string(tag) + ".hdr", fn);
-      auto* body =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".body", fn);
-      b.CreateBr(hdr);
-      b.SetInsertPoint(hdr);
-      auto* row = b.CreatePHI(i64, 2);
-      auto* acc = b.CreatePHI(acc_ty, 2);
-      row->addIncoming(start_row, pred_bb);
-      acc->addIncoming(init_acc, pred_bb);
-      b.CreateCondBr(b.CreateICmpULT(row, end_row), body, done_bb);
-      b.SetInsertPoint(body);
-      llvm::Value* next_acc = emit_accum(row, acc, assume_safe);
-      llvm::BasicBlock* latch = b.GetInsertBlock();
-      row->addIncoming(b.CreateAdd(row, b.getInt64(1)), latch);
-      acc->addIncoming(next_acc, latch);
-      b.CreateBr(hdr);
-      return acc;
-    };
-    if (!any_need_sn) {
-      final_acc = emit_dense_range(b.getInt64(0), arg_n, zero_acc, true,
-                                   exit_bb, "fast");
-    } else {
-      auto* tail_entry = llvm::BasicBlock::Create(*ctx, "tail.entry", fn);
-      llvm::Value* fast_acc = emit_dense_range(
-          b.getInt64(0), safe_limit, zero_acc, true, tail_entry, "fast");
-      b.SetInsertPoint(tail_entry);
-      final_acc =
-          emit_dense_range(safe_limit, arg_n, fast_acc, false, exit_bb, "tail");
-    }
-  } else {
-    // Sparse cttz-driven loop: skips all 0-bits in mask_words without touching
-    // compressed payload bytes for rejected rows!
-    llvm::Function* cttz64 =
-        IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-    llvm::Value* nwords =
-        b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
-    llvm::Value* fast_words =
-        any_need_sn ? b.CreateLShr(safe_limit, b.getInt64(6)) : nwords;
-    auto emit_sparse_words = [&](llvm::Value* start_w, llvm::Value* end_w,
-                                 llvm::Value* init_acc, bool assume_safe,
-                                 llvm::BasicBlock* done_bb,
-                                 const char* tag) -> llvm::Value* {
-      llvm::BasicBlock* pred_bb = b.GetInsertBlock();
-      auto* word_hdr =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".whdr", fn);
-      auto* word_load =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wld", fn);
-      auto* bit_hdr =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bhdr", fn);
-      auto* bit_body =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bbody", fn);
-      auto* word_next =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wnxt", fn);
-      b.CreateBr(word_hdr);
+        llvm::Value* final_acc = nullptr;
+        if (all_inside) {
+          auto emit_dense_range =
+              [&](llvm::Value* start_row, llvm::Value* end_row,
+                  llvm::Value* init_acc, bool assume_safe,
+                  llvm::BasicBlock* done_bb, const char* tag) -> llvm::Value* {
+            llvm::BasicBlock* pred_bb = b.GetInsertBlock();
+            auto* hdr =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".hdr", fn);
+            auto* body =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".body", fn);
+            b.CreateBr(hdr);
+            b.SetInsertPoint(hdr);
+            auto* row = b.CreatePHI(i64, 2);
+            auto* acc = b.CreatePHI(acc_ty, 2);
+            row->addIncoming(start_row, pred_bb);
+            acc->addIncoming(init_acc, pred_bb);
+            b.CreateCondBr(b.CreateICmpULT(row, end_row), body, done_bb);
+            b.SetInsertPoint(body);
+            llvm::Value* next_acc = emit_accum(row, acc, assume_safe);
+            llvm::BasicBlock* latch = b.GetInsertBlock();
+            row->addIncoming(b.CreateAdd(row, b.getInt64(1)), latch);
+            acc->addIncoming(next_acc, latch);
+            b.CreateBr(hdr);
+            return acc;
+          };
+          if (!any_need_sn) {
+            final_acc = emit_dense_range(b.getInt64(0), arg_n, zero_acc, true,
+                                         exit_bb, "fast");
+          } else {
+            auto* tail_entry = llvm::BasicBlock::Create(*ctx, "tail.entry", fn);
+            llvm::Value* fast_acc = emit_dense_range(
+                b.getInt64(0), safe_limit, zero_acc, true, tail_entry, "fast");
+            b.SetInsertPoint(tail_entry);
+            final_acc = emit_dense_range(safe_limit, arg_n, fast_acc, false,
+                                         exit_bb, "tail");
+          }
+        } else {
+          // Sparse cttz-driven loop: skips all 0-bits in mask_words without
+          // touching compressed payload bytes for rejected rows!
+          llvm::Function* cttz64 =
+              IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          llvm::Value* nwords =
+              b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+          llvm::Value* fast_words =
+              any_need_sn ? b.CreateLShr(safe_limit, b.getInt64(6)) : nwords;
+          auto emit_sparse_words = [&](llvm::Value* start_w, llvm::Value* end_w,
+                                       llvm::Value* init_acc, bool assume_safe,
+                                       llvm::BasicBlock* done_bb,
+                                       const char* tag) -> llvm::Value* {
+            llvm::BasicBlock* pred_bb = b.GetInsertBlock();
+            auto* word_hdr =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".whdr", fn);
+            auto* word_load =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wld", fn);
+            auto* bit_hdr =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bhdr", fn);
+            auto* bit_body =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bbody", fn);
+            auto* word_next =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wnxt", fn);
+            b.CreateBr(word_hdr);
 
-      b.SetInsertPoint(word_hdr);
-      auto* wi = b.CreatePHI(i64, 2);
-      auto* acc_w = b.CreatePHI(acc_ty, 2);
-      wi->addIncoming(start_w, pred_bb);
-      acc_w->addIncoming(init_acc, pred_bb);
-      b.CreateCondBr(b.CreateICmpULT(wi, end_w), word_load, done_bb);
+            b.SetInsertPoint(word_hdr);
+            auto* wi = b.CreatePHI(i64, 2);
+            auto* acc_w = b.CreatePHI(acc_ty, 2);
+            wi->addIncoming(start_w, pred_bb);
+            acc_w->addIncoming(init_acc, pred_bb);
+            b.CreateCondBr(b.CreateICmpULT(wi, end_w), word_load, done_bb);
 
-      b.SetInsertPoint(word_load);
-      llvm::Value* wval =
-          b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
-      llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
-      b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next, bit_hdr);
+            b.SetInsertPoint(word_load);
+            llvm::Value* wval =
+                b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
+            llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
+            b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next,
+                           bit_hdr);
 
-      b.SetInsertPoint(bit_hdr);
-      auto* cur_w = b.CreatePHI(i64, 2);
-      auto* acc_b = b.CreatePHI(acc_ty, 2);
-      cur_w->addIncoming(wval, word_load);
-      acc_b->addIncoming(acc_w, word_load);
-      b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), bit_body, word_next);
+            b.SetInsertPoint(bit_hdr);
+            auto* cur_w = b.CreatePHI(i64, 2);
+            auto* acc_b = b.CreatePHI(acc_ty, 2);
+            cur_w->addIncoming(wval, word_load);
+            acc_b->addIncoming(acc_w, word_load);
+            b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), bit_body,
+                           word_next);
 
-      b.SetInsertPoint(bit_body);
-      llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
-      llvm::Value* next_w =
-          b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
-      llvm::Value* row = b.CreateAdd(row_base, tz);
-      llvm::Value* next_acc = emit_accum(row, acc_b, assume_safe);
-      llvm::BasicBlock* latch = b.GetInsertBlock();
-      cur_w->addIncoming(next_w, latch);
-      acc_b->addIncoming(next_acc, latch);
-      b.CreateBr(bit_hdr);
+            b.SetInsertPoint(bit_body);
+            llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
+            llvm::Value* next_w =
+                b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
+            llvm::Value* row = b.CreateAdd(row_base, tz);
+            llvm::Value* next_acc = emit_accum(row, acc_b, assume_safe);
+            llvm::BasicBlock* latch = b.GetInsertBlock();
+            cur_w->addIncoming(next_w, latch);
+            acc_b->addIncoming(next_acc, latch);
+            b.CreateBr(bit_hdr);
 
-      b.SetInsertPoint(word_next);
-      auto* acc_after = b.CreatePHI(acc_ty, 2);
-      acc_after->addIncoming(acc_w, word_load);
-      acc_after->addIncoming(acc_b, bit_hdr);
-      wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
-      acc_w->addIncoming(acc_after, word_next);
-      b.CreateBr(word_hdr);
-      return acc_w;
-    };
-    if (!any_need_sn) {
-      final_acc = emit_sparse_words(b.getInt64(0), nwords, zero_acc, true,
-                                    exit_bb, "sfast");
-    } else {
-      auto* tail_entry = llvm::BasicBlock::Create(*ctx, "stail.entry", fn);
-      llvm::Value* fast_acc = emit_sparse_words(
-          b.getInt64(0), fast_words, zero_acc, true, tail_entry, "sfast");
-      b.SetInsertPoint(tail_entry);
-      final_acc = emit_sparse_words(fast_words, nwords, fast_acc, false,
-                                    exit_bb, "stail");
-    }
-  }
+            b.SetInsertPoint(word_next);
+            auto* acc_after = b.CreatePHI(acc_ty, 2);
+            acc_after->addIncoming(acc_w, word_load);
+            acc_after->addIncoming(acc_b, bit_hdr);
+            wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+            acc_w->addIncoming(acc_after, word_next);
+            b.CreateBr(word_hdr);
+            return acc_w;
+          };
+          if (!any_need_sn) {
+            final_acc = emit_sparse_words(b.getInt64(0), nwords, zero_acc, true,
+                                          exit_bb, "sfast");
+          } else {
+            auto* tail_entry =
+                llvm::BasicBlock::Create(*ctx, "stail.entry", fn);
+            llvm::Value* fast_acc = emit_sparse_words(
+                b.getInt64(0), fast_words, zero_acc, true, tail_entry, "sfast");
+            b.SetInsertPoint(tail_entry);
+            final_acc = emit_sparse_words(fast_words, nwords, fast_acc, false,
+                                          exit_bb, "stail");
+          }
+        }
 
-  b.SetInsertPoint(exit_bb);
-  llvm::Value* final_128 = use_i64 ? b.CreateSExt(final_acc, i128) : final_acc;
-  llvm::Value* lo = b.CreateTrunc(final_128, i64);
-  llvm::Value* hi = b.CreateTrunc(
-      b.CreateLShr(final_128, llvm::ConstantInt::get(i128, 64)), i64);
-  b.CreateStore(lo, arg_out_lo);
-  b.CreateStore(hi, arg_out_hi);
-  b.CreateRetVoid();
+        b.SetInsertPoint(exit_bb);
+        llvm::Value* final_128 =
+            use_i64 ? b.CreateSExt(final_acc, i128) : final_acc;
+        llvm::Value* lo = b.CreateTrunc(final_128, i64);
+        llvm::Value* hi = b.CreateTrunc(
+            b.CreateLShr(final_128, llvm::ConstantInt::get(i128, 64)), i64);
+        b.CreateStore(lo, arg_out_lo);
+        b.CreateStore(hi, arg_out_hi);
+        b.CreateRetVoid();
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("mono_agg")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "mono_agg");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_mono_agg_cache.emplace(key, owner);
   return owner;
 }
 
@@ -2837,14 +2736,14 @@ using Q1FusedFn = void (*)(
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_q1_fused_cache =
-    *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint64_t, KernelOwnerPtr>(
+        256, 8ULL * 1024 * 1024);
 
-std::shared_ptr<KernelOwner> GetQ1FusedKernel(uint8_t rf_cw, uint8_t ls_cw,
-                                              ColReadKind qty_kind,
-                                              uint8_t qty_w, uint8_t ext_bpv,
-                                              uint8_t disc_w, uint8_t tax_w,
-                                              bool all_inside, bool use_i64,
-                                              double* compile_ms) {
+KernelOwnerPtr GetQ1FusedKernel(uint8_t rf_cw, uint8_t ls_cw,
+                                ColReadKind qty_kind, uint8_t qty_w,
+                                uint8_t ext_bpv, uint8_t disc_w, uint8_t tax_w,
+                                bool all_inside, bool use_i64,
+                                double* compile_ms) {
   const uint64_t key = (static_cast<uint64_t>(rf_cw) << 50U) |
                        (static_cast<uint64_t>(ls_cw) << 42U) |
                        (static_cast<uint64_t>(qty_kind) << 34U) |
@@ -2853,283 +2752,288 @@ std::shared_ptr<KernelOwner> GetQ1FusedKernel(uint8_t rf_cw, uint8_t ls_cw,
                        (static_cast<uint64_t>(disc_w) << 10U) |
                        (static_cast<uint64_t>(tax_w) << 2U) |
                        (all_inside ? 2ULL : 0ULL) | (use_i64 ? 1ULL : 0ULL);
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_q1_fused_cache.find(key); it != g_q1_fused_cache.end()) {
-    return it->second;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_q1_fused", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i8 = b.getInt8Ty();
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
+  bool cache_hit = false;
+  auto owner = g_q1_fused_cache.GetOrCompile(
+      key,
+      [rf_cw, ls_cw, qty_kind, qty_w, ext_bpv, disc_w, tax_w, all_inside,
+       use_i64]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_q1_fused", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i8 = b.getInt8Ty();
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
 
-  auto* fn_ty = llvm::FunctionType::get(
-      b.getVoidTy(),
-      {ptr_ty, i32, ptr_ty, i32,    ptr_ty, i32, ptr_ty, i64, i32, ptr_ty,
-       ptr_ty, i64, i32,    ptr_ty, i64,    i32, ptr_ty, i64, i32, ptr_ty},
-      false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "q1_fused", mod.get());
-  for (unsigned idx : {0U, 2U, 4U, 6U, 9U, 10U, 13U, 16U}) {
-    fn->addParamAttr(idx, llvm::Attribute::NoAlias);
-    fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
-  }
-  fn->addParamAttr(19, llvm::Attribute::NoAlias);
+        auto* fn_ty = llvm::FunctionType::get(
+            b.getVoidTy(), {ptr_ty, i32, ptr_ty, i32,    ptr_ty, i32,   ptr_ty,
+                            i64,    i32, ptr_ty, ptr_ty, i64,    i32,   ptr_ty,
+                            i64,    i32, ptr_ty, i64,    i32,    ptr_ty},
+            false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "q1_fused", mod.get());
+        for (unsigned idx : {0U, 2U, 4U, 6U, 9U, 10U, 13U, 16U}) {
+          fn->addParamAttr(idx, llvm::Attribute::NoAlias);
+          fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
+        }
+        fn->addParamAttr(19, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_mask = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_rf = fn->getArg(2);
-  auto* arg_rf_sn = b.CreateZExt(fn->getArg(3), i64);
-  auto* arg_ls = fn->getArg(4);
-  auto* arg_ls_sn = b.CreateZExt(fn->getArg(5), i64);
-  auto* arg_qty_p = fn->getArg(6);
-  auto* arg_qty_b = fn->getArg(7);
-  auto* arg_qty_sn = b.CreateZExt(fn->getArg(8), i64);
-  auto* arg_qty_d = fn->getArg(9);
-  auto* arg_ext_p = fn->getArg(10);
-  auto* arg_ext_b = fn->getArg(11);
-  auto* arg_ext_sn = b.CreateZExt(fn->getArg(12), i64);
-  auto* arg_disc_p = fn->getArg(13);
-  auto* arg_disc_b = fn->getArg(14);
-  auto* arg_disc_sn = b.CreateZExt(fn->getArg(15), i64);
-  auto* arg_tax_p = fn->getArg(16);
-  auto* arg_tax_b = fn->getArg(17);
-  auto* arg_tax_sn = b.CreateZExt(fn->getArg(18), i64);
-  auto* arg_slots = fn->getArg(19);
+        b.SetInsertPoint(entry);
+        auto* arg_mask = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_rf = fn->getArg(2);
+        auto* arg_rf_sn = b.CreateZExt(fn->getArg(3), i64);
+        auto* arg_ls = fn->getArg(4);
+        auto* arg_ls_sn = b.CreateZExt(fn->getArg(5), i64);
+        auto* arg_qty_p = fn->getArg(6);
+        auto* arg_qty_b = fn->getArg(7);
+        auto* arg_qty_sn = b.CreateZExt(fn->getArg(8), i64);
+        auto* arg_qty_d = fn->getArg(9);
+        auto* arg_ext_p = fn->getArg(10);
+        auto* arg_ext_b = fn->getArg(11);
+        auto* arg_ext_sn = b.CreateZExt(fn->getArg(12), i64);
+        auto* arg_disc_p = fn->getArg(13);
+        auto* arg_disc_b = fn->getArg(14);
+        auto* arg_disc_sn = b.CreateZExt(fn->getArg(15), i64);
+        auto* arg_tax_p = fn->getArg(16);
+        auto* arg_tax_b = fn->getArg(17);
+        auto* arg_tax_sn = b.CreateZExt(fn->getArg(18), i64);
+        auto* arg_slots = fn->getArg(19);
 
-  // Hoist minimum safe_n across all 6 compressed columns so the hot loop runs
-  // with zero per-row tail-safety branches.
-  auto min_u64 = [&](llvm::Value* a, llvm::Value* c) -> llvm::Value* {
-    return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
-  };
-  llvm::Value* safe_limit = arg_n;
-  if (rf_cw > 0) {
-    safe_limit = min_u64(safe_limit, arg_rf_sn);
-  }
-  if (ls_cw > 0) {
-    safe_limit = min_u64(safe_limit, arg_ls_sn);
-  }
-  if (ColNeedsSafeTail(qty_kind, qty_w)) {
-    safe_limit = min_u64(safe_limit, arg_qty_sn);
-  }
-  if (ColNeedsSafeTail(ColReadKind::kForBp, ext_bpv)) {
-    safe_limit = min_u64(safe_limit, arg_ext_sn);
-  }
-  safe_limit = min_u64(safe_limit, arg_disc_sn);
-  safe_limit = min_u64(safe_limit, arg_tax_sn);
+        // Hoist minimum safe_n across all 6 compressed columns so the hot loop
+        // runs with zero per-row tail-safety branches.
+        auto min_u64 = [&](llvm::Value* a, llvm::Value* c) -> llvm::Value* {
+          return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
+        };
+        llvm::Value* safe_limit = arg_n;
+        if (rf_cw > 0) {
+          safe_limit = min_u64(safe_limit, arg_rf_sn);
+        }
+        if (ls_cw > 0) {
+          safe_limit = min_u64(safe_limit, arg_ls_sn);
+        }
+        if (ColNeedsSafeTail(qty_kind, qty_w)) {
+          safe_limit = min_u64(safe_limit, arg_qty_sn);
+        }
+        if (ColNeedsSafeTail(ColReadKind::kForBp, ext_bpv)) {
+          safe_limit = min_u64(safe_limit, arg_ext_sn);
+        }
+        safe_limit = min_u64(safe_limit, arg_disc_sn);
+        safe_limit = min_u64(safe_limit, arg_tax_sn);
 
-  auto emit_code_unpack = [&](llvm::Value* ptr, llvm::Value* sn, uint8_t cw,
-                              llvm::Value* row,
-                              bool assume_safe) -> llvm::Value* {
-    if (cw == 0) {
-      return b.getInt64(0);
-    }
-    if (assume_safe) {
-      return EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
-    }
-    auto* fbb = llvm::BasicBlock::Create(*ctx, "c.f", fn);
-    auto* sbb = llvm::BasicBlock::Create(*ctx, "c.s", fn);
-    auto* mbb = llvm::BasicBlock::Create(*ctx, "c.m", fn);
-    b.CreateCondBr(b.CreateICmpULT(row, sn), fbb, sbb);
-    b.SetInsertPoint(fbb);
-    llvm::Value* vf = EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
-    b.CreateBr(mbb);
-    b.SetInsertPoint(sbb);
-    llvm::Value* vs = EmitSafeUnpackMsb(b, ptr, row, cw);
-    llvm::BasicBlock* slatch = b.GetInsertBlock();
-    b.CreateBr(mbb);
-    b.SetInsertPoint(mbb);
-    auto* phi = b.CreatePHI(i64, 2);
-    phi->addIncoming(vf, fbb);
-    phi->addIncoming(vs, slatch);
-    return phi;
-  };
+        auto emit_code_unpack = [&](llvm::Value* ptr, llvm::Value* sn,
+                                    uint8_t cw, llvm::Value* row,
+                                    bool assume_safe) -> llvm::Value* {
+          if (cw == 0) {
+            return b.getInt64(0);
+          }
+          if (assume_safe) {
+            return EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
+          }
+          auto* fbb = llvm::BasicBlock::Create(*ctx, "c.f", fn);
+          auto* sbb = llvm::BasicBlock::Create(*ctx, "c.s", fn);
+          auto* mbb = llvm::BasicBlock::Create(*ctx, "c.m", fn);
+          b.CreateCondBr(b.CreateICmpULT(row, sn), fbb, sbb);
+          b.SetInsertPoint(fbb);
+          llvm::Value* vf = EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
+          b.CreateBr(mbb);
+          b.SetInsertPoint(sbb);
+          llvm::Value* vs = EmitSafeUnpackMsb(b, ptr, row, cw);
+          llvm::BasicBlock* slatch = b.GetInsertBlock();
+          b.CreateBr(mbb);
+          b.SetInsertPoint(mbb);
+          auto* phi = b.CreatePHI(i64, 2);
+          phi->addIncoming(vf, fbb);
+          phi->addIncoming(vs, slatch);
+          return phi;
+        };
 
-  auto emit_row = [&](llvm::Value* row, bool assume_safe) {
-    llvm::Value* rf_c =
-        emit_code_unpack(arg_rf, arg_rf_sn, rf_cw, row, assume_safe);
-    llvm::Value* ls_c =
-        emit_code_unpack(arg_ls, arg_ls_sn, ls_cw, row, assume_safe);
-    llvm::Value* gid = b.CreateAnd(
-        b.CreateOr(b.CreateShl(rf_c, b.getInt64(2)), ls_c), b.getInt64(15));
-    const uint64_t slot_sz =
-        use_i64 ? sizeof(Q1GroupSlot64) : sizeof(Q1GroupSlot);
-    llvm::Value* slot_off = b.CreateMul(gid, b.getInt64(slot_sz));
-    llvm::Value* slot_ptr = b.CreateInBoundsGEP(i8, arg_slots, slot_off);
+        auto emit_row = [&](llvm::Value* row, bool assume_safe) {
+          llvm::Value* rf_c =
+              emit_code_unpack(arg_rf, arg_rf_sn, rf_cw, row, assume_safe);
+          llvm::Value* ls_c =
+              emit_code_unpack(arg_ls, arg_ls_sn, ls_cw, row, assume_safe);
+          llvm::Value* gid =
+              b.CreateAnd(b.CreateOr(b.CreateShl(rf_c, b.getInt64(2)), ls_c),
+                          b.getInt64(15));
+          const uint64_t slot_sz =
+              use_i64 ? sizeof(Q1GroupSlot64) : sizeof(Q1GroupSlot);
+          llvm::Value* slot_off = b.CreateMul(gid, b.getInt64(slot_sz));
+          llvm::Value* slot_ptr = b.CreateInBoundsGEP(i8, arg_slots, slot_off);
 
-    llvm::Value* qty = EmitReadCompressedValue(b, mod.get(), qty_kind, qty_w,
-                                               arg_qty_p, arg_qty_b, arg_qty_sn,
-                                               arg_qty_d, row, assume_safe);
-    llvm::Value* ext = EmitReadCompressedValue(
-        b, mod.get(), ColReadKind::kForBp, ext_bpv, arg_ext_p, arg_ext_b,
-        arg_ext_sn,
-        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)),
-        row, assume_safe);
-    llvm::Value* disc = EmitReadCompressedValue(
-        b, mod.get(), ColReadKind::kBitWeave, disc_w, arg_disc_p, arg_disc_b,
-        arg_disc_sn,
-        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)),
-        row, assume_safe);
-    llvm::Value* tax = EmitReadCompressedValue(
-        b, mod.get(), ColReadKind::kBitWeave, tax_w, arg_tax_p, arg_tax_b,
-        arg_tax_sn,
-        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)),
-        row, assume_safe);
+          llvm::Value* qty = EmitReadCompressedValue(
+              b, mod.get(), qty_kind, qty_w, arg_qty_p, arg_qty_b, arg_qty_sn,
+              arg_qty_d, row, assume_safe);
+          llvm::Value* ext = EmitReadCompressedValue(
+              b, mod.get(), ColReadKind::kForBp, ext_bpv, arg_ext_p, arg_ext_b,
+              arg_ext_sn,
+              llvm::ConstantPointerNull::get(
+                  llvm::cast<llvm::PointerType>(ptr_ty)),
+              row, assume_safe);
+          llvm::Value* disc = EmitReadCompressedValue(
+              b, mod.get(), ColReadKind::kBitWeave, disc_w, arg_disc_p,
+              arg_disc_b, arg_disc_sn,
+              llvm::ConstantPointerNull::get(
+                  llvm::cast<llvm::PointerType>(ptr_ty)),
+              row, assume_safe);
+          llvm::Value* tax = EmitReadCompressedValue(
+              b, mod.get(), ColReadKind::kBitWeave, tax_w, arg_tax_p, arg_tax_b,
+              arg_tax_sn,
+              llvm::ConstantPointerNull::get(
+                  llvm::cast<llvm::PointerType>(ptr_ty)),
+              row, assume_safe);
 
-    if (use_i64) {
-      llvm::Value* c100 = b.getInt64(100);
-      llvm::Value* disc_price = b.CreateMul(ext, b.CreateSub(c100, disc));
-      llvm::Value* charge = b.CreateMul(disc_price, b.CreateAdd(c100, tax));
-      auto add_i64_field = [&](uint64_t byte_off, llvm::Value* delta) {
-        llvm::Value* fp =
-            b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(byte_off));
-        llvm::LoadInst* cur = b.CreateLoad(i64, fp);
-        cur->setAlignment(llvm::Align(8));
-        llvm::StoreInst* st = b.CreateStore(b.CreateAdd(cur, delta), fp);
-        st->setAlignment(llvm::Align(8));
-      };
-      add_i64_field(0, qty);
-      add_i64_field(8, ext);
-      add_i64_field(16, disc_price);
-      add_i64_field(24, charge);
-      add_i64_field(32, disc);
-      add_i64_field(40, b.getInt64(1));
-    } else {
-      llvm::Value* qty128 = b.CreateSExt(qty, i128);
-      llvm::Value* ext128 = b.CreateSExt(ext, i128);
-      llvm::Value* disc128 = b.CreateSExt(disc, i128);
-      llvm::Value* tax128 = b.CreateSExt(tax, i128);
-      llvm::Value* c100 = llvm::ConstantInt::get(i128, 100);
-      llvm::Value* disc_price = b.CreateMul(ext128, b.CreateSub(c100, disc128));
-      llvm::Value* charge = b.CreateMul(disc_price, b.CreateAdd(c100, tax128));
+          if (use_i64) {
+            llvm::Value* c100 = b.getInt64(100);
+            llvm::Value* disc_price = b.CreateMul(ext, b.CreateSub(c100, disc));
+            llvm::Value* charge =
+                b.CreateMul(disc_price, b.CreateAdd(c100, tax));
+            auto add_i64_field = [&](uint64_t byte_off, llvm::Value* delta) {
+              llvm::Value* fp =
+                  b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(byte_off));
+              llvm::LoadInst* cur = b.CreateLoad(i64, fp);
+              cur->setAlignment(llvm::Align(8));
+              llvm::StoreInst* st = b.CreateStore(b.CreateAdd(cur, delta), fp);
+              st->setAlignment(llvm::Align(8));
+            };
+            add_i64_field(0, qty);
+            add_i64_field(8, ext);
+            add_i64_field(16, disc_price);
+            add_i64_field(24, charge);
+            add_i64_field(32, disc);
+            add_i64_field(40, b.getInt64(1));
+          } else {
+            llvm::Value* qty128 = b.CreateSExt(qty, i128);
+            llvm::Value* ext128 = b.CreateSExt(ext, i128);
+            llvm::Value* disc128 = b.CreateSExt(disc, i128);
+            llvm::Value* tax128 = b.CreateSExt(tax, i128);
+            llvm::Value* c100 = llvm::ConstantInt::get(i128, 100);
+            llvm::Value* disc_price =
+                b.CreateMul(ext128, b.CreateSub(c100, disc128));
+            llvm::Value* charge =
+                b.CreateMul(disc_price, b.CreateAdd(c100, tax128));
 
-      auto add_i128_field = [&](uint64_t byte_off, llvm::Value* delta) {
-        llvm::Value* fp =
-            b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(byte_off));
-        llvm::LoadInst* cur = b.CreateLoad(i128, fp);
-        cur->setAlignment(llvm::Align(8));
-        llvm::StoreInst* st = b.CreateStore(b.CreateAdd(cur, delta), fp);
-        st->setAlignment(llvm::Align(8));
-      };
-      add_i128_field(0, qty128);
-      add_i128_field(16, ext128);
-      add_i128_field(32, disc_price);
-      add_i128_field(48, charge);
-      add_i128_field(64, disc128);
+            auto add_i128_field = [&](uint64_t byte_off, llvm::Value* delta) {
+              llvm::Value* fp =
+                  b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(byte_off));
+              llvm::LoadInst* cur = b.CreateLoad(i128, fp);
+              cur->setAlignment(llvm::Align(8));
+              llvm::StoreInst* st = b.CreateStore(b.CreateAdd(cur, delta), fp);
+              st->setAlignment(llvm::Align(8));
+            };
+            add_i128_field(0, qty128);
+            add_i128_field(16, ext128);
+            add_i128_field(32, disc_price);
+            add_i128_field(48, charge);
+            add_i128_field(64, disc128);
 
-      llvm::Value* cnt_p = b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(80));
-      llvm::Value* cur_cnt = b.CreateLoad(i64, cnt_p);
-      b.CreateStore(b.CreateAdd(cur_cnt, b.getInt64(1)), cnt_p);
-    }
-  };
+            llvm::Value* cnt_p =
+                b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(80));
+            llvm::Value* cur_cnt = b.CreateLoad(i64, cnt_p);
+            b.CreateStore(b.CreateAdd(cur_cnt, b.getInt64(1)), cnt_p);
+          }
+        };
 
-  if (all_inside) {
-    auto emit_dense_range = [&](llvm::Value* start_row, llvm::Value* end_row,
-                                bool assume_safe, llvm::BasicBlock* done_bb,
-                                const char* tag) {
-      llvm::BasicBlock* pred_bb = b.GetInsertBlock();
-      auto* hdr = llvm::BasicBlock::Create(*ctx, std::string(tag) + ".hdr", fn);
-      auto* body =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".body", fn);
-      b.CreateBr(hdr);
-      b.SetInsertPoint(hdr);
-      auto* row = b.CreatePHI(i64, 2);
-      row->addIncoming(start_row, pred_bb);
-      b.CreateCondBr(b.CreateICmpULT(row, end_row), body, done_bb);
-      b.SetInsertPoint(body);
-      emit_row(row, assume_safe);
-      llvm::BasicBlock* latch = b.GetInsertBlock();
-      row->addIncoming(b.CreateAdd(row, b.getInt64(1)), latch);
-      b.CreateBr(hdr);
-    };
-    auto* tail_entry = llvm::BasicBlock::Create(*ctx, "tail.entry", fn);
-    emit_dense_range(b.getInt64(0), safe_limit, true, tail_entry, "fast");
-    b.SetInsertPoint(tail_entry);
-    emit_dense_range(safe_limit, arg_n, false, exit_bb, "tail");
-  } else {
-    llvm::Function* cttz64 =
-        IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-    llvm::Value* nwords =
-        b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
-    llvm::Value* fast_words = b.CreateLShr(safe_limit, b.getInt64(6));
-    auto emit_sparse_words = [&](llvm::Value* start_w, llvm::Value* end_w,
-                                 bool assume_safe, llvm::BasicBlock* done_bb,
-                                 const char* tag) {
-      llvm::BasicBlock* pred_bb = b.GetInsertBlock();
-      auto* word_hdr =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".whdr", fn);
-      auto* word_load =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wld", fn);
-      auto* bit_hdr =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bhdr", fn);
-      auto* bit_body =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bbody", fn);
-      auto* word_next =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wnxt", fn);
-      b.CreateBr(word_hdr);
+        if (all_inside) {
+          auto emit_dense_range = [&](llvm::Value* start_row,
+                                      llvm::Value* end_row, bool assume_safe,
+                                      llvm::BasicBlock* done_bb,
+                                      const char* tag) {
+            llvm::BasicBlock* pred_bb = b.GetInsertBlock();
+            auto* hdr =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".hdr", fn);
+            auto* body =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".body", fn);
+            b.CreateBr(hdr);
+            b.SetInsertPoint(hdr);
+            auto* row = b.CreatePHI(i64, 2);
+            row->addIncoming(start_row, pred_bb);
+            b.CreateCondBr(b.CreateICmpULT(row, end_row), body, done_bb);
+            b.SetInsertPoint(body);
+            emit_row(row, assume_safe);
+            llvm::BasicBlock* latch = b.GetInsertBlock();
+            row->addIncoming(b.CreateAdd(row, b.getInt64(1)), latch);
+            b.CreateBr(hdr);
+          };
+          auto* tail_entry = llvm::BasicBlock::Create(*ctx, "tail.entry", fn);
+          emit_dense_range(b.getInt64(0), safe_limit, true, tail_entry, "fast");
+          b.SetInsertPoint(tail_entry);
+          emit_dense_range(safe_limit, arg_n, false, exit_bb, "tail");
+        } else {
+          llvm::Function* cttz64 =
+              IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          llvm::Value* nwords =
+              b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+          llvm::Value* fast_words = b.CreateLShr(safe_limit, b.getInt64(6));
+          auto emit_sparse_words = [&](llvm::Value* start_w, llvm::Value* end_w,
+                                       bool assume_safe,
+                                       llvm::BasicBlock* done_bb,
+                                       const char* tag) {
+            llvm::BasicBlock* pred_bb = b.GetInsertBlock();
+            auto* word_hdr =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".whdr", fn);
+            auto* word_load =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wld", fn);
+            auto* bit_hdr =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bhdr", fn);
+            auto* bit_body =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".bbody", fn);
+            auto* word_next =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".wnxt", fn);
+            b.CreateBr(word_hdr);
 
-      b.SetInsertPoint(word_hdr);
-      auto* wi = b.CreatePHI(i64, 2);
-      wi->addIncoming(start_w, pred_bb);
-      b.CreateCondBr(b.CreateICmpULT(wi, end_w), word_load, done_bb);
+            b.SetInsertPoint(word_hdr);
+            auto* wi = b.CreatePHI(i64, 2);
+            wi->addIncoming(start_w, pred_bb);
+            b.CreateCondBr(b.CreateICmpULT(wi, end_w), word_load, done_bb);
 
-      b.SetInsertPoint(word_load);
-      llvm::Value* wval =
-          b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
-      llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
-      b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next, bit_hdr);
+            b.SetInsertPoint(word_load);
+            llvm::Value* wval =
+                b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
+            llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
+            b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next,
+                           bit_hdr);
 
-      b.SetInsertPoint(bit_hdr);
-      auto* cur_w = b.CreatePHI(i64, 2);
-      cur_w->addIncoming(wval, word_load);
-      b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), bit_body, word_next);
+            b.SetInsertPoint(bit_hdr);
+            auto* cur_w = b.CreatePHI(i64, 2);
+            cur_w->addIncoming(wval, word_load);
+            b.CreateCondBr(b.CreateICmpNE(cur_w, b.getInt64(0)), bit_body,
+                           word_next);
 
-      b.SetInsertPoint(bit_body);
-      llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
-      llvm::Value* next_w =
-          b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
-      llvm::Value* row = b.CreateAdd(row_base, tz);
-      emit_row(row, assume_safe);
-      llvm::BasicBlock* latch = b.GetInsertBlock();
-      cur_w->addIncoming(next_w, latch);
-      b.CreateBr(bit_hdr);
+            b.SetInsertPoint(bit_body);
+            llvm::Value* tz = b.CreateCall(cttz64, {cur_w, b.getTrue()});
+            llvm::Value* next_w =
+                b.CreateAnd(cur_w, b.CreateSub(cur_w, b.getInt64(1)));
+            llvm::Value* row = b.CreateAdd(row_base, tz);
+            emit_row(row, assume_safe);
+            llvm::BasicBlock* latch = b.GetInsertBlock();
+            cur_w->addIncoming(next_w, latch);
+            b.CreateBr(bit_hdr);
 
-      b.SetInsertPoint(word_next);
-      wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
-      b.CreateBr(word_hdr);
-    };
-    auto* tail_entry = llvm::BasicBlock::Create(*ctx, "stail.entry", fn);
-    emit_sparse_words(b.getInt64(0), fast_words, true, tail_entry, "sfast");
-    b.SetInsertPoint(tail_entry);
-    emit_sparse_words(fast_words, nwords, false, exit_bb, "stail");
-  }
+            b.SetInsertPoint(word_next);
+            wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+            b.CreateBr(word_hdr);
+          };
+          auto* tail_entry = llvm::BasicBlock::Create(*ctx, "stail.entry", fn);
+          emit_sparse_words(b.getInt64(0), fast_words, true, tail_entry,
+                            "sfast");
+          b.SetInsertPoint(tail_entry);
+          emit_sparse_words(fast_words, nwords, false, exit_bb, "stail");
+        }
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateRetVoid();
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("q1_fused")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "q1_fused");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_q1_fused_cache.emplace(key, owner);
   return owner;
 }
 
@@ -3336,304 +3240,281 @@ constexpr uint64_t MakeUniversalKernelKey(UniversalKernelKind kind,
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_universal_kernel_cache =
-    *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint64_t, KernelOwnerPtr>(
+        512, 16ULL * 1024 * 1024);
 
-void* LookupUniversalKernelCached(
-    uint64_t key, double* compile_ms,
-    const std::function<std::shared_ptr<KernelOwner>()>& build_fn) {
-  thread_local std::unordered_map<uint64_t, void*> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
+template <typename Fn, typename BuildFn>
+KernelLease<Fn> LookupUniversalKernelLease(uint64_t key, double* compile_ms,
+                                           BuildFn&& build_fn) {
+  static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
+                                                     64>
+      tl_cache;
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<Fn>(std::move(hit));
   }
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_universal_kernel_cache.find(key);
-      it != g_universal_kernel_cache.end()) {
-    tl_cache.emplace(key, it->second->fn_ptr);
-    return it->second->fn_ptr;
+  bool cache_hit = false;
+  auto owner = g_universal_kernel_cache.GetOrCompile(
+      key,
+      [&]() -> KernelOwnerPtr {
+        const auto t0 = Clock::now();
+        auto built = build_fn();
+        if (built && built->compile_ms == 0.0) {
+          built->compile_ms =
+              std::chrono::duration<double, std::milli>(Clock::now() - t0)
+                  .count();
+        }
+        return built;
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
+    *compile_ms += owner->compile_ms;
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  auto owner = build_fn();
-  const auto t1 = std::chrono::steady_clock::now();
-  if (compile_ms != nullptr) {
-    *compile_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
   }
-  if (!owner || owner->fn_ptr == nullptr) {
-    return nullptr;
-  }
-  void* ptr = owner->fn_ptr;
-  g_universal_kernel_cache.emplace(key, std::move(owner));
-  tl_cache.emplace(key, ptr);
-  return ptr;
+  return KernelLease<Fn>(std::move(owner));
 }
 
-PlainFilterSumFn GetPlainFilterSumKernel(double* compile_ms) {
+KernelLease<PlainFilterSumFn> GetPlainFilterSumKernel(double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kPlainFilterSum, 0U);
-  return reinterpret_cast<PlainFilterSumFn>(
-      LookupUniversalKernelCached(key, compile_ms, []() {
-        auto ctx = std::make_unique<llvm::LLVMContext>();
-        auto mod = CreateJitModule("pax_plain_fs", *ctx);
-        llvm::IRBuilder<> b(*ctx);
-        auto* i32 = llvm::Type::getInt32Ty(*ctx);
-        auto* i64 = llvm::Type::getInt64Ty(*ctx);
-        auto* i128 = llvm::Type::getInt128Ty(*ctx);
-        auto* ptr = llvm::PointerType::get(*ctx, 0);
-        auto* fn = llvm::Function::Create(
-            llvm::FunctionType::get(i64, {ptr, i32, i64, i64, ptr, ptr}, false),
-            llvm::Function::ExternalLinkage, "pax_plain_fs", mod.get());
-        auto* data_p = fn->getArg(0);
-        auto* n_arg = fn->getArg(1);
-        auto* lo_arg = fn->getArg(2);
-        auto* hi_arg = fn->getArg(3);
-        auto* sum_lo_p = fn->getArg(4);
-        auto* sum_hi_p = fn->getArg(5);
+  return LookupUniversalKernelLease<PlainFilterSumFn>(key, compile_ms, []() {
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    auto mod = CreateJitModule("pax_plain_fs", *ctx);
+    llvm::IRBuilder<> b(*ctx);
+    auto* i32 = llvm::Type::getInt32Ty(*ctx);
+    auto* i64 = llvm::Type::getInt64Ty(*ctx);
+    auto* i128 = llvm::Type::getInt128Ty(*ctx);
+    auto* ptr = llvm::PointerType::get(*ctx, 0);
+    auto* fn = llvm::Function::Create(
+        llvm::FunctionType::get(i64, {ptr, i32, i64, i64, ptr, ptr}, false),
+        llvm::Function::ExternalLinkage, "pax_plain_fs", mod.get());
+    auto* data_p = fn->getArg(0);
+    auto* n_arg = fn->getArg(1);
+    auto* lo_arg = fn->getArg(2);
+    auto* hi_arg = fn->getArg(3);
+    auto* sum_lo_p = fn->getArg(4);
+    auto* sum_hi_p = fn->getArg(5);
 
-        auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
-        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-        auto* vloop_hdr = llvm::BasicBlock::Create(*ctx, "vloop.hdr", fn);
-        auto* vloop_body = llvm::BasicBlock::Create(*ctx, "vloop.body", fn);
-        auto* vloop_done = llvm::BasicBlock::Create(*ctx, "vloop.done", fn);
-        auto* sloop_hdr = llvm::BasicBlock::Create(*ctx, "sloop.hdr", fn);
-        auto* sloop_body = llvm::BasicBlock::Create(*ctx, "sloop.body", fn);
-        auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
+    auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
+    auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+    auto* vloop_hdr = llvm::BasicBlock::Create(*ctx, "vloop.hdr", fn);
+    auto* vloop_body = llvm::BasicBlock::Create(*ctx, "vloop.body", fn);
+    auto* vloop_done = llvm::BasicBlock::Create(*ctx, "vloop.done", fn);
+    auto* sloop_hdr = llvm::BasicBlock::Create(*ctx, "sloop.hdr", fn);
+    auto* sloop_body = llvm::BasicBlock::Create(*ctx, "sloop.body", fn);
+    auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-        b.SetInsertPoint(entry);
-        auto* vec_n = b.CreateAnd(n_arg, b.getInt32(~uint32_t{3}));
-        auto* lo_v = b.CreateVectorSplat(4, lo_arg);
-        auto* hi_v = b.CreateVectorSplat(4, hi_arg);
-        auto* zero_v4 = llvm::ConstantInt::get(v4i64, 0);
-        auto* zero_i128 = llvm::ConstantInt::get(i128, 0);
-        auto* bswap_v4 =
-            IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {v4i64});
-        auto* bswap_s = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
-        b.CreateBr(vloop_hdr);
+    b.SetInsertPoint(entry);
+    auto* vec_n = b.CreateAnd(n_arg, b.getInt32(~uint32_t{3}));
+    auto* lo_v = b.CreateVectorSplat(4, lo_arg);
+    auto* hi_v = b.CreateVectorSplat(4, hi_arg);
+    auto* zero_v4 = llvm::ConstantInt::get(v4i64, 0);
+    auto* zero_i128 = llvm::ConstantInt::get(i128, 0);
+    auto* bswap_v4 = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {v4i64});
+    auto* bswap_s = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
+    b.CreateBr(vloop_hdr);
 
-        b.SetInsertPoint(vloop_hdr);
-        auto* vi = b.CreatePHI(i32, 2);
-        auto* vcnt = b.CreatePHI(v4i64, 2);
-        auto* vsum = b.CreatePHI(i128, 2);
-        vi->addIncoming(b.getInt32(0), entry);
-        vcnt->addIncoming(zero_v4, entry);
-        vsum->addIncoming(zero_i128, entry);
-        b.CreateCondBr(b.CreateICmpULT(vi, vec_n), vloop_body, vloop_done);
+    b.SetInsertPoint(vloop_hdr);
+    auto* vi = b.CreatePHI(i32, 2);
+    auto* vcnt = b.CreatePHI(v4i64, 2);
+    auto* vsum = b.CreatePHI(i128, 2);
+    vi->addIncoming(b.getInt32(0), entry);
+    vcnt->addIncoming(zero_v4, entry);
+    vsum->addIncoming(zero_i128, entry);
+    b.CreateCondBr(b.CreateICmpULT(vi, vec_n), vloop_body, vloop_done);
 
-        b.SetInsertPoint(vloop_body);
-        auto* v_elem_p = b.CreateGEP(i64, data_p, b.CreateZExt(vi, i64));
-        auto* raw_v = b.CreateAlignedLoad(v4i64, v_elem_p, llvm::Align(1));
-        auto* val_v = b.CreateCall(bswap_v4, {raw_v});
-        auto* ok_v = b.CreateAnd(b.CreateICmpSGE(val_v, lo_v),
-                                 b.CreateICmpSLE(val_v, hi_v));
-        auto* next_vcnt = b.CreateAdd(vcnt, b.CreateZExt(ok_v, v4i64));
-        auto* masked_v = b.CreateSelect(ok_v, val_v, zero_v4);
-        auto* s0 =
-            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(0)), i128);
-        auto* s1 =
-            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(1)), i128);
-        auto* s2 =
-            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(2)), i128);
-        auto* s3 =
-            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(3)), i128);
-        auto* next_vsum = b.CreateAdd(
-            vsum, b.CreateAdd(b.CreateAdd(s0, s1), b.CreateAdd(s2, s3)));
-        auto* next_vi = b.CreateAdd(vi, b.getInt32(4));
-        vi->addIncoming(next_vi, vloop_body);
-        vcnt->addIncoming(next_vcnt, vloop_body);
-        vsum->addIncoming(next_vsum, vloop_body);
-        b.CreateBr(vloop_hdr);
+    b.SetInsertPoint(vloop_body);
+    auto* v_elem_p = b.CreateGEP(i64, data_p, b.CreateZExt(vi, i64));
+    auto* raw_v = b.CreateAlignedLoad(v4i64, v_elem_p, llvm::Align(1));
+    auto* val_v = b.CreateCall(bswap_v4, {raw_v});
+    auto* ok_v =
+        b.CreateAnd(b.CreateICmpSGE(val_v, lo_v), b.CreateICmpSLE(val_v, hi_v));
+    auto* next_vcnt = b.CreateAdd(vcnt, b.CreateZExt(ok_v, v4i64));
+    auto* masked_v = b.CreateSelect(ok_v, val_v, zero_v4);
+    auto* s0 =
+        b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(0)), i128);
+    auto* s1 =
+        b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(1)), i128);
+    auto* s2 =
+        b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(2)), i128);
+    auto* s3 =
+        b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(3)), i128);
+    auto* next_vsum = b.CreateAdd(
+        vsum, b.CreateAdd(b.CreateAdd(s0, s1), b.CreateAdd(s2, s3)));
+    auto* next_vi = b.CreateAdd(vi, b.getInt32(4));
+    vi->addIncoming(next_vi, vloop_body);
+    vcnt->addIncoming(next_vcnt, vloop_body);
+    vsum->addIncoming(next_vsum, vloop_body);
+    b.CreateBr(vloop_hdr);
 
-        b.SetInsertPoint(vloop_done);
-        auto* init_cnt = EmitHorizontalSumV4I64(b, vcnt);
-        b.CreateBr(sloop_hdr);
+    b.SetInsertPoint(vloop_done);
+    auto* init_cnt = EmitHorizontalSumV4I64(b, vcnt);
+    b.CreateBr(sloop_hdr);
 
-        b.SetInsertPoint(sloop_hdr);
-        auto* i_phi = b.CreatePHI(i32, 2);
-        auto* cnt_phi = b.CreatePHI(i64, 2);
-        auto* sum_phi = b.CreatePHI(i128, 2);
-        i_phi->addIncoming(vi, vloop_done);
-        cnt_phi->addIncoming(init_cnt, vloop_done);
-        sum_phi->addIncoming(vsum, vloop_done);
-        b.CreateCondBr(b.CreateICmpULT(i_phi, n_arg), sloop_body, exit);
+    b.SetInsertPoint(sloop_hdr);
+    auto* i_phi = b.CreatePHI(i32, 2);
+    auto* cnt_phi = b.CreatePHI(i64, 2);
+    auto* sum_phi = b.CreatePHI(i128, 2);
+    i_phi->addIncoming(vi, vloop_done);
+    cnt_phi->addIncoming(init_cnt, vloop_done);
+    sum_phi->addIncoming(vsum, vloop_done);
+    b.CreateCondBr(b.CreateICmpULT(i_phi, n_arg), sloop_body, exit);
 
-        b.SetInsertPoint(sloop_body);
-        auto* i64_idx = b.CreateZExt(i_phi, i64);
-        auto* elem_p = b.CreateGEP(i64, data_p, i64_idx);
-        auto* raw_be = b.CreateAlignedLoad(i64, elem_p, llvm::Align(1));
-        auto* val = b.CreateCall(bswap_s, {raw_be});
-        auto* ge_lo = b.CreateICmpSGE(val, lo_arg);
-        auto* le_hi = b.CreateICmpSLE(val, hi_arg);
-        auto* ok = b.CreateAnd(ge_lo, le_hi);
-        auto* next_cnt = b.CreateAdd(cnt_phi, b.CreateZExt(ok, i64));
-        auto* val128 = b.CreateSExt(val, i128);
-        auto* next_sum =
-            b.CreateAdd(sum_phi, b.CreateSelect(ok, val128, zero_i128));
-        auto* next_i = b.CreateAdd(i_phi, b.getInt32(1));
-        i_phi->addIncoming(next_i, sloop_body);
-        cnt_phi->addIncoming(next_cnt, sloop_body);
-        sum_phi->addIncoming(next_sum, sloop_body);
-        b.CreateBr(sloop_hdr);
+    b.SetInsertPoint(sloop_body);
+    auto* i64_idx = b.CreateZExt(i_phi, i64);
+    auto* elem_p = b.CreateGEP(i64, data_p, i64_idx);
+    auto* raw_be = b.CreateAlignedLoad(i64, elem_p, llvm::Align(1));
+    auto* val = b.CreateCall(bswap_s, {raw_be});
+    auto* ge_lo = b.CreateICmpSGE(val, lo_arg);
+    auto* le_hi = b.CreateICmpSLE(val, hi_arg);
+    auto* ok = b.CreateAnd(ge_lo, le_hi);
+    auto* next_cnt = b.CreateAdd(cnt_phi, b.CreateZExt(ok, i64));
+    auto* val128 = b.CreateSExt(val, i128);
+    auto* next_sum =
+        b.CreateAdd(sum_phi, b.CreateSelect(ok, val128, zero_i128));
+    auto* next_i = b.CreateAdd(i_phi, b.getInt32(1));
+    i_phi->addIncoming(next_i, sloop_body);
+    cnt_phi->addIncoming(next_cnt, sloop_body);
+    sum_phi->addIncoming(next_sum, sloop_body);
+    b.CreateBr(sloop_hdr);
 
-        b.SetInsertPoint(exit);
-        b.CreateStore(b.CreateTrunc(sum_phi, i64), sum_lo_p);
-        b.CreateStore(
-            b.CreateTrunc(
-                b.CreateLShr(sum_phi, llvm::ConstantInt::get(i128, 64)), i64),
-            sum_hi_p);
-        b.CreateRet(cnt_phi);
+    b.SetInsertPoint(exit);
+    b.CreateStore(b.CreateTrunc(sum_phi, i64), sum_lo_p);
+    b.CreateStore(
+        b.CreateTrunc(b.CreateLShr(sum_phi, llvm::ConstantInt::get(i128, 64)),
+                      i64),
+        sum_hi_p);
+    b.CreateRet(cnt_phi);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_plain_fs");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+    return CompileKernelOwner(std::move(mod), std::move(ctx), "pax_plain_fs");
+  });
 }
 
-PlainMaskFn GetPlainMaskKernel(bool and_mode, double* compile_ms) {
+KernelLease<PlainMaskFn> GetPlainMaskKernel(bool and_mode, double* compile_ms) {
   const uint64_t key = MakeUniversalKernelKey(UniversalKernelKind::kPlainMask,
                                               and_mode ? 1U : 0U);
-  return reinterpret_cast<PlainMaskFn>(
-      LookupUniversalKernelCached(key, compile_ms, [and_mode]() {
-        auto ctx = std::make_unique<llvm::LLVMContext>();
-        auto mod = CreateJitModule("pax_plain_mask", *ctx);
-        llvm::IRBuilder<> b(*ctx);
-        auto* i32 = llvm::Type::getInt32Ty(*ctx);
-        auto* i64 = llvm::Type::getInt64Ty(*ctx);
-        auto* ptr = llvm::PointerType::get(*ctx, 0);
-        auto* fn = llvm::Function::Create(
-            llvm::FunctionType::get(i32, {ptr, i32, i64, i64, ptr}, false),
-            llvm::Function::ExternalLinkage, "pax_plain_mask", mod.get());
-        auto* data_p = fn->getArg(0);
-        auto* n_arg = fn->getArg(1);
-        auto* lo_arg = fn->getArg(2);
-        auto* hi_arg = fn->getArg(3);
-        auto* mask_p = fn->getArg(4);
+  return LookupUniversalKernelLease<PlainMaskFn>(key, compile_ms, [and_mode]() {
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    auto mod = CreateJitModule("pax_plain_mask", *ctx);
+    llvm::IRBuilder<> b(*ctx);
+    auto* i32 = llvm::Type::getInt32Ty(*ctx);
+    auto* i64 = llvm::Type::getInt64Ty(*ctx);
+    auto* ptr = llvm::PointerType::get(*ctx, 0);
+    auto* fn = llvm::Function::Create(
+        llvm::FunctionType::get(i32, {ptr, i32, i64, i64, ptr}, false),
+        llvm::Function::ExternalLinkage, "pax_plain_mask", mod.get());
+    auto* data_p = fn->getArg(0);
+    auto* n_arg = fn->getArg(1);
+    auto* lo_arg = fn->getArg(2);
+    auto* hi_arg = fn->getArg(3);
+    auto* mask_p = fn->getArg(4);
 
-        auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
-        auto* i4 = llvm::Type::getIntNTy(*ctx, 4);
-        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-        auto* wloop = llvm::BasicBlock::Create(*ctx, "wloop", fn);
-        auto* vbloop_hdr = llvm::BasicBlock::Create(*ctx, "vbloop.hdr", fn);
-        auto* vbloop_body = llvm::BasicBlock::Create(*ctx, "vbloop.body", fn);
-        auto* bloop_hdr = llvm::BasicBlock::Create(*ctx, "bloop.hdr", fn);
-        auto* bloop_body = llvm::BasicBlock::Create(*ctx, "bloop.body", fn);
-        auto* wstore = llvm::BasicBlock::Create(*ctx, "wstore", fn);
-        auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
+    auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
+    auto* i4 = llvm::Type::getIntNTy(*ctx, 4);
+    auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+    auto* wloop = llvm::BasicBlock::Create(*ctx, "wloop", fn);
+    auto* vbloop_hdr = llvm::BasicBlock::Create(*ctx, "vbloop.hdr", fn);
+    auto* vbloop_body = llvm::BasicBlock::Create(*ctx, "vbloop.body", fn);
+    auto* bloop_hdr = llvm::BasicBlock::Create(*ctx, "bloop.hdr", fn);
+    auto* bloop_body = llvm::BasicBlock::Create(*ctx, "bloop.body", fn);
+    auto* wstore = llvm::BasicBlock::Create(*ctx, "wstore", fn);
+    auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-        b.SetInsertPoint(entry);
-        auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
-        auto* lo_v = b.CreateVectorSplat(4, lo_arg);
-        auto* hi_v = b.CreateVectorSplat(4, hi_arg);
-        auto* bswap_v4 =
-            IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {v4i64});
-        auto* bswap_s = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
-        b.CreateCondBr(b.CreateICmpNE(nwords, b.getInt32(0)), wloop, exit);
+    b.SetInsertPoint(entry);
+    auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
+    auto* lo_v = b.CreateVectorSplat(4, lo_arg);
+    auto* hi_v = b.CreateVectorSplat(4, hi_arg);
+    auto* bswap_v4 = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {v4i64});
+    auto* bswap_s = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
+    b.CreateCondBr(b.CreateICmpNE(nwords, b.getInt32(0)), wloop, exit);
 
-        b.SetInsertPoint(wloop);
-        auto* wi = b.CreatePHI(i32, 2);
-        auto* alive = b.CreatePHI(i32, 2);
-        wi->addIncoming(b.getInt32(0), entry);
-        alive->addIncoming(b.getInt32(0), entry);
-        auto* base_r = b.CreateShl(wi, 6);
-        auto* rem = b.CreateSub(n_arg, base_r);
-        auto* wlen = b.CreateSelect(b.CreateICmpUGT(rem, b.getInt32(64)),
-                                    b.getInt32(64), rem);
-        auto* vec_wlen = b.CreateAnd(wlen, b.getInt32(~uint32_t{3}));
-        b.CreateBr(vbloop_hdr);
+    b.SetInsertPoint(wloop);
+    auto* wi = b.CreatePHI(i32, 2);
+    auto* alive = b.CreatePHI(i32, 2);
+    wi->addIncoming(b.getInt32(0), entry);
+    alive->addIncoming(b.getInt32(0), entry);
+    auto* base_r = b.CreateShl(wi, 6);
+    auto* rem = b.CreateSub(n_arg, base_r);
+    auto* wlen = b.CreateSelect(b.CreateICmpUGT(rem, b.getInt32(64)),
+                                b.getInt32(64), rem);
+    auto* vec_wlen = b.CreateAnd(wlen, b.getInt32(~uint32_t{3}));
+    b.CreateBr(vbloop_hdr);
 
-        b.SetInsertPoint(vbloop_hdr);
-        auto* vbi = b.CreatePHI(i32, 2);
-        auto* vword = b.CreatePHI(i64, 2);
-        vbi->addIncoming(b.getInt32(0), wloop);
-        vword->addIncoming(b.getInt64(0), wloop);
-        b.CreateCondBr(b.CreateICmpULT(vbi, vec_wlen), vbloop_body, bloop_hdr);
+    b.SetInsertPoint(vbloop_hdr);
+    auto* vbi = b.CreatePHI(i32, 2);
+    auto* vword = b.CreatePHI(i64, 2);
+    vbi->addIncoming(b.getInt32(0), wloop);
+    vword->addIncoming(b.getInt64(0), wloop);
+    b.CreateCondBr(b.CreateICmpULT(vbi, vec_wlen), vbloop_body, bloop_hdr);
 
-        b.SetInsertPoint(vbloop_body);
-        auto* vr_idx = b.CreateZExt(b.CreateAdd(base_r, vbi), i64);
-        auto* raw_v = b.CreateAlignedLoad(
-            v4i64, b.CreateGEP(i64, data_p, vr_idx), llvm::Align(1));
-        auto* val_v = b.CreateCall(bswap_v4, {raw_v});
-        auto* ok_v = b.CreateAnd(b.CreateICmpSGE(val_v, lo_v),
-                                 b.CreateICmpSLE(val_v, hi_v));
-        auto* bits4 = b.CreateZExt(b.CreateBitCast(ok_v, i4), i64);
-        auto* next_vword =
-            b.CreateOr(vword, b.CreateShl(bits4, b.CreateZExt(vbi, i64)));
-        auto* next_vbi = b.CreateAdd(vbi, b.getInt32(4));
-        vbi->addIncoming(next_vbi, vbloop_body);
-        vword->addIncoming(next_vword, vbloop_body);
-        b.CreateBr(vbloop_hdr);
+    b.SetInsertPoint(vbloop_body);
+    auto* vr_idx = b.CreateZExt(b.CreateAdd(base_r, vbi), i64);
+    auto* raw_v = b.CreateAlignedLoad(v4i64, b.CreateGEP(i64, data_p, vr_idx),
+                                      llvm::Align(1));
+    auto* val_v = b.CreateCall(bswap_v4, {raw_v});
+    auto* ok_v =
+        b.CreateAnd(b.CreateICmpSGE(val_v, lo_v), b.CreateICmpSLE(val_v, hi_v));
+    auto* bits4 = b.CreateZExt(b.CreateBitCast(ok_v, i4), i64);
+    auto* next_vword =
+        b.CreateOr(vword, b.CreateShl(bits4, b.CreateZExt(vbi, i64)));
+    auto* next_vbi = b.CreateAdd(vbi, b.getInt32(4));
+    vbi->addIncoming(next_vbi, vbloop_body);
+    vword->addIncoming(next_vword, vbloop_body);
+    b.CreateBr(vbloop_hdr);
 
-        b.SetInsertPoint(bloop_hdr);
-        auto* bi = b.CreatePHI(i32, 2);
-        auto* word = b.CreatePHI(i64, 2);
-        bi->addIncoming(vbi, vbloop_hdr);
-        word->addIncoming(vword, vbloop_hdr);
-        b.CreateCondBr(b.CreateICmpULT(bi, wlen), bloop_body, wstore);
+    b.SetInsertPoint(bloop_hdr);
+    auto* bi = b.CreatePHI(i32, 2);
+    auto* word = b.CreatePHI(i64, 2);
+    bi->addIncoming(vbi, vbloop_hdr);
+    word->addIncoming(vword, vbloop_hdr);
+    b.CreateCondBr(b.CreateICmpULT(bi, wlen), bloop_body, wstore);
 
-        b.SetInsertPoint(bloop_body);
-        auto* r_idx = b.CreateZExt(b.CreateAdd(base_r, bi), i64);
-        auto* raw_be = b.CreateAlignedLoad(i64, b.CreateGEP(i64, data_p, r_idx),
-                                           llvm::Align(1));
-        auto* val = b.CreateCall(bswap_s, {raw_be});
-        auto* ok = b.CreateAnd(b.CreateICmpSGE(val, lo_arg),
-                               b.CreateICmpSLE(val, hi_arg));
-        auto* bit = b.CreateShl(b.CreateZExt(ok, i64), b.CreateZExt(bi, i64));
-        auto* next_word = b.CreateOr(word, bit);
-        auto* next_bi = b.CreateAdd(bi, b.getInt32(1));
-        bi->addIncoming(next_bi, bloop_body);
-        word->addIncoming(next_word, bloop_body);
-        b.CreateBr(bloop_hdr);
+    b.SetInsertPoint(bloop_body);
+    auto* r_idx = b.CreateZExt(b.CreateAdd(base_r, bi), i64);
+    auto* raw_be = b.CreateAlignedLoad(i64, b.CreateGEP(i64, data_p, r_idx),
+                                       llvm::Align(1));
+    auto* val = b.CreateCall(bswap_s, {raw_be});
+    auto* ok =
+        b.CreateAnd(b.CreateICmpSGE(val, lo_arg), b.CreateICmpSLE(val, hi_arg));
+    auto* bit = b.CreateShl(b.CreateZExt(ok, i64), b.CreateZExt(bi, i64));
+    auto* next_word = b.CreateOr(word, bit);
+    auto* next_bi = b.CreateAdd(bi, b.getInt32(1));
+    bi->addIncoming(next_bi, bloop_body);
+    word->addIncoming(next_word, bloop_body);
+    b.CreateBr(bloop_hdr);
 
-        b.SetInsertPoint(wstore);
-        auto* mp = b.CreateGEP(i64, mask_p, b.CreateZExt(wi, i64));
-        llvm::Value* out_w = word;
-        if (and_mode) {
-          out_w = b.CreateAnd(b.CreateLoad(i64, mp), word);
-        }
-        b.CreateStore(out_w, mp);
-        auto* ctpop = IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
-        auto* pop = b.CreateTrunc(b.CreateCall(ctpop, {out_w}), i32);
-        auto* next_alive = b.CreateAdd(alive, pop);
-        auto* next_wi = b.CreateAdd(wi, b.getInt32(1));
-        wi->addIncoming(next_wi, wstore);
-        alive->addIncoming(next_alive, wstore);
-        b.CreateCondBr(b.CreateICmpULT(next_wi, nwords), wloop, exit);
+    b.SetInsertPoint(wstore);
+    auto* mp = b.CreateGEP(i64, mask_p, b.CreateZExt(wi, i64));
+    llvm::Value* out_w = word;
+    if (and_mode) {
+      out_w = b.CreateAnd(b.CreateLoad(i64, mp), word);
+    }
+    b.CreateStore(out_w, mp);
+    auto* ctpop = IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
+    auto* pop = b.CreateTrunc(b.CreateCall(ctpop, {out_w}), i32);
+    auto* next_alive = b.CreateAdd(alive, pop);
+    auto* next_wi = b.CreateAdd(wi, b.getInt32(1));
+    wi->addIncoming(next_wi, wstore);
+    alive->addIncoming(next_alive, wstore);
+    b.CreateCondBr(b.CreateICmpULT(next_wi, nwords), wloop, exit);
 
-        b.SetInsertPoint(exit);
-        auto* res = b.CreatePHI(i32, 2);
-        res->addIncoming(b.getInt32(0), entry);
-        res->addIncoming(next_alive, wstore);
-        b.CreateRet(res);
+    b.SetInsertPoint(exit);
+    auto* res = b.CreatePHI(i32, 2);
+    res->addIncoming(b.getInt32(0), entry);
+    res->addIncoming(next_alive, wstore);
+    b.CreateRet(res);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_plain_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+    return CompileKernelOwner(std::move(mod), std::move(ctx), "pax_plain_mask");
+  });
 }
 
-ForBpMaskFn GetForBpMaskKernel(uint32_t bpv, bool and_mode,
-                               double* compile_ms) {
+KernelLease<ForBpMaskFn> GetForBpMaskKernel(uint32_t bpv, bool and_mode,
+                                            double* compile_ms) {
   const uint64_t key = MakeUniversalKernelKey(
       UniversalKernelKind::kForBpMask, (bpv << 1) | (and_mode ? 1U : 0U));
-  return reinterpret_cast<ForBpMaskFn>(
-      LookupUniversalKernelCached(key, compile_ms, [bpv, and_mode]() {
+  return LookupUniversalKernelLease<ForBpMaskFn>(
+      key, compile_ms, [bpv, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_forbp_mask", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -3755,20 +3636,9 @@ ForBpMaskFn GetForBpMaskKernel(uint32_t bpv, bool and_mode,
         res->addIncoming(next_alive, wstore);
         b.CreateRet(res);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_forbp_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_forbp_mask");
+      });
 }
 
 using BitWeaveDenseBitsetFn = uint32_t (*)(
@@ -3790,16 +3660,12 @@ using BitWeaveLutLookupFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
                                          uint64_t base_minus_min, uint64_t span,
                                          const uint32_t* lut, uint32_t* out_g);
 
-BitWeaveLutLookupFn GetBitWeaveLutLookupKernel(uint32_t w, double* compile_ms) {
+KernelLease<BitWeaveLutLookupFn> GetBitWeaveLutLookupKernel(
+    uint32_t w, double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveLutLookup, w);
-  static thread_local std::unordered_map<uint64_t, BitWeaveLutLookupFn>
-      tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
-  }
-  auto fn_out = reinterpret_cast<BitWeaveLutLookupFn>(
-      LookupUniversalKernelCached(key, compile_ms, [w]() {
+  return LookupUniversalKernelLease<BitWeaveLutLookupFn>(
+      key, compile_ms, [w]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bw_lut", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -3880,24 +3746,8 @@ BitWeaveLutLookupFn GetBitWeaveLutLookupKernel(uint32_t w, double* compile_ms) {
         b.SetInsertPoint(exit_bb);
         b.CreateRet(talive);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("bw_lut");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
-  }
-  return fn_out;
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_lut");
+      });
 }
 
 using BitWeaveRangeCollectFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
@@ -3911,18 +3761,13 @@ using BitWeaveRangeCollectFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
 // value collect (e.g. TPC-DS DS_INV `inv_quantity_on_hand BETWEEN 100 AND 500`,
 // ~40% selectivity where branching causes massive branch mispredictions).
 // Callers must size `out_rows` and `out_vals` to at least `n + 1` elements.
-BitWeaveRangeCollectFn GetBitWeaveRangeCollectKernel(uint32_t w, bool nullable,
-                                                     double* compile_ms) {
+KernelLease<BitWeaveRangeCollectFn> GetBitWeaveRangeCollectKernel(
+    uint32_t w, bool nullable, double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveRangeCollect,
                              (w << 1) | (nullable ? 1U : 0U));
-  static thread_local std::unordered_map<uint64_t, BitWeaveRangeCollectFn>
-      tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
-  }
-  auto fn_out = reinterpret_cast<BitWeaveRangeCollectFn>(
-      LookupUniversalKernelCached(key, compile_ms, [w, nullable]() {
+  return LookupUniversalKernelLease<BitWeaveRangeCollectFn>(
+      key, compile_ms, [w, nullable]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bw_rng_collect", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -4012,24 +3857,9 @@ BitWeaveRangeCollectFn GetBitWeaveRangeCollectKernel(uint32_t w, bool nullable,
         b.SetInsertPoint(exit_bb);
         b.CreateRet(tcnt);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("bw_rng_collect");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
-  }
-  return fn_out;
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "bw_rng_collect");
+      });
 }
 
 using BitWeaveAlpAggFn = void (*)(const uint8_t* payload, uint32_t safe_n,
@@ -4042,17 +3872,13 @@ using BitWeaveAlpAggFn = void (*)(const uint8_t* payload, uint32_t safe_n,
 // LLVM ORC JIT kernel for ALP DOUBLE compressed-domain mantissa accumulation
 // (kAlp with kBitWeave backend, nexc == 0): unpacks `w`-bit mantissas directly
 // into integer `alp_m_sum[gid]` with zero double conversion per row.
-BitWeaveAlpAggFn GetBitWeaveAlpMantissaAggKernel(uint32_t w, bool nullable,
-                                                 double* compile_ms) {
+KernelLease<BitWeaveAlpAggFn> GetBitWeaveAlpMantissaAggKernel(
+    uint32_t w, bool nullable, double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveAlpMantissaAgg,
                              (w << 1) | (nullable ? 1U : 0U));
-  static thread_local std::unordered_map<uint64_t, BitWeaveAlpAggFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
-  }
-  auto fn_out = reinterpret_cast<BitWeaveAlpAggFn>(
-      LookupUniversalKernelCached(key, compile_ms, [w, nullable]() {
+  return LookupUniversalKernelLease<BitWeaveAlpAggFn>(
+      key, compile_ms, [w, nullable]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bw_alp_agg", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -4173,24 +3999,8 @@ BitWeaveAlpAggFn GetBitWeaveAlpMantissaAggKernel(uint32_t w, bool nullable,
         b.CreateStore(tc, arg_tcnt);
         b.CreateRetVoid();
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("bw_alp_agg");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
-  }
-  return fn_out;
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_alp_agg");
+      });
 }
 
 // Emits branchless `off < span && ((rf_bits[off >> 6] >> (off & 63)) & 1) !=
@@ -4215,18 +4025,13 @@ llvm::Value* EmitDenseBitsetHit(llvm::IRBuilder<>& b,
   return b.CreateAnd(in_range, bit_set);
 }
 
-BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
-                                                   double* compile_ms) {
+KernelLease<BitWeaveDenseBitsetFn> GetBitWeaveDenseBitsetKernel(
+    uint32_t w, bool and_mode, double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveDenseBitset,
                              (w << 1) | (and_mode ? 1U : 0U));
-  static thread_local std::unordered_map<uint64_t, BitWeaveDenseBitsetFn>
-      tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
-  }
-  auto fn_out = reinterpret_cast<BitWeaveDenseBitsetFn>(
-      LookupUniversalKernelCached(key, compile_ms, [w, and_mode]() {
+  return LookupUniversalKernelLease<BitWeaveDenseBitsetFn>(
+      key, compile_ms, [w, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bw_rf_mask", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -4444,37 +4249,18 @@ BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
         b.SetInsertPoint(exit_bb);
         b.CreateRet(b.CreateTrunc(total_alive, i32));
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("bw_rf_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
-  }
-  return fn_out;
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "bw_rf_mask");
+      });
 }
 
-ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
-                                             double* compile_ms) {
+KernelLease<ForBpDenseBitsetFn> GetForBpDenseBitsetKernel(uint32_t bpv,
+                                                          bool and_mode,
+                                                          double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kForBpDenseBitset,
                              (bpv << 1) | (and_mode ? 1U : 0U));
-  static thread_local std::unordered_map<uint64_t, ForBpDenseBitsetFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
-  }
-  auto fn_out = reinterpret_cast<ForBpDenseBitsetFn>(
-      LookupUniversalKernelCached(key, compile_ms, [bpv, and_mode]() {
+  return LookupUniversalKernelLease<ForBpDenseBitsetFn>(
+      key, compile_ms, [bpv, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_forbp_rf_mask", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -4616,139 +4402,108 @@ ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
         b.SetInsertPoint(exit_bb);
         b.CreateRet(b.CreateTrunc(total_alive, i32));
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("forbp_rf_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
-  }
-  return fn_out;
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "forbp_rf_mask");
+      });
 }
 
-RleFilterSumFn GetRleFilterSumKernel(double* compile_ms) {
+KernelLease<RleFilterSumFn> GetRleFilterSumKernel(double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kRleFilterSum, 0U);
-  return reinterpret_cast<RleFilterSumFn>(
-      LookupUniversalKernelCached(key, compile_ms, []() {
-        auto ctx = std::make_unique<llvm::LLVMContext>();
-        auto mod = CreateJitModule("pax_rle_fs", *ctx);
-        llvm::IRBuilder<> b(*ctx);
-        auto* i8 = llvm::Type::getInt8Ty(*ctx);
-        auto* i32 = llvm::Type::getInt32Ty(*ctx);
-        auto* i64 = llvm::Type::getInt64Ty(*ctx);
-        auto* i128 = llvm::Type::getInt128Ty(*ctx);
-        auto* ptr = llvm::PointerType::get(*ctx, 0);
-        auto* fn = llvm::Function::Create(
-            llvm::FunctionType::get(i64, {ptr, i32, i32, i64, i64, ptr, ptr},
-                                    false),
-            llvm::Function::ExternalLinkage, "pax_rle_fs", mod.get());
-        auto* runs_p = fn->getArg(0);
-        auto* runs_arg = fn->getArg(1);
-        auto* n_arg = fn->getArg(2);
-        auto* lo_arg = fn->getArg(3);
-        auto* hi_arg = fn->getArg(4);
-        auto* sum_lo_p = fn->getArg(5);
-        auto* sum_hi_p = fn->getArg(6);
+  return LookupUniversalKernelLease<RleFilterSumFn>(key, compile_ms, []() {
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    auto mod = CreateJitModule("pax_rle_fs", *ctx);
+    llvm::IRBuilder<> b(*ctx);
+    auto* i8 = llvm::Type::getInt8Ty(*ctx);
+    auto* i32 = llvm::Type::getInt32Ty(*ctx);
+    auto* i64 = llvm::Type::getInt64Ty(*ctx);
+    auto* i128 = llvm::Type::getInt128Ty(*ctx);
+    auto* ptr = llvm::PointerType::get(*ctx, 0);
+    auto* fn = llvm::Function::Create(
+        llvm::FunctionType::get(i64, {ptr, i32, i32, i64, i64, ptr, ptr},
+                                false),
+        llvm::Function::ExternalLinkage, "pax_rle_fs", mod.get());
+    auto* runs_p = fn->getArg(0);
+    auto* runs_arg = fn->getArg(1);
+    auto* n_arg = fn->getArg(2);
+    auto* lo_arg = fn->getArg(3);
+    auto* hi_arg = fn->getArg(4);
+    auto* sum_lo_p = fn->getArg(5);
+    auto* sum_hi_p = fn->getArg(6);
 
-        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-        auto* loop = llvm::BasicBlock::Create(*ctx, "loop", fn);
-        auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
+    auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+    auto* loop = llvm::BasicBlock::Create(*ctx, "loop", fn);
+    auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-        b.SetInsertPoint(entry);
-        auto* ok_start = b.CreateAnd(b.CreateICmpNE(runs_arg, b.getInt32(0)),
-                                     b.CreateICmpNE(n_arg, b.getInt32(0)));
-        b.CreateCondBr(ok_start, loop, exit);
+    b.SetInsertPoint(entry);
+    auto* ok_start = b.CreateAnd(b.CreateICmpNE(runs_arg, b.getInt32(0)),
+                                 b.CreateICmpNE(n_arg, b.getInt32(0)));
+    b.CreateCondBr(ok_start, loop, exit);
 
-        b.SetInsertPoint(loop);
-        auto* r_phi = b.CreatePHI(i32, 2);
-        auto* row_phi = b.CreatePHI(i32, 2);
-        auto* cnt_phi = b.CreatePHI(i64, 2);
-        auto* sum_phi = b.CreatePHI(i128, 2);
-        r_phi->addIncoming(b.getInt32(0), entry);
-        row_phi->addIncoming(b.getInt32(0), entry);
-        cnt_phi->addIncoming(b.getInt64(0), entry);
-        sum_phi->addIncoming(llvm::ConstantInt::get(i128, 0), entry);
+    b.SetInsertPoint(loop);
+    auto* r_phi = b.CreatePHI(i32, 2);
+    auto* row_phi = b.CreatePHI(i32, 2);
+    auto* cnt_phi = b.CreatePHI(i64, 2);
+    auto* sum_phi = b.CreatePHI(i128, 2);
+    r_phi->addIncoming(b.getInt32(0), entry);
+    row_phi->addIncoming(b.getInt32(0), entry);
+    cnt_phi->addIncoming(b.getInt64(0), entry);
+    sum_phi->addIncoming(llvm::ConstantInt::get(i128, 0), entry);
 
-        auto* off = b.CreateMul(b.CreateZExt(r_phi, i64), b.getInt64(12));
-        auto* ep = b.CreateGEP(i8, runs_p, off);
-        auto* bswap64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
-        auto* bswap32 = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i32});
-        auto* val = b.CreateCall(
-            bswap64, {b.CreateAlignedLoad(i64, ep, llvm::Align(1))});
-        auto* raw_len = b.CreateCall(
-            bswap32,
-            {b.CreateAlignedLoad(i32, b.CreateGEP(i8, ep, b.getInt64(8)),
-                                 llvm::Align(1))});
-        auto* rem = b.CreateSub(n_arg, row_phi);
-        auto* len = b.CreateSelect(b.CreateICmpUGT(raw_len, rem), rem, raw_len);
-        auto* ok = b.CreateAnd(b.CreateICmpSGE(val, lo_arg),
-                               b.CreateICmpSLE(val, hi_arg));
-        auto* len64 = b.CreateZExt(len, i64);
-        auto* add_cnt = b.CreateSelect(ok, len64, b.getInt64(0));
-        auto* prod =
-            b.CreateMul(b.CreateSExt(val, i128), b.CreateZExt(len, i128));
-        auto* add_sum =
-            b.CreateSelect(ok, prod, llvm::ConstantInt::get(i128, 0));
-        auto* next_cnt = b.CreateAdd(cnt_phi, add_cnt);
-        auto* next_sum = b.CreateAdd(sum_phi, add_sum);
-        auto* next_row = b.CreateAdd(row_phi, len);
-        auto* next_r = b.CreateAdd(r_phi, b.getInt32(1));
-        r_phi->addIncoming(next_r, loop);
-        row_phi->addIncoming(next_row, loop);
-        cnt_phi->addIncoming(next_cnt, loop);
-        sum_phi->addIncoming(next_sum, loop);
-        auto* cont = b.CreateAnd(b.CreateICmpULT(next_r, runs_arg),
-                                 b.CreateICmpULT(next_row, n_arg));
-        b.CreateCondBr(cont, loop, exit);
+    auto* off = b.CreateMul(b.CreateZExt(r_phi, i64), b.getInt64(12));
+    auto* ep = b.CreateGEP(i8, runs_p, off);
+    auto* bswap64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
+    auto* bswap32 = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i32});
+    auto* val =
+        b.CreateCall(bswap64, {b.CreateAlignedLoad(i64, ep, llvm::Align(1))});
+    auto* raw_len = b.CreateCall(
+        bswap32, {b.CreateAlignedLoad(i32, b.CreateGEP(i8, ep, b.getInt64(8)),
+                                      llvm::Align(1))});
+    auto* rem = b.CreateSub(n_arg, row_phi);
+    auto* len = b.CreateSelect(b.CreateICmpUGT(raw_len, rem), rem, raw_len);
+    auto* ok =
+        b.CreateAnd(b.CreateICmpSGE(val, lo_arg), b.CreateICmpSLE(val, hi_arg));
+    auto* len64 = b.CreateZExt(len, i64);
+    auto* add_cnt = b.CreateSelect(ok, len64, b.getInt64(0));
+    auto* prod = b.CreateMul(b.CreateSExt(val, i128), b.CreateZExt(len, i128));
+    auto* add_sum = b.CreateSelect(ok, prod, llvm::ConstantInt::get(i128, 0));
+    auto* next_cnt = b.CreateAdd(cnt_phi, add_cnt);
+    auto* next_sum = b.CreateAdd(sum_phi, add_sum);
+    auto* next_row = b.CreateAdd(row_phi, len);
+    auto* next_r = b.CreateAdd(r_phi, b.getInt32(1));
+    r_phi->addIncoming(next_r, loop);
+    row_phi->addIncoming(next_row, loop);
+    cnt_phi->addIncoming(next_cnt, loop);
+    sum_phi->addIncoming(next_sum, loop);
+    auto* cont = b.CreateAnd(b.CreateICmpULT(next_r, runs_arg),
+                             b.CreateICmpULT(next_row, n_arg));
+    b.CreateCondBr(cont, loop, exit);
 
-        b.SetInsertPoint(exit);
-        auto* final_cnt = b.CreatePHI(i64, 2);
-        auto* final_sum = b.CreatePHI(i128, 2);
-        final_cnt->addIncoming(b.getInt64(0), entry);
-        final_cnt->addIncoming(next_cnt, loop);
-        final_sum->addIncoming(llvm::ConstantInt::get(i128, 0), entry);
-        final_sum->addIncoming(next_sum, loop);
-        b.CreateStore(b.CreateTrunc(final_sum, i64), sum_lo_p);
-        b.CreateStore(
-            b.CreateTrunc(
-                b.CreateLShr(final_sum, llvm::ConstantInt::get(i128, 64)), i64),
-            sum_hi_p);
-        b.CreateRet(final_cnt);
+    b.SetInsertPoint(exit);
+    auto* final_cnt = b.CreatePHI(i64, 2);
+    auto* final_sum = b.CreatePHI(i128, 2);
+    final_cnt->addIncoming(b.getInt64(0), entry);
+    final_cnt->addIncoming(next_cnt, loop);
+    final_sum->addIncoming(llvm::ConstantInt::get(i128, 0), entry);
+    final_sum->addIncoming(next_sum, loop);
+    b.CreateStore(b.CreateTrunc(final_sum, i64), sum_lo_p);
+    b.CreateStore(
+        b.CreateTrunc(b.CreateLShr(final_sum, llvm::ConstantInt::get(i128, 64)),
+                      i64),
+        sum_hi_p);
+    b.CreateRet(final_cnt);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_rle_fs");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+    return CompileKernelOwner(std::move(mod), std::move(ctx), "pax_rle_fs");
+  });
 }
 
-BitmapMaskFn GetBitmapMaskKernel(bool invert, bool and_mode,
-                                 double* compile_ms) {
+KernelLease<BitmapMaskFn> GetBitmapMaskKernel(bool invert, bool and_mode,
+                                              double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kBitmapMask,
                              (invert ? 2U : 0U) | (and_mode ? 1U : 0U));
-  return reinterpret_cast<BitmapMaskFn>(
-      LookupUniversalKernelCached(key, compile_ms, [invert, and_mode]() {
+  return LookupUniversalKernelLease<BitmapMaskFn>(
+      key, compile_ms, [invert, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_bitmap_mask", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -4857,27 +4612,17 @@ BitmapMaskFn GetBitmapMaskKernel(bool invert, bool and_mode,
         res->addIncoming(next_alive, wmerge);
         b.CreateRet(res);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_bitmap_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_bitmap_mask");
+      });
 }
 
-RleDictFilterSumFn GetRleDictFilterSumKernel(uint32_t cb, double* compile_ms) {
+KernelLease<RleDictFilterSumFn> GetRleDictFilterSumKernel(uint32_t cb,
+                                                          double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kRleDictFilterSum, cb);
-  return reinterpret_cast<
-      RleDictFilterSumFn>(LookupUniversalKernelCached(key, compile_ms, [cb]() {
+  return LookupUniversalKernelLease<
+      RleDictFilterSumFn>(key, compile_ms, [cb]() {
     auto ctx = std::make_unique<llvm::LLVMContext>();
     auto mod = CreateJitModule("pax_rledict_fs", *ctx);
     llvm::IRBuilder<> b(*ctx);
@@ -4973,27 +4718,16 @@ RleDictFilterSumFn GetRleDictFilterSumKernel(uint32_t cb, double* compile_ms) {
         sum_hi_p);
     b.CreateRet(final_cnt);
 
-    auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-    if (!jit) {
-      return std::shared_ptr<KernelOwner>();
-    }
-    auto sym = jit->lookup("pax_rledict_fs");
-    if (!sym) {
-      llvm::consumeError(sym.takeError());
-      return std::shared_ptr<KernelOwner>();
-    }
-    auto owner = std::make_shared<KernelOwner>();
-    owner->jit = std::move(jit);
-    owner->fn_ptr = sym->toPtr<void*>();
-    return owner;
-  }));
+    return CompileKernelOwner(std::move(mod), std::move(ctx), "pax_rledict_fs");
+  });
 }
 
-UniversalIntFilterSumFn GetUniversalIntFilterSumKernel(double* compile_ms) {
+KernelLease<UniversalIntFilterSumFn> GetUniversalIntFilterSumKernel(
+    double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kUniversalIntFilterSum, 0U);
-  return reinterpret_cast<UniversalIntFilterSumFn>(
-      LookupUniversalKernelCached(key, compile_ms, []() {
+  return LookupUniversalKernelLease<UniversalIntFilterSumFn>(
+      key, compile_ms, []() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_univ_i64_fs", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -5070,28 +4804,17 @@ UniversalIntFilterSumFn GetUniversalIntFilterSumKernel(double* compile_ms) {
             sum_hi_p);
         b.CreateRet(final_cnt);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_univ_i64_fs");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_univ_i64_fs");
+      });
 }
 
-UniversalIntMaskFn GetUniversalIntMaskKernel(bool and_mode,
-                                             double* compile_ms) {
+KernelLease<UniversalIntMaskFn> GetUniversalIntMaskKernel(bool and_mode,
+                                                          double* compile_ms) {
   const uint64_t key = MakeUniversalKernelKey(
       UniversalKernelKind::kUniversalIntMask, and_mode ? 1U : 0U);
-  return reinterpret_cast<UniversalIntMaskFn>(
-      LookupUniversalKernelCached(key, compile_ms, [and_mode]() {
+  return LookupUniversalKernelLease<UniversalIntMaskFn>(
+      key, compile_ms, [and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_univ_i64_mask", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -5187,138 +4910,112 @@ UniversalIntMaskFn GetUniversalIntMaskKernel(bool and_mode,
         res->addIncoming(next_alive, wstore);
         b.CreateRet(res);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_univ_i64_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_univ_i64_mask");
+      });
 }
 
-UniversalDoubleFilterSumFn GetUniversalDoubleFilterSumKernel(
+KernelLease<UniversalDoubleFilterSumFn> GetUniversalDoubleFilterSumKernel(
     bool has_lo, bool lo_inc, bool has_hi, bool hi_inc, double* compile_ms) {
   const uint64_t key =
       MakeUniversalKernelKey(UniversalKernelKind::kUniversalDoubleFilterSum,
                              (has_lo ? 8U : 0U) | (lo_inc ? 4U : 0U) |
                                  (has_hi ? 2U : 0U) | (hi_inc ? 1U : 0U));
-  return reinterpret_cast<UniversalDoubleFilterSumFn>(
-      LookupUniversalKernelCached(
-          key, compile_ms, [has_lo, lo_inc, has_hi, hi_inc]() {
-            auto ctx = std::make_unique<llvm::LLVMContext>();
-            auto mod = CreateJitModule("pax_univ_f64_fs", *ctx);
-            llvm::IRBuilder<> b(*ctx);
-            auto* i1 = llvm::Type::getInt1Ty(*ctx);
-            auto* i8 = llvm::Type::getInt8Ty(*ctx);
-            auto* i32 = llvm::Type::getInt32Ty(*ctx);
-            auto* i64 = llvm::Type::getInt64Ty(*ctx);
-            auto* f64 = llvm::Type::getDoubleTy(*ctx);
-            auto* ptr = llvm::PointerType::get(*ctx, 0);
-            auto* fn = llvm::Function::Create(
-                llvm::FunctionType::get(
-                    i64, {ptr, ptr, i64, i32, i32, i32, f64, f64, ptr}, false),
-                llvm::Function::ExternalLinkage, "pax_univ_f64_fs", mod.get());
-            auto* dec_fn = fn->getArg(0);
-            auto* reg_p = fn->getArg(1);
-            auto* rlen = fn->getArg(2);
-            auto* sch = fn->getArg(3);
-            auto* prm = fn->getArg(4);
-            auto* n_arg = fn->getArg(5);
-            auto* lo_arg = fn->getArg(6);
-            auto* hi_arg = fn->getArg(7);
-            auto* sum_p = fn->getArg(8);
+  return LookupUniversalKernelLease<UniversalDoubleFilterSumFn>(
+      key, compile_ms, [has_lo, lo_inc, has_hi, hi_inc]() {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_univ_f64_fs", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i1 = llvm::Type::getInt1Ty(*ctx);
+        auto* i8 = llvm::Type::getInt8Ty(*ctx);
+        auto* i32 = llvm::Type::getInt32Ty(*ctx);
+        auto* i64 = llvm::Type::getInt64Ty(*ctx);
+        auto* f64 = llvm::Type::getDoubleTy(*ctx);
+        auto* ptr = llvm::PointerType::get(*ctx, 0);
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(
+                i64, {ptr, ptr, i64, i32, i32, i32, f64, f64, ptr}, false),
+            llvm::Function::ExternalLinkage, "pax_univ_f64_fs", mod.get());
+        auto* dec_fn = fn->getArg(0);
+        auto* reg_p = fn->getArg(1);
+        auto* rlen = fn->getArg(2);
+        auto* sch = fn->getArg(3);
+        auto* prm = fn->getArg(4);
+        auto* n_arg = fn->getArg(5);
+        auto* lo_arg = fn->getArg(6);
+        auto* hi_arg = fn->getArg(7);
+        auto* sum_p = fn->getArg(8);
 
-            auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-            auto* loop = llvm::BasicBlock::Create(*ctx, "loop", fn);
-            auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* loop = llvm::BasicBlock::Create(*ctx, "loop", fn);
+        auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-            b.SetInsertPoint(entry);
-            auto* buf = b.CreateAlloca(llvm::ArrayType::get(i64, 1024), nullptr,
-                                       "l1_f64");
-            buf->setAlignment(llvm::Align(32));
-            auto* dec_ty = llvm::FunctionType::get(
-                i1, {ptr, i64, i8, i32, i32, ptr}, false);
-            auto* dec_ok = b.CreateCall(
-                dec_ty, dec_fn,
-                {reg_p, rlen, b.CreateTrunc(sch, i8), prm, n_arg, buf});
-            auto* go =
-                b.CreateAnd(dec_ok, b.CreateICmpNE(n_arg, b.getInt32(0)));
-            b.CreateCondBr(go, loop, exit);
+        b.SetInsertPoint(entry);
+        auto* buf =
+            b.CreateAlloca(llvm::ArrayType::get(i64, 1024), nullptr, "l1_f64");
+        buf->setAlignment(llvm::Align(32));
+        auto* dec_ty =
+            llvm::FunctionType::get(i1, {ptr, i64, i8, i32, i32, ptr}, false);
+        auto* dec_ok = b.CreateCall(
+            dec_ty, dec_fn,
+            {reg_p, rlen, b.CreateTrunc(sch, i8), prm, n_arg, buf});
+        auto* go = b.CreateAnd(dec_ok, b.CreateICmpNE(n_arg, b.getInt32(0)));
+        b.CreateCondBr(go, loop, exit);
 
-            b.SetInsertPoint(loop);
-            auto* i_phi = b.CreatePHI(i32, 2);
-            auto* cnt_phi = b.CreatePHI(i64, 2);
-            auto* sum_phi = b.CreatePHI(f64, 2);
-            i_phi->addIncoming(b.getInt32(0), entry);
-            cnt_phi->addIncoming(b.getInt64(0), entry);
-            sum_phi->addIncoming(llvm::ConstantFP::get(f64, 0.0), entry);
+        b.SetInsertPoint(loop);
+        auto* i_phi = b.CreatePHI(i32, 2);
+        auto* cnt_phi = b.CreatePHI(i64, 2);
+        auto* sum_phi = b.CreatePHI(f64, 2);
+        i_phi->addIncoming(b.getInt32(0), entry);
+        cnt_phi->addIncoming(b.getInt64(0), entry);
+        sum_phi->addIncoming(llvm::ConstantFP::get(f64, 0.0), entry);
 
-            auto* bits = b.CreateLoad(
-                i64, b.CreateGEP(i64, buf, b.CreateZExt(i_phi, i64)));
-            auto* val = b.CreateBitCast(bits, f64);
-            llvm::Value* ok = b.getInt1(true);
-            if (has_lo) {
-              auto* lo_ok = lo_inc ? b.CreateFCmpOGE(val, lo_arg)
-                                   : b.CreateFCmpOGT(val, lo_arg);
-              ok = b.CreateAnd(ok, lo_ok);
-            }
-            if (has_hi) {
-              auto* hi_ok = hi_inc ? b.CreateFCmpOLE(val, hi_arg)
-                                   : b.CreateFCmpOLT(val, hi_arg);
-              ok = b.CreateAnd(ok, hi_ok);
-            }
-            auto* next_cnt = b.CreateAdd(cnt_phi, b.CreateZExt(ok, i64));
-            auto* next_sum = b.CreateFAdd(
-                sum_phi,
-                b.CreateSelect(ok, val, llvm::ConstantFP::get(f64, 0.0)));
-            auto* next_i = b.CreateAdd(i_phi, b.getInt32(1));
-            i_phi->addIncoming(next_i, loop);
-            cnt_phi->addIncoming(next_cnt, loop);
-            sum_phi->addIncoming(next_sum, loop);
-            b.CreateCondBr(b.CreateICmpULT(next_i, n_arg), loop, exit);
+        auto* bits =
+            b.CreateLoad(i64, b.CreateGEP(i64, buf, b.CreateZExt(i_phi, i64)));
+        auto* val = b.CreateBitCast(bits, f64);
+        llvm::Value* ok = b.getInt1(true);
+        if (has_lo) {
+          auto* lo_ok = lo_inc ? b.CreateFCmpOGE(val, lo_arg)
+                               : b.CreateFCmpOGT(val, lo_arg);
+          ok = b.CreateAnd(ok, lo_ok);
+        }
+        if (has_hi) {
+          auto* hi_ok = hi_inc ? b.CreateFCmpOLE(val, hi_arg)
+                               : b.CreateFCmpOLT(val, hi_arg);
+          ok = b.CreateAnd(ok, hi_ok);
+        }
+        auto* next_cnt = b.CreateAdd(cnt_phi, b.CreateZExt(ok, i64));
+        auto* next_sum = b.CreateFAdd(
+            sum_phi, b.CreateSelect(ok, val, llvm::ConstantFP::get(f64, 0.0)));
+        auto* next_i = b.CreateAdd(i_phi, b.getInt32(1));
+        i_phi->addIncoming(next_i, loop);
+        cnt_phi->addIncoming(next_cnt, loop);
+        sum_phi->addIncoming(next_sum, loop);
+        b.CreateCondBr(b.CreateICmpULT(next_i, n_arg), loop, exit);
 
-            b.SetInsertPoint(exit);
-            auto* final_cnt = b.CreatePHI(i64, 2);
-            auto* final_sum = b.CreatePHI(f64, 2);
-            final_cnt->addIncoming(b.getInt64(0), entry);
-            final_cnt->addIncoming(next_cnt, loop);
-            final_sum->addIncoming(llvm::ConstantFP::get(f64, 0.0), entry);
-            final_sum->addIncoming(next_sum, loop);
-            b.CreateStore(final_sum, sum_p);
-            b.CreateRet(final_cnt);
+        b.SetInsertPoint(exit);
+        auto* final_cnt = b.CreatePHI(i64, 2);
+        auto* final_sum = b.CreatePHI(f64, 2);
+        final_cnt->addIncoming(b.getInt64(0), entry);
+        final_cnt->addIncoming(next_cnt, loop);
+        final_sum->addIncoming(llvm::ConstantFP::get(f64, 0.0), entry);
+        final_sum->addIncoming(next_sum, loop);
+        b.CreateStore(final_sum, sum_p);
+        b.CreateRet(final_cnt);
 
-            auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-            if (!jit) {
-              return std::shared_ptr<KernelOwner>();
-            }
-            auto sym = jit->lookup("pax_univ_f64_fs");
-            if (!sym) {
-              llvm::consumeError(sym.takeError());
-              return std::shared_ptr<KernelOwner>();
-            }
-            auto owner = std::make_shared<KernelOwner>();
-            owner->jit = std::move(jit);
-            owner->fn_ptr = sym->toPtr<void*>();
-            return owner;
-          }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_univ_f64_fs");
+      });
 }
 
-UniversalDoubleMaskFn GetUniversalDoubleMaskKernel(bool has_lo, bool lo_inc,
-                                                   bool has_hi, bool hi_inc,
-                                                   bool and_mode,
-                                                   double* compile_ms) {
+KernelLease<UniversalDoubleMaskFn> GetUniversalDoubleMaskKernel(
+    bool has_lo, bool lo_inc, bool has_hi, bool hi_inc, bool and_mode,
+    double* compile_ms) {
   const uint64_t key = MakeUniversalKernelKey(
       UniversalKernelKind::kUniversalDoubleMask,
       (has_lo ? 16U : 0U) | (lo_inc ? 8U : 0U) | (has_hi ? 4U : 0U) |
           (hi_inc ? 2U : 0U) | (and_mode ? 1U : 0U));
-  return reinterpret_cast<UniversalDoubleMaskFn>(LookupUniversalKernelCached(
+  return LookupUniversalKernelLease<UniversalDoubleMaskFn>(
       key, compile_ms, [has_lo, lo_inc, has_hi, hi_inc, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_univ_f64_mask", *ctx);
@@ -5426,28 +5123,17 @@ UniversalDoubleMaskFn GetUniversalDoubleMaskKernel(bool has_lo, bool lo_inc,
         res->addIncoming(next_alive, wstore);
         b.CreateRet(res);
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_univ_f64_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_univ_f64_mask");
+      });
 }
 
-UniversalVarcharInMaskFn GetUniversalVarcharInMaskKernel(bool and_mode,
-                                                         double* compile_ms) {
+KernelLease<UniversalVarcharInMaskFn> GetUniversalVarcharInMaskKernel(
+    bool and_mode, double* compile_ms) {
   const uint64_t key = MakeUniversalKernelKey(
       UniversalKernelKind::kUniversalVarcharInMask, and_mode ? 1U : 0U);
-  return reinterpret_cast<UniversalVarcharInMaskFn>(
-      LookupUniversalKernelCached(key, compile_ms, [and_mode]() {
+  return LookupUniversalKernelLease<UniversalVarcharInMaskFn>(
+      key, compile_ms, [and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = CreateJitModule("pax_univ_vc_mask", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -5495,20 +5181,9 @@ UniversalVarcharInMaskFn GetUniversalVarcharInMaskKernel(bool and_mode,
         b.CreateMemSet(mask_p, b.getInt8(0), fail_bytes, llvm::MaybeAlign(8));
         b.CreateRet(b.getInt32(0));
 
-        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
-        if (!jit) {
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto sym = jit->lookup("pax_univ_vc_mask");
-        if (!sym) {
-          llvm::consumeError(sym.takeError());
-          return std::shared_ptr<KernelOwner>();
-        }
-        auto owner = std::make_shared<KernelOwner>();
-        owner->jit = std::move(jit);
-        owner->fn_ptr = sym->toPtr<void*>();
-        return owner;
-      }));
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "pax_univ_vc_mask");
+      });
 }
 
 #endif  // TINYLAMB_HAS_LLVM
@@ -7230,316 +6905,315 @@ using AlpDoubleAggFn = double (*)(
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_alp_double_agg_cache =
-    *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint64_t, KernelOwnerPtr>(
+        256, 8ULL * 1024 * 1024);
 
-AlpDoubleAggFn GetAlpDoubleAggKernel(PaxDoubleAggShape shape, ColReadKind k0,
-                                     uint8_t w0, ColReadKind k1, uint8_t w1,
-                                     ColReadKind k2, uint8_t w2,
-                                     bool all_inside, double* compile_ms) {
+KernelLease<AlpDoubleAggFn> GetAlpDoubleAggKernel(PaxDoubleAggShape shape,
+                                                  ColReadKind k0, uint8_t w0,
+                                                  ColReadKind k1, uint8_t w1,
+                                                  ColReadKind k2, uint8_t w2,
+                                                  bool all_inside,
+                                                  double* compile_ms) {
   const uint64_t key =
       (static_cast<uint64_t>(shape) << 56U) |
       (static_cast<uint64_t>(k0) << 48U) | (static_cast<uint64_t>(w0) << 40U) |
       (static_cast<uint64_t>(k1) << 32U) | (static_cast<uint64_t>(w1) << 24U) |
       (static_cast<uint64_t>(k2) << 16U) | (static_cast<uint64_t>(w2) << 8U) |
       (all_inside ? 1ULL : 0ULL);
-  static thread_local std::unordered_map<uint64_t, AlpDoubleAggFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
+  static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
+                                                     64>
+      tl_cache;
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<AlpDoubleAggFn>(std::move(hit));
   }
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_alp_double_agg_cache.find(key);
-      it != g_alp_double_agg_cache.end()) {
-    auto fn = reinterpret_cast<AlpDoubleAggFn>(it->second ? it->second->fn_ptr
-                                                          : nullptr);
-    if (fn != nullptr) {
-      tl_cache.emplace(key, fn);
-    }
-    return fn;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_alp_dagg", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
-  llvm::Type* f64 = b.getDoubleTy();
+  bool cache_hit = false;
+  auto owner = g_alp_double_agg_cache.GetOrCompile(
+      key,
+      [shape, k0, w0, k1, w1, k2, w2, all_inside]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_alp_dagg", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
+        llvm::Type* f64 = b.getDoubleTy();
 
-  auto* fn_ty = llvm::FunctionType::get(
-      f64,
-      {ptr_ty, i32, ptr_ty, i64, i32, ptr_ty, f64, ptr_ty, i64, i32, ptr_ty,
-       f64, ptr_ty, i64, i32, ptr_ty, f64, f64, f64},
-      false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "alp_dagg", mod.get());
-  for (unsigned idx : {0U, 2U, 5U, 7U, 10U, 12U, 15U}) {
-    fn->addParamAttr(idx, llvm::Attribute::NoAlias);
-    fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
-  }
+        auto* fn_ty = llvm::FunctionType::get(
+            f64,
+            {ptr_ty, i32, ptr_ty, i64, i32, ptr_ty, f64, ptr_ty, i64, i32,
+             ptr_ty, f64, ptr_ty, i64, i32, ptr_ty, f64, f64, f64},
+            false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "alp_dagg", mod.get());
+        for (unsigned idx : {0U, 2U, 5U, 7U, 10U, 12U, 15U}) {
+          fn->addParamAttr(idx, llvm::Attribute::NoAlias);
+          fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
+        }
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_mask = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_p0 = fn->getArg(2);
-  auto* arg_b0 = fn->getArg(3);
-  auto* arg_sn0 = b.CreateZExt(fn->getArg(4), i64);
-  auto* arg_d0 = fn->getArg(5);
-  auto* arg_f0 = fn->getArg(6);
-  auto* arg_p1 = fn->getArg(7);
-  auto* arg_b1 = fn->getArg(8);
-  auto* arg_sn1 = b.CreateZExt(fn->getArg(9), i64);
-  auto* arg_d1 = fn->getArg(10);
-  auto* arg_f1 = fn->getArg(11);
-  auto* arg_p2 = fn->getArg(12);
-  auto* arg_b2 = fn->getArg(13);
-  auto* arg_sn2 = b.CreateZExt(fn->getArg(14), i64);
-  auto* arg_d2 = fn->getArg(15);
-  auto* arg_f2 = fn->getArg(16);
-  auto* arg_k0 = fn->getArg(17);
-  auto* arg_k1 = fn->getArg(18);
+        b.SetInsertPoint(entry);
+        auto* arg_mask = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_p0 = fn->getArg(2);
+        auto* arg_b0 = fn->getArg(3);
+        auto* arg_sn0 = b.CreateZExt(fn->getArg(4), i64);
+        auto* arg_d0 = fn->getArg(5);
+        auto* arg_f0 = fn->getArg(6);
+        auto* arg_p1 = fn->getArg(7);
+        auto* arg_b1 = fn->getArg(8);
+        auto* arg_sn1 = b.CreateZExt(fn->getArg(9), i64);
+        auto* arg_d1 = fn->getArg(10);
+        auto* arg_f1 = fn->getArg(11);
+        auto* arg_p2 = fn->getArg(12);
+        auto* arg_b2 = fn->getArg(13);
+        auto* arg_sn2 = b.CreateZExt(fn->getArg(14), i64);
+        auto* arg_d2 = fn->getArg(15);
+        auto* arg_f2 = fn->getArg(16);
+        auto* arg_k0 = fn->getArg(17);
+        auto* arg_k1 = fn->getArg(18);
 
-  // Hoist minimum safe_n across all active columns so the hot loop runs with
-  // zero per-row bounds branches!
-  auto min_u64 = [&](llvm::Value* a, llvm::Value* c) {
-    return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
-  };
-  llvm::Value* safe_limit = arg_n;
-  if (k0 != ColReadKind::kConst && k0 != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_sn0);
-  }
-  if (shape != PaxDoubleAggShape::kSingleCol && k1 != ColReadKind::kConst &&
-      k1 != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_sn1);
-  }
-  if (shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol &&
-      k2 != ColReadKind::kConst && k2 != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_sn2);
-  }
+        // Hoist minimum safe_n across all active columns so the hot loop runs
+        // with zero per-row bounds branches!
+        auto min_u64 = [&](llvm::Value* a, llvm::Value* c) {
+          return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
+        };
+        llvm::Value* safe_limit = arg_n;
+        if (k0 != ColReadKind::kConst && k0 != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_sn0);
+        }
+        if (shape != PaxDoubleAggShape::kSingleCol &&
+            k1 != ColReadKind::kConst && k1 != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_sn1);
+        }
+        if (shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol &&
+            k2 != ColReadKind::kConst && k2 != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_sn2);
+        }
 
-  llvm::Value* k0_scaled = nullptr;
-  llvm::Value* k1_scaled = nullptr;
-  if (shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
-    k0_scaled =
-        b.CreateSExt(b.CreateFPToSI(b.CreateFMul(arg_k0, arg_f1), i64), i128);
-    k1_scaled =
-        b.CreateSExt(b.CreateFPToSI(b.CreateFMul(arg_k1, arg_f2), i64), i128);
-  }
+        llvm::Value* k0_scaled = nullptr;
+        llvm::Value* k1_scaled = nullptr;
+        if (shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
+          k0_scaled = b.CreateSExt(
+              b.CreateFPToSI(b.CreateFMul(arg_k0, arg_f1), i64), i128);
+          k1_scaled = b.CreateSExt(
+              b.CreateFPToSI(b.CreateFMul(arg_k1, arg_f2), i64), i128);
+        }
 
-  // Pure integer mantissa accumulation (zero sitofp / fdiv inside the loop!).
-  const bool need_two_acc = (shape == PaxDoubleAggShape::kMulConstMinusCol);
-  auto emit_accum =
-      [&](llvm::Value* row, llvm::Value* a0, llvm::Value* a1,
-          bool assume_safe) -> std::pair<llvm::Value*, llvm::Value*> {
-    llvm::Value* m0 =
-        EmitReadCompressedValue(b, mod.get(), k0, w0, arg_p0, arg_b0, arg_sn0,
-                                arg_d0, row, assume_safe);
-    llvm::Value* m0_128 = b.CreateSExt(m0, i128);
-    if (shape == PaxDoubleAggShape::kSingleCol) {
-      return {b.CreateAdd(a0, m0_128), a1};
-    }
-    llvm::Value* m1 =
-        EmitReadCompressedValue(b, mod.get(), k1, w1, arg_p1, arg_b1, arg_sn1,
-                                arg_d1, row, assume_safe);
-    llvm::Value* m1_128 = b.CreateSExt(m1, i128);
-    if (shape == PaxDoubleAggShape::kMulTwoCols) {
-      return {b.CreateAdd(a0, b.CreateMul(m0_128, m1_128)), a1};
-    }
-    if (shape == PaxDoubleAggShape::kMulConstMinusCol) {
-      return {b.CreateAdd(a0, m0_128),
-              b.CreateAdd(a1, b.CreateMul(m0_128, m1_128))};
-    }
-    llvm::Value* m2 =
-        EmitReadCompressedValue(b, mod.get(), k2, w2, arg_p2, arg_b2, arg_sn2,
-                                arg_d2, row, assume_safe);
-    llvm::Value* m2_128 = b.CreateSExt(m2, i128);
-    llvm::Value* dp = b.CreateMul(m0_128, b.CreateSub(k0_scaled, m1_128));
-    return {b.CreateAdd(a0, b.CreateMul(dp, b.CreateAdd(k1_scaled, m2_128))),
-            a1};
-  };
+        // Pure integer mantissa accumulation (zero sitofp / fdiv inside the
+        // loop!).
+        const bool need_two_acc =
+            (shape == PaxDoubleAggShape::kMulConstMinusCol);
+        auto emit_accum =
+            [&](llvm::Value* row, llvm::Value* a0, llvm::Value* a1,
+                bool assume_safe) -> std::pair<llvm::Value*, llvm::Value*> {
+          llvm::Value* m0 =
+              EmitReadCompressedValue(b, mod.get(), k0, w0, arg_p0, arg_b0,
+                                      arg_sn0, arg_d0, row, assume_safe);
+          llvm::Value* m0_128 = b.CreateSExt(m0, i128);
+          if (shape == PaxDoubleAggShape::kSingleCol) {
+            return {b.CreateAdd(a0, m0_128), a1};
+          }
+          llvm::Value* m1 =
+              EmitReadCompressedValue(b, mod.get(), k1, w1, arg_p1, arg_b1,
+                                      arg_sn1, arg_d1, row, assume_safe);
+          llvm::Value* m1_128 = b.CreateSExt(m1, i128);
+          if (shape == PaxDoubleAggShape::kMulTwoCols) {
+            return {b.CreateAdd(a0, b.CreateMul(m0_128, m1_128)), a1};
+          }
+          if (shape == PaxDoubleAggShape::kMulConstMinusCol) {
+            return {b.CreateAdd(a0, m0_128),
+                    b.CreateAdd(a1, b.CreateMul(m0_128, m1_128))};
+          }
+          llvm::Value* m2 =
+              EmitReadCompressedValue(b, mod.get(), k2, w2, arg_p2, arg_b2,
+                                      arg_sn2, arg_d2, row, assume_safe);
+          llvm::Value* m2_128 = b.CreateSExt(m2, i128);
+          llvm::Value* dp = b.CreateMul(m0_128, b.CreateSub(k0_scaled, m1_128));
+          return {
+              b.CreateAdd(a0, b.CreateMul(dp, b.CreateAdd(k1_scaled, m2_128))),
+              a1};
+        };
 
-  llvm::Value* zero128 = llvm::ConstantInt::get(i128, 0);
-  llvm::Value* final_a0 = nullptr;
-  llvm::Value* final_a1 = nullptr;
-  if (all_inside) {
-    auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
-    auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
-    auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
-    auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
-    b.CreateBr(fast_hdr);
+        llvm::Value* zero128 = llvm::ConstantInt::get(i128, 0);
+        llvm::Value* final_a0 = nullptr;
+        llvm::Value* final_a1 = nullptr;
+        if (all_inside) {
+          auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+          auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+          auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+          auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+          b.CreateBr(fast_hdr);
 
-    b.SetInsertPoint(fast_hdr);
-    auto* row_f = b.CreatePHI(i64, 2);
-    auto* a0_f = b.CreatePHI(i128, 2);
-    auto* a1_f = b.CreatePHI(i128, 2);
-    row_f->addIncoming(b.getInt64(0), entry);
-    a0_f->addIncoming(zero128, entry);
-    a1_f->addIncoming(zero128, entry);
-    b.CreateCondBr(b.CreateICmpULT(row_f, safe_limit), fast_body, tail_hdr);
+          b.SetInsertPoint(fast_hdr);
+          auto* row_f = b.CreatePHI(i64, 2);
+          auto* a0_f = b.CreatePHI(i128, 2);
+          auto* a1_f = b.CreatePHI(i128, 2);
+          row_f->addIncoming(b.getInt64(0), entry);
+          a0_f->addIncoming(zero128, entry);
+          a1_f->addIncoming(zero128, entry);
+          b.CreateCondBr(b.CreateICmpULT(row_f, safe_limit), fast_body,
+                         tail_hdr);
 
-    b.SetInsertPoint(fast_body);
-    auto [na0_f, na1_f] = emit_accum(row_f, a0_f, a1_f, /*assume_safe=*/true);
-    llvm::BasicBlock* flatch = b.GetInsertBlock();
-    row_f->addIncoming(b.CreateAdd(row_f, b.getInt64(1)), flatch);
-    a0_f->addIncoming(na0_f, flatch);
-    a1_f->addIncoming(na1_f, flatch);
-    b.CreateBr(fast_hdr);
+          b.SetInsertPoint(fast_body);
+          auto [na0_f, na1_f] =
+              emit_accum(row_f, a0_f, a1_f, /*assume_safe=*/true);
+          llvm::BasicBlock* flatch = b.GetInsertBlock();
+          row_f->addIncoming(b.CreateAdd(row_f, b.getInt64(1)), flatch);
+          a0_f->addIncoming(na0_f, flatch);
+          a1_f->addIncoming(na1_f, flatch);
+          b.CreateBr(fast_hdr);
 
-    b.SetInsertPoint(tail_hdr);
-    auto* row_t = b.CreatePHI(i64, 2);
-    auto* a0_t = b.CreatePHI(i128, 2);
-    auto* a1_t = b.CreatePHI(i128, 2);
-    row_t->addIncoming(row_f, fast_hdr);
-    a0_t->addIncoming(a0_f, fast_hdr);
-    a1_t->addIncoming(a1_f, fast_hdr);
-    b.CreateCondBr(b.CreateICmpULT(row_t, arg_n), tail_body, exit_bb);
+          b.SetInsertPoint(tail_hdr);
+          auto* row_t = b.CreatePHI(i64, 2);
+          auto* a0_t = b.CreatePHI(i128, 2);
+          auto* a1_t = b.CreatePHI(i128, 2);
+          row_t->addIncoming(row_f, fast_hdr);
+          a0_t->addIncoming(a0_f, fast_hdr);
+          a1_t->addIncoming(a1_f, fast_hdr);
+          b.CreateCondBr(b.CreateICmpULT(row_t, arg_n), tail_body, exit_bb);
 
-    b.SetInsertPoint(tail_body);
-    auto [na0_t, na1_t] = emit_accum(row_t, a0_t, a1_t, /*assume_safe=*/false);
-    llvm::BasicBlock* tlatch = b.GetInsertBlock();
-    row_t->addIncoming(b.CreateAdd(row_t, b.getInt64(1)), tlatch);
-    a0_t->addIncoming(na0_t, tlatch);
-    a1_t->addIncoming(na1_t, tlatch);
-    b.CreateBr(tail_hdr);
-    final_a0 = a0_t;
-    final_a1 = a1_t;
-  } else {
-    llvm::Function* cttz64 =
-        IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-    auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
-    auto* word_load = llvm::BasicBlock::Create(*ctx, "word.load", fn);
-    auto* word_disp = llvm::BasicBlock::Create(*ctx, "word.disp", fn);
-    auto* fbit_hdr = llvm::BasicBlock::Create(*ctx, "fbit.hdr", fn);
-    auto* fbit_body = llvm::BasicBlock::Create(*ctx, "fbit.body", fn);
-    auto* sbit_hdr = llvm::BasicBlock::Create(*ctx, "sbit.hdr", fn);
-    auto* sbit_body = llvm::BasicBlock::Create(*ctx, "sbit.body", fn);
-    auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
+          b.SetInsertPoint(tail_body);
+          auto [na0_t, na1_t] =
+              emit_accum(row_t, a0_t, a1_t, /*assume_safe=*/false);
+          llvm::BasicBlock* tlatch = b.GetInsertBlock();
+          row_t->addIncoming(b.CreateAdd(row_t, b.getInt64(1)), tlatch);
+          a0_t->addIncoming(na0_t, tlatch);
+          a1_t->addIncoming(na1_t, tlatch);
+          b.CreateBr(tail_hdr);
+          final_a0 = a0_t;
+          final_a1 = a1_t;
+        } else {
+          llvm::Function* cttz64 =
+              IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
+          auto* word_load = llvm::BasicBlock::Create(*ctx, "word.load", fn);
+          auto* word_disp = llvm::BasicBlock::Create(*ctx, "word.disp", fn);
+          auto* fbit_hdr = llvm::BasicBlock::Create(*ctx, "fbit.hdr", fn);
+          auto* fbit_body = llvm::BasicBlock::Create(*ctx, "fbit.body", fn);
+          auto* sbit_hdr = llvm::BasicBlock::Create(*ctx, "sbit.hdr", fn);
+          auto* sbit_body = llvm::BasicBlock::Create(*ctx, "sbit.body", fn);
+          auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
 
-    llvm::Value* nwords =
-        b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
-    b.CreateBr(word_hdr);
+          llvm::Value* nwords =
+              b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+          b.CreateBr(word_hdr);
 
-    b.SetInsertPoint(word_hdr);
-    auto* wi = b.CreatePHI(i64, 2);
-    auto* a0_w = b.CreatePHI(i128, 2);
-    auto* a1_w = b.CreatePHI(i128, 2);
-    wi->addIncoming(b.getInt64(0), entry);
-    a0_w->addIncoming(zero128, entry);
-    a1_w->addIncoming(zero128, entry);
-    b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_load, exit_bb);
+          b.SetInsertPoint(word_hdr);
+          auto* wi = b.CreatePHI(i64, 2);
+          auto* a0_w = b.CreatePHI(i128, 2);
+          auto* a1_w = b.CreatePHI(i128, 2);
+          wi->addIncoming(b.getInt64(0), entry);
+          a0_w->addIncoming(zero128, entry);
+          a1_w->addIncoming(zero128, entry);
+          b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_load, exit_bb);
 
-    b.SetInsertPoint(word_load);
-    llvm::Value* wval =
-        b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
-    llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
-    b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next, word_disp);
+          b.SetInsertPoint(word_load);
+          llvm::Value* wval =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
+          llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
+          b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next,
+                         word_disp);
 
-    b.SetInsertPoint(word_disp);
-    llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
-    b.CreateCondBr(b.CreateICmpULE(word_end, safe_limit), fbit_hdr, sbit_hdr);
+          b.SetInsertPoint(word_disp);
+          llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
+          b.CreateCondBr(b.CreateICmpULE(word_end, safe_limit), fbit_hdr,
+                         sbit_hdr);
 
-    b.SetInsertPoint(fbit_hdr);
-    auto* fcur_w = b.CreatePHI(i64, 2);
-    auto* fa0 = b.CreatePHI(i128, 2);
-    auto* fa1 = b.CreatePHI(i128, 2);
-    fcur_w->addIncoming(wval, word_disp);
-    fa0->addIncoming(a0_w, word_disp);
-    fa1->addIncoming(a1_w, word_disp);
-    b.CreateCondBr(b.CreateICmpNE(fcur_w, b.getInt64(0)), fbit_body, word_next);
+          b.SetInsertPoint(fbit_hdr);
+          auto* fcur_w = b.CreatePHI(i64, 2);
+          auto* fa0 = b.CreatePHI(i128, 2);
+          auto* fa1 = b.CreatePHI(i128, 2);
+          fcur_w->addIncoming(wval, word_disp);
+          fa0->addIncoming(a0_w, word_disp);
+          fa1->addIncoming(a1_w, word_disp);
+          b.CreateCondBr(b.CreateICmpNE(fcur_w, b.getInt64(0)), fbit_body,
+                         word_next);
 
-    b.SetInsertPoint(fbit_body);
-    llvm::Value* ftz = b.CreateCall(cttz64, {fcur_w, b.getTrue()});
-    llvm::Value* fnext_w =
-        b.CreateAnd(fcur_w, b.CreateSub(fcur_w, b.getInt64(1)));
-    llvm::Value* frow = b.CreateAdd(row_base, ftz);
-    auto [fna0, fna1] = emit_accum(frow, fa0, fa1, /*assume_safe=*/true);
-    llvm::BasicBlock* fblatch = b.GetInsertBlock();
-    fcur_w->addIncoming(fnext_w, fblatch);
-    fa0->addIncoming(fna0, fblatch);
-    fa1->addIncoming(fna1, fblatch);
-    b.CreateBr(fbit_hdr);
+          b.SetInsertPoint(fbit_body);
+          llvm::Value* ftz = b.CreateCall(cttz64, {fcur_w, b.getTrue()});
+          llvm::Value* fnext_w =
+              b.CreateAnd(fcur_w, b.CreateSub(fcur_w, b.getInt64(1)));
+          llvm::Value* frow = b.CreateAdd(row_base, ftz);
+          auto [fna0, fna1] = emit_accum(frow, fa0, fa1, /*assume_safe=*/true);
+          llvm::BasicBlock* fblatch = b.GetInsertBlock();
+          fcur_w->addIncoming(fnext_w, fblatch);
+          fa0->addIncoming(fna0, fblatch);
+          fa1->addIncoming(fna1, fblatch);
+          b.CreateBr(fbit_hdr);
 
-    b.SetInsertPoint(sbit_hdr);
-    auto* scur_w = b.CreatePHI(i64, 2);
-    auto* sa0 = b.CreatePHI(i128, 2);
-    auto* sa1 = b.CreatePHI(i128, 2);
-    scur_w->addIncoming(wval, word_disp);
-    sa0->addIncoming(a0_w, word_disp);
-    sa1->addIncoming(a1_w, word_disp);
-    b.CreateCondBr(b.CreateICmpNE(scur_w, b.getInt64(0)), sbit_body, word_next);
+          b.SetInsertPoint(sbit_hdr);
+          auto* scur_w = b.CreatePHI(i64, 2);
+          auto* sa0 = b.CreatePHI(i128, 2);
+          auto* sa1 = b.CreatePHI(i128, 2);
+          scur_w->addIncoming(wval, word_disp);
+          sa0->addIncoming(a0_w, word_disp);
+          sa1->addIncoming(a1_w, word_disp);
+          b.CreateCondBr(b.CreateICmpNE(scur_w, b.getInt64(0)), sbit_body,
+                         word_next);
 
-    b.SetInsertPoint(sbit_body);
-    llvm::Value* stz = b.CreateCall(cttz64, {scur_w, b.getTrue()});
-    llvm::Value* snext_w =
-        b.CreateAnd(scur_w, b.CreateSub(scur_w, b.getInt64(1)));
-    llvm::Value* srow = b.CreateAdd(row_base, stz);
-    auto [sna0, sna1] = emit_accum(srow, sa0, sa1, /*assume_safe=*/false);
-    llvm::BasicBlock* sblatch = b.GetInsertBlock();
-    scur_w->addIncoming(snext_w, sblatch);
-    sa0->addIncoming(sna0, sblatch);
-    sa1->addIncoming(sna1, sblatch);
-    b.CreateBr(sbit_hdr);
+          b.SetInsertPoint(sbit_body);
+          llvm::Value* stz = b.CreateCall(cttz64, {scur_w, b.getTrue()});
+          llvm::Value* snext_w =
+              b.CreateAnd(scur_w, b.CreateSub(scur_w, b.getInt64(1)));
+          llvm::Value* srow = b.CreateAdd(row_base, stz);
+          auto [sna0, sna1] = emit_accum(srow, sa0, sa1, /*assume_safe=*/false);
+          llvm::BasicBlock* sblatch = b.GetInsertBlock();
+          scur_w->addIncoming(snext_w, sblatch);
+          sa0->addIncoming(sna0, sblatch);
+          sa1->addIncoming(sna1, sblatch);
+          b.CreateBr(sbit_hdr);
 
-    b.SetInsertPoint(word_next);
-    auto* a0_after = b.CreatePHI(i128, 3);
-    auto* a1_after = b.CreatePHI(i128, 3);
-    a0_after->addIncoming(a0_w, word_load);
-    a0_after->addIncoming(fa0, fbit_hdr);
-    a0_after->addIncoming(sa0, sbit_hdr);
-    a1_after->addIncoming(a1_w, word_load);
-    a1_after->addIncoming(fa1, fbit_hdr);
-    a1_after->addIncoming(sa1, sbit_hdr);
-    wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
-    a0_w->addIncoming(a0_after, word_next);
-    a1_w->addIncoming(a1_after, word_next);
-    b.CreateBr(word_hdr);
-    final_a0 = a0_w;
-    final_a1 = a1_w;
-  }
+          b.SetInsertPoint(word_next);
+          auto* a0_after = b.CreatePHI(i128, 3);
+          auto* a1_after = b.CreatePHI(i128, 3);
+          a0_after->addIncoming(a0_w, word_load);
+          a0_after->addIncoming(fa0, fbit_hdr);
+          a0_after->addIncoming(sa0, sbit_hdr);
+          a1_after->addIncoming(a1_w, word_load);
+          a1_after->addIncoming(fa1, fbit_hdr);
+          a1_after->addIncoming(sa1, sbit_hdr);
+          wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+          a0_w->addIncoming(a0_after, word_next);
+          a1_w->addIncoming(a1_after, word_next);
+          b.CreateBr(word_hdr);
+          final_a0 = a0_w;
+          final_a1 = a1_w;
+        }
 
-  // Single floating-point conversion & division at RowGroup exit!
-  b.SetInsertPoint(exit_bb);
-  llvm::Value* res_f64 = nullptr;
-  if (shape == PaxDoubleAggShape::kSingleCol) {
-    res_f64 = b.CreateFDiv(b.CreateSIToFP(final_a0, f64), arg_f0);
-  } else if (shape == PaxDoubleAggShape::kMulTwoCols) {
-    res_f64 = b.CreateFDiv(b.CreateSIToFP(final_a0, f64),
-                           b.CreateFMul(arg_f0, arg_f1));
-  } else if (need_two_acc) {
-    llvm::Value* t0_d = b.CreateFMul(
-        arg_k0, b.CreateFDiv(b.CreateSIToFP(final_a0, f64), arg_f0));
-    llvm::Value* t1_d = b.CreateFDiv(b.CreateSIToFP(final_a1, f64),
-                                     b.CreateFMul(arg_f0, arg_f1));
-    res_f64 = b.CreateFSub(t0_d, t1_d);
-  } else {
-    llvm::Value* denom = b.CreateFMul(b.CreateFMul(arg_f0, arg_f1), arg_f2);
-    res_f64 = b.CreateFDiv(b.CreateSIToFP(final_a0, f64), denom);
-  }
-  b.CreateRet(res_f64);
+        // Single floating-point conversion & division at RowGroup exit!
+        b.SetInsertPoint(exit_bb);
+        llvm::Value* res_f64 = nullptr;
+        if (shape == PaxDoubleAggShape::kSingleCol) {
+          res_f64 = b.CreateFDiv(b.CreateSIToFP(final_a0, f64), arg_f0);
+        } else if (shape == PaxDoubleAggShape::kMulTwoCols) {
+          res_f64 = b.CreateFDiv(b.CreateSIToFP(final_a0, f64),
+                                 b.CreateFMul(arg_f0, arg_f1));
+        } else if (need_two_acc) {
+          llvm::Value* t0_d = b.CreateFMul(
+              arg_k0, b.CreateFDiv(b.CreateSIToFP(final_a0, f64), arg_f0));
+          llvm::Value* t1_d = b.CreateFDiv(b.CreateSIToFP(final_a1, f64),
+                                           b.CreateFMul(arg_f0, arg_f1));
+          res_f64 = b.CreateFSub(t0_d, t1_d);
+        } else {
+          llvm::Value* denom =
+              b.CreateFMul(b.CreateFMul(arg_f0, arg_f1), arg_f2);
+          res_f64 = b.CreateFDiv(b.CreateSIToFP(final_a0, f64), denom);
+        }
+        b.CreateRet(res_f64);
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("alp_dagg")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "alp_dagg");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_alp_double_agg_cache.emplace(key, owner);
-  auto fn_out = reinterpret_cast<AlpDoubleAggFn>(owner->fn_ptr);
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
   }
-  return fn_out;
+  return KernelLease<AlpDoubleAggFn>(std::move(owner));
 }
 
 // True single-pass Loop-Fused Filter + Aggregate JIT kernel for 1 INT64
@@ -7556,237 +7230,231 @@ using FusedQ6BitWeaveFn = double (*)(
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_fused_q6_cache =
-    *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint64_t, KernelOwnerPtr>(
+        256, 8ULL * 1024 * 1024);
 
-FusedQ6BitWeaveFn GetFusedQ6BitWeaveKernel(uint8_t w_sd, uint8_t w_d0,
-                                           uint8_t w_d1, uint8_t w_ext,
-                                           bool sd_all_inside,
-                                           double* compile_ms) {
+KernelLease<FusedQ6BitWeaveFn> GetFusedQ6BitWeaveKernel(
+    uint8_t w_sd, uint8_t w_d0, uint8_t w_d1, uint8_t w_ext, bool sd_all_inside,
+    double* compile_ms) {
   const uint64_t key = (static_cast<uint64_t>(w_sd) << 25U) |
                        (static_cast<uint64_t>(w_d0) << 17U) |
                        (static_cast<uint64_t>(w_d1) << 9U) |
                        (static_cast<uint64_t>(w_ext) << 1U) |
                        (sd_all_inside ? 1ULL : 0ULL);
-  static thread_local std::unordered_map<uint64_t, FusedQ6BitWeaveFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
+  static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
+                                                     64>
+      tl_cache;
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<FusedQ6BitWeaveFn>(std::move(hit));
   }
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_fused_q6_cache.find(key); it != g_fused_q6_cache.end()) {
-    auto fn = reinterpret_cast<FusedQ6BitWeaveFn>(
-        it->second ? it->second->fn_ptr : nullptr);
-    if (fn != nullptr) {
-      tl_cache.emplace(key, fn);
-    }
-    return fn;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_fused_q6", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
-  llvm::Type* f64 = b.getDoubleTy();
+  bool cache_hit = false;
+  auto owner = g_fused_q6_cache.GetOrCompile(
+      key,
+      [w_sd, w_d0, w_d1, w_ext, sd_all_inside]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_fused_q6", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
+        llvm::Type* f64 = b.getDoubleTy();
 
-  auto* fn_ty = llvm::FunctionType::get(
-      f64,
-      {i32, ptr_ty, i32, i64, i64, ptr_ty, i32, i64, i64, i64, ptr_ty, i32, i64,
-       i64, ptr_ty, i32, i64, f64, ptr_ty},
-      false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "fused_q6", mod.get());
-  for (unsigned idx : {1U, 5U, 10U, 14U}) {
-    fn->addParamAttr(idx, llvm::Attribute::NoAlias);
-    fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
-  }
-  fn->addParamAttr(18, llvm::Attribute::NoAlias);
+        auto* fn_ty = llvm::FunctionType::get(
+            f64,
+            {i32, ptr_ty, i32, i64, i64, ptr_ty, i32, i64, i64, i64, ptr_ty,
+             i32, i64, i64, ptr_ty, i32, i64, f64, ptr_ty},
+            false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "fused_q6", mod.get());
+        for (unsigned idx : {1U, 5U, 10U, 14U}) {
+          fn->addParamAttr(idx, llvm::Attribute::NoAlias);
+          fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
+        }
+        fn->addParamAttr(18, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_n = b.CreateZExt(fn->getArg(0), i64);
-  auto* arg_p_sd = fn->getArg(1);
-  auto* arg_sn_sd = b.CreateZExt(fn->getArg(2), i64);
-  auto* arg_sd_ulo = fn->getArg(3);
-  auto* arg_sd_uspan = fn->getArg(4);
-  auto* arg_p_d0 = fn->getArg(5);
-  auto* arg_sn_d0 = b.CreateZExt(fn->getArg(6), i64);
-  auto* arg_d0_ulo = fn->getArg(7);
-  auto* arg_d0_uspan = fn->getArg(8);
-  auto* arg_d0_base = fn->getArg(9);
-  auto* arg_p_d1 = fn->getArg(10);
-  auto* arg_sn_d1 = b.CreateZExt(fn->getArg(11), i64);
-  auto* arg_d1_ulo = fn->getArg(12);
-  auto* arg_d1_uspan = fn->getArg(13);
-  auto* arg_p_ext = fn->getArg(14);
-  auto* arg_sn_ext = b.CreateZExt(fn->getArg(15), i64);
-  auto* arg_ext_base = fn->getArg(16);
-  auto* arg_inv_denom = fn->getArg(17);
-  auto* arg_out_cnt = fn->getArg(18);
+        b.SetInsertPoint(entry);
+        auto* arg_n = b.CreateZExt(fn->getArg(0), i64);
+        auto* arg_p_sd = fn->getArg(1);
+        auto* arg_sn_sd = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_sd_ulo = fn->getArg(3);
+        auto* arg_sd_uspan = fn->getArg(4);
+        auto* arg_p_d0 = fn->getArg(5);
+        auto* arg_sn_d0 = b.CreateZExt(fn->getArg(6), i64);
+        auto* arg_d0_ulo = fn->getArg(7);
+        auto* arg_d0_uspan = fn->getArg(8);
+        auto* arg_d0_base = fn->getArg(9);
+        auto* arg_p_d1 = fn->getArg(10);
+        auto* arg_sn_d1 = b.CreateZExt(fn->getArg(11), i64);
+        auto* arg_d1_ulo = fn->getArg(12);
+        auto* arg_d1_uspan = fn->getArg(13);
+        auto* arg_p_ext = fn->getArg(14);
+        auto* arg_sn_ext = b.CreateZExt(fn->getArg(15), i64);
+        auto* arg_ext_base = fn->getArg(16);
+        auto* arg_inv_denom = fn->getArg(17);
+        auto* arg_out_cnt = fn->getArg(18);
 
-  auto min_u64 = [&](llvm::Value* a, llvm::Value* c) {
-    return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
-  };
-  llvm::Value* safe_limit = arg_n;
-  if (!sd_all_inside) {
-    safe_limit = min_u64(safe_limit, arg_sn_sd);
-  }
-  safe_limit = min_u64(safe_limit, arg_sn_d0);
-  safe_limit = min_u64(safe_limit, arg_sn_d1);
-  safe_limit = min_u64(safe_limit, arg_sn_ext);
+        auto min_u64 = [&](llvm::Value* a, llvm::Value* c) {
+          return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
+        };
+        llvm::Value* safe_limit = arg_n;
+        if (!sd_all_inside) {
+          safe_limit = min_u64(safe_limit, arg_sn_sd);
+        }
+        safe_limit = min_u64(safe_limit, arg_sn_d0);
+        safe_limit = min_u64(safe_limit, arg_sn_d1);
+        safe_limit = min_u64(safe_limit, arg_sn_ext);
 
-  auto unpack_bw = [&](llvm::Value* ptr, llvm::Value* sn, uint8_t w,
-                       llvm::Value* row, bool assume_safe) -> llvm::Value* {
-    if (assume_safe) {
-      return EmitFastUnpackMsb(b, mod.get(), ptr, row, w);
-    }
-    auto* fbb = llvm::BasicBlock::Create(*ctx, "u.f", fn);
-    auto* sbb = llvm::BasicBlock::Create(*ctx, "u.s", fn);
-    auto* mbb = llvm::BasicBlock::Create(*ctx, "u.m", fn);
-    b.CreateCondBr(b.CreateICmpULT(row, sn), fbb, sbb);
-    b.SetInsertPoint(fbb);
-    llvm::Value* vf = EmitFastUnpackMsb(b, mod.get(), ptr, row, w);
-    b.CreateBr(mbb);
-    b.SetInsertPoint(sbb);
-    llvm::Value* vs = EmitSafeUnpackMsb(b, ptr, row, w);
-    llvm::BasicBlock* slatch = b.GetInsertBlock();
-    b.CreateBr(mbb);
-    b.SetInsertPoint(mbb);
-    auto* phi = b.CreatePHI(i64, 2);
-    phi->addIncoming(vf, fbb);
-    phi->addIncoming(vs, slatch);
-    return phi;
-  };
+        auto unpack_bw = [&](llvm::Value* ptr, llvm::Value* sn, uint8_t w,
+                             llvm::Value* row,
+                             bool assume_safe) -> llvm::Value* {
+          if (assume_safe) {
+            return EmitFastUnpackMsb(b, mod.get(), ptr, row, w);
+          }
+          auto* fbb = llvm::BasicBlock::Create(*ctx, "u.f", fn);
+          auto* sbb = llvm::BasicBlock::Create(*ctx, "u.s", fn);
+          auto* mbb = llvm::BasicBlock::Create(*ctx, "u.m", fn);
+          b.CreateCondBr(b.CreateICmpULT(row, sn), fbb, sbb);
+          b.SetInsertPoint(fbb);
+          llvm::Value* vf = EmitFastUnpackMsb(b, mod.get(), ptr, row, w);
+          b.CreateBr(mbb);
+          b.SetInsertPoint(sbb);
+          llvm::Value* vs = EmitSafeUnpackMsb(b, ptr, row, w);
+          llvm::BasicBlock* slatch = b.GetInsertBlock();
+          b.CreateBr(mbb);
+          b.SetInsertPoint(mbb);
+          auto* phi = b.CreatePHI(i64, 2);
+          phi->addIncoming(vf, fbb);
+          phi->addIncoming(vs, slatch);
+          return phi;
+        };
 
-  auto emit_fused_loop =
-      [&](llvm::Value* start_row, llvm::Value* end_row, llvm::Value* init_cnt,
-          llvm::Value* init_acc, llvm::BasicBlock* pred_bb,
-          llvm::BasicBlock* next_bb, bool assume_safe,
-          const char* pfx) -> std::tuple<llvm::Value*, llvm::Value*,
-                                         llvm::Value*, llvm::BasicBlock*> {
-    auto* hdr = llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".hdr", fn);
-    auto* body = llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".body", fn);
-    auto* chk_d0 = llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".d0", fn);
-    auto* chk_d1 = llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".d1", fn);
-    auto* hit_bb =
-        llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".hit", fn);
-    auto* latch =
-        llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".latch", fn);
+        auto emit_fused_loop = [&](llvm::Value* start_row, llvm::Value* end_row,
+                                   llvm::Value* init_cnt, llvm::Value* init_acc,
+                                   llvm::BasicBlock* pred_bb,
+                                   llvm::BasicBlock* next_bb, bool assume_safe,
+                                   const char* pfx)
+            -> std::tuple<llvm::Value*, llvm::Value*, llvm::Value*,
+                          llvm::BasicBlock*> {
+          auto* hdr =
+              llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".hdr", fn);
+          auto* body =
+              llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".body", fn);
+          auto* chk_d0 =
+              llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".d0", fn);
+          auto* chk_d1 =
+              llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".d1", fn);
+          auto* hit_bb =
+              llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".hit", fn);
+          auto* latch =
+              llvm::BasicBlock::Create(*ctx, std::string(pfx) + ".latch", fn);
 
-    b.SetInsertPoint(pred_bb);
-    b.CreateBr(hdr);
+          b.SetInsertPoint(pred_bb);
+          b.CreateBr(hdr);
 
-    b.SetInsertPoint(hdr);
-    auto* row = b.CreatePHI(i64, 2);
-    auto* cnt = b.CreatePHI(i64, 2);
-    auto* acc = b.CreatePHI(i128, 2);
-    row->addIncoming(start_row, pred_bb);
-    cnt->addIncoming(init_cnt, pred_bb);
-    acc->addIncoming(init_acc, pred_bb);
-    b.CreateCondBr(b.CreateICmpULT(row, end_row), body, next_bb);
+          b.SetInsertPoint(hdr);
+          auto* row = b.CreatePHI(i64, 2);
+          auto* cnt = b.CreatePHI(i64, 2);
+          auto* acc = b.CreatePHI(i128, 2);
+          row->addIncoming(start_row, pred_bb);
+          cnt->addIncoming(init_cnt, pred_bb);
+          acc->addIncoming(init_acc, pred_bb);
+          b.CreateCondBr(b.CreateICmpULT(row, end_row), body, next_bb);
 
-    b.SetInsertPoint(body);
-    llvm::BasicBlock* sd_miss_from = nullptr;
-    if (!sd_all_inside) {
-      llvm::Value* sd_off =
-          unpack_bw(arg_p_sd, arg_sn_sd, w_sd, row, assume_safe);
-      llvm::Value* sd_ok =
-          b.CreateICmpULE(b.CreateSub(sd_off, arg_sd_ulo), arg_sd_uspan);
-      sd_miss_from = b.GetInsertBlock();
-      b.CreateCondBr(sd_ok, chk_d0, latch);
-    } else {
-      b.CreateBr(chk_d0);
-    }
+          b.SetInsertPoint(body);
+          llvm::BasicBlock* sd_miss_from = nullptr;
+          if (!sd_all_inside) {
+            llvm::Value* sd_off =
+                unpack_bw(arg_p_sd, arg_sn_sd, w_sd, row, assume_safe);
+            llvm::Value* sd_ok =
+                b.CreateICmpULE(b.CreateSub(sd_off, arg_sd_ulo), arg_sd_uspan);
+            sd_miss_from = b.GetInsertBlock();
+            b.CreateCondBr(sd_ok, chk_d0, latch);
+          } else {
+            b.CreateBr(chk_d0);
+          }
 
-    b.SetInsertPoint(chk_d0);
-    llvm::Value* d0_off =
-        unpack_bw(arg_p_d0, arg_sn_d0, w_d0, row, assume_safe);
-    llvm::Value* d0_ok =
-        b.CreateICmpULE(b.CreateSub(d0_off, arg_d0_ulo), arg_d0_uspan);
-    llvm::BasicBlock* d0_miss_from = b.GetInsertBlock();
-    b.CreateCondBr(d0_ok, chk_d1, latch);
+          b.SetInsertPoint(chk_d0);
+          llvm::Value* d0_off =
+              unpack_bw(arg_p_d0, arg_sn_d0, w_d0, row, assume_safe);
+          llvm::Value* d0_ok =
+              b.CreateICmpULE(b.CreateSub(d0_off, arg_d0_ulo), arg_d0_uspan);
+          llvm::BasicBlock* d0_miss_from = b.GetInsertBlock();
+          b.CreateCondBr(d0_ok, chk_d1, latch);
 
-    b.SetInsertPoint(chk_d1);
-    llvm::Value* d1_off =
-        unpack_bw(arg_p_d1, arg_sn_d1, w_d1, row, assume_safe);
-    llvm::Value* d1_ok =
-        b.CreateICmpULE(b.CreateSub(d1_off, arg_d1_ulo), arg_d1_uspan);
-    llvm::BasicBlock* d1_miss_from = b.GetInsertBlock();
-    b.CreateCondBr(d1_ok, hit_bb, latch);
+          b.SetInsertPoint(chk_d1);
+          llvm::Value* d1_off =
+              unpack_bw(arg_p_d1, arg_sn_d1, w_d1, row, assume_safe);
+          llvm::Value* d1_ok =
+              b.CreateICmpULE(b.CreateSub(d1_off, arg_d1_ulo), arg_d1_uspan);
+          llvm::BasicBlock* d1_miss_from = b.GetInsertBlock();
+          b.CreateCondBr(d1_ok, hit_bb, latch);
 
-    b.SetInsertPoint(hit_bb);
-    llvm::Value* ext_off =
-        unpack_bw(arg_p_ext, arg_sn_ext, w_ext, row, assume_safe);
-    llvm::Value* m_ext = b.CreateAdd(arg_ext_base, ext_off);
-    llvm::Value* m_d0 = b.CreateAdd(arg_d0_base, d0_off);
-    llvm::Value* prod =
-        b.CreateMul(b.CreateSExt(m_ext, i128), b.CreateSExt(m_d0, i128));
-    llvm::Value* hit_cnt = b.CreateAdd(cnt, b.getInt64(1));
-    llvm::Value* hit_acc = b.CreateAdd(acc, prod);
-    llvm::BasicBlock* hit_from = b.GetInsertBlock();
-    b.CreateBr(latch);
+          b.SetInsertPoint(hit_bb);
+          llvm::Value* ext_off =
+              unpack_bw(arg_p_ext, arg_sn_ext, w_ext, row, assume_safe);
+          llvm::Value* m_ext = b.CreateAdd(arg_ext_base, ext_off);
+          llvm::Value* m_d0 = b.CreateAdd(arg_d0_base, d0_off);
+          llvm::Value* prod =
+              b.CreateMul(b.CreateSExt(m_ext, i128), b.CreateSExt(m_d0, i128));
+          llvm::Value* hit_cnt = b.CreateAdd(cnt, b.getInt64(1));
+          llvm::Value* hit_acc = b.CreateAdd(acc, prod);
+          llvm::BasicBlock* hit_from = b.GetInsertBlock();
+          b.CreateBr(latch);
 
-    b.SetInsertPoint(latch);
-    const unsigned npreds = sd_all_inside ? 3U : 4U;
-    auto* next_cnt = b.CreatePHI(i64, npreds);
-    auto* next_acc = b.CreatePHI(i128, npreds);
-    if (!sd_all_inside) {
-      next_cnt->addIncoming(cnt, sd_miss_from);
-      next_acc->addIncoming(acc, sd_miss_from);
-    }
-    next_cnt->addIncoming(cnt, d0_miss_from);
-    next_acc->addIncoming(acc, d0_miss_from);
-    next_cnt->addIncoming(cnt, d1_miss_from);
-    next_acc->addIncoming(acc, d1_miss_from);
-    next_cnt->addIncoming(hit_cnt, hit_from);
-    next_acc->addIncoming(hit_acc, hit_from);
+          b.SetInsertPoint(latch);
+          const unsigned npreds = sd_all_inside ? 3U : 4U;
+          auto* next_cnt = b.CreatePHI(i64, npreds);
+          auto* next_acc = b.CreatePHI(i128, npreds);
+          if (!sd_all_inside) {
+            next_cnt->addIncoming(cnt, sd_miss_from);
+            next_acc->addIncoming(acc, sd_miss_from);
+          }
+          next_cnt->addIncoming(cnt, d0_miss_from);
+          next_acc->addIncoming(acc, d0_miss_from);
+          next_cnt->addIncoming(cnt, d1_miss_from);
+          next_acc->addIncoming(acc, d1_miss_from);
+          next_cnt->addIncoming(hit_cnt, hit_from);
+          next_acc->addIncoming(hit_acc, hit_from);
 
-    row->addIncoming(b.CreateAdd(row, b.getInt64(1)), latch);
-    cnt->addIncoming(next_cnt, latch);
-    acc->addIncoming(next_acc, latch);
-    b.CreateBr(hdr);
-    return {row, cnt, acc, hdr};
-  };
+          row->addIncoming(b.CreateAdd(row, b.getInt64(1)), latch);
+          cnt->addIncoming(next_cnt, latch);
+          acc->addIncoming(next_acc, latch);
+          b.CreateBr(hdr);
+          return {row, cnt, acc, hdr};
+        };
 
-  auto* tail_bridge = llvm::BasicBlock::Create(*ctx, "tail.bridge", fn);
-  llvm::Value* zero128 = llvm::ConstantInt::get(i128, 0);
-  auto [row_after_fast, cnt_after_fast, acc_after_fast, fast_hdr_bb] =
-      emit_fused_loop(b.getInt64(0), safe_limit, b.getInt64(0), zero128, entry,
-                      tail_bridge, /*assume_safe=*/true, "f");
-  auto [row_after_tail, final_cnt, final_acc, tail_hdr_bb] =
-      emit_fused_loop(row_after_fast, arg_n, cnt_after_fast, acc_after_fast,
-                      tail_bridge, exit_bb, /*assume_safe=*/false, "t");
-  (void)row_after_tail;
-  (void)fast_hdr_bb;
-  (void)tail_hdr_bb;
+        auto* tail_bridge = llvm::BasicBlock::Create(*ctx, "tail.bridge", fn);
+        llvm::Value* zero128 = llvm::ConstantInt::get(i128, 0);
+        auto [row_after_fast, cnt_after_fast, acc_after_fast, fast_hdr_bb] =
+            emit_fused_loop(b.getInt64(0), safe_limit, b.getInt64(0), zero128,
+                            entry, tail_bridge, /*assume_safe=*/true, "f");
+        auto [row_after_tail, final_cnt, final_acc, tail_hdr_bb] =
+            emit_fused_loop(row_after_fast, arg_n, cnt_after_fast,
+                            acc_after_fast, tail_bridge, exit_bb,
+                            /*assume_safe=*/false, "t");
+        (void)row_after_tail;
+        (void)fast_hdr_bb;
+        (void)tail_hdr_bb;
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateStore(final_cnt, arg_out_cnt);
-  b.CreateRet(b.CreateFMul(b.CreateSIToFP(final_acc, f64), arg_inv_denom));
+        b.SetInsertPoint(exit_bb);
+        b.CreateStore(final_cnt, arg_out_cnt);
+        b.CreateRet(
+            b.CreateFMul(b.CreateSIToFP(final_acc, f64), arg_inv_denom));
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("fused_q6")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "fused_q6");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_fused_q6_cache.emplace(key, owner);
-  auto fn_out = reinterpret_cast<FusedQ6BitWeaveFn>(owner->fn_ptr);
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
   }
-  return fn_out;
+  return KernelLease<FusedQ6BitWeaveFn>(std::move(owner));
 }
 
 // Production SQL DOUBLE-domain TPC-H Q1 fused GROUP BY + 6-aggregate JIT
@@ -7926,294 +7594,287 @@ using Q1DoubleFusedFn = void (*)(
 
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_q1_double_cache =
-    *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
+    *new jit_detail::SingleflightJitCache<uint64_t, KernelOwnerPtr>(
+        256, 8ULL * 1024 * 1024);
 
-Q1DoubleFusedFn GetQ1DoubleFusedKernel(uint8_t rf_cw, uint8_t ls_cw,
-                                       ColReadKind qty_k, uint8_t qty_w,
-                                       ColReadKind ext_k, uint8_t ext_w,
-                                       ColReadKind disc_k, uint8_t disc_w,
-                                       ColReadKind tax_k, uint8_t tax_w,
-                                       bool all_inside, double* compile_ms) {
+KernelLease<Q1DoubleFusedFn> GetQ1DoubleFusedKernel(
+    uint8_t rf_cw, uint8_t ls_cw, ColReadKind qty_k, uint8_t qty_w,
+    ColReadKind ext_k, uint8_t ext_w, ColReadKind disc_k, uint8_t disc_w,
+    ColReadKind tax_k, uint8_t tax_w, bool all_inside, double* compile_ms) {
   const auto key =
       pax_jit_detail::Q1DoubleKey(rf_cw, ls_cw, qty_k, qty_w, ext_k, ext_w,
                                   disc_k, disc_w, tax_k, tax_w, all_inside);
 
-  static thread_local std::unordered_map<uint64_t, Q1DoubleFusedFn> tl_cache;
-  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
-    return it->second;
+  static thread_local jit_detail::BoundedTlsJitCache<uint64_t, KernelOwnerPtr,
+                                                     64>
+      tl_cache;
+  if (auto hit = tl_cache.Lookup(key)) {
+    return KernelLease<Q1DoubleFusedFn>(std::move(hit));
   }
-  std::scoped_lock lk(g_pax_jit_mu);
-  if (auto it = g_q1_double_cache.find(key); it != g_q1_double_cache.end()) {
-    auto fn = reinterpret_cast<Q1DoubleFusedFn>(it->second ? it->second->fn_ptr
-                                                           : nullptr);
-    if (fn != nullptr) {
-      tl_cache.emplace(key, fn);
-    }
-    return fn;
-  }
-  const auto t0 = Clock::now();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_q1_dbl", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::Type* i8 = b.getInt8Ty();
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
+  bool cache_hit = false;
+  auto owner = g_q1_double_cache.GetOrCompile(
+      key,
+      [rf_cw, ls_cw, qty_k, qty_w, ext_k, ext_w, disc_k, disc_w, tax_k, tax_w,
+       all_inside]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_q1_dbl", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Type* i8 = b.getInt8Ty();
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
 
-  auto* fn_ty = llvm::FunctionType::get(
-      b.getVoidTy(),
-      {ptr_ty, i32,    ptr_ty, i32, ptr_ty, i32,    ptr_ty, i64, i32,
-       ptr_ty, ptr_ty, i64,    i32, ptr_ty, ptr_ty, i64,    i32, ptr_ty,
-       i64,    ptr_ty, i64,    i32, ptr_ty, i64,    ptr_ty},
-      false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "q1_dbl", mod.get());
-  for (unsigned idx : {0U, 2U, 4U, 6U, 9U, 10U, 13U, 14U, 17U, 19U, 22U}) {
-    fn->addParamAttr(idx, llvm::Attribute::NoAlias);
-    fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
-  }
-  fn->addParamAttr(24, llvm::Attribute::NoAlias);
+        auto* fn_ty = llvm::FunctionType::get(
+            b.getVoidTy(),
+            {ptr_ty, i32,    ptr_ty, i32, ptr_ty, i32,    ptr_ty, i64, i32,
+             ptr_ty, ptr_ty, i64,    i32, ptr_ty, ptr_ty, i64,    i32, ptr_ty,
+             i64,    ptr_ty, i64,    i32, ptr_ty, i64,    ptr_ty},
+            false);
+        llvm::Function* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "q1_dbl", mod.get());
+        for (unsigned idx :
+             {0U, 2U, 4U, 6U, 9U, 10U, 13U, 14U, 17U, 19U, 22U}) {
+          fn->addParamAttr(idx, llvm::Attribute::NoAlias);
+          fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
+        }
+        fn->addParamAttr(24, llvm::Attribute::NoAlias);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* arg_mask = fn->getArg(0);
-  auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
-  auto* arg_rf = fn->getArg(2);
-  auto* arg_rf_sn = b.CreateZExt(fn->getArg(3), i64);
-  auto* arg_ls = fn->getArg(4);
-  auto* arg_ls_sn = b.CreateZExt(fn->getArg(5), i64);
-  auto* arg_qty_p = fn->getArg(6);
-  auto* arg_qty_b = fn->getArg(7);
-  auto* arg_qty_sn = b.CreateZExt(fn->getArg(8), i64);
-  auto* arg_qty_d = fn->getArg(9);
-  auto* arg_ext_p = fn->getArg(10);
-  auto* arg_ext_b = fn->getArg(11);
-  auto* arg_ext_sn = b.CreateZExt(fn->getArg(12), i64);
-  auto* arg_ext_d = fn->getArg(13);
-  auto* arg_disc_p = fn->getArg(14);
-  auto* arg_disc_b = fn->getArg(15);
-  auto* arg_disc_sn = b.CreateZExt(fn->getArg(16), i64);
-  auto* arg_disc_d = fn->getArg(17);
-  auto* arg_disc_scale = fn->getArg(18);
-  auto* arg_tax_p = fn->getArg(19);
-  auto* arg_tax_b = fn->getArg(20);
-  auto* arg_tax_sn = b.CreateZExt(fn->getArg(21), i64);
-  auto* arg_tax_d = fn->getArg(22);
-  auto* arg_tax_scale = fn->getArg(23);
-  auto* arg_slots = fn->getArg(24);
+        b.SetInsertPoint(entry);
+        auto* arg_mask = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_rf = fn->getArg(2);
+        auto* arg_rf_sn = b.CreateZExt(fn->getArg(3), i64);
+        auto* arg_ls = fn->getArg(4);
+        auto* arg_ls_sn = b.CreateZExt(fn->getArg(5), i64);
+        auto* arg_qty_p = fn->getArg(6);
+        auto* arg_qty_b = fn->getArg(7);
+        auto* arg_qty_sn = b.CreateZExt(fn->getArg(8), i64);
+        auto* arg_qty_d = fn->getArg(9);
+        auto* arg_ext_p = fn->getArg(10);
+        auto* arg_ext_b = fn->getArg(11);
+        auto* arg_ext_sn = b.CreateZExt(fn->getArg(12), i64);
+        auto* arg_ext_d = fn->getArg(13);
+        auto* arg_disc_p = fn->getArg(14);
+        auto* arg_disc_b = fn->getArg(15);
+        auto* arg_disc_sn = b.CreateZExt(fn->getArg(16), i64);
+        auto* arg_disc_d = fn->getArg(17);
+        auto* arg_disc_scale = fn->getArg(18);
+        auto* arg_tax_p = fn->getArg(19);
+        auto* arg_tax_b = fn->getArg(20);
+        auto* arg_tax_sn = b.CreateZExt(fn->getArg(21), i64);
+        auto* arg_tax_d = fn->getArg(22);
+        auto* arg_tax_scale = fn->getArg(23);
+        auto* arg_slots = fn->getArg(24);
 
-  // Hoist minimum safe_n across all 6 compressed columns!
-  auto min_u64 = [&](llvm::Value* a, llvm::Value* c) {
-    return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
-  };
-  llvm::Value* safe_limit = arg_n;
-  if (rf_cw > 0) {
-    safe_limit = min_u64(safe_limit, arg_rf_sn);
-  }
-  if (ls_cw > 0) {
-    safe_limit = min_u64(safe_limit, arg_ls_sn);
-  }
-  if (qty_k != ColReadKind::kConst && qty_k != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_qty_sn);
-  }
-  if (ext_k != ColReadKind::kConst && ext_k != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_ext_sn);
-  }
-  if (disc_k != ColReadKind::kConst && disc_k != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_disc_sn);
-  }
-  if (tax_k != ColReadKind::kConst && tax_k != ColReadKind::kPlain) {
-    safe_limit = min_u64(safe_limit, arg_tax_sn);
-  }
+        // Hoist minimum safe_n across all 6 compressed columns!
+        auto min_u64 = [&](llvm::Value* a, llvm::Value* c) {
+          return b.CreateSelect(b.CreateICmpULT(a, c), a, c);
+        };
+        llvm::Value* safe_limit = arg_n;
+        if (rf_cw > 0) {
+          safe_limit = min_u64(safe_limit, arg_rf_sn);
+        }
+        if (ls_cw > 0) {
+          safe_limit = min_u64(safe_limit, arg_ls_sn);
+        }
+        if (qty_k != ColReadKind::kConst && qty_k != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_qty_sn);
+        }
+        if (ext_k != ColReadKind::kConst && ext_k != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_ext_sn);
+        }
+        if (disc_k != ColReadKind::kConst && disc_k != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_disc_sn);
+        }
+        if (tax_k != ColReadKind::kConst && tax_k != ColReadKind::kPlain) {
+          safe_limit = min_u64(safe_limit, arg_tax_sn);
+        }
 
-  auto emit_code_unpack = [&](llvm::Value* ptr, llvm::Value* sn, uint8_t cw,
-                              llvm::Value* row,
-                              bool assume_safe) -> llvm::Value* {
-    if (cw == 0) {
-      return b.getInt64(0);
-    }
-    if (assume_safe) {
-      return EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
-    }
-    auto* fbb = llvm::BasicBlock::Create(*ctx, "c.f", fn);
-    auto* sbb = llvm::BasicBlock::Create(*ctx, "c.s", fn);
-    auto* mbb = llvm::BasicBlock::Create(*ctx, "c.m", fn);
-    b.CreateCondBr(b.CreateICmpULT(row, sn), fbb, sbb);
-    b.SetInsertPoint(fbb);
-    llvm::Value* vf = EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
-    b.CreateBr(mbb);
-    b.SetInsertPoint(sbb);
-    llvm::Value* vs = EmitSafeUnpackMsb(b, ptr, row, cw);
-    llvm::BasicBlock* slatch = b.GetInsertBlock();
-    b.CreateBr(mbb);
-    b.SetInsertPoint(mbb);
-    auto* phi = b.CreatePHI(i64, 2);
-    phi->addIncoming(vf, fbb);
-    phi->addIncoming(vs, slatch);
-    return phi;
-  };
+        auto emit_code_unpack = [&](llvm::Value* ptr, llvm::Value* sn,
+                                    uint8_t cw, llvm::Value* row,
+                                    bool assume_safe) -> llvm::Value* {
+          if (cw == 0) {
+            return b.getInt64(0);
+          }
+          if (assume_safe) {
+            return EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
+          }
+          auto* fbb = llvm::BasicBlock::Create(*ctx, "c.f", fn);
+          auto* sbb = llvm::BasicBlock::Create(*ctx, "c.s", fn);
+          auto* mbb = llvm::BasicBlock::Create(*ctx, "c.m", fn);
+          b.CreateCondBr(b.CreateICmpULT(row, sn), fbb, sbb);
+          b.SetInsertPoint(fbb);
+          llvm::Value* vf = EmitFastUnpackMsb(b, mod.get(), ptr, row, cw);
+          b.CreateBr(mbb);
+          b.SetInsertPoint(sbb);
+          llvm::Value* vs = EmitSafeUnpackMsb(b, ptr, row, cw);
+          llvm::BasicBlock* slatch = b.GetInsertBlock();
+          b.CreateBr(mbb);
+          b.SetInsertPoint(mbb);
+          auto* phi = b.CreatePHI(i64, 2);
+          phi->addIncoming(vf, fbb);
+          phi->addIncoming(vs, slatch);
+          return phi;
+        };
 
-  auto emit_row = [&](llvm::Value* row, bool assume_safe) {
-    llvm::Value* rf_c =
-        emit_code_unpack(arg_rf, arg_rf_sn, rf_cw, row, assume_safe);
-    llvm::Value* ls_c =
-        emit_code_unpack(arg_ls, arg_ls_sn, ls_cw, row, assume_safe);
-    llvm::Value* gid = b.CreateAnd(
-        b.CreateOr(b.CreateShl(rf_c, b.getInt64(2)), ls_c), b.getInt64(15));
-    // sizeof(Q1IntSlot) == 64 -> shift left by 6!
-    llvm::Value* slot_ptr =
-        b.CreateInBoundsGEP(i8, arg_slots, b.CreateShl(gid, b.getInt64(6)));
+        auto emit_row = [&](llvm::Value* row, bool assume_safe) {
+          llvm::Value* rf_c =
+              emit_code_unpack(arg_rf, arg_rf_sn, rf_cw, row, assume_safe);
+          llvm::Value* ls_c =
+              emit_code_unpack(arg_ls, arg_ls_sn, ls_cw, row, assume_safe);
+          llvm::Value* gid =
+              b.CreateAnd(b.CreateOr(b.CreateShl(rf_c, b.getInt64(2)), ls_c),
+                          b.getInt64(15));
+          // sizeof(Q1IntSlot) == 64 -> shift left by 6!
+          llvm::Value* slot_ptr = b.CreateInBoundsGEP(
+              i8, arg_slots, b.CreateShl(gid, b.getInt64(6)));
 
-    llvm::Value* qty = EmitReadCompressedValue(b, mod.get(), qty_k, qty_w,
-                                               arg_qty_p, arg_qty_b, arg_qty_sn,
-                                               arg_qty_d, row, assume_safe);
-    llvm::Value* ext = EmitReadCompressedValue(b, mod.get(), ext_k, ext_w,
-                                               arg_ext_p, arg_ext_b, arg_ext_sn,
-                                               arg_ext_d, row, assume_safe);
-    llvm::Value* disc = EmitReadCompressedValue(
-        b, mod.get(), disc_k, disc_w, arg_disc_p, arg_disc_b, arg_disc_sn,
-        arg_disc_d, row, assume_safe);
-    llvm::Value* tax = EmitReadCompressedValue(b, mod.get(), tax_k, tax_w,
-                                               arg_tax_p, arg_tax_b, arg_tax_sn,
-                                               arg_tax_d, row, assume_safe);
+          llvm::Value* qty = EmitReadCompressedValue(
+              b, mod.get(), qty_k, qty_w, arg_qty_p, arg_qty_b, arg_qty_sn,
+              arg_qty_d, row, assume_safe);
+          llvm::Value* ext = EmitReadCompressedValue(
+              b, mod.get(), ext_k, ext_w, arg_ext_p, arg_ext_b, arg_ext_sn,
+              arg_ext_d, row, assume_safe);
+          llvm::Value* disc = EmitReadCompressedValue(
+              b, mod.get(), disc_k, disc_w, arg_disc_p, arg_disc_b, arg_disc_sn,
+              arg_disc_d, row, assume_safe);
+          llvm::Value* tax = EmitReadCompressedValue(
+              b, mod.get(), tax_k, tax_w, arg_tax_p, arg_tax_b, arg_tax_sn,
+              arg_tax_d, row, assume_safe);
 
-    llvm::Value* dp_i =
-        b.CreateMul(b.CreateSExt(ext, i128),
-                    b.CreateSExt(b.CreateSub(arg_disc_scale, disc), i128));
-    llvm::Value* chg_i =
-        b.CreateMul(dp_i, b.CreateSExt(b.CreateAdd(arg_tax_scale, tax), i128));
+          llvm::Value* dp_i = b.CreateMul(
+              b.CreateSExt(ext, i128),
+              b.CreateSExt(b.CreateSub(arg_disc_scale, disc), i128));
+          llvm::Value* chg_i = b.CreateMul(
+              dp_i, b.CreateSExt(b.CreateAdd(arg_tax_scale, tax), i128));
 
-    auto add_i64 = [&](uint64_t off, llvm::Value* delta) {
-      llvm::Value* p = b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(off));
-      b.CreateStore(b.CreateAdd(b.CreateLoad(i64, p), delta), p);
-    };
-    auto add_i128 = [&](uint64_t off, llvm::Value* delta) {
-      llvm::Value* p = b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(off));
-      b.CreateStore(b.CreateAdd(b.CreateLoad(i128, p), delta), p);
-    };
-    add_i64(0, qty);
-    add_i64(8, ext);
-    add_i64(16, disc);
-    add_i64(24, b.getInt64(1));
-    add_i128(32, dp_i);
-    add_i128(48, chg_i);
-  };
+          auto add_i64 = [&](uint64_t off, llvm::Value* delta) {
+            llvm::Value* p = b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(off));
+            b.CreateStore(b.CreateAdd(b.CreateLoad(i64, p), delta), p);
+          };
+          auto add_i128 = [&](uint64_t off, llvm::Value* delta) {
+            llvm::Value* p = b.CreateInBoundsGEP(i8, slot_ptr, b.getInt64(off));
+            b.CreateStore(b.CreateAdd(b.CreateLoad(i128, p), delta), p);
+          };
+          add_i64(0, qty);
+          add_i64(8, ext);
+          add_i64(16, disc);
+          add_i64(24, b.getInt64(1));
+          add_i128(32, dp_i);
+          add_i128(48, chg_i);
+        };
 
-  if (all_inside) {
-    auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
-    auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
-    auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
-    auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
-    b.CreateBr(fast_hdr);
+        if (all_inside) {
+          auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+          auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+          auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+          auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+          b.CreateBr(fast_hdr);
 
-    b.SetInsertPoint(fast_hdr);
-    auto* row_f = b.CreatePHI(i64, 2);
-    row_f->addIncoming(b.getInt64(0), entry);
-    b.CreateCondBr(b.CreateICmpULT(row_f, safe_limit), fast_body, tail_hdr);
+          b.SetInsertPoint(fast_hdr);
+          auto* row_f = b.CreatePHI(i64, 2);
+          row_f->addIncoming(b.getInt64(0), entry);
+          b.CreateCondBr(b.CreateICmpULT(row_f, safe_limit), fast_body,
+                         tail_hdr);
 
-    b.SetInsertPoint(fast_body);
-    emit_row(row_f, /*assume_safe=*/true);
-    llvm::BasicBlock* flatch = b.GetInsertBlock();
-    row_f->addIncoming(b.CreateAdd(row_f, b.getInt64(1)), flatch);
-    b.CreateBr(fast_hdr);
+          b.SetInsertPoint(fast_body);
+          emit_row(row_f, /*assume_safe=*/true);
+          llvm::BasicBlock* flatch = b.GetInsertBlock();
+          row_f->addIncoming(b.CreateAdd(row_f, b.getInt64(1)), flatch);
+          b.CreateBr(fast_hdr);
 
-    b.SetInsertPoint(tail_hdr);
-    auto* row_t = b.CreatePHI(i64, 2);
-    row_t->addIncoming(row_f, fast_hdr);
-    b.CreateCondBr(b.CreateICmpULT(row_t, arg_n), tail_body, exit_bb);
+          b.SetInsertPoint(tail_hdr);
+          auto* row_t = b.CreatePHI(i64, 2);
+          row_t->addIncoming(row_f, fast_hdr);
+          b.CreateCondBr(b.CreateICmpULT(row_t, arg_n), tail_body, exit_bb);
 
-    b.SetInsertPoint(tail_body);
-    emit_row(row_t, /*assume_safe=*/false);
-    llvm::BasicBlock* tlatch = b.GetInsertBlock();
-    row_t->addIncoming(b.CreateAdd(row_t, b.getInt64(1)), tlatch);
-    b.CreateBr(tail_hdr);
-  } else {
-    llvm::Function* cttz64 =
-        IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-    auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
-    auto* word_load = llvm::BasicBlock::Create(*ctx, "word.load", fn);
-    auto* word_disp = llvm::BasicBlock::Create(*ctx, "word.disp", fn);
-    auto* fbit_hdr = llvm::BasicBlock::Create(*ctx, "fbit.hdr", fn);
-    auto* fbit_body = llvm::BasicBlock::Create(*ctx, "fbit.body", fn);
-    auto* sbit_hdr = llvm::BasicBlock::Create(*ctx, "sbit.hdr", fn);
-    auto* sbit_body = llvm::BasicBlock::Create(*ctx, "sbit.body", fn);
-    auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
+          b.SetInsertPoint(tail_body);
+          emit_row(row_t, /*assume_safe=*/false);
+          llvm::BasicBlock* tlatch = b.GetInsertBlock();
+          row_t->addIncoming(b.CreateAdd(row_t, b.getInt64(1)), tlatch);
+          b.CreateBr(tail_hdr);
+        } else {
+          llvm::Function* cttz64 =
+              IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
+          auto* word_load = llvm::BasicBlock::Create(*ctx, "word.load", fn);
+          auto* word_disp = llvm::BasicBlock::Create(*ctx, "word.disp", fn);
+          auto* fbit_hdr = llvm::BasicBlock::Create(*ctx, "fbit.hdr", fn);
+          auto* fbit_body = llvm::BasicBlock::Create(*ctx, "fbit.body", fn);
+          auto* sbit_hdr = llvm::BasicBlock::Create(*ctx, "sbit.hdr", fn);
+          auto* sbit_body = llvm::BasicBlock::Create(*ctx, "sbit.body", fn);
+          auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
 
-    llvm::Value* nwords =
-        b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
-    b.CreateBr(word_hdr);
-    b.SetInsertPoint(word_hdr);
-    auto* wi = b.CreatePHI(i64, 2);
-    wi->addIncoming(b.getInt64(0), entry);
-    b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_load, exit_bb);
-    b.SetInsertPoint(word_load);
-    llvm::Value* wval =
-        b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
-    llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
-    b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next, word_disp);
-    b.SetInsertPoint(word_disp);
-    llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
-    b.CreateCondBr(b.CreateICmpULE(word_end, safe_limit), fbit_hdr, sbit_hdr);
+          llvm::Value* nwords =
+              b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+          b.CreateBr(word_hdr);
+          b.SetInsertPoint(word_hdr);
+          auto* wi = b.CreatePHI(i64, 2);
+          wi->addIncoming(b.getInt64(0), entry);
+          b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_load, exit_bb);
+          b.SetInsertPoint(word_load);
+          llvm::Value* wval =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, arg_mask, wi));
+          llvm::Value* row_base = b.CreateShl(wi, b.getInt64(6));
+          b.CreateCondBr(b.CreateICmpEQ(wval, b.getInt64(0)), word_next,
+                         word_disp);
+          b.SetInsertPoint(word_disp);
+          llvm::Value* word_end = b.CreateAdd(row_base, b.getInt64(64));
+          b.CreateCondBr(b.CreateICmpULE(word_end, safe_limit), fbit_hdr,
+                         sbit_hdr);
 
-    b.SetInsertPoint(fbit_hdr);
-    auto* fcur_w = b.CreatePHI(i64, 2);
-    fcur_w->addIncoming(wval, word_disp);
-    b.CreateCondBr(b.CreateICmpNE(fcur_w, b.getInt64(0)), fbit_body, word_next);
-    b.SetInsertPoint(fbit_body);
-    llvm::Value* ftz = b.CreateCall(cttz64, {fcur_w, b.getTrue()});
-    llvm::Value* fnext_w =
-        b.CreateAnd(fcur_w, b.CreateSub(fcur_w, b.getInt64(1)));
-    llvm::Value* frow = b.CreateAdd(row_base, ftz);
-    emit_row(frow, /*assume_safe=*/true);
-    llvm::BasicBlock* fblatch = b.GetInsertBlock();
-    fcur_w->addIncoming(fnext_w, fblatch);
-    b.CreateBr(fbit_hdr);
+          b.SetInsertPoint(fbit_hdr);
+          auto* fcur_w = b.CreatePHI(i64, 2);
+          fcur_w->addIncoming(wval, word_disp);
+          b.CreateCondBr(b.CreateICmpNE(fcur_w, b.getInt64(0)), fbit_body,
+                         word_next);
+          b.SetInsertPoint(fbit_body);
+          llvm::Value* ftz = b.CreateCall(cttz64, {fcur_w, b.getTrue()});
+          llvm::Value* fnext_w =
+              b.CreateAnd(fcur_w, b.CreateSub(fcur_w, b.getInt64(1)));
+          llvm::Value* frow = b.CreateAdd(row_base, ftz);
+          emit_row(frow, /*assume_safe=*/true);
+          llvm::BasicBlock* fblatch = b.GetInsertBlock();
+          fcur_w->addIncoming(fnext_w, fblatch);
+          b.CreateBr(fbit_hdr);
 
-    b.SetInsertPoint(sbit_hdr);
-    auto* scur_w = b.CreatePHI(i64, 2);
-    scur_w->addIncoming(wval, word_disp);
-    b.CreateCondBr(b.CreateICmpNE(scur_w, b.getInt64(0)), sbit_body, word_next);
-    b.SetInsertPoint(sbit_body);
-    llvm::Value* stz = b.CreateCall(cttz64, {scur_w, b.getTrue()});
-    llvm::Value* snext_w =
-        b.CreateAnd(scur_w, b.CreateSub(scur_w, b.getInt64(1)));
-    llvm::Value* srow = b.CreateAdd(row_base, stz);
-    emit_row(srow, /*assume_safe=*/false);
-    llvm::BasicBlock* sblatch = b.GetInsertBlock();
-    scur_w->addIncoming(snext_w, sblatch);
-    b.CreateBr(sbit_hdr);
+          b.SetInsertPoint(sbit_hdr);
+          auto* scur_w = b.CreatePHI(i64, 2);
+          scur_w->addIncoming(wval, word_disp);
+          b.CreateCondBr(b.CreateICmpNE(scur_w, b.getInt64(0)), sbit_body,
+                         word_next);
+          b.SetInsertPoint(sbit_body);
+          llvm::Value* stz = b.CreateCall(cttz64, {scur_w, b.getTrue()});
+          llvm::Value* snext_w =
+              b.CreateAnd(scur_w, b.CreateSub(scur_w, b.getInt64(1)));
+          llvm::Value* srow = b.CreateAdd(row_base, stz);
+          emit_row(srow, /*assume_safe=*/false);
+          llvm::BasicBlock* sblatch = b.GetInsertBlock();
+          scur_w->addIncoming(snext_w, sblatch);
+          b.CreateBr(sbit_hdr);
 
-    b.SetInsertPoint(word_next);
-    wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
-    b.CreateBr(word_hdr);
-  }
+          b.SetInsertPoint(word_next);
+          wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+          b.CreateBr(word_hdr);
+        }
 
-  b.SetInsertPoint(exit_bb);
-  b.CreateRetVoid();
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
 
-  auto owner = std::make_shared<KernelOwner>();
-  owner->jit = CompileModuleO3(std::move(mod), std::move(ctx));
-  if (owner->jit) {
-    if (auto sym = owner->jit->lookup("q1_dbl")) {
-      owner->fn_ptr = sym->toPtr<void*>();
-    } else {
-      llvm::consumeError(sym.takeError());
-    }
-  }
-  owner->compile_ms =
-      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-  if (compile_ms != nullptr) {
+        return CompileKernelOwner(std::move(mod), std::move(ctx), "q1_dbl");
+      },
+      KernelOwnerBytes, &cache_hit);
+  if (!cache_hit && owner && compile_ms != nullptr) {
     *compile_ms += owner->compile_ms;
   }
-  g_q1_double_cache.emplace(key, owner);
-  auto fn_out = reinterpret_cast<Q1DoubleFusedFn>(owner->fn_ptr);
-  if (fn_out != nullptr) {
-    tl_cache.emplace(key, fn_out);
+  if (owner && owner->fn_ptr != nullptr) {
+    tl_cache.Insert(key, owner);
   }
-  return fn_out;
+  return KernelLease<Q1DoubleFusedFn>(std::move(owner));
 }
 
 #endif  // TINYLAMB_HAS_LLVM
@@ -8245,311 +7906,323 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregate(
       (threads > 1 && rg_count >= 16)
           ? std::min<size_t>(static_cast<size_t>(threads), rg_count)
           : 1;
-  struct WorkerAcc {
+  struct alignas(64) WorkerAcc {
     uint64_t count{0};
     double sum{0.0};
     PaxJitStats stats;
   };
   std::vector<WorkerAcc> accs(nworkers);
+  alignas(64) std::atomic<uint32_t> next_rg{0};
+  constexpr uint32_t kMorselRgs = 4;
 
   auto run_worker = [&](size_t wid) {
-    const auto begin = static_cast<uint32_t>((wid * rg_count) / nworkers);
-    const auto end = static_cast<uint32_t>(((wid + 1) * rg_count) / nworkers);
     auto& acc = accs[wid];
     std::array<uint64_t, 16> mask_words{};
     std::vector<int64_t> fb_buf;
     std::vector<int64_t> b0, b1, b2;
 
-    for (uint32_t g = begin; g < end; ++g) {
-      const uint32_t n = f.row_counts[g];
-      if (n == 0) {
-        continue;
+    while (true) {
+      const uint32_t begin =
+          next_rg.fetch_add(kMorselRgs, std::memory_order_relaxed);
+      if (begin >= rg_count) {
+        break;
       }
-
-      bool pruned = false;
-      bool all_inside = dbl_preds.empty() && str_preds.empty();
-      for (size_t pi = 0; pi < int_preds.size(); ++pi) {
-        const int zm =
-            ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]);
-        if (zm == 0) {
-          pruned = true;
-          break;
+      const uint32_t end = std::min(rg_count, begin + kMorselRgs);
+      for (uint32_t g = begin; g < end; ++g) {
+        const uint32_t n = f.row_counts[g];
+        if (n == 0) {
+          continue;
         }
-        if (zm != 1) {
-          all_inside = false;
-        }
-      }
-      if (pruned) {
-        ++acc.stats.rgs_pruned_empty;
-        continue;
-      }
 
-#ifdef TINYLAMB_HAS_LLVM
-      // True single-pass Loop-Fused Filter + Aggregate fast path for TPC-H Q6
-      // shape: 1 INT64 BitWeave predicate + 2 kAlp-BitWeave DOUBLE predicates +
-      // kMulTwoCols where agg.col1 matches one of the DOUBLE filter columns.
-      if (int_preds.size() == 1 && dbl_preds.size() == 2 && str_preds.empty() &&
-          agg.shape == PaxDoubleAggShape::kMulTwoCols &&
-          (agg.col1 == dbl_preds[0].col || agg.col1 == dbl_preds[1].col) &&
-          !chunk.CellHasNull(g, int_preds[0].col) &&
-          !chunk.CellHasNull(g, dbl_preds[0].col) &&
-          !chunk.CellHasNull(g, dbl_preds[1].col) &&
-          !chunk.CellHasNull(g, agg.col0)) {
-        const size_t d0_idx = (agg.col1 == dbl_preds[0].col) ? 0 : 1;
-        const size_t d1_idx = 1 - d0_idx;
-        const int sd_zm =
-            ClassifyZoneMap(chunk, g, int_preds[0].col, int_ranges[0]);
-        const bool sd_all_in = (sd_zm == 1);
-        const RegionSlice sd_reg = GetRegionSlice(chunk, g, int_preds[0].col);
-        const auto d0_alp =
-            ParseZeroExcAlp(GetRegionSlice(chunk, g, dbl_preds[d0_idx].col));
-        const auto d1_alp =
-            ParseZeroExcAlp(GetRegionSlice(chunk, g, dbl_preds[d1_idx].col));
-        const auto ext_alp =
-            ParseZeroExcAlp(GetRegionSlice(chunk, g, agg.col0));
-        if ((sd_all_in || (sd_reg.scheme == PaxChunk::Scheme::kBitWeave &&
-                           sd_reg.Size() >= 9)) &&
-            d0_alp.valid && d0_alp.backend == PaxChunk::Scheme::kBitWeave &&
-            d0_alp.inner.Size() >= 9 && d1_alp.valid &&
-            d1_alp.backend == PaxChunk::Scheme::kBitWeave &&
-            d1_alp.inner.Size() >= 9 && ext_alp.valid &&
-            ext_alp.backend == PaxChunk::Scheme::kBitWeave &&
-            ext_alp.inner.Size() >= 9) {
-          ClosedRange r_d0{}, r_d1{};
-          if (DoubleRangeToAlpMantissaRange(dbl_preds[d0_idx], d0_alp.exp,
-                                            &r_d0) &&
-              DoubleRangeToAlpMantissaRange(dbl_preds[d1_idx], d1_alp.exp,
-                                            &r_d1)) {
-            if (r_d0.empty || r_d1.empty) {
-              ++acc.stats.rgs_pruned_empty;
-              continue;
-            }
-            const uint8_t w_sd =
-                sd_all_in ? 0 : static_cast<uint8_t>(sd_reg.begin[8]);
-            const auto w_d0 = static_cast<uint8_t>(d0_alp.inner.begin[8]);
-            const auto w_d1 = static_cast<uint8_t>(d1_alp.inner.begin[8]);
-            const auto w_ext = static_cast<uint8_t>(ext_alp.inner.begin[8]);
-            if ((sd_all_in || (w_sd >= 1 && w_sd <= 56)) && w_d0 >= 1 &&
-                w_d0 <= 56 && w_d1 >= 1 && w_d1 <= 56 && w_ext >= 1 &&
-                w_ext <= 56) {
-              uint64_t sd_ulo = 0, sd_uhi = 0;
-              int sd_proj = 1;
-              if (!sd_all_in) {
-                const auto sd_base =
-                    static_cast<int64_t>(ReadBE64(sd_reg.begin));
-                sd_proj = ProjectRangeToOffset(int_ranges[0], sd_base,
-                                               (uint64_t{1} << w_sd) - 1ULL,
-                                               &sd_ulo, &sd_uhi);
-              }
-              const auto d0_base =
-                  static_cast<int64_t>(ReadBE64(d0_alp.inner.begin));
-              uint64_t d0_ulo = 0, d0_uhi = 0;
-              const int d0_proj = ProjectRangeToOffset(
-                  r_d0, d0_base, (uint64_t{1} << w_d0) - 1ULL, &d0_ulo,
-                  &d0_uhi);
-              const auto d1_base =
-                  static_cast<int64_t>(ReadBE64(d1_alp.inner.begin));
-              uint64_t d1_ulo = 0, d1_uhi = 0;
-              const int d1_proj = ProjectRangeToOffset(
-                  r_d1, d1_base, (uint64_t{1} << w_d1) - 1ULL, &d1_ulo,
-                  &d1_uhi);
-              if (sd_proj == 0 || d0_proj == 0 || d1_proj == 0) {
-                ++acc.stats.rgs_pruned_empty;
-                continue;
-              }
-              if (sd_proj > 0 && d0_proj > 0 && d1_proj > 0) {
-                if (d0_proj == 1) {
-                  d0_ulo = 0;
-                  d0_uhi = (uint64_t{1} << w_d0) - 1ULL;
-                }
-                if (d1_proj == 1) {
-                  d1_ulo = 0;
-                  d1_uhi = (uint64_t{1} << w_d1) - 1ULL;
-                }
-                const bool eff_sd_all = (sd_all_in || sd_proj == 1);
-                if (auto fn = GetFusedQ6BitWeaveKernel(
-                        eff_sd_all ? 0 : w_sd, w_d0, w_d1, w_ext, eff_sd_all,
-                        &acc.stats.compile_ms)) {
-                  const uint32_t sn_sd =
-                      eff_sd_all
-                          ? n
-                          : SafeBitUnpackCount(sd_reg.Size() - 9, n, w_sd);
-                  const uint32_t sn_d0 =
-                      SafeBitUnpackCount(d0_alp.inner.Size() - 9, n, w_d0);
-                  const uint32_t sn_d1 =
-                      SafeBitUnpackCount(d1_alp.inner.Size() - 9, n, w_d1);
-                  const uint32_t sn_ext =
-                      SafeBitUnpackCount(ext_alp.inner.Size() - 9, n, w_ext);
-                  const auto ext_base =
-                      static_cast<int64_t>(ReadBE64(ext_alp.inner.begin));
-                  const double inv_denom =
-                      1.0 / (kAlpPow10[ext_alp.exp] * kAlpPow10[d0_alp.exp]);
-                  uint64_t rg_cnt = 0;
-                  acc.sum += fn(
-                      n,
-                      eff_sd_all
-                          ? nullptr
-                          : reinterpret_cast<const uint8_t*>(sd_reg.begin + 9),
-                      sn_sd, sd_ulo, sd_uhi - sd_ulo,
-                      reinterpret_cast<const uint8_t*>(d0_alp.inner.begin + 9),
-                      sn_d0, d0_ulo, d0_uhi - d0_ulo, d0_base,
-                      reinterpret_cast<const uint8_t*>(d1_alp.inner.begin + 9),
-                      sn_d1, d1_ulo, d1_uhi - d1_ulo,
-                      reinterpret_cast<const uint8_t*>(ext_alp.inner.begin + 9),
-                      sn_ext, ext_base, inv_denom, &rg_cnt);
-                  acc.count += rg_cnt;
-                  ++acc.stats.rgs_jit_executed;
-                  continue;
-                }
-              }
-            }
-          }
-        }
-      }
-#endif
-
-      uint32_t alive = n;
-      if (!all_inside) {
-        bool has_mask = false;
+        bool pruned = false;
+        bool all_inside = dbl_preds.empty() && str_preds.empty();
         for (size_t pi = 0; pi < int_preds.size(); ++pi) {
-          if (ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]) ==
-              1) {
-            continue;
-          }
-          alive = EvalIntPredToMask(chunk, g, int_preds[pi], int_ranges[pi],
-                                    has_mask, mask_words.data(), &acc.stats,
-                                    &fb_buf);
-          has_mask = true;
-          if (alive == 0) {
+          const int zm =
+              ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]);
+          if (zm == 0) {
+            pruned = true;
             break;
           }
-        }
-#ifdef TINYLAMB_HAS_LLVM
-        if (alive > 0) {
-          for (const auto& dp : dbl_preds) {
-            alive = EvalDoublePredToMask(
-                chunk, g, dp, has_mask, mask_words.data(), &acc.stats, &fb_buf);
-            has_mask = true;
-            if (alive == 0) {
-              break;
-            }
+          if (zm != 1) {
+            all_inside = false;
           }
         }
-#endif
-        if (alive > 0) {
-          for (const auto& sp : str_preds) {
-            alive = EvalVarcharInToMask(chunk, g, sp, has_mask,
-                                        mask_words.data(), &acc.stats);
-            has_mask = true;
-            if (alive == 0) {
-              break;
-            }
-          }
-        }
-        if (alive == 0) {
+        if (pruned) {
           ++acc.stats.rgs_pruned_empty;
           continue;
         }
-        if (alive == n) {
-          all_inside = true;
-        }
-      }
-
-      acc.count += alive;
-      if (agg.shape == PaxDoubleAggShape::kCountStar) {
-        ++acc.stats.rgs_jit_executed;
-        continue;
-      }
 
 #ifdef TINYLAMB_HAS_LLVM
-      const int need_cols =
-          (agg.shape == PaxDoubleAggShape::kSingleCol) ? 1
-          : (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol)
-              ? 3
-              : 2;
-      CompressedDoubleColDesc d0{}, d1{}, d2{};
-      std::array<int64_t, 64> dict0{}, dict1{}, dict2{};
-      const bool ok0 = !chunk.CellHasNull(g, agg.col0) &&
-                       PrepareCompressedDoubleCol(
-                           GetRegionSlice(chunk, g, agg.col0), &d0, &dict0);
-      const bool ok1 = need_cols < 2 ||
-                       (!chunk.CellHasNull(g, agg.col1) &&
-                        PrepareCompressedDoubleCol(
-                            GetRegionSlice(chunk, g, agg.col1), &d1, &dict1));
-      const bool ok2 = need_cols < 3 ||
-                       (!chunk.CellHasNull(g, agg.col2) &&
-                        PrepareCompressedDoubleCol(
-                            GetRegionSlice(chunk, g, agg.col2), &d2, &dict2));
-      const bool consts_ok =
-          agg.shape != PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol ||
-          (AlpScaledConstIsExactInt64(agg.k0, d1.factor) &&
-           AlpScaledConstIsExactInt64(agg.k1, d2.factor));
-      if (ok0 && ok1 && ok2 && consts_ok) {
-        if (auto fn = GetAlpDoubleAggKernel(
-                agg.shape, d0.mantissa.kind, d0.mantissa.width,
-                d1.mantissa.kind, d1.mantissa.width, d2.mantissa.kind,
-                d2.mantissa.width, all_inside, &acc.stats.compile_ms)) {
-          acc.sum +=
-              fn(mask_words.data(), n, d0.mantissa.payload, d0.mantissa.base,
-                 d0.mantissa.safe_n, d0.mantissa.dict_vals, d0.factor,
-                 d1.mantissa.payload, d1.mantissa.base, d1.mantissa.safe_n,
-                 d1.mantissa.dict_vals, d1.factor, d2.mantissa.payload,
-                 d2.mantissa.base, d2.mantissa.safe_n, d2.mantissa.dict_vals,
-                 d2.factor, agg.k0, agg.k1);
+        // True single-pass Loop-Fused Filter + Aggregate fast path for TPC-H Q6
+        // shape: 1 INT64 BitWeave predicate + 2 kAlp-BitWeave DOUBLE predicates
+        // + kMulTwoCols where agg.col1 matches one of the DOUBLE filter
+        // columns.
+        if (int_preds.size() == 1 && dbl_preds.size() == 2 &&
+            str_preds.empty() && agg.shape == PaxDoubleAggShape::kMulTwoCols &&
+            (agg.col1 == dbl_preds[0].col || agg.col1 == dbl_preds[1].col) &&
+            !chunk.CellHasNull(g, int_preds[0].col) &&
+            !chunk.CellHasNull(g, dbl_preds[0].col) &&
+            !chunk.CellHasNull(g, dbl_preds[1].col) &&
+            !chunk.CellHasNull(g, agg.col0)) {
+          const size_t d0_idx = (agg.col1 == dbl_preds[0].col) ? 0 : 1;
+          const size_t d1_idx = 1 - d0_idx;
+          const int sd_zm =
+              ClassifyZoneMap(chunk, g, int_preds[0].col, int_ranges[0]);
+          const bool sd_all_in = (sd_zm == 1);
+          const RegionSlice sd_reg = GetRegionSlice(chunk, g, int_preds[0].col);
+          const auto d0_alp =
+              ParseZeroExcAlp(GetRegionSlice(chunk, g, dbl_preds[d0_idx].col));
+          const auto d1_alp =
+              ParseZeroExcAlp(GetRegionSlice(chunk, g, dbl_preds[d1_idx].col));
+          const auto ext_alp =
+              ParseZeroExcAlp(GetRegionSlice(chunk, g, agg.col0));
+          if ((sd_all_in || (sd_reg.scheme == PaxChunk::Scheme::kBitWeave &&
+                             sd_reg.Size() >= 9)) &&
+              d0_alp.valid && d0_alp.backend == PaxChunk::Scheme::kBitWeave &&
+              d0_alp.inner.Size() >= 9 && d1_alp.valid &&
+              d1_alp.backend == PaxChunk::Scheme::kBitWeave &&
+              d1_alp.inner.Size() >= 9 && ext_alp.valid &&
+              ext_alp.backend == PaxChunk::Scheme::kBitWeave &&
+              ext_alp.inner.Size() >= 9) {
+            ClosedRange r_d0{}, r_d1{};
+            if (DoubleRangeToAlpMantissaRange(dbl_preds[d0_idx], d0_alp.exp,
+                                              &r_d0) &&
+                DoubleRangeToAlpMantissaRange(dbl_preds[d1_idx], d1_alp.exp,
+                                              &r_d1)) {
+              if (r_d0.empty || r_d1.empty) {
+                ++acc.stats.rgs_pruned_empty;
+                continue;
+              }
+              const uint8_t w_sd =
+                  sd_all_in ? 0 : static_cast<uint8_t>(sd_reg.begin[8]);
+              const auto w_d0 = static_cast<uint8_t>(d0_alp.inner.begin[8]);
+              const auto w_d1 = static_cast<uint8_t>(d1_alp.inner.begin[8]);
+              const auto w_ext = static_cast<uint8_t>(ext_alp.inner.begin[8]);
+              if ((sd_all_in || (w_sd >= 1 && w_sd <= 56)) && w_d0 >= 1 &&
+                  w_d0 <= 56 && w_d1 >= 1 && w_d1 <= 56 && w_ext >= 1 &&
+                  w_ext <= 56) {
+                uint64_t sd_ulo = 0, sd_uhi = 0;
+                int sd_proj = 1;
+                if (!sd_all_in) {
+                  const auto sd_base =
+                      static_cast<int64_t>(ReadBE64(sd_reg.begin));
+                  sd_proj = ProjectRangeToOffset(int_ranges[0], sd_base,
+                                                 (uint64_t{1} << w_sd) - 1ULL,
+                                                 &sd_ulo, &sd_uhi);
+                }
+                const auto d0_base =
+                    static_cast<int64_t>(ReadBE64(d0_alp.inner.begin));
+                uint64_t d0_ulo = 0, d0_uhi = 0;
+                const int d0_proj = ProjectRangeToOffset(
+                    r_d0, d0_base, (uint64_t{1} << w_d0) - 1ULL, &d0_ulo,
+                    &d0_uhi);
+                const auto d1_base =
+                    static_cast<int64_t>(ReadBE64(d1_alp.inner.begin));
+                uint64_t d1_ulo = 0, d1_uhi = 0;
+                const int d1_proj = ProjectRangeToOffset(
+                    r_d1, d1_base, (uint64_t{1} << w_d1) - 1ULL, &d1_ulo,
+                    &d1_uhi);
+                if (sd_proj == 0 || d0_proj == 0 || d1_proj == 0) {
+                  ++acc.stats.rgs_pruned_empty;
+                  continue;
+                }
+                if (sd_proj > 0 && d0_proj > 0 && d1_proj > 0) {
+                  if (d0_proj == 1) {
+                    d0_ulo = 0;
+                    d0_uhi = (uint64_t{1} << w_d0) - 1ULL;
+                  }
+                  if (d1_proj == 1) {
+                    d1_ulo = 0;
+                    d1_uhi = (uint64_t{1} << w_d1) - 1ULL;
+                  }
+                  const bool eff_sd_all = (sd_all_in || sd_proj == 1);
+                  if (auto fn = GetFusedQ6BitWeaveKernel(
+                          eff_sd_all ? 0 : w_sd, w_d0, w_d1, w_ext, eff_sd_all,
+                          &acc.stats.compile_ms)) {
+                    const uint32_t sn_sd =
+                        eff_sd_all
+                            ? n
+                            : SafeBitUnpackCount(sd_reg.Size() - 9, n, w_sd);
+                    const uint32_t sn_d0 =
+                        SafeBitUnpackCount(d0_alp.inner.Size() - 9, n, w_d0);
+                    const uint32_t sn_d1 =
+                        SafeBitUnpackCount(d1_alp.inner.Size() - 9, n, w_d1);
+                    const uint32_t sn_ext =
+                        SafeBitUnpackCount(ext_alp.inner.Size() - 9, n, w_ext);
+                    const auto ext_base =
+                        static_cast<int64_t>(ReadBE64(ext_alp.inner.begin));
+                    const double inv_denom =
+                        1.0 / (kAlpPow10[ext_alp.exp] * kAlpPow10[d0_alp.exp]);
+                    uint64_t rg_cnt = 0;
+                    acc.sum += fn(n,
+                                  eff_sd_all ? nullptr
+                                             : reinterpret_cast<const uint8_t*>(
+                                                   sd_reg.begin + 9),
+                                  sn_sd, sd_ulo, sd_uhi - sd_ulo,
+                                  reinterpret_cast<const uint8_t*>(
+                                      d0_alp.inner.begin + 9),
+                                  sn_d0, d0_ulo, d0_uhi - d0_ulo, d0_base,
+                                  reinterpret_cast<const uint8_t*>(
+                                      d1_alp.inner.begin + 9),
+                                  sn_d1, d1_ulo, d1_uhi - d1_ulo,
+                                  reinterpret_cast<const uint8_t*>(
+                                      ext_alp.inner.begin + 9),
+                                  sn_ext, ext_base, inv_denom, &rg_cnt);
+                    acc.count += rg_cnt;
+                    ++acc.stats.rgs_jit_executed;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
+#endif
+
+        uint32_t alive = n;
+        if (!all_inside) {
+          bool has_mask = false;
+          for (size_t pi = 0; pi < int_preds.size(); ++pi) {
+            if (ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]) ==
+                1) {
+              continue;
+            }
+            alive = EvalIntPredToMask(chunk, g, int_preds[pi], int_ranges[pi],
+                                      has_mask, mask_words.data(), &acc.stats,
+                                      &fb_buf);
+            has_mask = true;
+            if (alive == 0) {
+              break;
+            }
+          }
+#ifdef TINYLAMB_HAS_LLVM
+          if (alive > 0) {
+            for (const auto& dp : dbl_preds) {
+              alive =
+                  EvalDoublePredToMask(chunk, g, dp, has_mask,
+                                       mask_words.data(), &acc.stats, &fb_buf);
+              has_mask = true;
+              if (alive == 0) {
+                break;
+              }
+            }
+          }
+#endif
+          if (alive > 0) {
+            for (const auto& sp : str_preds) {
+              alive = EvalVarcharInToMask(chunk, g, sp, has_mask,
+                                          mask_words.data(), &acc.stats);
+              has_mask = true;
+              if (alive == 0) {
+                break;
+              }
+            }
+          }
+          if (alive == 0) {
+            ++acc.stats.rgs_pruned_empty;
+            continue;
+          }
+          if (alive == n) {
+            all_inside = true;
+          }
+        }
+
+        acc.count += alive;
+        if (agg.shape == PaxDoubleAggShape::kCountStar) {
           ++acc.stats.rgs_jit_executed;
           continue;
         }
-      }
+
+#ifdef TINYLAMB_HAS_LLVM
+        const int need_cols =
+            (agg.shape == PaxDoubleAggShape::kSingleCol) ? 1
+            : (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol)
+                ? 3
+                : 2;
+        CompressedDoubleColDesc d0{}, d1{}, d2{};
+        std::array<int64_t, 64> dict0{}, dict1{}, dict2{};
+        const bool ok0 = !chunk.CellHasNull(g, agg.col0) &&
+                         PrepareCompressedDoubleCol(
+                             GetRegionSlice(chunk, g, agg.col0), &d0, &dict0);
+        const bool ok1 = need_cols < 2 ||
+                         (!chunk.CellHasNull(g, agg.col1) &&
+                          PrepareCompressedDoubleCol(
+                              GetRegionSlice(chunk, g, agg.col1), &d1, &dict1));
+        const bool ok2 = need_cols < 3 ||
+                         (!chunk.CellHasNull(g, agg.col2) &&
+                          PrepareCompressedDoubleCol(
+                              GetRegionSlice(chunk, g, agg.col2), &d2, &dict2));
+        const bool consts_ok =
+            agg.shape != PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol ||
+            (AlpScaledConstIsExactInt64(agg.k0, d1.factor) &&
+             AlpScaledConstIsExactInt64(agg.k1, d2.factor));
+        if (ok0 && ok1 && ok2 && consts_ok) {
+          if (auto fn = GetAlpDoubleAggKernel(
+                  agg.shape, d0.mantissa.kind, d0.mantissa.width,
+                  d1.mantissa.kind, d1.mantissa.width, d2.mantissa.kind,
+                  d2.mantissa.width, all_inside, &acc.stats.compile_ms)) {
+            acc.sum +=
+                fn(mask_words.data(), n, d0.mantissa.payload, d0.mantissa.base,
+                   d0.mantissa.safe_n, d0.mantissa.dict_vals, d0.factor,
+                   d1.mantissa.payload, d1.mantissa.base, d1.mantissa.safe_n,
+                   d1.mantissa.dict_vals, d1.factor, d2.mantissa.payload,
+                   d2.mantissa.base, d2.mantissa.safe_n, d2.mantissa.dict_vals,
+                   d2.factor, agg.k0, agg.k1);
+            ++acc.stats.rgs_jit_executed;
+            continue;
+          }
+        }
 #endif
 
-      // Verified fallback via raw double bits decode
-      const uint64_t col_bytes = static_cast<uint64_t>(n) * sizeof(double);
-      b0.resize(n);
-      chunk.DecodeInt64ColumnRg(agg.col0, g, b0.data());
-      RecordFallbackDecomp(&acc.stats,
-                           GetRegionSlice(chunk, g, agg.col0).scheme,
-                           PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
-                           /*bump_rg=*/true);
-      if (agg.shape != PaxDoubleAggShape::kSingleCol) {
-        b1.resize(n);
-        chunk.DecodeInt64ColumnRg(agg.col1, g, b1.data());
+        // Verified fallback via raw double bits decode
+        const uint64_t col_bytes = static_cast<uint64_t>(n) * sizeof(double);
+        b0.resize(n);
+        chunk.DecodeInt64ColumnRg(agg.col0, g, b0.data());
         RecordFallbackDecomp(&acc.stats,
-                             GetRegionSlice(chunk, g, agg.col1).scheme,
+                             GetRegionSlice(chunk, g, agg.col0).scheme,
                              PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
-                             /*bump_rg=*/false);
-      }
-      if (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
-        b2.resize(n);
-        chunk.DecodeInt64ColumnRg(agg.col2, g, b2.data());
-        RecordFallbackDecomp(&acc.stats,
-                             GetRegionSlice(chunk, g, agg.col2).scheme,
-                             PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
-                             /*bump_rg=*/false);
-      }
-      const uint32_t nwords = (n + 63) / 64;
-      for (uint32_t wi = 0; wi < nwords; ++wi) {
-        uint64_t w = all_inside
-                         ? ((n - (wi * 64) >= 64)
-                                ? ~0ULL
-                                : ((uint64_t{1} << (n - wi * 64)) - 1ULL))
-                         : mask_words[wi];
-        while (w != 0) {
-          const auto bit = static_cast<uint32_t>(std::countr_zero(w));
-          w &= w - 1;
-          const uint32_t row = (wi * 64) + bit;
-          double v0 = 0.0, v1 = 0.0, v2 = 0.0;
-          std::memcpy(&v0, &b0[row], sizeof(v0));
-          if (agg.shape == PaxDoubleAggShape::kSingleCol) {
-            acc.sum += v0;
-          } else {
-            std::memcpy(&v1, &b1[row], sizeof(v1));
-            if (agg.shape == PaxDoubleAggShape::kMulTwoCols) {
-              acc.sum += v0 * v1;
-            } else if (agg.shape == PaxDoubleAggShape::kMulConstMinusCol) {
-              acc.sum += v0 * (agg.k0 - v1);
+                             /*bump_rg=*/true);
+        if (agg.shape != PaxDoubleAggShape::kSingleCol) {
+          b1.resize(n);
+          chunk.DecodeInt64ColumnRg(agg.col1, g, b1.data());
+          RecordFallbackDecomp(&acc.stats,
+                               GetRegionSlice(chunk, g, agg.col1).scheme,
+                               PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
+                               /*bump_rg=*/false);
+        }
+        if (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
+          b2.resize(n);
+          chunk.DecodeInt64ColumnRg(agg.col2, g, b2.data());
+          RecordFallbackDecomp(&acc.stats,
+                               GetRegionSlice(chunk, g, agg.col2).scheme,
+                               PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
+                               /*bump_rg=*/false);
+        }
+        const uint32_t nwords = (n + 63) / 64;
+        for (uint32_t wi = 0; wi < nwords; ++wi) {
+          uint64_t w = all_inside
+                           ? ((n - (wi * 64) >= 64)
+                                  ? ~0ULL
+                                  : ((uint64_t{1} << (n - wi * 64)) - 1ULL))
+                           : mask_words[wi];
+          while (w != 0) {
+            const auto bit = static_cast<uint32_t>(std::countr_zero(w));
+            w &= w - 1;
+            const uint32_t row = (wi * 64) + bit;
+            double v0 = 0.0, v1 = 0.0, v2 = 0.0;
+            std::memcpy(&v0, &b0[row], sizeof(v0));
+            if (agg.shape == PaxDoubleAggShape::kSingleCol) {
+              acc.sum += v0;
             } else {
-              std::memcpy(&v2, &b2[row], sizeof(v2));
-              acc.sum += v0 * (agg.k0 - v1) * (agg.k1 + v2);
+              std::memcpy(&v1, &b1[row], sizeof(v1));
+              if (agg.shape == PaxDoubleAggShape::kMulTwoCols) {
+                acc.sum += v0 * v1;
+              } else if (agg.shape == PaxDoubleAggShape::kMulConstMinusCol) {
+                acc.sum += v0 * (agg.k0 - v1);
+              } else {
+                std::memcpy(&v2, &b2[row], sizeof(v2));
+                acc.sum += v0 * (agg.k0 - v1) * (agg.k1 + v2);
+              }
             }
           }
         }
@@ -8601,136 +8274,146 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
       (threads > 1 && rg_count >= 16)
           ? std::min<size_t>(static_cast<size_t>(threads), rg_count)
           : 1;
-  struct WorkerQ1 {
+  struct alignas(64) WorkerQ1 {
     std::map<std::pair<std::string, std::string>, PaxJitQ1DoubleGroup> groups;
     PaxJitStats stats;
   };
   std::vector<WorkerQ1> workers(nworkers);
+  alignas(64) std::atomic<uint32_t> next_rg{0};
+  constexpr uint32_t kMorselRgs = 4;
 
   auto run_worker = [&](size_t wid) {
-    const auto begin = static_cast<uint32_t>((wid * rg_count) / nworkers);
-    const auto end = static_cast<uint32_t>(((wid + 1) * rg_count) / nworkers);
     auto& w = workers[wid];
     std::array<uint64_t, 16> mask_words{};
     std::vector<int64_t> fb_buf;
 
-    for (uint32_t g = begin; g < end; ++g) {
-      const uint32_t n = f.row_counts[g];
-      if (n == 0) {
-        continue;
+    while (true) {
+      const uint32_t begin =
+          next_rg.fetch_add(kMorselRgs, std::memory_order_relaxed);
+      if (begin >= rg_count) {
+        break;
       }
+      const uint32_t end = std::min(rg_count, begin + kMorselRgs);
+      for (uint32_t g = begin; g < end; ++g) {
+        const uint32_t n = f.row_counts[g];
+        if (n == 0) {
+          continue;
+        }
 
-      const int zm = ClassifyZoneMap(chunk, g, col_shipdate, sd_range);
-      if (zm == 0) {
-        ++w.stats.rgs_pruned_empty;
-        continue;
-      }
-      bool all_inside = (zm == 1);
-      uint32_t alive_rows = n;
-      if (!all_inside) {
-        const uint32_t alive =
-            EvalIntPredToMask(chunk, g, sd_pred, sd_range, false,
-                              mask_words.data(), &w.stats, &fb_buf);
-        if (alive == 0) {
+        const int zm = ClassifyZoneMap(chunk, g, col_shipdate, sd_range);
+        if (zm == 0) {
           ++w.stats.rgs_pruned_empty;
           continue;
         }
-        alive_rows = alive;
-        if (alive == n) {
-          all_inside = true;
+        bool all_inside = (zm == 1);
+        uint32_t alive_rows = n;
+        if (!all_inside) {
+          const uint32_t alive =
+              EvalIntPredToMask(chunk, g, sd_pred, sd_range, false,
+                                mask_words.data(), &w.stats, &fb_buf);
+          if (alive == 0) {
+            ++w.stats.rgs_pruned_empty;
+            continue;
+          }
+          alive_rows = alive;
+          if (alive == n) {
+            all_inside = true;
+          }
         }
-      }
 
 #ifdef TINYLAMB_HAS_LLVM
-      const RegionSlice rf_reg = GetRegionSlice(chunk, g, col_returnflag);
-      const RegionSlice ls_reg = GetRegionSlice(chunk, g, col_linestatus);
-      if ((rf_reg.scheme == PaxChunk::Scheme::kOpDict ||
-           rf_reg.scheme == PaxChunk::Scheme::kDict) &&
-          (ls_reg.scheme == PaxChunk::Scheme::kOpDict ||
-           ls_reg.scheme == PaxChunk::Scheme::kDict) &&
-          !chunk.CellHasNull(g, col_returnflag) &&
-          !chunk.CellHasNull(g, col_linestatus) &&
-          !chunk.CellHasNull(g, col_quantity) &&
-          !chunk.CellHasNull(g, col_extendedprice) &&
-          !chunk.CellHasNull(g, col_discount) &&
-          !chunk.CellHasNull(g, col_tax)) {
-        const auto rf_pd = ParseVarcharDict(rf_reg);
-        const auto ls_pd = ParseVarcharDict(ls_reg);
-        CompressedDoubleColDesc qty_d{}, ext_d{}, disc_d{}, tax_d{};
-        std::array<int64_t, 64> qdict{}, edict{}, ddict{}, tdict{};
-        if (rf_pd.valid && ls_pd.valid && rf_pd.ncodes > 0 &&
-            rf_pd.ncodes <= 4 && ls_pd.ncodes > 0 && ls_pd.ncodes <= 4 &&
-            PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_quantity),
-                                       &qty_d, &qdict) &&
-            PrepareCompressedDoubleCol(
-                GetRegionSlice(chunk, g, col_extendedprice), &ext_d, &edict) &&
-            PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_discount),
-                                       &disc_d, &ddict) &&
-            PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_tax),
-                                       &tax_d, &tdict)) {
-          const auto disc_scale =
-              static_cast<int64_t>(std::llround(disc_d.factor));
-          const auto tax_scale =
-              static_cast<int64_t>(std::llround(tax_d.factor));
-          if (Q1DoubleMantissasFit(qty_d.mantissa, ext_d.mantissa,
-                                   disc_d.mantissa, disc_scale, tax_d.mantissa,
-                                   tax_scale, alive_rows)) {
-            if (auto fn = GetQ1DoubleFusedKernel(
-                    rf_pd.cw, ls_pd.cw, qty_d.mantissa.kind,
-                    qty_d.mantissa.width, ext_d.mantissa.kind,
-                    ext_d.mantissa.width, disc_d.mantissa.kind,
-                    disc_d.mantissa.width, tax_d.mantissa.kind,
-                    tax_d.mantissa.width, all_inside, &w.stats.compile_ms)) {
-              std::array<Q1IntSlot, 16> slots{};
-              const uint32_t rf_sn =
-                  SafeBitUnpackCount(rf_pd.codes_bytes, n, rf_pd.cw);
-              const uint32_t ls_sn =
-                  SafeBitUnpackCount(ls_pd.codes_bytes, n, ls_pd.cw);
-              fn(mask_words.data(), n, rf_pd.codes, rf_sn, ls_pd.codes, ls_sn,
-                 qty_d.mantissa.payload, qty_d.mantissa.base,
-                 qty_d.mantissa.safe_n, qty_d.mantissa.dict_vals,
-                 ext_d.mantissa.payload, ext_d.mantissa.base,
-                 ext_d.mantissa.safe_n, ext_d.mantissa.dict_vals,
-                 disc_d.mantissa.payload, disc_d.mantissa.base,
-                 disc_d.mantissa.safe_n, disc_d.mantissa.dict_vals, disc_scale,
-                 tax_d.mantissa.payload, tax_d.mantissa.base,
-                 tax_d.mantissa.safe_n, tax_d.mantissa.dict_vals, tax_scale,
-                 slots.data());
-              const double inv_qty = 1.0 / qty_d.factor;
-              const double inv_ext = 1.0 / ext_d.factor;
-              const double inv_disc = 1.0 / disc_d.factor;
-              const double inv_dp = 1.0 / (ext_d.factor * disc_d.factor);
-              const double inv_chg =
-                  1.0 / (ext_d.factor * disc_d.factor * tax_d.factor);
-              for (uint16_t rfc = 0; rfc < rf_pd.ncodes; ++rfc) {
-                for (uint16_t lsc = 0; lsc < ls_pd.ncodes; ++lsc) {
-                  const auto& s = slots[(rfc << 2U) | lsc];
-                  if (s.count == 0) {
-                    continue;
+        const RegionSlice rf_reg = GetRegionSlice(chunk, g, col_returnflag);
+        const RegionSlice ls_reg = GetRegionSlice(chunk, g, col_linestatus);
+        if ((rf_reg.scheme == PaxChunk::Scheme::kOpDict ||
+             rf_reg.scheme == PaxChunk::Scheme::kDict) &&
+            (ls_reg.scheme == PaxChunk::Scheme::kOpDict ||
+             ls_reg.scheme == PaxChunk::Scheme::kDict) &&
+            !chunk.CellHasNull(g, col_returnflag) &&
+            !chunk.CellHasNull(g, col_linestatus) &&
+            !chunk.CellHasNull(g, col_quantity) &&
+            !chunk.CellHasNull(g, col_extendedprice) &&
+            !chunk.CellHasNull(g, col_discount) &&
+            !chunk.CellHasNull(g, col_tax)) {
+          const auto rf_pd = ParseVarcharDict(rf_reg);
+          const auto ls_pd = ParseVarcharDict(ls_reg);
+          CompressedDoubleColDesc qty_d{}, ext_d{}, disc_d{}, tax_d{};
+          std::array<int64_t, 64> qdict{}, edict{}, ddict{}, tdict{};
+          if (rf_pd.valid && ls_pd.valid && rf_pd.ncodes > 0 &&
+              rf_pd.ncodes <= 4 && ls_pd.ncodes > 0 && ls_pd.ncodes <= 4 &&
+              PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_quantity),
+                                         &qty_d, &qdict) &&
+              PrepareCompressedDoubleCol(
+                  GetRegionSlice(chunk, g, col_extendedprice), &ext_d,
+                  &edict) &&
+              PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_discount),
+                                         &disc_d, &ddict) &&
+              PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_tax),
+                                         &tax_d, &tdict)) {
+            const auto disc_scale =
+                static_cast<int64_t>(std::llround(disc_d.factor));
+            const auto tax_scale =
+                static_cast<int64_t>(std::llround(tax_d.factor));
+            if (Q1DoubleMantissasFit(qty_d.mantissa, ext_d.mantissa,
+                                     disc_d.mantissa, disc_scale,
+                                     tax_d.mantissa, tax_scale, alive_rows)) {
+              if (auto fn = GetQ1DoubleFusedKernel(
+                      rf_pd.cw, ls_pd.cw, qty_d.mantissa.kind,
+                      qty_d.mantissa.width, ext_d.mantissa.kind,
+                      ext_d.mantissa.width, disc_d.mantissa.kind,
+                      disc_d.mantissa.width, tax_d.mantissa.kind,
+                      tax_d.mantissa.width, all_inside, &w.stats.compile_ms)) {
+                std::array<Q1IntSlot, 16> slots{};
+                const uint32_t rf_sn =
+                    SafeBitUnpackCount(rf_pd.codes_bytes, n, rf_pd.cw);
+                const uint32_t ls_sn =
+                    SafeBitUnpackCount(ls_pd.codes_bytes, n, ls_pd.cw);
+                fn(mask_words.data(), n, rf_pd.codes, rf_sn, ls_pd.codes, ls_sn,
+                   qty_d.mantissa.payload, qty_d.mantissa.base,
+                   qty_d.mantissa.safe_n, qty_d.mantissa.dict_vals,
+                   ext_d.mantissa.payload, ext_d.mantissa.base,
+                   ext_d.mantissa.safe_n, ext_d.mantissa.dict_vals,
+                   disc_d.mantissa.payload, disc_d.mantissa.base,
+                   disc_d.mantissa.safe_n, disc_d.mantissa.dict_vals,
+                   disc_scale, tax_d.mantissa.payload, tax_d.mantissa.base,
+                   tax_d.mantissa.safe_n, tax_d.mantissa.dict_vals, tax_scale,
+                   slots.data());
+                const double inv_qty = 1.0 / qty_d.factor;
+                const double inv_ext = 1.0 / ext_d.factor;
+                const double inv_disc = 1.0 / disc_d.factor;
+                const double inv_dp = 1.0 / (ext_d.factor * disc_d.factor);
+                const double inv_chg =
+                    1.0 / (ext_d.factor * disc_d.factor * tax_d.factor);
+                for (uint16_t rfc = 0; rfc < rf_pd.ncodes; ++rfc) {
+                  for (uint16_t lsc = 0; lsc < ls_pd.ncodes; ++lsc) {
+                    const auto& s = slots[(rfc << 2U) | lsc];
+                    if (s.count == 0) {
+                      continue;
+                    }
+                    auto& dst = w.groups[{std::string(rf_pd.entries[rfc]),
+                                          std::string(ls_pd.entries[lsc])}];
+                    if (dst.count_order == 0) {
+                      dst.returnflag = std::string(rf_pd.entries[rfc]);
+                      dst.linestatus = std::string(ls_pd.entries[lsc]);
+                    }
+                    dst.sum_qty += static_cast<double>(s.sum_qty) * inv_qty;
+                    dst.sum_base_price +=
+                        static_cast<double>(s.sum_ext) * inv_ext;
+                    dst.sum_disc_price +=
+                        static_cast<double>(s.sum_dp) * inv_dp;
+                    dst.sum_charge += static_cast<double>(s.sum_chg) * inv_chg;
+                    dst.sum_disc += static_cast<double>(s.sum_disc) * inv_disc;
+                    dst.count_order += static_cast<uint64_t>(s.count);
                   }
-                  auto& dst = w.groups[{std::string(rf_pd.entries[rfc]),
-                                        std::string(ls_pd.entries[lsc])}];
-                  if (dst.count_order == 0) {
-                    dst.returnflag = std::string(rf_pd.entries[rfc]);
-                    dst.linestatus = std::string(ls_pd.entries[lsc]);
-                  }
-                  dst.sum_qty += static_cast<double>(s.sum_qty) * inv_qty;
-                  dst.sum_base_price +=
-                      static_cast<double>(s.sum_ext) * inv_ext;
-                  dst.sum_disc_price += static_cast<double>(s.sum_dp) * inv_dp;
-                  dst.sum_charge += static_cast<double>(s.sum_chg) * inv_chg;
-                  dst.sum_disc += static_cast<double>(s.sum_disc) * inv_disc;
-                  dst.count_order += static_cast<uint64_t>(s.count);
                 }
+                ++w.stats.rgs_jit_executed;
+                continue;
               }
-              ++w.stats.rgs_jit_executed;
-              continue;
             }
           }
         }
-      }
 #endif
-      ++w.stats.rgs_fallback;
+        ++w.stats.rgs_fallback;
+      }
     }
   };
 
@@ -8805,113 +8488,126 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndices(
       (threads > 1 && rg_count >= 16)
           ? std::min<size_t>(static_cast<size_t>(threads), rg_count)
           : 1;
-  struct WorkerRows {
-    std::vector<uint32_t> rows;
+  struct alignas(64) WorkerRows {
     PaxJitStats stats;
   };
   std::vector<WorkerRows> workers(nworkers);
+  constexpr uint32_t kMorselRgs = 4;
+  const uint32_t num_morsels = (rg_count + kMorselRgs - 1U) / kMorselRgs;
+  std::vector<std::vector<uint32_t>> morsel_rows(num_morsels);
+  alignas(64) std::atomic<uint32_t> next_morsel{0};
 
   auto run_worker = [&](size_t wid) {
-    const auto begin = static_cast<uint32_t>((wid * rg_count) / nworkers);
-    const auto end = static_cast<uint32_t>(((wid + 1) * rg_count) / nworkers);
     auto& w = workers[wid];
     std::array<uint64_t, 16> mask_words{};
     std::vector<int64_t> fb_buf;
 
-    for (uint32_t g = begin; g < end; ++g) {
-      const uint32_t n = f.row_counts[g];
-      if (n == 0) {
-        continue;
+    while (true) {
+      const uint32_t mid = next_morsel.fetch_add(1U, std::memory_order_relaxed);
+      if (mid >= num_morsels) {
+        break;
       }
+      const uint32_t begin = mid * kMorselRgs;
+      const uint32_t end = std::min(rg_count, begin + kMorselRgs);
+      std::vector<uint32_t> local_rows;
 
-      bool pruned = false;
-      bool all_inside = dbl_preds.empty() && str_preds.empty();
-      for (size_t pi = 0; pi < int_preds.size(); ++pi) {
-        const int zm =
-            ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]);
-        if (zm == 0) {
-          pruned = true;
-          break;
+      for (uint32_t g = begin; g < end; ++g) {
+        const uint32_t n = f.row_counts[g];
+        if (n == 0) {
+          continue;
         }
-        if (zm != 1) {
-          all_inside = false;
-        }
-      }
-      if (pruned) {
-        ++w.stats.rgs_pruned_empty;
-        continue;
-      }
 
-      uint32_t alive = n;
-      if (!all_inside) {
-        bool has_mask = false;
-        // Evaluate VARCHAR OpDict predicates first (1-3 bit codes, ultra-fast
-        // and highly selective on TPC-H Q19/Q12), then INT64/DATE, then DOUBLE!
-        for (const auto& sp : str_preds) {
-          alive = EvalVarcharInToMask(chunk, g, sp, has_mask, mask_words.data(),
-                                      &w.stats);
-          has_mask = true;
-          if (alive == 0) {
+        bool pruned = false;
+        bool all_inside = dbl_preds.empty() && str_preds.empty();
+        for (size_t pi = 0; pi < int_preds.size(); ++pi) {
+          const int zm =
+              ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]);
+          if (zm == 0) {
+            pruned = true;
             break;
           }
-        }
-        if (alive > 0) {
-          for (size_t pi = 0; pi < int_preds.size(); ++pi) {
-            if (ClassifyZoneMap(chunk, g, int_preds[pi].col, int_ranges[pi]) ==
-                1) {
-              continue;
-            }
-            alive = EvalIntPredToMask(chunk, g, int_preds[pi], int_ranges[pi],
-                                      has_mask, mask_words.data(), &w.stats,
-                                      &fb_buf);
-            has_mask = true;
-            if (alive == 0) {
-              break;
-            }
+          if (zm != 1) {
+            all_inside = false;
           }
         }
-#ifdef TINYLAMB_HAS_LLVM
-        if (alive > 0) {
-          for (const auto& dp : dbl_preds) {
-            alive = EvalDoublePredToMask(chunk, g, dp, has_mask,
-                                         mask_words.data(), &w.stats, &fb_buf);
-            has_mask = true;
-            if (alive == 0) {
-              break;
-            }
-          }
-        }
-#endif
-        if (alive == 0) {
+        if (pruned) {
           ++w.stats.rgs_pruned_empty;
           continue;
         }
-        if (alive == n) {
-          all_inside = true;
-        }
-      }
 
-      const uint32_t base = rg_starts[g];
-      if (all_inside) {
-        ++w.stats.rgs_pruned_full;
-        const size_t old_sz = w.rows.size();
-        w.rows.resize(old_sz + n);
-        for (uint32_t i = 0; i < n; ++i) {
-          w.rows[old_sz + i] = base + i;
+        uint32_t alive = n;
+        if (!all_inside) {
+          bool has_mask = false;
+          // Evaluate VARCHAR OpDict predicates first (1-3 bit codes, ultra-fast
+          // and highly selective on TPC-H Q19/Q12), then INT64/DATE, then
+          // DOUBLE!
+          for (const auto& sp : str_preds) {
+            alive = EvalVarcharInToMask(chunk, g, sp, has_mask,
+                                        mask_words.data(), &w.stats);
+            has_mask = true;
+            if (alive == 0) {
+              break;
+            }
+          }
+          if (alive > 0) {
+            for (size_t pi = 0; pi < int_preds.size(); ++pi) {
+              if (ClassifyZoneMap(chunk, g, int_preds[pi].col,
+                                  int_ranges[pi]) == 1) {
+                continue;
+              }
+              alive = EvalIntPredToMask(chunk, g, int_preds[pi], int_ranges[pi],
+                                        has_mask, mask_words.data(), &w.stats,
+                                        &fb_buf);
+              has_mask = true;
+              if (alive == 0) {
+                break;
+              }
+            }
+          }
+#ifdef TINYLAMB_HAS_LLVM
+          if (alive > 0) {
+            for (const auto& dp : dbl_preds) {
+              alive = EvalDoublePredToMask(
+                  chunk, g, dp, has_mask, mask_words.data(), &w.stats, &fb_buf);
+              has_mask = true;
+              if (alive == 0) {
+                break;
+              }
+            }
+          }
+#endif
+          if (alive == 0) {
+            ++w.stats.rgs_pruned_empty;
+            continue;
+          }
+          if (alive == n) {
+            all_inside = true;
+          }
         }
-      } else {
-        ++w.stats.rgs_jit_executed;
-        const uint32_t nwords = (n + 63) / 64;
-        for (uint32_t wi = 0; wi < nwords; ++wi) {
-          uint64_t word = mask_words[wi];
-          const uint32_t row_base = base + (wi * 64);
-          while (word != 0) {
-            const auto bit = static_cast<uint32_t>(std::countr_zero(word));
-            word &= word - 1;
-            w.rows.push_back(row_base + bit);
+
+        const uint32_t base = rg_starts[g];
+        if (all_inside) {
+          ++w.stats.rgs_pruned_full;
+          const size_t old_sz = local_rows.size();
+          local_rows.resize(old_sz + n);
+          for (uint32_t i = 0; i < n; ++i) {
+            local_rows[old_sz + i] = base + i;
+          }
+        } else {
+          ++w.stats.rgs_jit_executed;
+          const uint32_t nwords = (n + 63) / 64;
+          for (uint32_t wi = 0; wi < nwords; ++wi) {
+            uint64_t word = mask_words[wi];
+            const uint32_t row_base = base + (wi * 64);
+            while (word != 0) {
+              const auto bit = static_cast<uint32_t>(std::countr_zero(word));
+              word &= word - 1;
+              local_rows.push_back(row_base + bit);
+            }
           }
         }
       }
+      morsel_rows[mid] = std::move(local_rows);
     }
   };
 
@@ -8923,12 +8619,14 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndices(
 
   size_t total_out = 0;
   for (const auto& w : workers) {
-    total_out += w.rows.size();
     res.stats.Merge(w.stats);
   }
+  for (const auto& mr : morsel_rows) {
+    total_out += mr.size();
+  }
   res.row_indices.reserve(total_out);
-  for (const auto& w : workers) {
-    res.row_indices.insert(res.row_indices.end(), w.rows.begin(), w.rows.end());
+  for (const auto& mr : morsel_rows) {
+    res.row_indices.insert(res.row_indices.end(), mr.begin(), mr.end());
   }
   return res;
 }
@@ -10563,13 +10261,10 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
     PaxJitStats stats;
   };
   std::vector<WorkerOut> workers(nworkers);
+  alignas(64) std::atomic<uint32_t> next_blk{0};
 
   auto run_worker = [&](size_t tid) {
     WorkerOut& w = workers[tid];
-    const auto b_begin = static_cast<uint32_t>(
-        (static_cast<uint64_t>(grid.block_count) * tid) / nworkers);
-    const auto b_end = static_cast<uint32_t>(
-        (static_cast<uint64_t>(grid.block_count) * (tid + 1)) / nworkers);
 
     std::vector<std::vector<RegionSlice>> int_subs(int_preds.size());
     std::vector<std::vector<RegionSlice>> dbl_subs(dbl_preds.size());
@@ -10582,7 +10277,11 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
     std::array<int64_t, PaxChunk::kRowGroupSize> b1{};
     std::array<int64_t, PaxChunk::kRowGroupSize> b2{};
 
-    for (uint32_t bi = b_begin; bi < b_end; ++bi) {
+    while (true) {
+      const uint32_t bi = next_blk.fetch_add(1U, std::memory_order_relaxed);
+      if (bi >= grid.block_count) {
+        break;
+      }
       const uint32_t bn = grid.block_rows[bi];
       if (bn == 0) {
         continue;
@@ -11196,24 +10895,26 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
   const size_t nworkers =
       std::min<size_t>(std::max(1, threads), grid.block_count);
   struct alignas(64) WorkerOut {
-    std::vector<uint32_t> rows;
     PaxJitStats stats;
   };
   std::vector<WorkerOut> workers(nworkers);
+  std::vector<std::vector<uint32_t>> block_rows_out(grid.block_count);
+  alignas(64) std::atomic<uint32_t> next_blk{0};
 
   auto run_worker = [&](size_t tid) {
     WorkerOut& w = workers[tid];
-    const auto b_begin = static_cast<uint32_t>(
-        (static_cast<uint64_t>(grid.block_count) * tid) / nworkers);
-    const auto b_end = static_cast<uint32_t>(
-        (static_cast<uint64_t>(grid.block_count) * (tid + 1)) / nworkers);
 
     std::vector<std::vector<RegionSlice>> int_subs(int_preds.size());
     std::vector<std::vector<RegionSlice>> dbl_subs(dbl_preds.size());
     std::vector<std::vector<RegionSlice>> str_subs(str_preds.size());
     alignas(64) std::array<uint64_t, 16> mask_words{};
 
-    for (uint32_t bi = b_begin; bi < b_end; ++bi) {
+    while (true) {
+      const uint32_t bi = next_blk.fetch_add(1U, std::memory_order_relaxed);
+      if (bi >= grid.block_count) {
+        break;
+      }
+      std::vector<uint32_t> local_rows;
       const uint32_t bn = grid.block_rows[bi];
       if (bn == 0) {
         continue;
@@ -11302,11 +11003,11 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
         continue;
       }
       if (nsubs == 0) {
-        const size_t old = w.rows.size();
-        w.rows.resize(old + bn);
+        local_rows.resize(bn);
         for (uint32_t i = 0; i < bn; ++i) {
-          w.rows[old + i] = blk_starts[bi] + i;
+          local_rows[i] = blk_starts[bi] + i;
         }
+        block_rows_out[bi] = std::move(local_rows);
         ++w.stats.rgs_total;
         ++w.stats.rgs_pruned_full;
         continue;
@@ -11367,10 +11068,10 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
         if (alive > 0) {
           ++w.stats.rgs_jit_executed;
           if (!has_mask || alive == n) {
-            const size_t old = w.rows.size();
-            w.rows.resize(old + n);
+            const size_t old = local_rows.size();
+            local_rows.resize(old + n);
             for (uint32_t i = 0; i < n; ++i) {
-              w.rows[old + i] = sub_base + i;
+              local_rows[old + i] = sub_base + i;
             }
           } else {
             const uint32_t nwords = (n + 63) / 64;
@@ -11380,7 +11081,7 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
               while (word != 0) {
                 const auto bit = static_cast<uint32_t>(std::countr_zero(word));
                 word &= word - 1;
-                w.rows.push_back(rbase + bit);
+                local_rows.push_back(rbase + bit);
               }
             }
           }
@@ -11389,6 +11090,7 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
         }
         sub_base += n;
       }
+      block_rows_out[bi] = std::move(local_rows);
     }
   };
 
@@ -11399,12 +11101,14 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
   }
   size_t total_out = 0;
   for (const auto& w : workers) {
-    total_out += w.rows.size();
     res.stats.Merge(w.stats);
   }
+  for (const auto& br : block_rows_out) {
+    total_out += br.size();
+  }
   res.row_indices.reserve(total_out);
-  for (const auto& w : workers) {
-    res.row_indices.insert(res.row_indices.end(), w.rows.begin(), w.rows.end());
+  for (const auto& br : block_rows_out) {
+    res.row_indices.insert(res.row_indices.end(), br.begin(), br.end());
   }
   return res;
 }
@@ -13080,762 +12784,826 @@ using StarJoinKernelFn = void (*)(uint32_t n, const StarJoinRuntimeArgs* args,
                                   uint8_t* non_finite_out);
 
 #ifdef TINYLAMB_HAS_LLVM
-struct StarJoinKernelEntry {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  StarJoinKernelFn fn{nullptr};
+struct StarJoinKernelKeyHash {
+  size_t operator()(const StarJoinKernelKey& k) const noexcept {
+    size_t h = 1469598103934665603ULL;
+    auto mix = [&](uint8_t v) noexcept {
+      h ^= static_cast<size_t>(v);
+      h *= 1099511628211ULL;
+    };
+    mix(k.num_dims);
+    for (const auto& c : k.dim_cols) {
+      mix(c.enc);
+      mix(c.has_null);
+    }
+    for (uint8_t v : k.dim_is_bitset) mix(v);
+    for (uint8_t v : k.dim_dict_lut) mix(v);
+    mix(k.has_local_range);
+    mix(k.local_range_same_as_agg0);
+    mix(k.local_range_dict_lut);
+    mix(k.local_range_col.enc);
+    mix(k.local_range_col.has_null);
+    mix(k.has_fact_gkey);
+    mix(k.fact_gkey_same_as_local_range);
+    mix(k.fact_gkey_dict_lut);
+    mix(k.fact_gkey_col.enc);
+    mix(k.fact_gkey_col.has_null);
+    mix(k.num_aggs);
+    for (uint8_t v : k.agg_kind) mix(v);
+    for (const auto& c : k.agg_cols) {
+      mix(c.enc);
+      mix(c.has_null);
+    }
+    for (uint8_t v : k.agg_has_cnt) mix(v);
+    for (uint8_t v : k.agg_has_sum) mix(v);
+    for (uint8_t v : k.agg_has_pos_neg) mix(v);
+    for (uint8_t v : k.agg_use_cnt_sum_i64) mix(v);
+    mix(k.has_seen);
+    return h;
+  }
 };
 #endif
 
-StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
+KernelLease<StarJoinKernelFn> GetStarJoinAggKernel(
+    const StarJoinKernelKey& key) {
 #ifndef TINYLAMB_HAS_LLVM
   (void)key;
   return nullptr;
 #else
-  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
-  // static-destruction ordering SIGSEGV (JIT-03).
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& mu = *new std::mutex;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto& cache =
-      *new std::map<StarJoinKernelKey, std::shared_ptr<StarJoinKernelEntry>>;
-  std::scoped_lock lock(mu);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return it->second ? it->second->fn : nullptr;
-  }
+      *new jit_detail::SingleflightJitCache<StarJoinKernelKey, KernelOwnerPtr,
+                                            StarJoinKernelKeyHash>(
+          256, 12ULL * 1024 * 1024);
+  auto owner = cache.GetOrCompile(
+      key,
+      [&key]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_star_join_agg", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* void_ty = b.getVoidTy();
+        llvm::Type* i8 = b.getInt8Ty();
+        llvm::Type* i16 = b.getInt16Ty();
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
+        llvm::Type* f64 = b.getDoubleTy();
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
 
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_star_join_agg", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* void_ty = b.getVoidTy();
-  llvm::Type* i8 = b.getInt8Ty();
-  llvm::Type* i16 = b.getInt16Ty();
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
-  llvm::Type* f64 = b.getDoubleTy();
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        // External C-ABI wrapper: unpacks StarJoinRuntimeArgs and delegates to
+        // an internal helper whose every pointer argument carries `noalias`
+        // (plus `readonly` for inputs), letting LLVM O3 disambiguate
+        // loads/stores across column arrays, LUTs, and accumulators (via
+        // !alias.scope / !noalias after inlining).
+        auto* fn_ty = llvm::FunctionType::get(
+            void_ty, {i32, ptr_ty, ptr_ty, ptr_ty}, false);
+        auto* wrapper_fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "star_join_agg", mod.get());
+        wrapper_fn->addParamAttr(1, llvm::Attribute::NoAlias);
+        wrapper_fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        wrapper_fn->addParamAttr(2, llvm::Attribute::NoAlias);
+        wrapper_fn->addParamAttr(3, llvm::Attribute::NoAlias);
 
-  // External C-ABI wrapper: unpacks StarJoinRuntimeArgs and delegates to an
-  // internal helper whose every pointer argument carries `noalias` (plus
-  // `readonly` for inputs), letting LLVM O3 disambiguate loads/stores across
-  // column arrays, LUTs, and accumulators (via !alias.scope / !noalias after
-  // inlining).
-  auto* fn_ty =
-      llvm::FunctionType::get(void_ty, {i32, ptr_ty, ptr_ty, ptr_ty}, false);
-  auto* wrapper_fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "star_join_agg", mod.get());
-  wrapper_fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  wrapper_fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  wrapper_fn->addParamAttr(2, llvm::Attribute::NoAlias);
-  wrapper_fn->addParamAttr(3, llvm::Attribute::NoAlias);
+        llvm::BasicBlock* w_entry =
+            llvm::BasicBlock::Create(*ctx, "entry", wrapper_fn);
+        b.SetInsertPoint(w_entry);
+        llvm::Value* args_ptr = wrapper_fn->getArg(1);
 
-  llvm::BasicBlock* w_entry =
-      llvm::BasicBlock::Create(*ctx, "entry", wrapper_fn);
-  b.SetInsertPoint(w_entry);
-  llvm::Value* args_ptr = wrapper_fn->getArg(1);
+        auto load_field = [&](size_t byte_off, llvm::Type* ty,
+                              const char* name) -> llvm::Value* {
+          llvm::Value* gep =
+              b.CreateInBoundsGEP(i8, args_ptr, b.getInt64(byte_off), "");
+          return b.CreateLoad(ty, gep, name);
+        };
 
-  auto load_field = [&](size_t byte_off, llvm::Type* ty,
-                        const char* name) -> llvm::Value* {
-    llvm::Value* gep =
-        b.CreateInBoundsGEP(i8, args_ptr, b.getInt64(byte_off), "");
-    return b.CreateLoad(ty, gep, name);
-  };
+        // Dynamic parameter builder for internal `star_join_agg_impl`.
+        std::vector<llvm::Type*> impl_param_tys;
+        std::vector<llvm::Value*> impl_call_args;
+        struct PtrParamAttr {
+          unsigned idx;
+          bool is_readonly;
+        };
+        std::vector<PtrParamAttr> impl_ptr_attrs;
 
-  // Dynamic parameter builder for internal `star_join_agg_impl`.
-  std::vector<llvm::Type*> impl_param_tys;
-  std::vector<llvm::Value*> impl_call_args;
-  struct PtrParamAttr {
-    unsigned idx;
-    bool is_readonly;
-  };
-  std::vector<PtrParamAttr> impl_ptr_attrs;
+        auto add_scalar_arg = [&](llvm::Value* v) -> int {
+          const int idx = static_cast<int>(impl_param_tys.size());
+          impl_param_tys.push_back(v->getType());
+          impl_call_args.push_back(v);
+          return idx;
+        };
+        auto add_ptr_arg = [&](llvm::Value* v, bool is_readonly) -> int {
+          const int idx = static_cast<int>(impl_param_tys.size());
+          impl_param_tys.push_back(ptr_ty);
+          impl_call_args.push_back(v);
+          impl_ptr_attrs.push_back({static_cast<unsigned>(idx), is_readonly});
+          return idx;
+        };
 
-  auto add_scalar_arg = [&](llvm::Value* v) -> int {
-    const int idx = static_cast<int>(impl_param_tys.size());
-    impl_param_tys.push_back(v->getType());
-    impl_call_args.push_back(v);
-    return idx;
-  };
-  auto add_ptr_arg = [&](llvm::Value* v, bool is_readonly) -> int {
-    const int idx = static_cast<int>(impl_param_tys.size());
-    impl_param_tys.push_back(ptr_ty);
-    impl_call_args.push_back(v);
-    impl_ptr_attrs.push_back({static_cast<unsigned>(idx), is_readonly});
-    return idx;
-  };
+        const int idx_n = add_scalar_arg(wrapper_fn->getArg(0));
+        const int idx_matched_out = add_ptr_arg(wrapper_fn->getArg(2), false);
+        const int idx_non_finite_out =
+            add_ptr_arg(wrapper_fn->getArg(3), false);
 
-  const int idx_n = add_scalar_arg(wrapper_fn->getArg(0));
-  const int idx_matched_out = add_ptr_arg(wrapper_fn->getArg(2), false);
-  const int idx_non_finite_out = add_ptr_arg(wrapper_fn->getArg(3), false);
+        struct ColParamIdx {
+          int data{-1};
+          int nulls{-1};
+          int dict{-1};
+          int base{-1};
+          int dict_size{-1};
+        };
+        auto preload_col_idx = [&](size_t col_off, const StarJitColKey& ck,
+                                   bool dict_lut_mode) -> ColParamIdx {
+          ColParamIdx cp;
+          const auto enc = static_cast<StarJitColEnc>(ck.enc);
+          if (enc == StarJitColEnc::kNone) {
+            if (ck.has_null) {
+              cp.nulls = add_ptr_arg(
+                  load_field(col_off + offsetof(StarJoinColRuntime, nulls),
+                             ptr_ty, "c.nulls"),
+                  true);
+            }
+            return cp;
+          }
+          if (enc != StarJitColEnc::kConstI64) {
+            cp.data = add_ptr_arg(
+                load_field(col_off + offsetof(StarJoinColRuntime, data), ptr_ty,
+                           "c.data"),
+                true);
+          }
+          if (ck.has_null) {
+            cp.nulls = add_ptr_arg(
+                load_field(col_off + offsetof(StarJoinColRuntime, nulls),
+                           ptr_ty, "c.nulls"),
+                true);
+          }
+          if (!dict_lut_mode) {
+            if (enc == StarJitColEnc::kForU8 || enc == StarJitColEnc::kForU16 ||
+                enc == StarJitColEnc::kForU32 ||
+                enc == StarJitColEnc::kForU64 ||
+                enc == StarJitColEnc::kConstI64) {
+              cp.base = add_scalar_arg(load_field(
+                  col_off + offsetof(StarJoinColRuntime, base_or_const), i64,
+                  "c.base"));
+            }
+            if (enc == StarJitColEnc::kNarrowDictI64) {
+              cp.dict = add_ptr_arg(
+                  load_field(col_off + offsetof(StarJoinColRuntime, dict),
+                             ptr_ty, "c.dict"),
+                  true);
+              cp.dict_size = add_scalar_arg(
+                  load_field(col_off + offsetof(StarJoinColRuntime, dict_size),
+                             i32, "c.dsz"));
+            }
+          }
+          return cp;
+        };
 
-  struct ColParamIdx {
-    int data{-1};
-    int nulls{-1};
-    int dict{-1};
-    int base{-1};
-    int dict_size{-1};
-  };
-  auto preload_col_idx = [&](size_t col_off, const StarJitColKey& ck,
-                             bool dict_lut_mode) -> ColParamIdx {
-    ColParamIdx cp;
-    const auto enc = static_cast<StarJitColEnc>(ck.enc);
-    if (enc == StarJitColEnc::kNone) {
-      if (ck.has_null) {
-        cp.nulls = add_ptr_arg(
-            load_field(col_off + offsetof(StarJoinColRuntime, nulls), ptr_ty,
-                       "c.nulls"),
-            true);
-      }
-      return cp;
-    }
-    if (enc != StarJitColEnc::kConstI64) {
-      cp.data =
-          add_ptr_arg(load_field(col_off + offsetof(StarJoinColRuntime, data),
-                                 ptr_ty, "c.data"),
-                      true);
-    }
-    if (ck.has_null) {
-      cp.nulls =
-          add_ptr_arg(load_field(col_off + offsetof(StarJoinColRuntime, nulls),
-                                 ptr_ty, "c.nulls"),
-                      true);
-    }
-    if (!dict_lut_mode) {
-      if (enc == StarJitColEnc::kForU8 || enc == StarJitColEnc::kForU16 ||
-          enc == StarJitColEnc::kForU32 || enc == StarJitColEnc::kForU64 ||
-          enc == StarJitColEnc::kConstI64) {
-        cp.base = add_scalar_arg(
-            load_field(col_off + offsetof(StarJoinColRuntime, base_or_const),
-                       i64, "c.base"));
-      }
-      if (enc == StarJitColEnc::kNarrowDictI64) {
-        cp.dict =
-            add_ptr_arg(load_field(col_off + offsetof(StarJoinColRuntime, dict),
-                                   ptr_ty, "c.dict"),
-                        true);
-        cp.dict_size = add_scalar_arg(load_field(
-            col_off + offsetof(StarJoinColRuntime, dict_size), i32, "c.dsz"));
-      }
-    }
-    return cp;
-  };
-
-  std::array<ColParamIdx, StarJoinKernelKey::kMaxDims> idx_dims{};
-  std::array<int, StarJoinKernelKey::kMaxDims> idx_dim_min{};
-  std::array<int, StarJoinKernelKey::kMaxDims> idx_dim_span{};
-  std::array<int, StarJoinKernelKey::kMaxDims> idx_dim_tbl{};
-  idx_dim_min.fill(-1);
-  idx_dim_span.fill(-1);
-  idx_dim_tbl.fill(-1);
-  for (uint8_t d = 0; d < key.num_dims; ++d) {
-    const bool use_dlut = (key.dim_dict_lut[d] != 0);
-    idx_dims[d] = preload_col_idx(
-        offsetof(StarJoinRuntimeArgs, dims) + (d * sizeof(StarJoinColRuntime)),
-        key.dim_cols[d], use_dlut);
-    if (!use_dlut) {
-      idx_dim_min[d] = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, dim_min) + (d * sizeof(uint64_t)), i64,
-          "d.min"));
-      idx_dim_span[d] = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, dim_span) + (d * sizeof(uint64_t)), i64,
-          "d.span"));
-    }
-    idx_dim_tbl[d] =
-        add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, dim_table) +
-                                   (d * sizeof(void*)),
-                               ptr_ty, "d.tbl"),
-                    true);
-  }
-
-  ColParamIdx idx_loc{};
-  int idx_loc_lo = -1;
-  int idx_loc_rspan = -1;
-  int idx_loc_dlut = -1;
-  if (key.has_local_range != 0U) {
-    const bool use_dlut = (key.local_range_dict_lut != 0);
-    idx_loc = preload_col_idx(offsetof(StarJoinRuntimeArgs, local_range),
-                              key.local_range_col, use_dlut);
-    if (use_dlut) {
-      idx_loc_dlut =
-          add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, local_dict_lut),
-                                 ptr_ty, "loc.dlut"),
-                      true);
-    } else {
-      idx_loc_lo = add_scalar_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, local_lo), i64, "loc.lo"));
-      idx_loc_rspan = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, local_rspan), i64, "loc.rspan"));
-    }
-  }
-
-  ColParamIdx idx_fgk{};
-  int idx_fgk_min = -1;
-  int idx_fgk_span = -1;
-  int idx_fgk_stride = -1;
-  int idx_fgk_dlut = -1;
-  if (key.has_fact_gkey != 0U) {
-    if (key.fact_gkey_same_as_local_range != 0U) {
-      if (key.local_range_dict_lut == 0U) {
-        idx_fgk_min = add_scalar_arg(load_field(
-            offsetof(StarJoinRuntimeArgs, fact_gkey_min), i64, "fgk.min"));
-        idx_fgk_span = add_scalar_arg(load_field(
-            offsetof(StarJoinRuntimeArgs, fact_gkey_span), i64, "fgk.span"));
-        idx_fgk_stride = add_scalar_arg(
-            load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_stride), i32,
-                       "fgk.stride"));
-      }
-    } else if (key.fact_gkey_dict_lut != 0U) {
-      idx_fgk = preload_col_idx(offsetof(StarJoinRuntimeArgs, fact_gkey),
-                                key.fact_gkey_col, true);
-      idx_fgk_dlut = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_dict_lut), ptr_ty,
-                     "fgk.dlut"),
-          true);
-    } else {
-      idx_fgk = preload_col_idx(offsetof(StarJoinRuntimeArgs, fact_gkey),
-                                key.fact_gkey_col, false);
-      idx_fgk_min = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, fact_gkey_min), i64, "fgk.min"));
-      idx_fgk_span = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, fact_gkey_span), i64, "fgk.span"));
-      idx_fgk_stride = add_scalar_arg(load_field(
-          offsetof(StarJoinRuntimeArgs, fact_gkey_stride), i32, "fgk.stride"));
-    }
-  }
-
-  const int idx_dense_groups = add_scalar_arg(load_field(
-      offsetof(StarJoinRuntimeArgs, dense_groups), i32, "dense.groups"));
-  const int idx_seen =
-      (key.has_seen != 0U)
-          ? add_ptr_arg(
-                load_field(offsetof(StarJoinRuntimeArgs, seen), ptr_ty, "seen"),
-                false)
-          : -1;
-
-  std::array<ColParamIdx, StarJoinKernelKey::kMaxAggs> idx_aggs{};
-  std::array<int, StarJoinKernelKey::kMaxAggs> idx_cnt{};
-  std::array<int, StarJoinKernelKey::kMaxAggs> idx_sum_i{};
-  std::array<int, StarJoinKernelKey::kMaxAggs> idx_pos_i{};
-  std::array<int, StarJoinKernelKey::kMaxAggs> idx_neg_i{};
-  std::array<int, StarJoinKernelKey::kMaxAggs> idx_cnt_sum_i64{};
-  std::array<int, StarJoinKernelKey::kMaxAggs> idx_sum_d{};
-  idx_cnt.fill(-1);
-  idx_sum_i.fill(-1);
-  idx_pos_i.fill(-1);
-  idx_neg_i.fill(-1);
-  idx_cnt_sum_i64.fill(-1);
-  idx_sum_d.fill(-1);
-  for (uint8_t a = 0; a < key.num_aggs; ++a) {
-    if (key.agg_kind[a] != 0 &&
-        (a != 0 || key.local_range_same_as_agg0 == 0U)) {
-      idx_aggs[a] = preload_col_idx(offsetof(StarJoinRuntimeArgs, aggs) +
-                                        (a * sizeof(StarJoinColRuntime)),
-                                    key.agg_cols[a], false);
-    }
-    if (key.agg_kind[a] == 2 && (key.agg_use_cnt_sum_i64[a] != 0U)) {
-      idx_cnt_sum_i64[a] =
-          add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, cnt_sum_i64) +
-                                     (a * sizeof(void*)),
-                                 ptr_ty, "agg.csi64"),
-                      false);
-      continue;
-    }
-    if (key.agg_has_cnt[a] != 0U) {
-      idx_cnt[a] = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, cnt) + (a * sizeof(void*)),
-                     ptr_ty, "agg.cnt"),
-          false);
-    }
-    if (key.agg_has_sum[a] != 0U) {
-      if (key.agg_kind[a] == 2) {
-        idx_sum_i[a] =
-            add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, sum_i) +
-                                       (a * sizeof(void*)),
-                                   ptr_ty, "agg.sumi"),
-                        false);
-      } else if (key.agg_kind[a] == 3) {
-        idx_sum_d[a] =
-            add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, sum_d) +
-                                       (a * sizeof(void*)),
-                                   ptr_ty, "agg.sumd"),
-                        false);
-      }
-    }
-    if (key.agg_has_pos_neg[a] != 0U) {
-      idx_pos_i[a] = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, pos_i) + (a * sizeof(void*)),
-                     ptr_ty, "agg.posi"),
-          false);
-      idx_neg_i[a] = add_ptr_arg(
-          load_field(offsetof(StarJoinRuntimeArgs, neg_i) + (a * sizeof(void*)),
-                     ptr_ty, "agg.negi"),
-          false);
-    }
-  }
-
-  auto* impl_ty = llvm::FunctionType::get(void_ty, impl_param_tys, false);
-  auto* fn = llvm::Function::Create(impl_ty, llvm::Function::InternalLinkage,
-                                    "star_join_agg_impl", mod.get());
-  for (const auto& pa : impl_ptr_attrs) {
-    fn->addParamAttr(pa.idx, llvm::Attribute::NoAlias);
-    if (pa.is_readonly) {
-      fn->addParamAttr(pa.idx, llvm::Attribute::ReadOnly);
-    }
-  }
-
-  // Emit tail call from wrapper -> internal noalias helper.
-  auto* call_inst = b.CreateCall(fn, impl_call_args);
-  call_inst->setTailCall(true);
-  b.CreateRetVoid();
-
-  // Bind helper parameter SSA values inside `star_join_agg_impl`.
-  auto arg_at = [&](int idx) -> llvm::Value* {
-    return (idx >= 0) ? fn->getArg(static_cast<unsigned>(idx)) : nullptr;
-  };
-  struct PreloadedCol {
-    llvm::Value* data{nullptr};
-    llvm::Value* nulls{nullptr};
-    llvm::Value* dict{nullptr};
-    llvm::Value* base{nullptr};
-    llvm::Value* dict_size{nullptr};
-  };
-  auto bind_col = [&](const ColParamIdx& cp) -> PreloadedCol {
-    return PreloadedCol{.data = arg_at(cp.data),
-                        .nulls = arg_at(cp.nulls),
-                        .dict = arg_at(cp.dict),
-                        .base = arg_at(cp.base),
-                        .dict_size = arg_at(cp.dict_size)};
-  };
-
-  llvm::Value* n_arg = arg_at(idx_n);
-  llvm::Value* matched_out = arg_at(idx_matched_out);
-  llvm::Value* non_finite_out = arg_at(idx_non_finite_out);
-
-  std::array<PreloadedCol, StarJoinKernelKey::kMaxDims> p_dims{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxDims> p_dim_min{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxDims> p_dim_span{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxDims> p_dim_tbl{};
-  for (uint8_t d = 0; d < key.num_dims; ++d) {
-    p_dims[d] = bind_col(idx_dims[d]);
-    p_dim_min[d] = arg_at(idx_dim_min[d]);
-    p_dim_span[d] = arg_at(idx_dim_span[d]);
-    p_dim_tbl[d] = arg_at(idx_dim_tbl[d]);
-  }
-  PreloadedCol p_loc = bind_col(idx_loc);
-  llvm::Value* p_loc_lo = arg_at(idx_loc_lo);
-  llvm::Value* p_loc_rspan = arg_at(idx_loc_rspan);
-  llvm::Value* p_loc_dlut = arg_at(idx_loc_dlut);
-  PreloadedCol p_fgk = bind_col(idx_fgk);
-  llvm::Value* p_fgk_min = arg_at(idx_fgk_min);
-  llvm::Value* p_fgk_span = arg_at(idx_fgk_span);
-  llvm::Value* p_fgk_stride = arg_at(idx_fgk_stride);
-  llvm::Value* p_fgk_dlut = arg_at(idx_fgk_dlut);
-  llvm::Value* p_dense_groups = arg_at(idx_dense_groups);
-  llvm::Value* p_seen = arg_at(idx_seen);
-
-  std::array<PreloadedCol, StarJoinKernelKey::kMaxAggs> p_aggs{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_cnt{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_sum_i{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_pos_i{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_neg_i{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_cnt_sum_i64{};
-  std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_sum_d{};
-  for (uint8_t a = 0; a < key.num_aggs; ++a) {
-    p_aggs[a] = bind_col(idx_aggs[a]);
-    p_cnt[a] = arg_at(idx_cnt[a]);
-    p_sum_i[a] = arg_at(idx_sum_i[a]);
-    p_pos_i[a] = arg_at(idx_pos_i[a]);
-    p_neg_i[a] = arg_at(idx_neg_i[a]);
-    p_cnt_sum_i64[a] = arg_at(idx_cnt_sum_i64[a]);
-    p_sum_d[a] = arg_at(idx_sum_d[a]);
-  }
-
-  llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  llvm::BasicBlock* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
-  llvm::BasicBlock* loop_body = llvm::BasicBlock::Create(*ctx, "loop.body", fn);
-  llvm::BasicBlock* loop_latch =
-      llvm::BasicBlock::Create(*ctx, "loop.latch", fn);
-  llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
-
-  b.SetInsertPoint(entry);
-  llvm::Value* n64 = b.CreateZExt(n_arg, i64, "n64");
-  llvm::Value* is_empty = b.CreateICmpEQ(n_arg, b.getInt32(0), "empty");
-  b.CreateCondBr(is_empty, exit_bb, loop_hdr);
-
-  b.SetInsertPoint(loop_hdr);
-  llvm::PHINode* idx_phi = b.CreatePHI(i64, 2, "i");
-  llvm::PHINode* matched_phi = b.CreatePHI(i64, 2, "matched");
-  idx_phi->addIncoming(b.getInt64(0), entry);
-  matched_phi->addIncoming(b.getInt64(0), entry);
-  b.CreateBr(loop_body);
-
-  b.SetInsertPoint(loop_body);
-
-  auto emit_load_col = [&](const StarJitColKey& ck, const PreloadedCol& pc,
-                           llvm::BasicBlock* on_null_bb,
-                           const char* tag) -> llvm::Value* {
-    if (ck.has_null) {
-      llvm::Value* np = b.CreateInBoundsGEP(i8, pc.nulls, idx_phi);
-      llvm::Value* nv = b.CreateLoad(i8, np, "nv");
-      llvm::Value* is_null = b.CreateICmpNE(nv, b.getInt8(0), "isnull");
-      llvm::BasicBlock* nn_bb =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".nn", fn);
-      b.CreateCondBr(is_null, on_null_bb, nn_bb);
-      b.SetInsertPoint(nn_bb);
-    }
-    switch (static_cast<StarJitColEnc>(ck.enc)) {
-      case StarJitColEnc::kConstI64:
-        return pc.base;
-      case StarJitColEnc::kFlatI64: {
-        llvm::Value* gp = b.CreateInBoundsGEP(i64, pc.data, idx_phi);
-        return b.CreateLoad(i64, gp, tag);
-      }
-      case StarJitColEnc::kForU8: {
-        llvm::Value* gp = b.CreateInBoundsGEP(i8, pc.data, idx_phi);
-        llvm::Value* raw = b.CreateZExt(b.CreateLoad(i8, gp), i64);
-        return b.CreateAdd(raw, pc.base, tag);
-      }
-      case StarJitColEnc::kForU16: {
-        llvm::Value* gp = b.CreateInBoundsGEP(i16, pc.data, idx_phi);
-        llvm::Value* raw = b.CreateZExt(b.CreateLoad(i16, gp), i64);
-        return b.CreateAdd(raw, pc.base, tag);
-      }
-      case StarJitColEnc::kForU32: {
-        llvm::Value* gp = b.CreateInBoundsGEP(i32, pc.data, idx_phi);
-        llvm::Value* raw = b.CreateZExt(b.CreateLoad(i32, gp), i64);
-        return b.CreateAdd(raw, pc.base, tag);
-      }
-      case StarJitColEnc::kForU64: {
-        llvm::Value* gp = b.CreateInBoundsGEP(i64, pc.data, idx_phi);
-        llvm::Value* raw = b.CreateLoad(i64, gp);
-        return b.CreateAdd(raw, pc.base, tag);
-      }
-      case StarJitColEnc::kNarrowDictI64: {
-        llvm::Value* gp = b.CreateInBoundsGEP(i8, pc.data, idx_phi);
-        llvm::Value* c32 = b.CreateZExt(b.CreateLoad(i8, gp), i32);
-        llvm::Value* inb = b.CreateICmpULT(c32, pc.dict_size);
-        llvm::Value* safe_c = b.CreateSelect(inb, c32, b.getInt32(0));
-        llvm::Value* dp =
-            b.CreateInBoundsGEP(i64, pc.dict, b.CreateZExt(safe_c, i64));
-        llvm::Value* dv = b.CreateLoad(i64, dp);
-        return b.CreateSelect(inb, dv, b.getInt64(0), tag);
-      }
-      default:
-        return b.getInt64(0);
-    }
-  };
-
-  // Track (value, incoming_block) edges into loop_latch for matched_next PHI.
-  std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> latch_edges;
-  auto branch_miss = [&](llvm::Value* cond, llvm::BasicBlock* next_bb) {
-    latch_edges.emplace_back(matched_phi, b.GetInsertBlock());
-    b.CreateCondBr(cond, next_bb, loop_latch);
-    b.SetInsertPoint(next_bb);
-  };
-
-  auto emit_null_miss = [&](const StarJitColKey& ck, const PreloadedCol& pc,
-                            const char* tag) {
-    if (ck.has_null) {
-      llvm::Value* np = b.CreateInBoundsGEP(i8, pc.nulls, idx_phi);
-      llvm::Value* nv = b.CreateLoad(i8, np, "nv");
-      llvm::Value* not_null = b.CreateICmpEQ(nv, b.getInt8(0), "not_null");
-      llvm::BasicBlock* nn_bb =
-          llvm::BasicBlock::Create(*ctx, std::string(tag) + ".nn", fn);
-      branch_miss(not_null, nn_bb);
-    }
-  };
-
-  // Wrapper for emit_load_col when NULL means row miss (branches to
-  // loop_latch).
-  auto emit_load_col_or_miss = [&](const StarJitColKey& ck,
-                                   const PreloadedCol& pc,
-                                   const char* tag) -> llvm::Value* {
-    emit_null_miss(ck, pc, tag);
-    StarJitColKey nonnull_ck = ck;
-    nonnull_ck.has_null = 0;
-    return emit_load_col(nonnull_ck, pc, loop_latch, tag);
-  };
-
-  // 1. Optional local closed-range filter (evaluated first to short-circuit).
-  llvm::Value* loc_val = nullptr;
-  llvm::Value* loc_fgk_contrib = nullptr;
-  if (key.has_local_range != 0U) {
-    llvm::BasicBlock* after_loc =
-        llvm::BasicBlock::Create(*ctx, "after.loc", fn);
-    if (key.local_range_dict_lut != 0U) {
-      emit_null_miss(key.local_range_col, p_loc, "loc");
-      llvm::Value* cp = b.CreateInBoundsGEP(i8, p_loc.data, idx_phi);
-      llvm::Value* code64 = b.CreateZExt(b.CreateLoad(i8, cp), i64, "loc.code");
-      if (key.fact_gkey_same_as_local_range != 0U) {
-        llvm::Value* lp = b.CreateInBoundsGEP(i32, p_loc_dlut, code64);
-        loc_fgk_contrib = b.CreateLoad(i32, lp, "loc.fgk");
-        llvm::Value* lok = b.CreateICmpNE(
-            loc_fgk_contrib,
-            b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
-            "loc.ok");
-        branch_miss(lok, after_loc);
-      } else {
-        llvm::Value* lp = b.CreateInBoundsGEP(i8, p_loc_dlut, code64);
-        llvm::Value* pass = b.CreateLoad(i8, lp, "loc.pass");
-        llvm::Value* lok = b.CreateICmpNE(pass, b.getInt8(0), "loc.ok");
-        branch_miss(lok, after_loc);
-      }
-    } else {
-      loc_val = emit_load_col_or_miss(key.local_range_col, p_loc, "loc");
-      llvm::Value* loff = b.CreateSub(loc_val, p_loc_lo, "loc.off");
-      llvm::Value* lok = b.CreateICmpULE(loff, p_loc_rspan, "loc.ok");
-      branch_miss(lok, after_loc);
-    }
-  }
-
-  // 2. Dimension lookups (1..5 dims): precomposed 256-entry dict LUT, 1-bit
-  // bitset, or dense uint32 LUT.
-  llvm::Value* cur_gid = b.getInt32(0);
-  for (uint8_t d = 0; d < key.num_dims; ++d) {
-    const std::string tag = "dim" + std::to_string(d);
-    if (key.dim_dict_lut[d] != 0U) {
-      emit_null_miss(key.dim_cols[d], p_dims[d], (tag + ".fk").c_str());
-      llvm::Value* cp = b.CreateInBoundsGEP(i8, p_dims[d].data, idx_phi);
-      llvm::Value* code64 =
-          b.CreateZExt(b.CreateLoad(i8, cp), i64, tag + ".code");
-      llvm::BasicBlock* next_bb =
-          llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
-      if (key.dim_is_bitset[d] != 0U) {
-        llvm::Value* lp = b.CreateInBoundsGEP(i8, p_dim_tbl[d], code64);
-        llvm::Value* pass = b.CreateLoad(i8, lp, tag + ".pass");
-        llvm::Value* hit = b.CreateICmpNE(pass, b.getInt8(0), tag + ".hit");
-        branch_miss(hit, next_bb);
-      } else {
-        llvm::Value* lp = b.CreateInBoundsGEP(i32, p_dim_tbl[d], code64);
-        llvm::Value* slot = b.CreateLoad(i32, lp, tag + ".slot");
-        llvm::Value* hit = b.CreateICmpNE(
-            slot, b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
-            tag + ".hit");
-        branch_miss(hit, next_bb);
-        cur_gid = (d == 0) ? slot : b.CreateAdd(cur_gid, slot, tag + ".gid");
-      }
-      continue;
-    }
-
-    llvm::Value* fk = emit_load_col_or_miss(key.dim_cols[d], p_dims[d],
-                                            (tag + ".fk").c_str());
-    llvm::Value* off = b.CreateSub(fk, p_dim_min[d], tag + ".off");
-    llvm::Value* inb = b.CreateICmpULT(off, p_dim_span[d], tag + ".inb");
-    llvm::BasicBlock* tbl_bb = llvm::BasicBlock::Create(*ctx, tag + ".tbl", fn);
-    branch_miss(inb, tbl_bb);
-
-    if (key.dim_is_bitset[d] != 0U) {
-      llvm::Value* widx = b.CreateLShr(off, b.getInt64(6), tag + ".widx");
-      llvm::Value* bit = b.CreateAnd(off, b.getInt64(63), tag + ".bit");
-      llvm::Value* wp = b.CreateInBoundsGEP(i64, p_dim_tbl[d], widx);
-      llvm::Value* word = b.CreateLoad(i64, wp, tag + ".word");
-      llvm::Value* sh = b.CreateLShr(word, bit);
-      llvm::Value* hit = b.CreateICmpNE(b.CreateAnd(sh, b.getInt64(1)),
-                                        b.getInt64(0), tag + ".hit");
-      llvm::BasicBlock* next_bb =
-          llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
-      branch_miss(hit, next_bb);
-    } else {
-      llvm::Value* lp = b.CreateInBoundsGEP(i32, p_dim_tbl[d], off);
-      llvm::Value* slot = b.CreateLoad(i32, lp, tag + ".slot");
-      llvm::Value* hit = b.CreateICmpNE(
-          slot, b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
-          tag + ".hit");
-      llvm::BasicBlock* next_bb =
-          llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
-      branch_miss(hit, next_bb);
-      cur_gid = (d == 0) ? slot : b.CreateAdd(cur_gid, slot, tag + ".gid");
-    }
-  }
-
-  // 3. Optional fact-column GROUP BY key (late-materialized after dim filters).
-  if (key.has_fact_gkey != 0U) {
-    if ((key.fact_gkey_same_as_local_range != 0U) &&
-        (key.local_range_dict_lut != 0U)) {
-      cur_gid = b.CreateAdd(cur_gid, loc_fgk_contrib, "gid.with.fgk");
-    } else if (key.fact_gkey_dict_lut != 0U) {
-      emit_null_miss(key.fact_gkey_col, p_fgk, "fgk");
-      llvm::Value* cp = b.CreateInBoundsGEP(i8, p_fgk.data, idx_phi);
-      llvm::Value* code64 = b.CreateZExt(b.CreateLoad(i8, cp), i64, "fgk.code");
-      llvm::Value* lp = b.CreateInBoundsGEP(i32, p_fgk_dlut, code64);
-      llvm::Value* fcontrib = b.CreateLoad(i32, lp, "fgk.contrib");
-      llvm::Value* finb = b.CreateICmpNE(
-          fcontrib, b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
-          "fgk.inb");
-      llvm::BasicBlock* fgk_ok = llvm::BasicBlock::Create(*ctx, "fgk.ok", fn);
-      branch_miss(finb, fgk_ok);
-      cur_gid = b.CreateAdd(cur_gid, fcontrib, "gid.with.fgk");
-    } else {
-      llvm::Value* fgk_val =
-          (key.fact_gkey_same_as_local_range != 0U)
-              ? loc_val
-              : emit_load_col_or_miss(key.fact_gkey_col, p_fgk, "fgk");
-      llvm::Value* foff = b.CreateSub(fgk_val, p_fgk_min, "fgk.off");
-      llvm::Value* finb = b.CreateICmpULT(foff, p_fgk_span, "fgk.inb");
-      llvm::BasicBlock* fgk_ok = llvm::BasicBlock::Create(*ctx, "fgk.ok", fn);
-      branch_miss(finb, fgk_ok);
-      llvm::Value* foff32 = b.CreateTrunc(foff, i32);
-      llvm::Value* fcontrib = b.CreateMul(foff32, p_fgk_stride, "fgk.contrib");
-      cur_gid = b.CreateAdd(cur_gid, fcontrib, "gid.with.fgk");
-    }
-  }
-
-  // 4. Bounds check dense_groups & accumulate surviving row.
-  llvm::Value* gid_ok = b.CreateICmpULT(cur_gid, p_dense_groups, "gid.ok");
-  llvm::BasicBlock* accum_bb = llvm::BasicBlock::Create(*ctx, "accum", fn);
-  branch_miss(gid_ok, accum_bb);
-
-  llvm::Value* gid64 = b.CreateZExt(cur_gid, i64, "gid64");
-  if (key.has_seen != 0U) {
-    llvm::Value* sp = b.CreateInBoundsGEP(i8, p_seen, gid64);
-    b.CreateStore(b.getInt8(1), sp);
-  }
-
-  for (uint8_t a = 0; a < key.num_aggs; ++a) {
-    const uint8_t kind = key.agg_kind[a];
-    const std::string atag = "agg" + std::to_string(a);
-    if (kind == 0) {
-      // COUNT(*)
-      if (key.agg_has_cnt[a] != 0U) {
-        llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
-        b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
-      }
-      continue;
-    }
-    llvm::BasicBlock* after_agg =
-        llvm::BasicBlock::Create(*ctx, atag + ".done", fn);
-    if (kind == 1) {
-      // COUNT(col): only check NULL flag.
-      if (key.agg_cols[a].has_null != 0U) {
-        llvm::Value* np = b.CreateInBoundsGEP(i8, p_aggs[a].nulls, idx_phi);
-        llvm::Value* is_null =
-            b.CreateICmpNE(b.CreateLoad(i8, np), b.getInt8(0));
-        llvm::BasicBlock* nn_bb =
-            llvm::BasicBlock::Create(*ctx, atag + ".nn", fn);
-        b.CreateCondBr(is_null, after_agg, nn_bb);
-        b.SetInsertPoint(nn_bb);
-      }
-      if (key.agg_has_cnt[a] != 0U) {
-        llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
-        b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
-      }
-      b.CreateBr(after_agg);
-      b.SetInsertPoint(after_agg);
-      continue;
-    }
-
-    llvm::Value* val = (a == 0 && (key.local_range_same_as_agg0 != 0U))
-                           ? loc_val
-                           : emit_load_col(key.agg_cols[a], p_aggs[a],
-                                           after_agg, atag.c_str());
-    if (kind == 2) {
-      // SUM/AVG(INT64)
-      if (key.agg_use_cnt_sum_i64[a] != 0U) {
-        llvm::StructType* cs_ty =
-            llvm::StructType::get(*ctx, {i64, i64}, false);
-        llvm::Value* slot_p =
-            b.CreateInBoundsGEP(cs_ty, p_cnt_sum_i64[a], gid64, "cs.ptr");
-        llvm::Value* cnt_p = b.CreateStructGEP(cs_ty, slot_p, 0, "cs.cntp");
-        llvm::Value* sum_p = b.CreateStructGEP(cs_ty, slot_p, 1, "cs.sump");
-        llvm::Value* old_cnt = b.CreateLoad(i64, cnt_p, "cs.cnt");
-        llvm::Value* old_sum = b.CreateLoad(i64, sum_p, "cs.sum");
-        b.CreateStore(b.CreateAdd(old_cnt, b.getInt64(1)), cnt_p);
-        b.CreateStore(b.CreateAdd(old_sum, val), sum_p);
-        b.CreateBr(after_agg);
-      } else {
-        if (key.agg_has_cnt[a] != 0U) {
-          llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
-          b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
+        std::array<ColParamIdx, StarJoinKernelKey::kMaxDims> idx_dims{};
+        std::array<int, StarJoinKernelKey::kMaxDims> idx_dim_min{};
+        std::array<int, StarJoinKernelKey::kMaxDims> idx_dim_span{};
+        std::array<int, StarJoinKernelKey::kMaxDims> idx_dim_tbl{};
+        idx_dim_min.fill(-1);
+        idx_dim_span.fill(-1);
+        idx_dim_tbl.fill(-1);
+        for (uint8_t d = 0; d < key.num_dims; ++d) {
+          const bool use_dlut = (key.dim_dict_lut[d] != 0);
+          idx_dims[d] = preload_col_idx(offsetof(StarJoinRuntimeArgs, dims) +
+                                            (d * sizeof(StarJoinColRuntime)),
+                                        key.dim_cols[d], use_dlut);
+          if (!use_dlut) {
+            idx_dim_min[d] = add_scalar_arg(load_field(
+                offsetof(StarJoinRuntimeArgs, dim_min) + (d * sizeof(uint64_t)),
+                i64, "d.min"));
+            idx_dim_span[d] = add_scalar_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, dim_span) +
+                               (d * sizeof(uint64_t)),
+                           i64, "d.span"));
+          }
+          idx_dim_tbl[d] =
+              add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, dim_table) +
+                                         (d * sizeof(void*)),
+                                     ptr_ty, "d.tbl"),
+                          true);
         }
-        llvm::Value* v128 = b.CreateSExt(val, i128);
-        if (key.agg_has_sum[a] != 0U) {
-          llvm::Value* sp = b.CreateInBoundsGEP(i128, p_sum_i[a], gid64);
-          b.CreateStore(b.CreateAdd(b.CreateLoad(i128, sp), v128), sp);
+
+        ColParamIdx idx_loc{};
+        int idx_loc_lo = -1;
+        int idx_loc_rspan = -1;
+        int idx_loc_dlut = -1;
+        if (key.has_local_range != 0U) {
+          const bool use_dlut = (key.local_range_dict_lut != 0);
+          idx_loc = preload_col_idx(offsetof(StarJoinRuntimeArgs, local_range),
+                                    key.local_range_col, use_dlut);
+          if (use_dlut) {
+            idx_loc_dlut = add_ptr_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, local_dict_lut),
+                           ptr_ty, "loc.dlut"),
+                true);
+          } else {
+            idx_loc_lo = add_scalar_arg(load_field(
+                offsetof(StarJoinRuntimeArgs, local_lo), i64, "loc.lo"));
+            idx_loc_rspan = add_scalar_arg(load_field(
+                offsetof(StarJoinRuntimeArgs, local_rspan), i64, "loc.rspan"));
+          }
         }
-        if (key.agg_has_pos_neg[a] != 0U) {
-          llvm::Value* is_neg = b.CreateICmpSLT(val, b.getInt64(0));
-          llvm::BasicBlock* pos_bb =
-              llvm::BasicBlock::Create(*ctx, atag + ".pos", fn);
-          llvm::BasicBlock* neg_bb =
-              llvm::BasicBlock::Create(*ctx, atag + ".neg", fn);
-          b.CreateCondBr(is_neg, neg_bb, pos_bb);
-          b.SetInsertPoint(pos_bb);
-          llvm::Value* pp = b.CreateInBoundsGEP(i128, p_pos_i[a], gid64);
-          b.CreateStore(b.CreateAdd(b.CreateLoad(i128, pp), v128), pp);
-          b.CreateBr(after_agg);
-          b.SetInsertPoint(neg_bb);
-          llvm::Value* np2 = b.CreateInBoundsGEP(i128, p_neg_i[a], gid64);
-          b.CreateStore(b.CreateAdd(b.CreateLoad(i128, np2), v128), np2);
-          b.CreateBr(after_agg);
-        } else {
-          b.CreateBr(after_agg);
+
+        ColParamIdx idx_fgk{};
+        int idx_fgk_min = -1;
+        int idx_fgk_span = -1;
+        int idx_fgk_stride = -1;
+        int idx_fgk_dlut = -1;
+        if (key.has_fact_gkey != 0U) {
+          if (key.fact_gkey_same_as_local_range != 0U) {
+            if (key.local_range_dict_lut == 0U) {
+              idx_fgk_min = add_scalar_arg(
+                  load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_min), i64,
+                             "fgk.min"));
+              idx_fgk_span = add_scalar_arg(
+                  load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_span), i64,
+                             "fgk.span"));
+              idx_fgk_stride = add_scalar_arg(
+                  load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_stride),
+                             i32, "fgk.stride"));
+            }
+          } else if (key.fact_gkey_dict_lut != 0U) {
+            idx_fgk = preload_col_idx(offsetof(StarJoinRuntimeArgs, fact_gkey),
+                                      key.fact_gkey_col, true);
+            idx_fgk_dlut = add_ptr_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_dict_lut),
+                           ptr_ty, "fgk.dlut"),
+                true);
+          } else {
+            idx_fgk = preload_col_idx(offsetof(StarJoinRuntimeArgs, fact_gkey),
+                                      key.fact_gkey_col, false);
+            idx_fgk_min = add_scalar_arg(load_field(
+                offsetof(StarJoinRuntimeArgs, fact_gkey_min), i64, "fgk.min"));
+            idx_fgk_span = add_scalar_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_span), i64,
+                           "fgk.span"));
+            idx_fgk_stride = add_scalar_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, fact_gkey_stride), i32,
+                           "fgk.stride"));
+          }
         }
-      }
-      b.SetInsertPoint(after_agg);
-    } else if (kind == 3) {
-      // SUM/AVG(DOUBLE): IEEE-754 exponent check for finite values.
-      constexpr uint64_t kExpMask = 0x7FF0000000000000ULL;
-      llvm::Value* exp_bits = b.CreateAnd(val, b.getInt64(kExpMask));
-      llvm::Value* is_non_finite =
-          b.CreateICmpEQ(exp_bits, b.getInt64(kExpMask));
-      llvm::BasicBlock* nf_bb =
-          llvm::BasicBlock::Create(*ctx, atag + ".nf", fn);
-      llvm::BasicBlock* fin_bb =
-          llvm::BasicBlock::Create(*ctx, atag + ".fin", fn);
-      b.CreateCondBr(is_non_finite, nf_bb, fin_bb);
-      b.SetInsertPoint(nf_bb);
-      b.CreateStore(b.getInt8(1), non_finite_out);
-      b.CreateRetVoid();
-      b.SetInsertPoint(fin_bb);
-      if (key.agg_has_cnt[a] != 0U) {
-        llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
-        b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
-      }
-      if (key.agg_has_sum[a] != 0U) {
-        llvm::Value* dv = b.CreateBitCast(val, f64);
-        llvm::Value* dp = b.CreateInBoundsGEP(f64, p_sum_d[a], gid64);
-        b.CreateStore(b.CreateFAdd(b.CreateLoad(f64, dp), dv), dp);
-      }
-      b.CreateBr(after_agg);
-      b.SetInsertPoint(after_agg);
-    }
-  }
 
-  llvm::Value* matched_inc =
-      b.CreateAdd(matched_phi, b.getInt64(1), "matched.inc");
-  latch_edges.emplace_back(matched_inc, b.GetInsertBlock());
-  b.CreateBr(loop_latch);
+        const int idx_dense_groups = add_scalar_arg(load_field(
+            offsetof(StarJoinRuntimeArgs, dense_groups), i32, "dense.groups"));
+        const int idx_seen =
+            (key.has_seen != 0U)
+                ? add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, seen),
+                                         ptr_ty, "seen"),
+                              false)
+                : -1;
 
-  b.SetInsertPoint(loop_latch);
-  llvm::PHINode* matched_next =
-      b.CreatePHI(i64, static_cast<unsigned>(latch_edges.size()), "m.next");
-  for (const auto& [val, bb] : latch_edges) {
-    matched_next->addIncoming(val, bb);
-  }
-  llvm::Value* idx_next = b.CreateAdd(idx_phi, b.getInt64(1), "i.next");
-  idx_phi->addIncoming(idx_next, loop_latch);
-  matched_phi->addIncoming(matched_next, loop_latch);
-  llvm::Value* cont = b.CreateICmpULT(idx_next, n64, "cont");
-  b.CreateCondBr(cont, loop_hdr, exit_bb);
+        std::array<ColParamIdx, StarJoinKernelKey::kMaxAggs> idx_aggs{};
+        std::array<int, StarJoinKernelKey::kMaxAggs> idx_cnt{};
+        std::array<int, StarJoinKernelKey::kMaxAggs> idx_sum_i{};
+        std::array<int, StarJoinKernelKey::kMaxAggs> idx_pos_i{};
+        std::array<int, StarJoinKernelKey::kMaxAggs> idx_neg_i{};
+        std::array<int, StarJoinKernelKey::kMaxAggs> idx_cnt_sum_i64{};
+        std::array<int, StarJoinKernelKey::kMaxAggs> idx_sum_d{};
+        idx_cnt.fill(-1);
+        idx_sum_i.fill(-1);
+        idx_pos_i.fill(-1);
+        idx_neg_i.fill(-1);
+        idx_cnt_sum_i64.fill(-1);
+        idx_sum_d.fill(-1);
+        for (uint8_t a = 0; a < key.num_aggs; ++a) {
+          if (key.agg_kind[a] != 0 &&
+              (a != 0 || key.local_range_same_as_agg0 == 0U)) {
+            idx_aggs[a] = preload_col_idx(offsetof(StarJoinRuntimeArgs, aggs) +
+                                              (a * sizeof(StarJoinColRuntime)),
+                                          key.agg_cols[a], false);
+          }
+          if (key.agg_kind[a] == 2 && (key.agg_use_cnt_sum_i64[a] != 0U)) {
+            idx_cnt_sum_i64[a] = add_ptr_arg(
+                load_field(offsetof(StarJoinRuntimeArgs, cnt_sum_i64) +
+                               (a * sizeof(void*)),
+                           ptr_ty, "agg.csi64"),
+                false);
+            continue;
+          }
+          if (key.agg_has_cnt[a] != 0U) {
+            idx_cnt[a] =
+                add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, cnt) +
+                                           (a * sizeof(void*)),
+                                       ptr_ty, "agg.cnt"),
+                            false);
+          }
+          if (key.agg_has_sum[a] != 0U) {
+            if (key.agg_kind[a] == 2) {
+              idx_sum_i[a] =
+                  add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, sum_i) +
+                                             (a * sizeof(void*)),
+                                         ptr_ty, "agg.sumi"),
+                              false);
+            } else if (key.agg_kind[a] == 3) {
+              idx_sum_d[a] =
+                  add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, sum_d) +
+                                             (a * sizeof(void*)),
+                                         ptr_ty, "agg.sumd"),
+                              false);
+            }
+          }
+          if (key.agg_has_pos_neg[a] != 0U) {
+            idx_pos_i[a] =
+                add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, pos_i) +
+                                           (a * sizeof(void*)),
+                                       ptr_ty, "agg.posi"),
+                            false);
+            idx_neg_i[a] =
+                add_ptr_arg(load_field(offsetof(StarJoinRuntimeArgs, neg_i) +
+                                           (a * sizeof(void*)),
+                                       ptr_ty, "agg.negi"),
+                            false);
+          }
+        }
 
-  b.SetInsertPoint(exit_bb);
-  llvm::PHINode* final_matched = b.CreatePHI(i64, 2, "matched.final");
-  final_matched->addIncoming(b.getInt64(0), entry);
-  final_matched->addIncoming(matched_next, loop_latch);
-  b.CreateStore(final_matched, matched_out);
-  b.CreateRetVoid();
+        auto* impl_ty = llvm::FunctionType::get(void_ty, impl_param_tys, false);
+        auto* fn =
+            llvm::Function::Create(impl_ty, llvm::Function::InternalLinkage,
+                                   "star_join_agg_impl", mod.get());
+        for (const auto& pa : impl_ptr_attrs) {
+          fn->addParamAttr(pa.idx, llvm::Attribute::NoAlias);
+          if (pa.is_readonly) {
+            fn->addParamAttr(pa.idx, llvm::Attribute::ReadOnly);
+          }
+        }
 
-  auto jit =
-      CompileModuleO3(std::move(mod), std::move(ctx), "pax_star_join_agg");
-  auto entry_ptr = std::make_shared<StarJoinKernelEntry>();
-  if (jit) {
-    if (auto sym = jit->lookup("star_join_agg")) {
-      entry_ptr->fn = sym->toPtr<StarJoinKernelFn>();
-      entry_ptr->jit = std::move(jit);
-    }
-  }
-  cache.emplace(key, entry_ptr);
-  return entry_ptr->fn;
+        // Emit tail call from wrapper -> internal noalias helper.
+        auto* call_inst = b.CreateCall(fn, impl_call_args);
+        call_inst->setTailCall(true);
+        b.CreateRetVoid();
+
+        // Bind helper parameter SSA values inside `star_join_agg_impl`.
+        auto arg_at = [&](int idx) -> llvm::Value* {
+          return (idx >= 0) ? fn->getArg(static_cast<unsigned>(idx)) : nullptr;
+        };
+        struct PreloadedCol {
+          llvm::Value* data{nullptr};
+          llvm::Value* nulls{nullptr};
+          llvm::Value* dict{nullptr};
+          llvm::Value* base{nullptr};
+          llvm::Value* dict_size{nullptr};
+        };
+        auto bind_col = [&](const ColParamIdx& cp) -> PreloadedCol {
+          return PreloadedCol{.data = arg_at(cp.data),
+                              .nulls = arg_at(cp.nulls),
+                              .dict = arg_at(cp.dict),
+                              .base = arg_at(cp.base),
+                              .dict_size = arg_at(cp.dict_size)};
+        };
+
+        llvm::Value* n_arg = arg_at(idx_n);
+        llvm::Value* matched_out = arg_at(idx_matched_out);
+        llvm::Value* non_finite_out = arg_at(idx_non_finite_out);
+
+        std::array<PreloadedCol, StarJoinKernelKey::kMaxDims> p_dims{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxDims> p_dim_min{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxDims> p_dim_span{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxDims> p_dim_tbl{};
+        for (uint8_t d = 0; d < key.num_dims; ++d) {
+          p_dims[d] = bind_col(idx_dims[d]);
+          p_dim_min[d] = arg_at(idx_dim_min[d]);
+          p_dim_span[d] = arg_at(idx_dim_span[d]);
+          p_dim_tbl[d] = arg_at(idx_dim_tbl[d]);
+        }
+        PreloadedCol p_loc = bind_col(idx_loc);
+        llvm::Value* p_loc_lo = arg_at(idx_loc_lo);
+        llvm::Value* p_loc_rspan = arg_at(idx_loc_rspan);
+        llvm::Value* p_loc_dlut = arg_at(idx_loc_dlut);
+        PreloadedCol p_fgk = bind_col(idx_fgk);
+        llvm::Value* p_fgk_min = arg_at(idx_fgk_min);
+        llvm::Value* p_fgk_span = arg_at(idx_fgk_span);
+        llvm::Value* p_fgk_stride = arg_at(idx_fgk_stride);
+        llvm::Value* p_fgk_dlut = arg_at(idx_fgk_dlut);
+        llvm::Value* p_dense_groups = arg_at(idx_dense_groups);
+        llvm::Value* p_seen = arg_at(idx_seen);
+
+        std::array<PreloadedCol, StarJoinKernelKey::kMaxAggs> p_aggs{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_cnt{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_sum_i{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_pos_i{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_neg_i{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_cnt_sum_i64{};
+        std::array<llvm::Value*, StarJoinKernelKey::kMaxAggs> p_sum_d{};
+        for (uint8_t a = 0; a < key.num_aggs; ++a) {
+          p_aggs[a] = bind_col(idx_aggs[a]);
+          p_cnt[a] = arg_at(idx_cnt[a]);
+          p_sum_i[a] = arg_at(idx_sum_i[a]);
+          p_pos_i[a] = arg_at(idx_pos_i[a]);
+          p_neg_i[a] = arg_at(idx_neg_i[a]);
+          p_cnt_sum_i64[a] = arg_at(idx_cnt_sum_i64[a]);
+          p_sum_d[a] = arg_at(idx_sum_d[a]);
+        }
+
+        llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        llvm::BasicBlock* loop_hdr =
+            llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
+        llvm::BasicBlock* loop_body =
+            llvm::BasicBlock::Create(*ctx, "loop.body", fn);
+        llvm::BasicBlock* loop_latch =
+            llvm::BasicBlock::Create(*ctx, "loop.latch", fn);
+        llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+
+        b.SetInsertPoint(entry);
+        llvm::Value* n64 = b.CreateZExt(n_arg, i64, "n64");
+        llvm::Value* is_empty = b.CreateICmpEQ(n_arg, b.getInt32(0), "empty");
+        b.CreateCondBr(is_empty, exit_bb, loop_hdr);
+
+        b.SetInsertPoint(loop_hdr);
+        llvm::PHINode* idx_phi = b.CreatePHI(i64, 2, "i");
+        llvm::PHINode* matched_phi = b.CreatePHI(i64, 2, "matched");
+        idx_phi->addIncoming(b.getInt64(0), entry);
+        matched_phi->addIncoming(b.getInt64(0), entry);
+        b.CreateBr(loop_body);
+
+        b.SetInsertPoint(loop_body);
+
+        auto emit_load_col =
+            [&](const StarJitColKey& ck, const PreloadedCol& pc,
+                llvm::BasicBlock* on_null_bb, const char* tag) -> llvm::Value* {
+          if (ck.has_null) {
+            llvm::Value* np = b.CreateInBoundsGEP(i8, pc.nulls, idx_phi);
+            llvm::Value* nv = b.CreateLoad(i8, np, "nv");
+            llvm::Value* is_null = b.CreateICmpNE(nv, b.getInt8(0), "isnull");
+            llvm::BasicBlock* nn_bb =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".nn", fn);
+            b.CreateCondBr(is_null, on_null_bb, nn_bb);
+            b.SetInsertPoint(nn_bb);
+          }
+          switch (static_cast<StarJitColEnc>(ck.enc)) {
+            case StarJitColEnc::kConstI64:
+              return pc.base;
+            case StarJitColEnc::kFlatI64: {
+              llvm::Value* gp = b.CreateInBoundsGEP(i64, pc.data, idx_phi);
+              return b.CreateLoad(i64, gp, tag);
+            }
+            case StarJitColEnc::kForU8: {
+              llvm::Value* gp = b.CreateInBoundsGEP(i8, pc.data, idx_phi);
+              llvm::Value* raw = b.CreateZExt(b.CreateLoad(i8, gp), i64);
+              return b.CreateAdd(raw, pc.base, tag);
+            }
+            case StarJitColEnc::kForU16: {
+              llvm::Value* gp = b.CreateInBoundsGEP(i16, pc.data, idx_phi);
+              llvm::Value* raw = b.CreateZExt(b.CreateLoad(i16, gp), i64);
+              return b.CreateAdd(raw, pc.base, tag);
+            }
+            case StarJitColEnc::kForU32: {
+              llvm::Value* gp = b.CreateInBoundsGEP(i32, pc.data, idx_phi);
+              llvm::Value* raw = b.CreateZExt(b.CreateLoad(i32, gp), i64);
+              return b.CreateAdd(raw, pc.base, tag);
+            }
+            case StarJitColEnc::kForU64: {
+              llvm::Value* gp = b.CreateInBoundsGEP(i64, pc.data, idx_phi);
+              llvm::Value* raw = b.CreateLoad(i64, gp);
+              return b.CreateAdd(raw, pc.base, tag);
+            }
+            case StarJitColEnc::kNarrowDictI64: {
+              llvm::Value* gp = b.CreateInBoundsGEP(i8, pc.data, idx_phi);
+              llvm::Value* c32 = b.CreateZExt(b.CreateLoad(i8, gp), i32);
+              llvm::Value* inb = b.CreateICmpULT(c32, pc.dict_size);
+              llvm::Value* safe_c = b.CreateSelect(inb, c32, b.getInt32(0));
+              llvm::Value* dp =
+                  b.CreateInBoundsGEP(i64, pc.dict, b.CreateZExt(safe_c, i64));
+              llvm::Value* dv = b.CreateLoad(i64, dp);
+              return b.CreateSelect(inb, dv, b.getInt64(0), tag);
+            }
+            default:
+              return b.getInt64(0);
+          }
+        };
+
+        // Track (value, incoming_block) edges into loop_latch for matched_next
+        // PHI.
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> latch_edges;
+        auto branch_miss = [&](llvm::Value* cond, llvm::BasicBlock* next_bb) {
+          latch_edges.emplace_back(matched_phi, b.GetInsertBlock());
+          b.CreateCondBr(cond, next_bb, loop_latch);
+          b.SetInsertPoint(next_bb);
+        };
+
+        auto emit_null_miss = [&](const StarJitColKey& ck,
+                                  const PreloadedCol& pc, const char* tag) {
+          if (ck.has_null) {
+            llvm::Value* np = b.CreateInBoundsGEP(i8, pc.nulls, idx_phi);
+            llvm::Value* nv = b.CreateLoad(i8, np, "nv");
+            llvm::Value* not_null =
+                b.CreateICmpEQ(nv, b.getInt8(0), "not_null");
+            llvm::BasicBlock* nn_bb =
+                llvm::BasicBlock::Create(*ctx, std::string(tag) + ".nn", fn);
+            branch_miss(not_null, nn_bb);
+          }
+        };
+
+        // Wrapper for emit_load_col when NULL means row miss (branches to
+        // loop_latch).
+        auto emit_load_col_or_miss = [&](const StarJitColKey& ck,
+                                         const PreloadedCol& pc,
+                                         const char* tag) -> llvm::Value* {
+          emit_null_miss(ck, pc, tag);
+          StarJitColKey nonnull_ck = ck;
+          nonnull_ck.has_null = 0;
+          return emit_load_col(nonnull_ck, pc, loop_latch, tag);
+        };
+
+        // 1. Optional local closed-range filter (evaluated first to
+        // short-circuit).
+        llvm::Value* loc_val = nullptr;
+        llvm::Value* loc_fgk_contrib = nullptr;
+        if (key.has_local_range != 0U) {
+          llvm::BasicBlock* after_loc =
+              llvm::BasicBlock::Create(*ctx, "after.loc", fn);
+          if (key.local_range_dict_lut != 0U) {
+            emit_null_miss(key.local_range_col, p_loc, "loc");
+            llvm::Value* cp = b.CreateInBoundsGEP(i8, p_loc.data, idx_phi);
+            llvm::Value* code64 =
+                b.CreateZExt(b.CreateLoad(i8, cp), i64, "loc.code");
+            if (key.fact_gkey_same_as_local_range != 0U) {
+              llvm::Value* lp = b.CreateInBoundsGEP(i32, p_loc_dlut, code64);
+              loc_fgk_contrib = b.CreateLoad(i32, lp, "loc.fgk");
+              llvm::Value* lok = b.CreateICmpNE(
+                  loc_fgk_contrib,
+                  b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
+                  "loc.ok");
+              branch_miss(lok, after_loc);
+            } else {
+              llvm::Value* lp = b.CreateInBoundsGEP(i8, p_loc_dlut, code64);
+              llvm::Value* pass = b.CreateLoad(i8, lp, "loc.pass");
+              llvm::Value* lok = b.CreateICmpNE(pass, b.getInt8(0), "loc.ok");
+              branch_miss(lok, after_loc);
+            }
+          } else {
+            loc_val = emit_load_col_or_miss(key.local_range_col, p_loc, "loc");
+            llvm::Value* loff = b.CreateSub(loc_val, p_loc_lo, "loc.off");
+            llvm::Value* lok = b.CreateICmpULE(loff, p_loc_rspan, "loc.ok");
+            branch_miss(lok, after_loc);
+          }
+        }
+
+        // 2. Dimension lookups (1..5 dims): precomposed 256-entry dict LUT,
+        // 1-bit bitset, or dense uint32 LUT.
+        llvm::Value* cur_gid = b.getInt32(0);
+        for (uint8_t d = 0; d < key.num_dims; ++d) {
+          const std::string tag = "dim" + std::to_string(d);
+          if (key.dim_dict_lut[d] != 0U) {
+            emit_null_miss(key.dim_cols[d], p_dims[d], (tag + ".fk").c_str());
+            llvm::Value* cp = b.CreateInBoundsGEP(i8, p_dims[d].data, idx_phi);
+            llvm::Value* code64 =
+                b.CreateZExt(b.CreateLoad(i8, cp), i64, tag + ".code");
+            llvm::BasicBlock* next_bb =
+                llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
+            if (key.dim_is_bitset[d] != 0U) {
+              llvm::Value* lp = b.CreateInBoundsGEP(i8, p_dim_tbl[d], code64);
+              llvm::Value* pass = b.CreateLoad(i8, lp, tag + ".pass");
+              llvm::Value* hit =
+                  b.CreateICmpNE(pass, b.getInt8(0), tag + ".hit");
+              branch_miss(hit, next_bb);
+            } else {
+              llvm::Value* lp = b.CreateInBoundsGEP(i32, p_dim_tbl[d], code64);
+              llvm::Value* slot = b.CreateLoad(i32, lp, tag + ".slot");
+              llvm::Value* hit = b.CreateICmpNE(
+                  slot,
+                  b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
+                  tag + ".hit");
+              branch_miss(hit, next_bb);
+              cur_gid =
+                  (d == 0) ? slot : b.CreateAdd(cur_gid, slot, tag + ".gid");
+            }
+            continue;
+          }
+
+          llvm::Value* fk = emit_load_col_or_miss(key.dim_cols[d], p_dims[d],
+                                                  (tag + ".fk").c_str());
+          llvm::Value* off = b.CreateSub(fk, p_dim_min[d], tag + ".off");
+          llvm::Value* inb = b.CreateICmpULT(off, p_dim_span[d], tag + ".inb");
+          llvm::BasicBlock* tbl_bb =
+              llvm::BasicBlock::Create(*ctx, tag + ".tbl", fn);
+          branch_miss(inb, tbl_bb);
+
+          if (key.dim_is_bitset[d] != 0U) {
+            llvm::Value* widx = b.CreateLShr(off, b.getInt64(6), tag + ".widx");
+            llvm::Value* bit = b.CreateAnd(off, b.getInt64(63), tag + ".bit");
+            llvm::Value* wp = b.CreateInBoundsGEP(i64, p_dim_tbl[d], widx);
+            llvm::Value* word = b.CreateLoad(i64, wp, tag + ".word");
+            llvm::Value* sh = b.CreateLShr(word, bit);
+            llvm::Value* hit = b.CreateICmpNE(b.CreateAnd(sh, b.getInt64(1)),
+                                              b.getInt64(0), tag + ".hit");
+            llvm::BasicBlock* next_bb =
+                llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
+            branch_miss(hit, next_bb);
+          } else {
+            llvm::Value* lp = b.CreateInBoundsGEP(i32, p_dim_tbl[d], off);
+            llvm::Value* slot = b.CreateLoad(i32, lp, tag + ".slot");
+            llvm::Value* hit = b.CreateICmpNE(
+                slot,
+                b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
+                tag + ".hit");
+            llvm::BasicBlock* next_bb =
+                llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
+            branch_miss(hit, next_bb);
+            cur_gid =
+                (d == 0) ? slot : b.CreateAdd(cur_gid, slot, tag + ".gid");
+          }
+        }
+
+        // 3. Optional fact-column GROUP BY key (late-materialized after dim
+        // filters).
+        if (key.has_fact_gkey != 0U) {
+          if ((key.fact_gkey_same_as_local_range != 0U) &&
+              (key.local_range_dict_lut != 0U)) {
+            cur_gid = b.CreateAdd(cur_gid, loc_fgk_contrib, "gid.with.fgk");
+          } else if (key.fact_gkey_dict_lut != 0U) {
+            emit_null_miss(key.fact_gkey_col, p_fgk, "fgk");
+            llvm::Value* cp = b.CreateInBoundsGEP(i8, p_fgk.data, idx_phi);
+            llvm::Value* code64 =
+                b.CreateZExt(b.CreateLoad(i8, cp), i64, "fgk.code");
+            llvm::Value* lp = b.CreateInBoundsGEP(i32, p_fgk_dlut, code64);
+            llvm::Value* fcontrib = b.CreateLoad(i32, lp, "fgk.contrib");
+            llvm::Value* finb = b.CreateICmpNE(
+                fcontrib,
+                b.getInt32(PaxCompressedJit::Star2DimAggSpec::kAbsentSlot),
+                "fgk.inb");
+            llvm::BasicBlock* fgk_ok =
+                llvm::BasicBlock::Create(*ctx, "fgk.ok", fn);
+            branch_miss(finb, fgk_ok);
+            cur_gid = b.CreateAdd(cur_gid, fcontrib, "gid.with.fgk");
+          } else {
+            llvm::Value* fgk_val =
+                (key.fact_gkey_same_as_local_range != 0U)
+                    ? loc_val
+                    : emit_load_col_or_miss(key.fact_gkey_col, p_fgk, "fgk");
+            llvm::Value* foff = b.CreateSub(fgk_val, p_fgk_min, "fgk.off");
+            llvm::Value* finb = b.CreateICmpULT(foff, p_fgk_span, "fgk.inb");
+            llvm::BasicBlock* fgk_ok =
+                llvm::BasicBlock::Create(*ctx, "fgk.ok", fn);
+            branch_miss(finb, fgk_ok);
+            llvm::Value* foff32 = b.CreateTrunc(foff, i32);
+            llvm::Value* fcontrib =
+                b.CreateMul(foff32, p_fgk_stride, "fgk.contrib");
+            cur_gid = b.CreateAdd(cur_gid, fcontrib, "gid.with.fgk");
+          }
+        }
+
+        // 4. Bounds check dense_groups & accumulate surviving row.
+        llvm::Value* gid_ok =
+            b.CreateICmpULT(cur_gid, p_dense_groups, "gid.ok");
+        llvm::BasicBlock* accum_bb =
+            llvm::BasicBlock::Create(*ctx, "accum", fn);
+        branch_miss(gid_ok, accum_bb);
+
+        llvm::Value* gid64 = b.CreateZExt(cur_gid, i64, "gid64");
+        if (key.has_seen != 0U) {
+          llvm::Value* sp = b.CreateInBoundsGEP(i8, p_seen, gid64);
+          b.CreateStore(b.getInt8(1), sp);
+        }
+
+        for (uint8_t a = 0; a < key.num_aggs; ++a) {
+          const uint8_t kind = key.agg_kind[a];
+          const std::string atag = "agg" + std::to_string(a);
+          if (kind == 0) {
+            // COUNT(*)
+            if (key.agg_has_cnt[a] != 0U) {
+              llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
+              b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)),
+                            cp);
+            }
+            continue;
+          }
+          llvm::BasicBlock* after_agg =
+              llvm::BasicBlock::Create(*ctx, atag + ".done", fn);
+          if (kind == 1) {
+            // COUNT(col): only check NULL flag.
+            if (key.agg_cols[a].has_null != 0U) {
+              llvm::Value* np =
+                  b.CreateInBoundsGEP(i8, p_aggs[a].nulls, idx_phi);
+              llvm::Value* is_null =
+                  b.CreateICmpNE(b.CreateLoad(i8, np), b.getInt8(0));
+              llvm::BasicBlock* nn_bb =
+                  llvm::BasicBlock::Create(*ctx, atag + ".nn", fn);
+              b.CreateCondBr(is_null, after_agg, nn_bb);
+              b.SetInsertPoint(nn_bb);
+            }
+            if (key.agg_has_cnt[a] != 0U) {
+              llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
+              b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)),
+                            cp);
+            }
+            b.CreateBr(after_agg);
+            b.SetInsertPoint(after_agg);
+            continue;
+          }
+
+          llvm::Value* val = (a == 0 && (key.local_range_same_as_agg0 != 0U))
+                                 ? loc_val
+                                 : emit_load_col(key.agg_cols[a], p_aggs[a],
+                                                 after_agg, atag.c_str());
+          if (kind == 2) {
+            // SUM/AVG(INT64)
+            if (key.agg_use_cnt_sum_i64[a] != 0U) {
+              llvm::StructType* cs_ty =
+                  llvm::StructType::get(*ctx, {i64, i64}, false);
+              llvm::Value* slot_p =
+                  b.CreateInBoundsGEP(cs_ty, p_cnt_sum_i64[a], gid64, "cs.ptr");
+              llvm::Value* cnt_p =
+                  b.CreateStructGEP(cs_ty, slot_p, 0, "cs.cntp");
+              llvm::Value* sum_p =
+                  b.CreateStructGEP(cs_ty, slot_p, 1, "cs.sump");
+              llvm::Value* old_cnt = b.CreateLoad(i64, cnt_p, "cs.cnt");
+              llvm::Value* old_sum = b.CreateLoad(i64, sum_p, "cs.sum");
+              b.CreateStore(b.CreateAdd(old_cnt, b.getInt64(1)), cnt_p);
+              b.CreateStore(b.CreateAdd(old_sum, val), sum_p);
+              b.CreateBr(after_agg);
+            } else {
+              if (key.agg_has_cnt[a] != 0U) {
+                llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
+                b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)),
+                              cp);
+              }
+              llvm::Value* v128 = b.CreateSExt(val, i128);
+              if (key.agg_has_sum[a] != 0U) {
+                llvm::Value* sp = b.CreateInBoundsGEP(i128, p_sum_i[a], gid64);
+                b.CreateStore(b.CreateAdd(b.CreateLoad(i128, sp), v128), sp);
+              }
+              if (key.agg_has_pos_neg[a] != 0U) {
+                llvm::Value* is_neg = b.CreateICmpSLT(val, b.getInt64(0));
+                llvm::BasicBlock* pos_bb =
+                    llvm::BasicBlock::Create(*ctx, atag + ".pos", fn);
+                llvm::BasicBlock* neg_bb =
+                    llvm::BasicBlock::Create(*ctx, atag + ".neg", fn);
+                b.CreateCondBr(is_neg, neg_bb, pos_bb);
+                b.SetInsertPoint(pos_bb);
+                llvm::Value* pp = b.CreateInBoundsGEP(i128, p_pos_i[a], gid64);
+                b.CreateStore(b.CreateAdd(b.CreateLoad(i128, pp), v128), pp);
+                b.CreateBr(after_agg);
+                b.SetInsertPoint(neg_bb);
+                llvm::Value* np2 = b.CreateInBoundsGEP(i128, p_neg_i[a], gid64);
+                b.CreateStore(b.CreateAdd(b.CreateLoad(i128, np2), v128), np2);
+                b.CreateBr(after_agg);
+              } else {
+                b.CreateBr(after_agg);
+              }
+            }
+            b.SetInsertPoint(after_agg);
+          } else if (kind == 3) {
+            // SUM/AVG(DOUBLE): IEEE-754 exponent check for finite values.
+            constexpr uint64_t kExpMask = 0x7FF0000000000000ULL;
+            llvm::Value* exp_bits = b.CreateAnd(val, b.getInt64(kExpMask));
+            llvm::Value* is_non_finite =
+                b.CreateICmpEQ(exp_bits, b.getInt64(kExpMask));
+            llvm::BasicBlock* nf_bb =
+                llvm::BasicBlock::Create(*ctx, atag + ".nf", fn);
+            llvm::BasicBlock* fin_bb =
+                llvm::BasicBlock::Create(*ctx, atag + ".fin", fn);
+            b.CreateCondBr(is_non_finite, nf_bb, fin_bb);
+            b.SetInsertPoint(nf_bb);
+            b.CreateStore(b.getInt8(1), non_finite_out);
+            b.CreateRetVoid();
+            b.SetInsertPoint(fin_bb);
+            if (key.agg_has_cnt[a] != 0U) {
+              llvm::Value* cp = b.CreateInBoundsGEP(i64, p_cnt[a], gid64);
+              b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)),
+                            cp);
+            }
+            if (key.agg_has_sum[a] != 0U) {
+              llvm::Value* dv = b.CreateBitCast(val, f64);
+              llvm::Value* dp = b.CreateInBoundsGEP(f64, p_sum_d[a], gid64);
+              b.CreateStore(b.CreateFAdd(b.CreateLoad(f64, dp), dv), dp);
+            }
+            b.CreateBr(after_agg);
+            b.SetInsertPoint(after_agg);
+          }
+        }
+
+        llvm::Value* matched_inc =
+            b.CreateAdd(matched_phi, b.getInt64(1), "matched.inc");
+        latch_edges.emplace_back(matched_inc, b.GetInsertBlock());
+        b.CreateBr(loop_latch);
+
+        b.SetInsertPoint(loop_latch);
+        llvm::PHINode* matched_next = b.CreatePHI(
+            i64, static_cast<unsigned>(latch_edges.size()), "m.next");
+        for (const auto& [val, bb] : latch_edges) {
+          matched_next->addIncoming(val, bb);
+        }
+        llvm::Value* idx_next = b.CreateAdd(idx_phi, b.getInt64(1), "i.next");
+        idx_phi->addIncoming(idx_next, loop_latch);
+        matched_phi->addIncoming(matched_next, loop_latch);
+        llvm::Value* cont = b.CreateICmpULT(idx_next, n64, "cont");
+        b.CreateCondBr(cont, loop_hdr, exit_bb);
+
+        b.SetInsertPoint(exit_bb);
+        llvm::PHINode* final_matched = b.CreatePHI(i64, 2, "matched.final");
+        final_matched->addIncoming(b.getInt64(0), entry);
+        final_matched->addIncoming(matched_next, loop_latch);
+        b.CreateStore(final_matched, matched_out);
+        b.CreateRetVoid();
+
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "star_join_agg", "pax_star_join_agg");
+      },
+      KernelOwnerBytes);
+  return KernelLease<StarJoinKernelFn>(std::move(owner));
 #endif
 }
 
@@ -14231,7 +13999,7 @@ bool RunStarJoinAggJit(uint32_t row_count,
     }
   }
 
-  StarJoinKernelFn fn = GetStarJoinAggKernel(key);
+  auto fn = GetStarJoinAggKernel(key);
   if (fn == nullptr) {
     return false;
   }
@@ -17354,377 +17122,404 @@ struct DictDisjKernelKey {
   auto operator<=>(const DictDisjKernelKey&) const = default;
 };
 
-struct DictDisjKernelEntry {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  DictDisjKernelFn fn{nullptr};
+struct DictDisjKernelKeyHash {
+  size_t operator()(const DictDisjKernelKey& k) const noexcept {
+    size_t h = 1469598103934665603ULL;
+    auto mix = [&](uint8_t v) noexcept {
+      h ^= static_cast<size_t>(v);
+      h *= 1099511628211ULL;
+    };
+    mix(k.num_branches);
+    for (const auto& br : k.branches) {
+      mix(br.match_kind);
+      mix(br.code_bytes);
+      mix(br.has_null_bitmap);
+      mix(br.has_null_code);
+      mix(br.bitset_words);
+    }
+    mix(k.val_encoding);
+    mix(k.val_has_null);
+    mix(k.sum_needs_i128);
+    mix(k.val_dict_full);
+    return h;
+  }
 };
 
-DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
-  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
-  // static-destruction ordering SIGSEGV (JIT-03).
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& mu = *new std::mutex;
+KernelLease<DictDisjKernelFn> GetDictDisjScalarAggKernel(
+    const DictDisjKernelKey& key) {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto& cache =
-      *new std::map<DictDisjKernelKey, std::shared_ptr<DictDisjKernelEntry>>;
-  std::scoped_lock lock(mu);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return it->second ? it->second->fn : nullptr;
-  }
+      *new jit_detail::SingleflightJitCache<DictDisjKernelKey, KernelOwnerPtr,
+                                            DictDisjKernelKeyHash>(
+          256, 8ULL * 1024 * 1024);
+  auto owner = cache.GetOrCompile(
+      key,
+      [&key]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_dict_disj_scalar", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        llvm::Type* void_ty = b.getVoidTy();
+        llvm::Type* i1 = b.getInt1Ty();
+        llvm::Type* i8 = b.getInt8Ty();
+        llvm::Type* i16 = b.getInt16Ty();
+        llvm::Type* i32 = b.getInt32Ty();
+        llvm::Type* i64 = b.getInt64Ty();
+        llvm::Type* i128 = b.getInt128Ty();
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
 
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_dict_disj_scalar", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  llvm::Type* void_ty = b.getVoidTy();
-  llvm::Type* i1 = b.getInt1Ty();
-  llvm::Type* i8 = b.getInt8Ty();
-  llvm::Type* i16 = b.getInt16Ty();
-  llvm::Type* i32 = b.getInt32Ty();
-  llvm::Type* i64 = b.getInt64Ty();
-  llvm::Type* i128 = b.getInt128Ty();
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-
-  // Args:
-  //   0: i32 n
-  //   1..12: for b in 0..3: (b_codes, b_nulls, b_bits)
-  //   13: val_ptr, 14: val_nulls, 15: scalars_ptr, 16: out_words
-  std::vector<llvm::Type*> arg_tys;
-  arg_tys.reserve(17);
-  arg_tys.push_back(i32);
-  for (size_t i = 0; i < 16; ++i) {
-    arg_tys.push_back(ptr_ty);
-  }
-  auto* fn_ty = llvm::FunctionType::get(void_ty, arg_tys, false);
-  auto* fn = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage,
-                                    "dict_disj_scalar_agg", mod.get());
-  for (unsigned a = 1; a <= 15; ++a) {
-    fn->addParamAttr(a, llvm::Attribute::NoAlias);
-    fn->addParamAttr(a, llvm::Attribute::ReadOnly);
-  }
-  fn->addParamAttr(16, llvm::Attribute::NoAlias);
-  fn->addParamAttr(16, llvm::Attribute::WriteOnly);
-
-  llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(*ctx, "loop", fn);
-  llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
-
-  b.SetInsertPoint(entry);
-  llvm::Value* n64 = b.CreateZExt(fn->getArg(0), i64);
-  llvm::Value* scalars_ptr = fn->getArg(15);
-  llvm::Value* out_ptr = fn->getArg(16);
-
-  // Preload loop-invariant scalars and small bitset words (<= 256 entries)
-  // into registers so the hot loop stays gather-free and NEON-vectorizable.
-  std::array<llvm::Value*, 4> param_vals{};
-  std::array<llvm::Value*, 4> null_code_vals{};
-  std::array<std::array<llvm::Value*, 4>, 4> preloaded_bits{};
-  bool has_gather = false;
-  for (uint32_t bi = 0; bi < key.num_branches; ++bi) {
-    llvm::Value* p_gep = b.CreateConstInBoundsGEP1_64(i32, scalars_ptr,
-                                                      static_cast<int64_t>(bi));
-    param_vals[bi] = b.CreateLoad(i32, p_gep);
-    if (key.branches[bi].has_null_code != 0) {
-      llvm::Value* nc_gep = b.CreateConstInBoundsGEP1_64(
-          i32, scalars_ptr, static_cast<int64_t>(4 + bi));
-      null_code_vals[bi] = b.CreateLoad(i32, nc_gep);
-    }
-    const auto& bk = key.branches[bi];
-    if (bk.match_kind ==
-        static_cast<uint8_t>(
-            PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset)) {
-      if (bk.bitset_words >= 1 && bk.bitset_words <= 4) {
-        llvm::Value* bits_ptr = fn->getArg(3 + (bi * 3));
-        for (uint8_t wi = 0; wi < bk.bitset_words; ++wi) {
-          preloaded_bits[bi][wi] = b.CreateLoad(
-              i64, b.CreateConstInBoundsGEP1_64(i64, bits_ptr, wi));
+        // Args:
+        //   0: i32 n
+        //   1..12: for b in 0..3: (b_codes, b_nulls, b_bits)
+        //   13: val_ptr, 14: val_nulls, 15: scalars_ptr, 16: out_words
+        std::vector<llvm::Type*> arg_tys;
+        arg_tys.reserve(17);
+        arg_tys.push_back(i32);
+        for (size_t i = 0; i < 16; ++i) {
+          arg_tys.push_back(ptr_ty);
         }
-      } else {
-        has_gather = true;
-      }
-    }
-  }
-  const auto val_enc =
-      static_cast<PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding>(
-          key.val_encoding);
-  const bool need_val =
-      val_enc != PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone;
-  const bool need_base =
-      val_enc == PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8 ||
-      val_enc ==
-          PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU16 ||
-      val_enc ==
-          PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU32 ||
-      val_enc ==
-          PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kConstI64;
-  llvm::Value* val_base = nullptr;
-  if (need_base) {
-    // offsetof(DictDisjRuntimeScalars, val_base) == 32 bytes (8 * uint32_t).
-    llvm::Value* vb_gep = b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 32);
-    val_base = b.CreateLoad(i64, vb_gep);
-  }
-  llvm::Value* val_dict_ptr = nullptr;
-  llvm::Value* val_dict_size = nullptr;
-  if (val_enc ==
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNarrowDictI64) {
-    static_assert(offsetof(DictDisjRuntimeScalars, val_dict) == 40);
-    static_assert(offsetof(DictDisjRuntimeScalars, val_dict_size) == 48);
-    val_dict_ptr =
-        b.CreateLoad(ptr_ty, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 40));
-    if (key.val_dict_full == 0) {
-      val_dict_size =
-          b.CreateLoad(i32, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 48));
-    }
-    has_gather = true;
-  }
-
-  llvm::Type* sum_ty = (key.sum_needs_i128 != 0) ? i128 : i64;
-  llvm::Value* zero_i64 = b.getInt64(0);
-  llvm::Value* zero_sum = llvm::ConstantInt::get(sum_ty, 0);
-  llvm::Value* empty_cond = b.CreateICmpEQ(n64, zero_i64);
-  b.CreateCondBr(empty_cond, exit_bb, loop_bb);
-
-  // Branchless hot loop.
-  b.SetInsertPoint(loop_bb);
-  llvm::PHINode* idx = b.CreatePHI(i64, 2, "i");
-  llvm::PHINode* cnt_phi = b.CreatePHI(i64, 2, "cnt");
-  llvm::PHINode* vcnt_phi = (need_val && key.val_has_null != 0)
-                                ? b.CreatePHI(i64, 2, "vcnt")
-                                : nullptr;
-  llvm::PHINode* sum_phi = need_val ? b.CreatePHI(sum_ty, 2, "sum") : nullptr;
-
-  idx->addIncoming(zero_i64, entry);
-  cnt_phi->addIncoming(zero_i64, entry);
-  if (vcnt_phi != nullptr) {
-    vcnt_phi->addIncoming(zero_i64, entry);
-  }
-  if (sum_phi != nullptr) {
-    sum_phi->addIncoming(zero_sum, entry);
-  }
-
-  llvm::Value* any_hit = nullptr;
-  for (uint32_t bi = 0; bi < key.num_branches; ++bi) {
-    const DictDisjBranchKey& bk = key.branches[bi];
-    llvm::Value* codes_ptr = fn->getArg(1 + (bi * 3));
-    llvm::Value* nulls_ptr = fn->getArg(2 + (bi * 3));
-    llvm::Value* bits_ptr = fn->getArg(3 + (bi * 3));
-
-    llvm::Value* code32 = nullptr;
-    if (bk.code_bytes == 1) {
-      llvm::Value* gep = b.CreateInBoundsGEP(i8, codes_ptr, idx);
-      code32 = b.CreateZExt(b.CreateLoad(i8, gep), i32);
-    } else if (bk.code_bytes == 2) {
-      llvm::Value* gep = b.CreateInBoundsGEP(i16, codes_ptr, idx);
-      code32 = b.CreateZExt(b.CreateLoad(i16, gep), i32);
-    } else {
-      llvm::Value* gep = b.CreateInBoundsGEP(i32, codes_ptr, idx);
-      code32 = b.CreateLoad(i32, gep);
-    }
-
-    llvm::Value* br_hit = nullptr;
-    if (bk.match_kind ==
-        static_cast<uint8_t>(
-            PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode)) {
-      br_hit = b.CreateICmpEQ(code32, param_vals[bi]);
-    } else if (bk.bitset_words >= 1 && bk.bitset_words <= 4) {
-      // kBitset (dict_size <= 256): register-resident word select + shift,
-      // zero memory loads inside the loop (NEON-vectorizable).
-      llvm::Value* in_bounds = b.CreateICmpULT(code32, param_vals[bi]);
-      llvm::Value* word = preloaded_bits[bi][0];
-      if (bk.bitset_words == 2) {
-        llvm::Value* w_idx = b.CreateLShr(code32, b.getInt32(6));
-        word = b.CreateSelect(b.CreateICmpNE(w_idx, b.getInt32(0)),
-                              preloaded_bits[bi][1], preloaded_bits[bi][0]);
-      } else if (bk.bitset_words == 3) {
-        llvm::Value* w_idx = b.CreateLShr(code32, b.getInt32(6));
-        llvm::Value* w01 =
-            b.CreateSelect(b.CreateICmpEQ(w_idx, b.getInt32(1)),
-                           preloaded_bits[bi][1], preloaded_bits[bi][0]);
-        word = b.CreateSelect(b.CreateICmpEQ(w_idx, b.getInt32(2)),
-                              preloaded_bits[bi][2], w01);
-      } else if (bk.bitset_words == 4) {
-        llvm::Value* w_idx = b.CreateLShr(code32, b.getInt32(6));
-        llvm::Value* b0 = b.CreateTrunc(w_idx, i1);
-        llvm::Value* b1 = b.CreateTrunc(b.CreateLShr(w_idx, b.getInt32(1)), i1);
-        llvm::Value* w01 =
-            b.CreateSelect(b0, preloaded_bits[bi][1], preloaded_bits[bi][0]);
-        llvm::Value* w23 =
-            b.CreateSelect(b0, preloaded_bits[bi][3], preloaded_bits[bi][2]);
-        word = b.CreateSelect(b1, w23, w01);
-      }
-      llvm::Value* bit_pos =
-          b.CreateZExt(b.CreateAnd(code32, b.getInt32(63)), i64);
-      llvm::Value* shifted = b.CreateLShr(word, bit_pos);
-      llvm::Value* bit_set = b.CreateTrunc(shifted, i1);
-      br_hit = b.CreateAnd(in_bounds, bit_set);
-    } else {
-      // kBitset (dict_size > 256): branchless bounds-clamped bit test.
-      llvm::Value* in_bounds = b.CreateICmpULT(code32, param_vals[bi]);
-      llvm::Value* safe_code = b.CreateSelect(in_bounds, code32, b.getInt32(0));
-      llvm::Value* safe64 = b.CreateZExt(safe_code, i64);
-      llvm::Value* w_idx = b.CreateLShr(safe64, b.getInt64(6));
-      llvm::Value* word =
-          b.CreateLoad(i64, b.CreateInBoundsGEP(i64, bits_ptr, w_idx));
-      llvm::Value* bit_pos = b.CreateAnd(safe64, b.getInt64(63));
-      llvm::Value* shifted = b.CreateLShr(word, bit_pos);
-      llvm::Value* bit_set = b.CreateTrunc(shifted, i1);
-      br_hit = b.CreateAnd(in_bounds, bit_set);
-    }
-
-    if (bk.has_null_code != 0) {
-      llvm::Value* not_null_code = b.CreateICmpNE(code32, null_code_vals[bi]);
-      br_hit = b.CreateAnd(br_hit, not_null_code);
-    }
-    if (bk.has_null_bitmap != 0) {
-      llvm::Value* nb =
-          b.CreateLoad(i8, b.CreateInBoundsGEP(i8, nulls_ptr, idx));
-      llvm::Value* not_null = b.CreateICmpEQ(nb, b.getInt8(0));
-      br_hit = b.CreateAnd(br_hit, not_null);
-    }
-
-    any_hit = (any_hit == nullptr) ? br_hit : b.CreateOr(any_hit, br_hit);
-  }
-
-  llvm::Value* next_cnt = b.CreateAdd(cnt_phi, b.CreateZExt(any_hit, i64));
-  llvm::Value* next_vcnt = nullptr;
-  llvm::Value* next_sum = nullptr;
-  if (need_val) {
-    llvm::Value* val_hit = any_hit;
-    if (key.val_has_null != 0) {
-      llvm::Value* vnb =
-          b.CreateLoad(i8, b.CreateInBoundsGEP(i8, fn->getArg(14), idx));
-      llvm::Value* v_ok = b.CreateICmpEQ(vnb, b.getInt8(0));
-      val_hit = b.CreateAnd(any_hit, v_ok);
-      next_vcnt = b.CreateAdd(vcnt_phi, b.CreateZExt(val_hit, i64));
-    }
-
-    llvm::Value* val_ptr = fn->getArg(13);
-    llvm::Value* v64 = nullptr;
-    switch (val_enc) {
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64:
-        v64 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, val_ptr, idx));
-        break;
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8: {
-        llvm::Value* d = b.CreateZExt(
-            b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_ptr, idx)), i64);
-        v64 = b.CreateAdd(val_base, d);
-        break;
-      }
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU16: {
-        llvm::Value* d = b.CreateZExt(
-            b.CreateLoad(i16, b.CreateInBoundsGEP(i16, val_ptr, idx)), i64);
-        v64 = b.CreateAdd(val_base, d);
-        break;
-      }
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU32: {
-        llvm::Value* d = b.CreateZExt(
-            b.CreateLoad(i32, b.CreateInBoundsGEP(i32, val_ptr, idx)), i64);
-        v64 = b.CreateAdd(val_base, d);
-        break;
-      }
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kConstI64:
-        v64 = val_base;
-        break;
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::
-          kNarrowDictI64: {
-        llvm::Value* vc = b.CreateZExt(
-            b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_ptr, idx)), i32);
-        llvm::Value* vc_idx = vc;
-        if (key.val_dict_full == 0) {
-          llvm::Value* vc_ok = b.CreateICmpULT(vc, val_dict_size);
-          vc_idx = b.CreateSelect(vc_ok, vc, b.getInt32(0));
+        auto* fn_ty = llvm::FunctionType::get(void_ty, arg_tys, false);
+        auto* fn =
+            llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage,
+                                   "dict_disj_scalar_agg", mod.get());
+        for (unsigned a = 1; a <= 15; ++a) {
+          fn->addParamAttr(a, llvm::Attribute::NoAlias);
+          fn->addParamAttr(a, llvm::Attribute::ReadOnly);
         }
-        v64 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, val_dict_ptr,
-                                                    b.CreateZExt(vc_idx, i64)));
-        break;
-      }
-      case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone:
-        v64 = zero_i64;
-        break;
-    }
+        fn->addParamAttr(16, llvm::Attribute::NoAlias);
+        fn->addParamAttr(16, llvm::Attribute::WriteOnly);
 
-    llvm::Value* v_acc =
-        (key.sum_needs_i128 != 0) ? b.CreateSExt(v64, i128) : v64;
-    llvm::Value* addend = b.CreateSelect(val_hit, v_acc, zero_sum);
-    next_sum = b.CreateAdd(sum_phi, addend);
-  }
+        llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(*ctx, "loop", fn);
+        llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  llvm::Value* next_i = b.CreateAdd(idx, b.getInt64(1));
-  idx->addIncoming(next_i, loop_bb);
-  cnt_phi->addIncoming(next_cnt, loop_bb);
-  if (vcnt_phi != nullptr) {
-    vcnt_phi->addIncoming(next_vcnt, loop_bb);
-  }
-  if (sum_phi != nullptr) {
-    sum_phi->addIncoming(next_sum, loop_bb);
-  }
-  llvm::Value* cont = b.CreateICmpULT(next_i, n64);
-  llvm::BranchInst* loop_br = b.CreateCondBr(cont, loop_bb, exit_bb);
-  {
-    llvm::MDNode* dummy = llvm::MDNode::get(*ctx, {});
-    std::vector<llvm::Metadata*> loop_mds;
-    loop_mds.push_back(dummy);
-    loop_mds.push_back(llvm::MDNode::get(
-        *ctx, {llvm::MDString::get(*ctx, "llvm.loop.vectorize.enable"),
-               llvm::ConstantAsMetadata::get(b.getInt1(true))}));
-    if (has_gather) {
-      loop_mds.push_back(llvm::MDNode::get(
-          *ctx, {llvm::MDString::get(*ctx, "llvm.loop.vectorize.width"),
-                 llvm::ConstantAsMetadata::get(b.getInt32(1))}));
-      loop_mds.push_back(llvm::MDNode::get(
-          *ctx, {llvm::MDString::get(*ctx, "llvm.loop.interleave.count"),
-                 llvm::ConstantAsMetadata::get(b.getInt32(4))}));
-    }
-    llvm::MDNode* loop_id = llvm::MDNode::getDistinct(*ctx, loop_mds);
-    loop_id->replaceOperandWith(0, loop_id);
-    loop_br->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
-  }
+        b.SetInsertPoint(entry);
+        llvm::Value* n64 = b.CreateZExt(fn->getArg(0), i64);
+        llvm::Value* scalars_ptr = fn->getArg(15);
+        llvm::Value* out_ptr = fn->getArg(16);
 
-  b.SetInsertPoint(exit_bb);
-  llvm::PHINode* final_cnt = b.CreatePHI(i64, 2);
-  final_cnt->addIncoming(zero_i64, entry);
-  final_cnt->addIncoming(next_cnt, loop_bb);
+        // Preload loop-invariant scalars and small bitset words (<= 256
+        // entries) into registers so the hot loop stays gather-free and
+        // NEON-vectorizable.
+        std::array<llvm::Value*, 4> param_vals{};
+        std::array<llvm::Value*, 4> null_code_vals{};
+        std::array<std::array<llvm::Value*, 4>, 4> preloaded_bits{};
+        bool has_gather = false;
+        for (uint32_t bi = 0; bi < key.num_branches; ++bi) {
+          llvm::Value* p_gep = b.CreateConstInBoundsGEP1_64(
+              i32, scalars_ptr, static_cast<int64_t>(bi));
+          param_vals[bi] = b.CreateLoad(i32, p_gep);
+          if (key.branches[bi].has_null_code != 0) {
+            llvm::Value* nc_gep = b.CreateConstInBoundsGEP1_64(
+                i32, scalars_ptr, static_cast<int64_t>(4 + bi));
+            null_code_vals[bi] = b.CreateLoad(i32, nc_gep);
+          }
+          const auto& bk = key.branches[bi];
+          if (bk.match_kind ==
+              static_cast<uint8_t>(
+                  PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset)) {
+            if (bk.bitset_words >= 1 && bk.bitset_words <= 4) {
+              llvm::Value* bits_ptr = fn->getArg(3 + (bi * 3));
+              for (uint8_t wi = 0; wi < bk.bitset_words; ++wi) {
+                preloaded_bits[bi][wi] = b.CreateLoad(
+                    i64, b.CreateConstInBoundsGEP1_64(i64, bits_ptr, wi));
+              }
+            } else {
+              has_gather = true;
+            }
+          }
+        }
+        const auto val_enc =
+            static_cast<PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding>(
+                key.val_encoding);
+        const bool need_val =
+            val_enc !=
+            PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone;
+        const bool need_base =
+            val_enc ==
+                PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8 ||
+            val_enc ==
+                PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU16 ||
+            val_enc ==
+                PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU32 ||
+            val_enc ==
+                PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kConstI64;
+        llvm::Value* val_base = nullptr;
+        if (need_base) {
+          // offsetof(DictDisjRuntimeScalars, val_base) == 32 bytes (8 *
+          // uint32_t).
+          llvm::Value* vb_gep =
+              b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 32);
+          val_base = b.CreateLoad(i64, vb_gep);
+        }
+        llvm::Value* val_dict_ptr = nullptr;
+        llvm::Value* val_dict_size = nullptr;
+        if (val_enc == PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::
+                           kNarrowDictI64) {
+          static_assert(offsetof(DictDisjRuntimeScalars, val_dict) == 40);
+          static_assert(offsetof(DictDisjRuntimeScalars, val_dict_size) == 48);
+          val_dict_ptr = b.CreateLoad(
+              ptr_ty, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 40));
+          if (key.val_dict_full == 0) {
+            val_dict_size = b.CreateLoad(
+                i32, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 48));
+          }
+          has_gather = true;
+        }
 
-  llvm::Value* final_vcnt = zero_i64;
-  llvm::Value* final_sum_128 = llvm::ConstantInt::get(i128, 0);
-  if (need_val) {
-    if (vcnt_phi != nullptr) {
-      llvm::PHINode* fv = b.CreatePHI(i64, 2);
-      fv->addIncoming(zero_i64, entry);
-      fv->addIncoming(next_vcnt, loop_bb);
-      final_vcnt = fv;
-    } else {
-      final_vcnt = final_cnt;
-    }
-    llvm::PHINode* fs = b.CreatePHI(sum_ty, 2);
-    fs->addIncoming(zero_sum, entry);
-    fs->addIncoming(next_sum, loop_bb);
-    final_sum_128 = (key.sum_needs_i128 != 0) ? static_cast<llvm::Value*>(fs)
-                                              : b.CreateSExt(fs, i128);
-  }
+        llvm::Type* sum_ty = (key.sum_needs_i128 != 0) ? i128 : i64;
+        llvm::Value* zero_i64 = b.getInt64(0);
+        llvm::Value* zero_sum = llvm::ConstantInt::get(sum_ty, 0);
+        llvm::Value* empty_cond = b.CreateICmpEQ(n64, zero_i64);
+        b.CreateCondBr(empty_cond, exit_bb, loop_bb);
 
-  llvm::Value* sum_lo = b.CreateTrunc(final_sum_128, i64);
-  llvm::Value* sum_hi = b.CreateTrunc(
-      b.CreateLShr(final_sum_128, llvm::ConstantInt::get(i128, 64)), i64);
-  b.CreateStore(final_cnt, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 0));
-  b.CreateStore(final_vcnt, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 1));
-  b.CreateStore(sum_lo, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 2));
-  b.CreateStore(sum_hi, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 3));
-  b.CreateRetVoid();
+        // Branchless hot loop.
+        b.SetInsertPoint(loop_bb);
+        llvm::PHINode* idx = b.CreatePHI(i64, 2, "i");
+        llvm::PHINode* cnt_phi = b.CreatePHI(i64, 2, "cnt");
+        llvm::PHINode* vcnt_phi = (need_val && key.val_has_null != 0)
+                                      ? b.CreatePHI(i64, 2, "vcnt")
+                                      : nullptr;
+        llvm::PHINode* sum_phi =
+            need_val ? b.CreatePHI(sum_ty, 2, "sum") : nullptr;
 
-  auto entry_ptr = std::make_shared<DictDisjKernelEntry>();
-  entry_ptr->jit =
-      CompileModuleO3(std::move(mod), std::move(ctx), "pax_dict_disj_scalar");
-  if (entry_ptr->jit) {
-    if (auto sym = entry_ptr->jit->lookup("dict_disj_scalar_agg")) {
-      entry_ptr->fn = sym->toPtr<DictDisjKernelFn>();
-    } else {
-      llvm::consumeError(sym.takeError());
-      entry_ptr->jit.reset();
-    }
-  }
+        idx->addIncoming(zero_i64, entry);
+        cnt_phi->addIncoming(zero_i64, entry);
+        if (vcnt_phi != nullptr) {
+          vcnt_phi->addIncoming(zero_i64, entry);
+        }
+        if (sum_phi != nullptr) {
+          sum_phi->addIncoming(zero_sum, entry);
+        }
 
-  auto [it, inserted] = cache.emplace(key, entry_ptr);
-  return it->second ? it->second->fn : nullptr;
+        llvm::Value* any_hit = nullptr;
+        for (uint32_t bi = 0; bi < key.num_branches; ++bi) {
+          const DictDisjBranchKey& bk = key.branches[bi];
+          llvm::Value* codes_ptr = fn->getArg(1 + (bi * 3));
+          llvm::Value* nulls_ptr = fn->getArg(2 + (bi * 3));
+          llvm::Value* bits_ptr = fn->getArg(3 + (bi * 3));
+
+          llvm::Value* code32 = nullptr;
+          if (bk.code_bytes == 1) {
+            llvm::Value* gep = b.CreateInBoundsGEP(i8, codes_ptr, idx);
+            code32 = b.CreateZExt(b.CreateLoad(i8, gep), i32);
+          } else if (bk.code_bytes == 2) {
+            llvm::Value* gep = b.CreateInBoundsGEP(i16, codes_ptr, idx);
+            code32 = b.CreateZExt(b.CreateLoad(i16, gep), i32);
+          } else {
+            llvm::Value* gep = b.CreateInBoundsGEP(i32, codes_ptr, idx);
+            code32 = b.CreateLoad(i32, gep);
+          }
+
+          llvm::Value* br_hit = nullptr;
+          if (bk.match_kind ==
+              static_cast<uint8_t>(
+                  PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode)) {
+            br_hit = b.CreateICmpEQ(code32, param_vals[bi]);
+          } else if (bk.bitset_words >= 1 && bk.bitset_words <= 4) {
+            // kBitset (dict_size <= 256): register-resident word select +
+            // shift, zero memory loads inside the loop (NEON-vectorizable).
+            llvm::Value* in_bounds = b.CreateICmpULT(code32, param_vals[bi]);
+            llvm::Value* word = preloaded_bits[bi][0];
+            if (bk.bitset_words == 2) {
+              llvm::Value* w_idx = b.CreateLShr(code32, b.getInt32(6));
+              word =
+                  b.CreateSelect(b.CreateICmpNE(w_idx, b.getInt32(0)),
+                                 preloaded_bits[bi][1], preloaded_bits[bi][0]);
+            } else if (bk.bitset_words == 3) {
+              llvm::Value* w_idx = b.CreateLShr(code32, b.getInt32(6));
+              llvm::Value* w01 =
+                  b.CreateSelect(b.CreateICmpEQ(w_idx, b.getInt32(1)),
+                                 preloaded_bits[bi][1], preloaded_bits[bi][0]);
+              word = b.CreateSelect(b.CreateICmpEQ(w_idx, b.getInt32(2)),
+                                    preloaded_bits[bi][2], w01);
+            } else if (bk.bitset_words == 4) {
+              llvm::Value* w_idx = b.CreateLShr(code32, b.getInt32(6));
+              llvm::Value* b0 = b.CreateTrunc(w_idx, i1);
+              llvm::Value* b1 =
+                  b.CreateTrunc(b.CreateLShr(w_idx, b.getInt32(1)), i1);
+              llvm::Value* w01 = b.CreateSelect(b0, preloaded_bits[bi][1],
+                                                preloaded_bits[bi][0]);
+              llvm::Value* w23 = b.CreateSelect(b0, preloaded_bits[bi][3],
+                                                preloaded_bits[bi][2]);
+              word = b.CreateSelect(b1, w23, w01);
+            }
+            llvm::Value* bit_pos =
+                b.CreateZExt(b.CreateAnd(code32, b.getInt32(63)), i64);
+            llvm::Value* shifted = b.CreateLShr(word, bit_pos);
+            llvm::Value* bit_set = b.CreateTrunc(shifted, i1);
+            br_hit = b.CreateAnd(in_bounds, bit_set);
+          } else {
+            // kBitset (dict_size > 256): branchless bounds-clamped bit test.
+            llvm::Value* in_bounds = b.CreateICmpULT(code32, param_vals[bi]);
+            llvm::Value* safe_code =
+                b.CreateSelect(in_bounds, code32, b.getInt32(0));
+            llvm::Value* safe64 = b.CreateZExt(safe_code, i64);
+            llvm::Value* w_idx = b.CreateLShr(safe64, b.getInt64(6));
+            llvm::Value* word =
+                b.CreateLoad(i64, b.CreateInBoundsGEP(i64, bits_ptr, w_idx));
+            llvm::Value* bit_pos = b.CreateAnd(safe64, b.getInt64(63));
+            llvm::Value* shifted = b.CreateLShr(word, bit_pos);
+            llvm::Value* bit_set = b.CreateTrunc(shifted, i1);
+            br_hit = b.CreateAnd(in_bounds, bit_set);
+          }
+
+          if (bk.has_null_code != 0) {
+            llvm::Value* not_null_code =
+                b.CreateICmpNE(code32, null_code_vals[bi]);
+            br_hit = b.CreateAnd(br_hit, not_null_code);
+          }
+          if (bk.has_null_bitmap != 0) {
+            llvm::Value* nb =
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, nulls_ptr, idx));
+            llvm::Value* not_null = b.CreateICmpEQ(nb, b.getInt8(0));
+            br_hit = b.CreateAnd(br_hit, not_null);
+          }
+
+          any_hit = (any_hit == nullptr) ? br_hit : b.CreateOr(any_hit, br_hit);
+        }
+
+        llvm::Value* next_cnt =
+            b.CreateAdd(cnt_phi, b.CreateZExt(any_hit, i64));
+        llvm::Value* next_vcnt = nullptr;
+        llvm::Value* next_sum = nullptr;
+        if (need_val) {
+          llvm::Value* val_hit = any_hit;
+          if (key.val_has_null != 0) {
+            llvm::Value* vnb =
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, fn->getArg(14), idx));
+            llvm::Value* v_ok = b.CreateICmpEQ(vnb, b.getInt8(0));
+            val_hit = b.CreateAnd(any_hit, v_ok);
+            next_vcnt = b.CreateAdd(vcnt_phi, b.CreateZExt(val_hit, i64));
+          }
+
+          llvm::Value* val_ptr = fn->getArg(13);
+          llvm::Value* v64 = nullptr;
+          switch (val_enc) {
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64:
+              v64 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, val_ptr, idx));
+              break;
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8: {
+              llvm::Value* d = b.CreateZExt(
+                  b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_ptr, idx)), i64);
+              v64 = b.CreateAdd(val_base, d);
+              break;
+            }
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::
+                kForU16: {
+              llvm::Value* d = b.CreateZExt(
+                  b.CreateLoad(i16, b.CreateInBoundsGEP(i16, val_ptr, idx)),
+                  i64);
+              v64 = b.CreateAdd(val_base, d);
+              break;
+            }
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::
+                kForU32: {
+              llvm::Value* d = b.CreateZExt(
+                  b.CreateLoad(i32, b.CreateInBoundsGEP(i32, val_ptr, idx)),
+                  i64);
+              v64 = b.CreateAdd(val_base, d);
+              break;
+            }
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::
+                kConstI64:
+              v64 = val_base;
+              break;
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::
+                kNarrowDictI64: {
+              llvm::Value* vc = b.CreateZExt(
+                  b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_ptr, idx)), i32);
+              llvm::Value* vc_idx = vc;
+              if (key.val_dict_full == 0) {
+                llvm::Value* vc_ok = b.CreateICmpULT(vc, val_dict_size);
+                vc_idx = b.CreateSelect(vc_ok, vc, b.getInt32(0));
+              }
+              v64 = b.CreateLoad(
+                  i64, b.CreateInBoundsGEP(i64, val_dict_ptr,
+                                           b.CreateZExt(vc_idx, i64)));
+              break;
+            }
+            case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone:
+              v64 = zero_i64;
+              break;
+          }
+
+          llvm::Value* v_acc =
+              (key.sum_needs_i128 != 0) ? b.CreateSExt(v64, i128) : v64;
+          llvm::Value* addend = b.CreateSelect(val_hit, v_acc, zero_sum);
+          next_sum = b.CreateAdd(sum_phi, addend);
+        }
+
+        llvm::Value* next_i = b.CreateAdd(idx, b.getInt64(1));
+        idx->addIncoming(next_i, loop_bb);
+        cnt_phi->addIncoming(next_cnt, loop_bb);
+        if (vcnt_phi != nullptr) {
+          vcnt_phi->addIncoming(next_vcnt, loop_bb);
+        }
+        if (sum_phi != nullptr) {
+          sum_phi->addIncoming(next_sum, loop_bb);
+        }
+        llvm::Value* cont = b.CreateICmpULT(next_i, n64);
+        llvm::BranchInst* loop_br = b.CreateCondBr(cont, loop_bb, exit_bb);
+        {
+          llvm::MDNode* dummy = llvm::MDNode::get(*ctx, {});
+          std::vector<llvm::Metadata*> loop_mds;
+          loop_mds.push_back(dummy);
+          loop_mds.push_back(llvm::MDNode::get(
+              *ctx, {llvm::MDString::get(*ctx, "llvm.loop.vectorize.enable"),
+                     llvm::ConstantAsMetadata::get(b.getInt1(true))}));
+          if (has_gather) {
+            loop_mds.push_back(llvm::MDNode::get(
+                *ctx, {llvm::MDString::get(*ctx, "llvm.loop.vectorize.width"),
+                       llvm::ConstantAsMetadata::get(b.getInt32(1))}));
+            loop_mds.push_back(llvm::MDNode::get(
+                *ctx, {llvm::MDString::get(*ctx, "llvm.loop.interleave.count"),
+                       llvm::ConstantAsMetadata::get(b.getInt32(4))}));
+          }
+          llvm::MDNode* loop_id = llvm::MDNode::getDistinct(*ctx, loop_mds);
+          loop_id->replaceOperandWith(0, loop_id);
+          loop_br->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
+        }
+
+        b.SetInsertPoint(exit_bb);
+        llvm::PHINode* final_cnt = b.CreatePHI(i64, 2);
+        final_cnt->addIncoming(zero_i64, entry);
+        final_cnt->addIncoming(next_cnt, loop_bb);
+
+        llvm::Value* final_vcnt = zero_i64;
+        llvm::Value* final_sum_128 = llvm::ConstantInt::get(i128, 0);
+        if (need_val) {
+          if (vcnt_phi != nullptr) {
+            llvm::PHINode* fv = b.CreatePHI(i64, 2);
+            fv->addIncoming(zero_i64, entry);
+            fv->addIncoming(next_vcnt, loop_bb);
+            final_vcnt = fv;
+          } else {
+            final_vcnt = final_cnt;
+          }
+          llvm::PHINode* fs = b.CreatePHI(sum_ty, 2);
+          fs->addIncoming(zero_sum, entry);
+          fs->addIncoming(next_sum, loop_bb);
+          final_sum_128 = (key.sum_needs_i128 != 0)
+                              ? static_cast<llvm::Value*>(fs)
+                              : b.CreateSExt(fs, i128);
+        }
+
+        llvm::Value* sum_lo = b.CreateTrunc(final_sum_128, i64);
+        llvm::Value* sum_hi = b.CreateTrunc(
+            b.CreateLShr(final_sum_128, llvm::ConstantInt::get(i128, 64)), i64);
+        b.CreateStore(final_cnt, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 0));
+        b.CreateStore(final_vcnt,
+                      b.CreateConstInBoundsGEP1_64(i64, out_ptr, 1));
+        b.CreateStore(sum_lo, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 2));
+        b.CreateStore(sum_hi, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 3));
+        b.CreateRetVoid();
+
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "dict_disj_scalar_agg",
+                                  "pax_dict_disj_scalar");
+      },
+      KernelOwnerBytes);
+  return KernelLease<DictDisjKernelFn>(std::move(owner));
 }
 
 #endif  // TINYLAMB_HAS_LLVM
@@ -17839,14 +17634,14 @@ bool PaxCompressedJit::FusedDictDisjScalarAggChunk(
     scalars.null_code[bi] = br.null_code;
   }
 
-  DictDisjKernelFn fn = GetDictDisjScalarAggKernel(key);
+  auto fn = GetDictDisjScalarAggKernel(key);
   if (fn == nullptr) {
     return false;
   }
 
   std::array<uint64_t, 4> out_words{};
   InvokeDictDisjKernel(
-      fn, row_count, active[0].codes, active[0].nulls, active[0].bits,
+      fn.fn, row_count, active[0].codes, active[0].nulls, active[0].bits,
       active[1].codes, active[1].nulls, active[1].bits, active[2].codes,
       active[2].nulls, active[2].bits, active[3].codes, active[3].nulls,
       active[3].bits, spec.val_ptr, spec.val_nulls, &scalars, out_words.data());
@@ -18268,11 +18063,6 @@ using DictGroupAggKernelFn = void (*)(const uint8_t* codes, const int64_t* vals,
                                       PaxCompressedJit::DictGroupAggSlot* slots,
                                       uint32_t row_count, uint32_t null_code);
 
-struct DictGroupAggKernelEntry {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  DictGroupAggKernelFn fn{nullptr};
-};
-
 llvm::Value* EmitLoadDictCode64(llvm::IRBuilder<>& b, llvm::LLVMContext& ctx,
                                 llvm::Value* codes_ptr, llvm::Value* idx64,
                                 uint8_t code_bytes) {
@@ -18301,194 +18091,187 @@ llvm::Value* EmitClampCode64(llvm::IRBuilder<>& b, llvm::Value* code64,
   return b.CreateSelect(lt, code64, null_code64);
 }
 
-DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
-  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
-  // static-destruction ordering SIGSEGV (JIT-03).
+KernelLease<DictGroupAggKernelFn> GetDictGroupAggKernel(
+    const DictGroupAggKernelKey& key) {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& mu = *new std::mutex;
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache =
-      *new std::unordered_map<DictGroupAggKernelKey,
-                              std::shared_ptr<DictGroupAggKernelEntry>,
-                              DictGroupAggKernelKeyHash>;
+  static auto& cache = *new jit_detail::SingleflightJitCache<
+      DictGroupAggKernelKey, KernelOwnerPtr, DictGroupAggKernelKeyHash>(
+      128, 4ULL * 1024 * 1024);
+  auto owner = cache.GetOrCompile(
+      key,
+      [key]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_dict_group_agg", *ctx);
+        llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
+        llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
+        llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
+        llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
+        llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::StructType* slot_ty = llvm::StructType::get(*ctx, {i64, i64});
 
-  std::scoped_lock lock(mu);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return it->second ? it->second->fn : nullptr;
-  }
+        llvm::FunctionType* fn_ty = llvm::FunctionType::get(
+            void_ty, {ptr_ty, ptr_ty, ptr_ty, ptr_ty, i32, i32}, false);
+        llvm::Function* fn =
+            llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage,
+                                   "dict_group_agg", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(1, llvm::Attribute::NoAlias);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(3, llvm::Attribute::NoAlias);
 
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_dict_group_agg", *ctx);
-  llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
-  llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
-  llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
-  llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
-  llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  llvm::StructType* slot_ty = llvm::StructType::get(*ctx, {i64, i64});
+        llvm::Value* codes_ptr = fn->getArg(0);
+        llvm::Value* vals_ptr = fn->getArg(1);
+        llvm::Value* allowed_ptr = fn->getArg(2);
+        llvm::Value* slots_ptr = fn->getArg(3);
+        llvm::Value* n32 = fn->getArg(4);
+        llvm::Value* null32 = fn->getArg(5);
 
-  llvm::FunctionType* fn_ty = llvm::FunctionType::get(
-      void_ty, {ptr_ty, ptr_ty, ptr_ty, ptr_ty, i32, i32}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "dict_group_agg", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(2, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(3, llvm::Attribute::NoAlias);
+        llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        llvm::IRBuilder<> b(entry);
 
-  llvm::Value* codes_ptr = fn->getArg(0);
-  llvm::Value* vals_ptr = fn->getArg(1);
-  llvm::Value* allowed_ptr = fn->getArg(2);
-  llvm::Value* slots_ptr = fn->getArg(3);
-  llvm::Value* n32 = fn->getArg(4);
-  llvm::Value* null32 = fn->getArg(5);
+        llvm::Value* n64 = b.CreateZExt(n32, i64);
+        llvm::Value* null64 = b.CreateZExt(null32, i64);
+        llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
+        llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
 
-  llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
-  llvm::IRBuilder<> b(entry);
+        llvm::Function* prefetch_fn =
+            (key.emit_prefetch != 0U)
+                ? IntrinsicDecl(mod.get(), llvm::Intrinsic::prefetch, {ptr_ty})
+                : nullptr;
 
-  llvm::Value* n64 = b.CreateZExt(n32, i64);
-  llvm::Value* null64 = b.CreateZExt(null32, i64);
-  llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
-  llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
+        auto emit_update = [&](llvm::Value* idx64, llvm::BasicBlock* cur_bb,
+                               llvm::BasicBlock* latch_bb, bool do_prefetch) {
+          b.SetInsertPoint(cur_bb);
+          if (do_prefetch) {
+            llvm::Value* pf_idx =
+                b.CreateAdd(idx64, llvm::ConstantInt::get(i64, 16));
+            llvm::Value* pf_raw =
+                EmitLoadDictCode64(b, *ctx, codes_ptr, pf_idx, key.code_bytes);
+            llvm::Value* pf_code =
+                EmitClampCode64(b, pf_raw, null64, key.clamp_null != 0);
+            llvm::Value* pf_slot =
+                b.CreateInBoundsGEP(slot_ty, slots_ptr, pf_code);
+            b.CreateCall(prefetch_fn, {pf_slot, llvm::ConstantInt::get(i32, 1),
+                                       llvm::ConstantInt::get(i32, 3),
+                                       llvm::ConstantInt::get(i32, 1)});
+          }
+          llvm::Value* raw_code =
+              EmitLoadDictCode64(b, *ctx, codes_ptr, idx64, key.code_bytes);
+          llvm::Value* code =
+              EmitClampCode64(b, raw_code, null64, key.clamp_null != 0);
 
-  llvm::Function* prefetch_fn =
-      (key.emit_prefetch != 0U)
-          ? IntrinsicDecl(mod.get(), llvm::Intrinsic::prefetch, {ptr_ty})
-          : nullptr;
+          llvm::BasicBlock* accum_bb = cur_bb;
+          if (key.has_allowed != 0) {
+            llvm::Value* allow_p = b.CreateInBoundsGEP(i8, allowed_ptr, code);
+            llvm::Value* allow_v = b.CreateLoad(i8, allow_p);
+            llvm::Value* ok =
+                b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0));
+            accum_bb = llvm::BasicBlock::Create(*ctx, "accum", fn);
+            b.CreateCondBr(ok, accum_bb, latch_bb);
+            b.SetInsertPoint(accum_bb);
+          }
 
-  auto emit_update = [&](llvm::Value* idx64, llvm::BasicBlock* cur_bb,
-                         llvm::BasicBlock* latch_bb, bool do_prefetch) {
-    b.SetInsertPoint(cur_bb);
-    if (do_prefetch) {
-      llvm::Value* pf_idx = b.CreateAdd(idx64, llvm::ConstantInt::get(i64, 16));
-      llvm::Value* pf_raw =
-          EmitLoadDictCode64(b, *ctx, codes_ptr, pf_idx, key.code_bytes);
-      llvm::Value* pf_code =
-          EmitClampCode64(b, pf_raw, null64, key.clamp_null != 0);
-      llvm::Value* pf_slot = b.CreateInBoundsGEP(slot_ty, slots_ptr, pf_code);
-      b.CreateCall(prefetch_fn, {pf_slot, llvm::ConstantInt::get(i32, 1),
-                                 llvm::ConstantInt::get(i32, 3),
-                                 llvm::ConstantInt::get(i32, 1)});
-    }
-    llvm::Value* raw_code =
-        EmitLoadDictCode64(b, *ctx, codes_ptr, idx64, key.code_bytes);
-    llvm::Value* code =
-        EmitClampCode64(b, raw_code, null64, key.clamp_null != 0);
+          llvm::Value* slot_ptr = b.CreateInBoundsGEP(slot_ty, slots_ptr, code);
+          llvm::Value* cnt_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 1);
+          llvm::Value* old_cnt = b.CreateLoad(i64, cnt_ptr);
+          b.CreateStore(b.CreateAdd(old_cnt, one64), cnt_ptr);
+          if (key.has_val != 0) {
+            llvm::Value* val_p = b.CreateInBoundsGEP(i64, vals_ptr, idx64);
+            llvm::Value* v = b.CreateLoad(i64, val_p);
+            llvm::Value* sum_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 0);
+            llvm::Value* old_sum = b.CreateLoad(i64, sum_ptr);
+            b.CreateStore(b.CreateAdd(old_sum, v), sum_ptr);
+          }
+          b.CreateBr(latch_bb);
+        };
 
-    llvm::BasicBlock* accum_bb = cur_bb;
-    if (key.has_allowed != 0) {
-      llvm::Value* allow_p = b.CreateInBoundsGEP(i8, allowed_ptr, code);
-      llvm::Value* allow_v = b.CreateLoad(i8, allow_p);
-      llvm::Value* ok = b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0));
-      accum_bb = llvm::BasicBlock::Create(*ctx, "accum", fn);
-      b.CreateCondBr(ok, accum_bb, latch_bb);
-      b.SetInsertPoint(accum_bb);
-    }
+        if (key.emit_prefetch != 0) {
+          constexpr uint64_t kPfDist = 16;
+          llvm::Value* pf_dist = llvm::ConstantInt::get(i64, kPfDist);
+          llvm::Value* has_main = b.CreateICmpUGT(n64, pf_dist);
+          llvm::Value* main_n =
+              b.CreateSelect(has_main, b.CreateSub(n64, pf_dist), zero64);
 
-    llvm::Value* slot_ptr = b.CreateInBoundsGEP(slot_ty, slots_ptr, code);
-    llvm::Value* cnt_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 1);
-    llvm::Value* old_cnt = b.CreateLoad(i64, cnt_ptr);
-    b.CreateStore(b.CreateAdd(old_cnt, one64), cnt_ptr);
-    if (key.has_val != 0) {
-      llvm::Value* val_p = b.CreateInBoundsGEP(i64, vals_ptr, idx64);
-      llvm::Value* v = b.CreateLoad(i64, val_p);
-      llvm::Value* sum_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 0);
-      llvm::Value* old_sum = b.CreateLoad(i64, sum_ptr);
-      b.CreateStore(b.CreateAdd(old_sum, v), sum_ptr);
-    }
-    b.CreateBr(latch_bb);
-  };
+          llvm::BasicBlock* main_hdr =
+              llvm::BasicBlock::Create(*ctx, "main_hdr", fn);
+          llvm::BasicBlock* main_body =
+              llvm::BasicBlock::Create(*ctx, "main_body", fn);
+          llvm::BasicBlock* main_latch =
+              llvm::BasicBlock::Create(*ctx, "main_latch", fn);
+          llvm::BasicBlock* tail_check =
+              llvm::BasicBlock::Create(*ctx, "tail_check", fn);
+          llvm::BasicBlock* tail_body =
+              llvm::BasicBlock::Create(*ctx, "tail_body", fn);
+          llvm::BasicBlock* tail_latch =
+              llvm::BasicBlock::Create(*ctx, "tail_latch", fn);
 
-  if (key.emit_prefetch != 0) {
-    constexpr uint64_t kPfDist = 16;
-    llvm::Value* pf_dist = llvm::ConstantInt::get(i64, kPfDist);
-    llvm::Value* has_main = b.CreateICmpUGT(n64, pf_dist);
-    llvm::Value* main_n =
-        b.CreateSelect(has_main, b.CreateSub(n64, pf_dist), zero64);
+          b.CreateCondBr(has_main, main_hdr, tail_check);
 
-    llvm::BasicBlock* main_hdr = llvm::BasicBlock::Create(*ctx, "main_hdr", fn);
-    llvm::BasicBlock* main_body =
-        llvm::BasicBlock::Create(*ctx, "main_body", fn);
-    llvm::BasicBlock* main_latch =
-        llvm::BasicBlock::Create(*ctx, "main_latch", fn);
-    llvm::BasicBlock* tail_check =
-        llvm::BasicBlock::Create(*ctx, "tail_check", fn);
-    llvm::BasicBlock* tail_body =
-        llvm::BasicBlock::Create(*ctx, "tail_body", fn);
-    llvm::BasicBlock* tail_latch =
-        llvm::BasicBlock::Create(*ctx, "tail_latch", fn);
+          b.SetInsertPoint(main_hdr);
+          llvm::PHINode* mi = b.CreatePHI(i64, 2, "mi");
+          mi->addIncoming(zero64, entry);
+          b.CreateBr(main_body);
 
-    b.CreateCondBr(has_main, main_hdr, tail_check);
+          emit_update(mi, main_body, main_latch, /*do_prefetch=*/true);
 
-    b.SetInsertPoint(main_hdr);
-    llvm::PHINode* mi = b.CreatePHI(i64, 2, "mi");
-    mi->addIncoming(zero64, entry);
-    b.CreateBr(main_body);
+          b.SetInsertPoint(main_latch);
+          llvm::Value* mi_next = b.CreateAdd(mi, one64);
+          mi->addIncoming(mi_next, main_latch);
+          b.CreateCondBr(b.CreateICmpULT(mi_next, main_n), main_hdr,
+                         tail_check);
 
-    emit_update(mi, main_body, main_latch, /*do_prefetch=*/true);
+          b.SetInsertPoint(tail_check);
+          llvm::Value* has_tail = b.CreateICmpULT(main_n, n64);
+          b.CreateCondBr(has_tail, tail_body, exit_bb);
 
-    b.SetInsertPoint(main_latch);
-    llvm::Value* mi_next = b.CreateAdd(mi, one64);
-    mi->addIncoming(mi_next, main_latch);
-    b.CreateCondBr(b.CreateICmpULT(mi_next, main_n), main_hdr, tail_check);
+          b.SetInsertPoint(tail_body);
+          llvm::PHINode* ti = b.CreatePHI(i64, 2, "ti");
+          ti->addIncoming(main_n, tail_check);
+          llvm::BasicBlock* tail_work =
+              llvm::BasicBlock::Create(*ctx, "tail_work", fn);
+          b.CreateBr(tail_work);
 
-    b.SetInsertPoint(tail_check);
-    llvm::Value* has_tail = b.CreateICmpULT(main_n, n64);
-    b.CreateCondBr(has_tail, tail_body, exit_bb);
+          emit_update(ti, tail_work, tail_latch, /*do_prefetch=*/false);
 
-    b.SetInsertPoint(tail_body);
-    llvm::PHINode* ti = b.CreatePHI(i64, 2, "ti");
-    ti->addIncoming(main_n, tail_check);
-    llvm::BasicBlock* tail_work =
-        llvm::BasicBlock::Create(*ctx, "tail_work", fn);
-    b.CreateBr(tail_work);
+          b.SetInsertPoint(tail_latch);
+          llvm::Value* ti_next = b.CreateAdd(ti, one64);
+          ti->addIncoming(ti_next, tail_latch);
+          b.CreateCondBr(b.CreateICmpULT(ti_next, n64), tail_body, exit_bb);
+        } else {
+          llvm::BasicBlock* loop_hdr =
+              llvm::BasicBlock::Create(*ctx, "loop_hdr", fn);
+          llvm::BasicBlock* loop_body =
+              llvm::BasicBlock::Create(*ctx, "loop_body", fn);
+          llvm::BasicBlock* loop_latch =
+              llvm::BasicBlock::Create(*ctx, "loop_latch", fn);
+          b.CreateCondBr(b.CreateICmpNE(n64, zero64), loop_hdr, exit_bb);
 
-    emit_update(ti, tail_work, tail_latch, /*do_prefetch=*/false);
+          b.SetInsertPoint(loop_hdr);
+          llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
+          i->addIncoming(zero64, entry);
+          b.CreateBr(loop_body);
 
-    b.SetInsertPoint(tail_latch);
-    llvm::Value* ti_next = b.CreateAdd(ti, one64);
-    ti->addIncoming(ti_next, tail_latch);
-    b.CreateCondBr(b.CreateICmpULT(ti_next, n64), tail_body, exit_bb);
-  } else {
-    llvm::BasicBlock* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop_hdr", fn);
-    llvm::BasicBlock* loop_body =
-        llvm::BasicBlock::Create(*ctx, "loop_body", fn);
-    llvm::BasicBlock* loop_latch =
-        llvm::BasicBlock::Create(*ctx, "loop_latch", fn);
-    b.CreateCondBr(b.CreateICmpNE(n64, zero64), loop_hdr, exit_bb);
+          emit_update(i, loop_body, loop_latch, /*do_prefetch=*/false);
 
-    b.SetInsertPoint(loop_hdr);
-    llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
-    i->addIncoming(zero64, entry);
-    b.CreateBr(loop_body);
+          b.SetInsertPoint(loop_latch);
+          llvm::Value* i_next = b.CreateAdd(i, one64);
+          i->addIncoming(i_next, loop_latch);
+          b.CreateCondBr(b.CreateICmpULT(i_next, n64), loop_hdr, exit_bb);
+        }
 
-    emit_update(i, loop_body, loop_latch, /*do_prefetch=*/false);
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
 
-    b.SetInsertPoint(loop_latch);
-    llvm::Value* i_next = b.CreateAdd(i, one64);
-    i->addIncoming(i_next, loop_latch);
-    b.CreateCondBr(b.CreateICmpULT(i_next, n64), loop_hdr, exit_bb);
-  }
-
-  b.SetInsertPoint(exit_bb);
-  b.CreateRetVoid();
-
-  const char* dump_tag =
-      key.clamp_null != 0 ? "pax_dict_group_agg" : "pax_dict_part_agg";
-  auto entry_ptr = std::make_shared<DictGroupAggKernelEntry>();
-  entry_ptr->jit = CompileModuleO3(std::move(mod), std::move(ctx), dump_tag);
-  if (entry_ptr->jit) {
-    if (auto sym = entry_ptr->jit->lookup("dict_group_agg")) {
-      entry_ptr->fn = sym->toPtr<DictGroupAggKernelFn>();
-    } else {
-      llvm::consumeError(sym.takeError());
-      entry_ptr->jit.reset();
-    }
-  }
-  auto [it, inserted] = cache.emplace(key, entry_ptr);
-  return it->second ? it->second->fn : nullptr;
+        const char* dump_tag =
+            key.clamp_null != 0 ? "pax_dict_group_agg" : "pax_dict_part_agg";
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "dict_group_agg", dump_tag);
+      },
+      KernelOwnerBytes);
+  return KernelLease<DictGroupAggKernelFn>(std::move(owner));
 }
 
 struct DictRadixCountKey {
@@ -18510,113 +18293,97 @@ using DictRadixCountFn = void (*)(const uint8_t* codes, const uint8_t* allowed,
                                   uint32_t null_code, uint32_t shift,
                                   uint32_t max_part);
 
-struct DictRadixCountEntry {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  DictRadixCountFn fn{nullptr};
-};
-
-DictRadixCountFn GetDictRadixCountKernel(const DictRadixCountKey& key) {
-  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
-  // static-destruction ordering SIGSEGV (JIT-03).
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& mu = *new std::mutex;
+KernelLease<DictRadixCountFn> GetDictRadixCountKernel(
+    const DictRadixCountKey& key) {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto& cache =
-      *new std::unordered_map<DictRadixCountKey,
-                              std::shared_ptr<DictRadixCountEntry>,
-                              DictRadixCountKeyHash>;
+      *new jit_detail::SingleflightJitCache<DictRadixCountKey, KernelOwnerPtr,
+                                            DictRadixCountKeyHash>(
+          64, 2ULL * 1024 * 1024);
+  auto owner = cache.GetOrCompile(
+      key,
+      [key]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_dict_radix_count", *ctx);
+        llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
+        llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
+        llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
+        llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
+        llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(*ctx);
 
-  std::scoped_lock lock(mu);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return it->second ? it->second->fn : nullptr;
-  }
+        llvm::FunctionType* fn_ty = llvm::FunctionType::get(
+            void_ty, {ptr_ty, ptr_ty, ptr_ty, i32, i32, i32, i32}, false);
+        llvm::Function* fn =
+            llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage,
+                                   "dict_radix_count", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(2, llvm::Attribute::NoAlias);
 
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_dict_radix_count", *ctx);
-  llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
-  llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
-  llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
-  llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
-  llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Value* codes_ptr = fn->getArg(0);
+        llvm::Value* allowed_ptr = fn->getArg(1);
+        llvm::Value* counts_ptr = fn->getArg(2);
+        llvm::Value* n32 = fn->getArg(3);
+        llvm::Value* null32 = fn->getArg(4);
+        llvm::Value* shift32 = fn->getArg(5);
+        llvm::Value* max_part32 = fn->getArg(6);
 
-  llvm::FunctionType* fn_ty = llvm::FunctionType::get(
-      void_ty, {ptr_ty, ptr_ty, ptr_ty, i32, i32, i32, i32}, false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "dict_radix_count", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(2, llvm::Attribute::NoAlias);
+        llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(*ctx, "loop", fn);
+        llvm::BasicBlock* latch_bb =
+            llvm::BasicBlock::Create(*ctx, "latch", fn);
+        llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        llvm::IRBuilder<> b(entry);
 
-  llvm::Value* codes_ptr = fn->getArg(0);
-  llvm::Value* allowed_ptr = fn->getArg(1);
-  llvm::Value* counts_ptr = fn->getArg(2);
-  llvm::Value* n32 = fn->getArg(3);
-  llvm::Value* null32 = fn->getArg(4);
-  llvm::Value* shift32 = fn->getArg(5);
-  llvm::Value* max_part32 = fn->getArg(6);
+        llvm::Value* n64 = b.CreateZExt(n32, i64);
+        llvm::Value* null64 = b.CreateZExt(null32, i64);
+        llvm::Value* shift64 = b.CreateZExt(shift32, i64);
+        llvm::Value* max_part64 = b.CreateZExt(max_part32, i64);
+        llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
+        llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
+        llvm::Value* one32 = llvm::ConstantInt::get(i32, 1);
 
-  llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(*ctx, "loop", fn);
-  llvm::BasicBlock* latch_bb = llvm::BasicBlock::Create(*ctx, "latch", fn);
-  llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
-  llvm::IRBuilder<> b(entry);
+        b.CreateCondBr(b.CreateICmpNE(n64, zero64), loop_bb, exit_bb);
 
-  llvm::Value* n64 = b.CreateZExt(n32, i64);
-  llvm::Value* null64 = b.CreateZExt(null32, i64);
-  llvm::Value* shift64 = b.CreateZExt(shift32, i64);
-  llvm::Value* max_part64 = b.CreateZExt(max_part32, i64);
-  llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
-  llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
-  llvm::Value* one32 = llvm::ConstantInt::get(i32, 1);
+        b.SetInsertPoint(loop_bb);
+        llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
+        i->addIncoming(zero64, entry);
 
-  b.CreateCondBr(b.CreateICmpNE(n64, zero64), loop_bb, exit_bb);
+        llvm::Value* raw_code =
+            EmitLoadDictCode64(b, *ctx, codes_ptr, i, key.code_bytes);
+        llvm::Value* code =
+            EmitClampCode64(b, raw_code, null64, /*clamp_null=*/true);
 
-  b.SetInsertPoint(loop_bb);
-  llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
-  i->addIncoming(zero64, entry);
+        if (key.has_allowed != 0) {
+          llvm::Value* allow_v =
+              b.CreateLoad(i8, b.CreateInBoundsGEP(i8, allowed_ptr, code));
+          llvm::BasicBlock* inc_bb = llvm::BasicBlock::Create(*ctx, "inc", fn);
+          b.CreateCondBr(b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0)),
+                         inc_bb, latch_bb);
+          b.SetInsertPoint(inc_bb);
+        }
 
-  llvm::Value* raw_code =
-      EmitLoadDictCode64(b, *ctx, codes_ptr, i, key.code_bytes);
-  llvm::Value* code = EmitClampCode64(b, raw_code, null64, /*clamp_null=*/true);
+        llvm::Value* shifted = b.CreateLShr(code, shift64);
+        llvm::Value* part = b.CreateSelect(b.CreateICmpULT(shifted, max_part64),
+                                           shifted, max_part64);
+        llvm::Value* cnt_p = b.CreateInBoundsGEP(i32, counts_ptr, part);
+        b.CreateStore(b.CreateAdd(b.CreateLoad(i32, cnt_p), one32), cnt_p);
+        b.CreateBr(latch_bb);
 
-  if (key.has_allowed != 0) {
-    llvm::Value* allow_v =
-        b.CreateLoad(i8, b.CreateInBoundsGEP(i8, allowed_ptr, code));
-    llvm::BasicBlock* inc_bb = llvm::BasicBlock::Create(*ctx, "inc", fn);
-    b.CreateCondBr(b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0)),
-                   inc_bb, latch_bb);
-    b.SetInsertPoint(inc_bb);
-  }
+        b.SetInsertPoint(latch_bb);
+        llvm::Value* next_i = b.CreateAdd(i, one64);
+        i->addIncoming(next_i, latch_bb);
+        b.CreateCondBr(b.CreateICmpULT(next_i, n64), loop_bb, exit_bb);
 
-  llvm::Value* shifted = b.CreateLShr(code, shift64);
-  llvm::Value* part =
-      b.CreateSelect(b.CreateICmpULT(shifted, max_part64), shifted, max_part64);
-  llvm::Value* cnt_p = b.CreateInBoundsGEP(i32, counts_ptr, part);
-  b.CreateStore(b.CreateAdd(b.CreateLoad(i32, cnt_p), one32), cnt_p);
-  b.CreateBr(latch_bb);
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
 
-  b.SetInsertPoint(latch_bb);
-  llvm::Value* next_i = b.CreateAdd(i, one64);
-  i->addIncoming(next_i, latch_bb);
-  b.CreateCondBr(b.CreateICmpULT(next_i, n64), loop_bb, exit_bb);
-
-  b.SetInsertPoint(exit_bb);
-  b.CreateRetVoid();
-
-  auto entry_ptr = std::make_shared<DictRadixCountEntry>();
-  entry_ptr->jit =
-      CompileModuleO3(std::move(mod), std::move(ctx), "pax_dict_radix_count");
-  if (entry_ptr->jit) {
-    if (auto sym = entry_ptr->jit->lookup("dict_radix_count")) {
-      entry_ptr->fn = sym->toPtr<DictRadixCountFn>();
-    } else {
-      llvm::consumeError(sym.takeError());
-      entry_ptr->jit.reset();
-    }
-  }
-  auto [it, inserted] = cache.emplace(key, entry_ptr);
-  return it->second ? it->second->fn : nullptr;
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "dict_radix_count", "pax_dict_radix_count");
+      },
+      KernelOwnerBytes);
+  return KernelLease<DictRadixCountFn>(std::move(owner));
 }
 
 struct DictRadixScatterKey {
@@ -18648,141 +18415,128 @@ using DictRadixScatterFn = void (*)(const uint8_t* codes, const int64_t* vals,
                                     uint32_t shift, uint32_t local_mask,
                                     uint32_t max_part);
 
-struct DictRadixScatterEntry {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  DictRadixScatterFn fn{nullptr};
-};
-
-DictRadixScatterFn GetDictRadixScatterKernel(const DictRadixScatterKey& key) {
-  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
-  // static-destruction ordering SIGSEGV (JIT-03).
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& mu = *new std::mutex;
+KernelLease<DictRadixScatterFn> GetDictRadixScatterKernel(
+    const DictRadixScatterKey& key) {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto& cache =
-      *new std::unordered_map<DictRadixScatterKey,
-                              std::shared_ptr<DictRadixScatterEntry>,
-                              DictRadixScatterKeyHash>;
+      *new jit_detail::SingleflightJitCache<DictRadixScatterKey, KernelOwnerPtr,
+                                            DictRadixScatterKeyHash>(
+          64, 2ULL * 1024 * 1024);
+  auto owner = cache.GetOrCompile(
+      key,
+      [key]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_dict_radix_scatter", *ctx);
+        llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
+        llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
+        llvm::Type* i16 = llvm::Type::getInt16Ty(*ctx);
+        llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
+        llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
+        llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(*ctx);
 
-  std::scoped_lock lock(mu);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return it->second ? it->second->fn : nullptr;
-  }
+        llvm::FunctionType* fn_ty =
+            llvm::FunctionType::get(void_ty,
+                                    {ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty,
+                                     ptr_ty, i32, i32, i32, i32, i32},
+                                    false);
+        llvm::Function* fn =
+            llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage,
+                                   "dict_radix_scatter", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(1, llvm::Attribute::NoAlias);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(3, llvm::Attribute::NoAlias);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
 
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_dict_radix_scatter", *ctx);
-  llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
-  llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
-  llvm::Type* i16 = llvm::Type::getInt16Ty(*ctx);
-  llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
-  llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
-  llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        llvm::Value* codes_ptr = fn->getArg(0);
+        llvm::Value* vals_ptr = fn->getArg(1);
+        llvm::Value* allowed_ptr = fn->getArg(2);
+        llvm::Value* offsets_ptr = fn->getArg(3);
+        llvm::Value* dst_codes_ptr = fn->getArg(4);
+        llvm::Value* dst_vals_ptr = fn->getArg(5);
+        llvm::Value* n32 = fn->getArg(6);
+        llvm::Value* null32 = fn->getArg(7);
+        llvm::Value* shift32 = fn->getArg(8);
+        llvm::Value* mask32 = fn->getArg(9);
+        llvm::Value* max_part32 = fn->getArg(10);
 
-  llvm::FunctionType* fn_ty = llvm::FunctionType::get(
-      void_ty,
-      {ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i32, i32, i32, i32, i32},
-      false);
-  llvm::Function* fn = llvm::Function::Create(
-      fn_ty, llvm::Function::ExternalLinkage, "dict_radix_scatter", mod.get());
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(2, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(3, llvm::Attribute::NoAlias);
-  fn->addParamAttr(4, llvm::Attribute::NoAlias);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
+        llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(*ctx, "loop", fn);
+        llvm::BasicBlock* latch_bb =
+            llvm::BasicBlock::Create(*ctx, "latch", fn);
+        llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        llvm::IRBuilder<> b(entry);
 
-  llvm::Value* codes_ptr = fn->getArg(0);
-  llvm::Value* vals_ptr = fn->getArg(1);
-  llvm::Value* allowed_ptr = fn->getArg(2);
-  llvm::Value* offsets_ptr = fn->getArg(3);
-  llvm::Value* dst_codes_ptr = fn->getArg(4);
-  llvm::Value* dst_vals_ptr = fn->getArg(5);
-  llvm::Value* n32 = fn->getArg(6);
-  llvm::Value* null32 = fn->getArg(7);
-  llvm::Value* shift32 = fn->getArg(8);
-  llvm::Value* mask32 = fn->getArg(9);
-  llvm::Value* max_part32 = fn->getArg(10);
+        llvm::Value* n64 = b.CreateZExt(n32, i64);
+        llvm::Value* null64 = b.CreateZExt(null32, i64);
+        llvm::Value* shift64 = b.CreateZExt(shift32, i64);
+        llvm::Value* mask64 = b.CreateZExt(mask32, i64);
+        llvm::Value* max_part64 = b.CreateZExt(max_part32, i64);
+        llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
+        llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
+        llvm::Value* one32 = llvm::ConstantInt::get(i32, 1);
 
-  llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  llvm::BasicBlock* loop_bb = llvm::BasicBlock::Create(*ctx, "loop", fn);
-  llvm::BasicBlock* latch_bb = llvm::BasicBlock::Create(*ctx, "latch", fn);
-  llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
-  llvm::IRBuilder<> b(entry);
+        b.CreateCondBr(b.CreateICmpNE(n64, zero64), loop_bb, exit_bb);
 
-  llvm::Value* n64 = b.CreateZExt(n32, i64);
-  llvm::Value* null64 = b.CreateZExt(null32, i64);
-  llvm::Value* shift64 = b.CreateZExt(shift32, i64);
-  llvm::Value* mask64 = b.CreateZExt(mask32, i64);
-  llvm::Value* max_part64 = b.CreateZExt(max_part32, i64);
-  llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
-  llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
-  llvm::Value* one32 = llvm::ConstantInt::get(i32, 1);
+        b.SetInsertPoint(loop_bb);
+        llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
+        i->addIncoming(zero64, entry);
 
-  b.CreateCondBr(b.CreateICmpNE(n64, zero64), loop_bb, exit_bb);
+        llvm::Value* raw_code =
+            EmitLoadDictCode64(b, *ctx, codes_ptr, i, key.code_bytes);
+        llvm::Value* code =
+            EmitClampCode64(b, raw_code, null64, /*clamp_null=*/true);
 
-  b.SetInsertPoint(loop_bb);
-  llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
-  i->addIncoming(zero64, entry);
+        if (key.has_allowed != 0) {
+          llvm::Value* allow_v =
+              b.CreateLoad(i8, b.CreateInBoundsGEP(i8, allowed_ptr, code));
+          llvm::BasicBlock* scatter_bb =
+              llvm::BasicBlock::Create(*ctx, "scatter", fn);
+          b.CreateCondBr(b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0)),
+                         scatter_bb, latch_bb);
+          b.SetInsertPoint(scatter_bb);
+        }
 
-  llvm::Value* raw_code =
-      EmitLoadDictCode64(b, *ctx, codes_ptr, i, key.code_bytes);
-  llvm::Value* code = EmitClampCode64(b, raw_code, null64, /*clamp_null=*/true);
+        llvm::Value* shifted = b.CreateLShr(code, shift64);
+        llvm::Value* part = b.CreateSelect(b.CreateICmpULT(shifted, max_part64),
+                                           shifted, max_part64);
+        llvm::Value* off_p = b.CreateInBoundsGEP(i32, offsets_ptr, part);
+        llvm::Value* pos32 = b.CreateLoad(i32, off_p);
+        b.CreateStore(b.CreateAdd(pos32, one32), off_p);
+        llvm::Value* pos64 = b.CreateZExt(pos32, i64);
 
-  if (key.has_allowed != 0) {
-    llvm::Value* allow_v =
-        b.CreateLoad(i8, b.CreateInBoundsGEP(i8, allowed_ptr, code));
-    llvm::BasicBlock* scatter_bb =
-        llvm::BasicBlock::Create(*ctx, "scatter", fn);
-    b.CreateCondBr(b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0)),
-                   scatter_bb, latch_bb);
-    b.SetInsertPoint(scatter_bb);
-  }
+        llvm::Value* local64 = b.CreateAnd(code, mask64);
+        if (key.local_code_bytes == 2) {
+          llvm::Value* dst_c = b.CreateInBoundsGEP(i16, dst_codes_ptr, pos64);
+          b.CreateStore(b.CreateTrunc(local64, i16), dst_c);
+        } else {
+          llvm::Value* dst_c = b.CreateInBoundsGEP(i32, dst_codes_ptr, pos64);
+          b.CreateStore(b.CreateTrunc(local64, i32), dst_c);
+        }
+        if (key.has_val != 0) {
+          llvm::Value* v =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, vals_ptr, i));
+          b.CreateStore(v, b.CreateInBoundsGEP(i64, dst_vals_ptr, pos64));
+        }
+        b.CreateBr(latch_bb);
 
-  llvm::Value* shifted = b.CreateLShr(code, shift64);
-  llvm::Value* part =
-      b.CreateSelect(b.CreateICmpULT(shifted, max_part64), shifted, max_part64);
-  llvm::Value* off_p = b.CreateInBoundsGEP(i32, offsets_ptr, part);
-  llvm::Value* pos32 = b.CreateLoad(i32, off_p);
-  b.CreateStore(b.CreateAdd(pos32, one32), off_p);
-  llvm::Value* pos64 = b.CreateZExt(pos32, i64);
+        b.SetInsertPoint(latch_bb);
+        llvm::Value* next_i = b.CreateAdd(i, one64);
+        i->addIncoming(next_i, latch_bb);
+        b.CreateCondBr(b.CreateICmpULT(next_i, n64), loop_bb, exit_bb);
 
-  llvm::Value* local64 = b.CreateAnd(code, mask64);
-  if (key.local_code_bytes == 2) {
-    llvm::Value* dst_c = b.CreateInBoundsGEP(i16, dst_codes_ptr, pos64);
-    b.CreateStore(b.CreateTrunc(local64, i16), dst_c);
-  } else {
-    llvm::Value* dst_c = b.CreateInBoundsGEP(i32, dst_codes_ptr, pos64);
-    b.CreateStore(b.CreateTrunc(local64, i32), dst_c);
-  }
-  if (key.has_val != 0) {
-    llvm::Value* v = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, vals_ptr, i));
-    b.CreateStore(v, b.CreateInBoundsGEP(i64, dst_vals_ptr, pos64));
-  }
-  b.CreateBr(latch_bb);
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
 
-  b.SetInsertPoint(latch_bb);
-  llvm::Value* next_i = b.CreateAdd(i, one64);
-  i->addIncoming(next_i, latch_bb);
-  b.CreateCondBr(b.CreateICmpULT(next_i, n64), loop_bb, exit_bb);
-
-  b.SetInsertPoint(exit_bb);
-  b.CreateRetVoid();
-
-  auto entry_ptr = std::make_shared<DictRadixScatterEntry>();
-  entry_ptr->jit =
-      CompileModuleO3(std::move(mod), std::move(ctx), "pax_dict_radix_scatter");
-  if (entry_ptr->jit) {
-    if (auto sym = entry_ptr->jit->lookup("dict_radix_scatter")) {
-      entry_ptr->fn = sym->toPtr<DictRadixScatterFn>();
-    } else {
-      llvm::consumeError(sym.takeError());
-      entry_ptr->jit.reset();
-    }
-  }
-  auto [it, inserted] = cache.emplace(key, entry_ptr);
-  return it->second ? it->second->fn : nullptr;
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "dict_radix_scatter",
+                                  "pax_dict_radix_scatter");
+      },
+      KernelOwnerBytes);
+  return KernelLease<DictRadixScatterFn>(std::move(owner));
 }
 
 #endif  // TINYLAMB_HAS_LLVM
@@ -18833,7 +18587,7 @@ bool PaxCompressedJit::DictGroupAggDirectChunk(
       .emit_prefetch = static_cast<uint8_t>(spec.emit_prefetch ? 1 : 0),
       .clamp_null = 1,
   };
-  DictGroupAggKernelFn fn = GetDictGroupAggKernel(key);
+  auto fn = GetDictGroupAggKernel(key);
   if (fn == nullptr) {
     return false;
   }
@@ -18866,7 +18620,7 @@ bool PaxCompressedJit::DictRadixCountChunk(uint32_t row_count,
       .code_bytes = spec.code_bytes,
       .has_allowed = static_cast<uint8_t>(spec.has_allowed ? 1 : 0),
   };
-  DictRadixCountFn fn = GetDictRadixCountKernel(key);
+  auto fn = GetDictRadixCountKernel(key);
   if (fn == nullptr) {
     return false;
   }
@@ -18903,7 +18657,7 @@ bool PaxCompressedJit::DictRadixScatterChunk(
       .has_val = static_cast<uint8_t>(spec.has_val ? 1 : 0),
       .has_allowed = static_cast<uint8_t>(spec.has_allowed ? 1 : 0),
   };
-  DictRadixScatterFn fn = GetDictRadixScatterKernel(key);
+  auto fn = GetDictRadixScatterKernel(key);
   if (fn == nullptr) {
     return false;
   }
@@ -18946,7 +18700,7 @@ bool PaxCompressedJit::DictGroupAggPartitionChunk(
       .emit_prefetch = static_cast<uint8_t>(spec.emit_prefetch ? 1 : 0),
       .clamp_null = 0,
   };
-  DictGroupAggKernelFn fn = GetDictGroupAggKernel(key);
+  auto fn = GetDictGroupAggKernel(key);
   if (fn == nullptr) {
     return false;
   }
@@ -19009,11 +18763,6 @@ struct CollapsedProbeAggSpecHash {
   }
 };
 
-struct CollapsedProbeAggEntry {
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-  PaxCompressedJit::CollapsedProbeAggFn fn{nullptr};
-};
-
 llvm::Value* EmitLoadCollapsedCode64(
     llvm::IRBuilder<>& b, llvm::LLVMContext& ctx, llvm::Value* base_ptr,
     llvm::Value* idx64,
@@ -19030,555 +18779,574 @@ llvm::Value* EmitLoadCollapsedCode64(
   return b.CreateZExt(b.CreateLoad(i32, p), i64);
 }
 
-PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
+KernelLease<PaxCompressedJit::CollapsedProbeAggFn> BuildCollapsedProbeAggKernel(
     const PaxCompressedJit::CollapsedProbeAggSpec& spec) {
   using CodeEnc = PaxCompressedJit::CollapsedProbeAggSpec::CodeEncoding;
   using ValEnc = PaxCompressedJit::CollapsedProbeAggSpec::ValEncoding;
   using Args = PaxCompressedJit::CollapsedProbeAggArgs;
 
-  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
-  // static-destruction ordering SIGSEGV (JIT-03).
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& mu = *new std::mutex;
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache =
-      *new std::unordered_map<PaxCompressedJit::CollapsedProbeAggSpec,
-                              std::shared_ptr<CollapsedProbeAggEntry>,
-                              CollapsedProbeAggSpecHash>;
+  static auto& cache = *new jit_detail::SingleflightJitCache<
+      PaxCompressedJit::CollapsedProbeAggSpec, KernelOwnerPtr,
+      CollapsedProbeAggSpecHash>(256, 8ULL * 1024 * 1024);
 
-  std::scoped_lock lock(mu);
-  if (auto it = cache.find(spec); it != cache.end()) {
-    return it->second ? it->second->fn : nullptr;
-  }
+  auto owner = cache.GetOrCompile(
+      spec,
+      [spec]() -> KernelOwnerPtr {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = CreateJitModule("pax_collapsed_probe_agg", *ctx);
 
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto mod = CreateJitModule("pax_collapsed_probe_agg", *ctx);
+        llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
+        llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
+        llvm::Type* i16 = llvm::Type::getInt16Ty(*ctx);
+        llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
+        llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
+        llvm::Type* i128 = llvm::Type::getInt128Ty(*ctx);
+        llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        const bool use_slot64 = !spec.sum_needs_i128;
+        llvm::StructType* slot_ty =
+            use_slot64
+                ? llvm::StructType::get(*ctx, {i64, i64, i64, i64})
+                : llvm::StructType::get(*ctx, {i64, i64, i128, i128, i128});
 
-  llvm::Type* void_ty = llvm::Type::getVoidTy(*ctx);
-  llvm::Type* i8 = llvm::Type::getInt8Ty(*ctx);
-  llvm::Type* i16 = llvm::Type::getInt16Ty(*ctx);
-  llvm::Type* i32 = llvm::Type::getInt32Ty(*ctx);
-  llvm::Type* i64 = llvm::Type::getInt64Ty(*ctx);
-  llvm::Type* i128 = llvm::Type::getInt128Ty(*ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(*ctx);
-  const bool use_slot64 = !spec.sum_needs_i128;
-  llvm::StructType* slot_ty =
-      use_slot64 ? llvm::StructType::get(*ctx, {i64, i64, i64, i64})
-                 : llvm::StructType::get(*ctx, {i64, i64, i128, i128, i128});
-
-  // Internal worker with explicit `noalias readonly` inputs and `noalias`
-  // output `slots` so LLVM -O3 can hoist invariants and avoid alias stalls.
-  llvm::FunctionType* impl_ty =
-      llvm::FunctionType::get(void_ty,
-                              {
-                                  ptr_ty,  // 0: join_codes
-                                  ptr_ty,  // 1: join_nulls
-                                  ptr_ty,  // 2: dict_weights
-                                  ptr_ty,  // 3: group_codes
-                                  ptr_ty,  // 4: group_nulls
-                                  ptr_ty,  // 5: group_remap
-                                  ptr_ty,  // 6: val_data
-                                  ptr_ty,  // 7: val_nulls
-                                  ptr_ty,  // 8: val_dict_ints
-                                  ptr_ty,  // 9: slots
-                                  i64,     // 10: row_count
-                                  i64,     // 11: join_dict_n
-                                  i64,     // 12: group_dict_n
-                                  i64,     // 13: null_gid
-                                  i64,     // 14: val_for_base_or_const
-                                  i64,     // 15: val_dict_n
-                                  i64,     // 16: sum_abs_lim
-                                  ptr_ty,  // 17: out_overflow
-                              },
-                              false);
-  llvm::Function* impl_fn =
-      llvm::Function::Create(impl_ty, llvm::Function::InternalLinkage,
-                             "collapsed_probe_agg_impl", mod.get());
-  impl_fn->addFnAttr(llvm::Attribute::NoInline);
-  for (unsigned p = 0; p < 9; ++p) {
-    impl_fn->addParamAttr(p, llvm::Attribute::NoAlias);
-    impl_fn->addParamAttr(p, llvm::Attribute::ReadOnly);
-  }
-  impl_fn->addParamAttr(9, llvm::Attribute::NoAlias);
-  impl_fn->addParamAttr(17, llvm::Attribute::NoAlias);
-
-  llvm::Value* join_codes = impl_fn->getArg(0);
-  llvm::Value* join_nulls = impl_fn->getArg(1);
-  llvm::Value* dict_weights = impl_fn->getArg(2);
-  llvm::Value* group_codes = impl_fn->getArg(3);
-  llvm::Value* group_nulls = impl_fn->getArg(4);
-  llvm::Value* group_remap = impl_fn->getArg(5);
-  llvm::Value* val_data = impl_fn->getArg(6);
-  llvm::Value* val_nulls = impl_fn->getArg(7);
-  llvm::Value* val_dict_ints = impl_fn->getArg(8);
-  llvm::Value* slots = impl_fn->getArg(9);
-  llvm::Value* row_count = impl_fn->getArg(10);
-  llvm::Value* join_dict_n = impl_fn->getArg(11);
-  llvm::Value* group_dict_n = impl_fn->getArg(12);
-  llvm::Value* null_gid = impl_fn->getArg(13);
-  llvm::Value* val_for_base_or_const = impl_fn->getArg(14);
-  llvm::Value* val_dict_n = impl_fn->getArg(15);
-  llvm::Value* sum_abs_lim = impl_fn->getArg(16);
-  llvm::Value* out_overflow = impl_fn->getArg(17);
-
-  llvm::BasicBlock* entry = llvm::BasicBlock::Create(*ctx, "entry", impl_fn);
-  llvm::BasicBlock* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", impl_fn);
-  const bool emit_bound_check =
-      use_slot64 && spec.has_sum && spec.sum_check_bound;
-  llvm::BasicBlock* overflow_bb =
-      emit_bound_check ? llvm::BasicBlock::Create(*ctx, "sum_ovf", impl_fn)
-                       : nullptr;
-  llvm::IRBuilder<> b(entry);
-
-  llvm::Value* zero8 = llvm::ConstantInt::get(i8, 0);
-  llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
-  llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
-  llvm::Value* sentinel_u8 = llvm::ConstantInt::get(i64, 255);
-  llvm::Value* zero128 = llvm::ConstantInt::get(i128, 0);
-
-  llvm::Function* prefetch_fn =
-      spec.prefetch_dist > 0
-          ? IntrinsicDecl(mod.get(), llvm::Intrinsic::prefetch, {ptr_ty})
-          : nullptr;
-
-  const bool skip_join_bounds =
-      !spec.join_has_null && spec.assume_join_codes_in_bounds;
-  const bool skip_group_bounds =
-      !spec.group_has_null && spec.assume_group_codes_in_bounds;
-
-  auto emit_row = [&](llvm::Value* idx64, llvm::BasicBlock* cur_bb,
-                      llvm::BasicBlock* latch_bb, bool do_prefetch) {
-    b.SetInsertPoint(cur_bb);
-
-    // Software prefetch `dict_weights[join_codes[i + prefetch_dist]]`.
-    if (do_prefetch) {
-      llvm::Value* pf_idx =
-          b.CreateAdd(idx64, llvm::ConstantInt::get(i64, spec.prefetch_dist));
-      llvm::Value* pf_raw = EmitLoadCollapsedCode64(b, *ctx, join_codes, pf_idx,
-                                                    spec.join_code_enc);
-      llvm::Value* pf_safe = pf_raw;
-      if (!skip_join_bounds) {
-        llvm::Value* pf_ok = b.CreateICmpULT(pf_raw, join_dict_n);
-        pf_safe = b.CreateSelect(pf_ok, pf_raw, zero64);
-      }
-      llvm::Value* pf_ptr = b.CreateInBoundsGEP(i64, dict_weights, pf_safe);
-      b.CreateCall(prefetch_fn, {pf_ptr, llvm::ConstantInt::get(i32, 0),
-                                 llvm::ConstantInt::get(i32, 3),
-                                 llvm::ConstantInt::get(i32, 1)});
-    }
-
-    // 1. Join key NULL bitmap check (if present).
-    if (spec.join_has_null && spec.join_has_null_bitmap) {
-      llvm::Value* jn =
-          b.CreateLoad(i8, b.CreateInBoundsGEP(i8, join_nulls, idx64));
-      llvm::BasicBlock* jcode_bb =
-          llvm::BasicBlock::Create(*ctx, "jcode", impl_fn);
-      b.CreateCondBr(b.CreateICmpEQ(jn, zero8), jcode_bb, latch_bb);
-      b.SetInsertPoint(jcode_bb);
-    }
-
-    // 2. Join code load + range/sentinel check.
-    llvm::Value* jcode =
-        EmitLoadCollapsedCode64(b, *ctx, join_codes, idx64, spec.join_code_enc);
-    if (!skip_join_bounds) {
-      llvm::Value* jvalid = b.CreateICmpULT(jcode, join_dict_n);
-      if (spec.join_has_null && spec.join_code_enc == CodeEnc::kU8Borrowed) {
-        jvalid = b.CreateAnd(jvalid, b.CreateICmpNE(jcode, sentinel_u8));
-      }
-      llvm::BasicBlock* weight_bb =
-          llvm::BasicBlock::Create(*ctx, "weight", impl_fn);
-      b.CreateCondBr(jvalid, weight_bb, latch_bb);
-      b.SetInsertPoint(weight_bb);
-    }
-
-    // 3. Collapsed probe weight lookup + zero-weight early skip.
-    llvm::Value* weight =
-        b.CreateLoad(i64, b.CreateInBoundsGEP(i64, dict_weights, jcode));
-    llvm::BasicBlock* group_bb =
-        llvm::BasicBlock::Create(*ctx, "group", impl_fn);
-    b.CreateCondBr(b.CreateICmpNE(weight, zero64), group_bb, latch_bb);
-
-    // 4. Group key resolution -> `gid` (direct array index).
-    b.SetInsertPoint(group_bb);
-    llvm::Value* gid = nullptr;
-    if (skip_group_bounds) {
-      llvm::Value* gcode = EmitLoadCollapsedCode64(b, *ctx, group_codes, idx64,
-                                                   spec.group_code_enc);
-      if (spec.group_has_remap) {
-        llvm::Value* remapped32 =
-            b.CreateLoad(i32, b.CreateInBoundsGEP(i32, group_remap, gcode));
-        gid = b.CreateZExt(remapped32, i64);
-      } else {
-        gid = gcode;
-      }
-    } else if (spec.group_has_remap ||
-               (spec.group_has_null && spec.group_has_null_bitmap)) {
-      llvm::BasicBlock* accum_bb =
-          llvm::BasicBlock::Create(*ctx, "accum", impl_fn);
-      llvm::SmallVector<std::pair<llvm::Value*, llvm::BasicBlock*>, 3>
-          gid_incomings;
-
-      llvm::BasicBlock* gdecode_bb = group_bb;
-      if (spec.group_has_null && spec.group_has_null_bitmap) {
-        llvm::Value* gn =
-            b.CreateLoad(i8, b.CreateInBoundsGEP(i8, group_nulls, idx64));
-        gdecode_bb = llvm::BasicBlock::Create(*ctx, "gdecode", impl_fn);
-        gid_incomings.emplace_back(null_gid, group_bb);
-        b.CreateCondBr(b.CreateICmpNE(gn, zero8), accum_bb, gdecode_bb);
-        b.SetInsertPoint(gdecode_bb);
-      }
-
-      llvm::Value* gcode = EmitLoadCollapsedCode64(b, *ctx, group_codes, idx64,
-                                                   spec.group_code_enc);
-      llvm::Value* gvalid = b.CreateICmpULT(gcode, group_dict_n);
-      if (spec.group_has_null && spec.group_code_enc == CodeEnc::kU8Borrowed) {
-        gvalid = b.CreateAnd(gvalid, b.CreateICmpNE(gcode, sentinel_u8));
-      }
-
-      if (spec.group_has_remap) {
-        llvm::BasicBlock* gremap_bb =
-            llvm::BasicBlock::Create(*ctx, "gremap", impl_fn);
-        gid_incomings.emplace_back(null_gid, gdecode_bb);
-        b.CreateCondBr(gvalid, gremap_bb, accum_bb);
-
-        b.SetInsertPoint(gremap_bb);
-        llvm::Value* remapped32 =
-            b.CreateLoad(i32, b.CreateInBoundsGEP(i32, group_remap, gcode));
-        llvm::Value* remapped64 = b.CreateZExt(remapped32, i64);
-        gid_incomings.emplace_back(remapped64, gremap_bb);
-        b.CreateBr(accum_bb);
-      } else {
-        llvm::Value* direct_gid = b.CreateSelect(gvalid, gcode, null_gid);
-        gid_incomings.emplace_back(direct_gid, gdecode_bb);
-        b.CreateBr(accum_bb);
-      }
-
-      b.SetInsertPoint(accum_bb);
-      llvm::PHINode* gid_phi =
-          b.CreatePHI(i64, static_cast<unsigned>(gid_incomings.size()), "gid");
-      for (const auto& [val_in, pred_bb] : gid_incomings) {
-        gid_phi->addIncoming(val_in, pred_bb);
-      }
-      gid = gid_phi;
-    } else {
-      llvm::Value* gcode = EmitLoadCollapsedCode64(b, *ctx, group_codes, idx64,
-                                                   spec.group_code_enc);
-      llvm::Value* gvalid = b.CreateICmpULT(gcode, group_dict_n);
-      if (spec.group_has_null && spec.group_code_enc == CodeEnc::kU8Borrowed) {
-        gvalid = b.CreateAnd(gvalid, b.CreateICmpNE(gcode, sentinel_u8));
-      }
-      gid = b.CreateSelect(gvalid, gcode, null_gid);
-    }
-
-    // 5. Slot pointer & COUNT(*) accumulation.
-    llvm::Value* slot_ptr = b.CreateInBoundsGEP(slot_ty, slots, gid);
-    if (spec.has_count_star) {
-      llvm::Value* cs_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 0);
-      llvm::Value* old_cs = b.CreateLoad(i64, cs_ptr);
-      b.CreateStore(b.CreateAdd(old_cs, weight), cs_ptr);
-    }
-
-    // 6. Value decode + SUM / agg_count accumulation (64-bit fast path or
-    //    exact i128 overflow-sound path).
-    if (spec.has_sum || spec.track_agg_count) {
-      llvm::Value* val64 = nullptr;
-      switch (spec.val_enc) {
-        case ValEnc::kFlatI64: {
-          if (spec.val_has_null) {
-            llvm::Value* vn =
-                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
-            llvm::BasicBlock* vload_bb =
-                llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
-            b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vload_bb, latch_bb);
-            b.SetInsertPoint(vload_bb);
-          }
-          val64 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, val_data, idx64));
-          break;
+        // Internal worker with explicit `noalias readonly` inputs and `noalias`
+        // output `slots` so LLVM -O3 can hoist invariants and avoid alias
+        // stalls.
+        llvm::FunctionType* impl_ty =
+            llvm::FunctionType::get(void_ty,
+                                    {
+                                        ptr_ty,  // 0: join_codes
+                                        ptr_ty,  // 1: join_nulls
+                                        ptr_ty,  // 2: dict_weights
+                                        ptr_ty,  // 3: group_codes
+                                        ptr_ty,  // 4: group_nulls
+                                        ptr_ty,  // 5: group_remap
+                                        ptr_ty,  // 6: val_data
+                                        ptr_ty,  // 7: val_nulls
+                                        ptr_ty,  // 8: val_dict_ints
+                                        ptr_ty,  // 9: slots
+                                        i64,     // 10: row_count
+                                        i64,     // 11: join_dict_n
+                                        i64,     // 12: group_dict_n
+                                        i64,     // 13: null_gid
+                                        i64,     // 14: val_for_base_or_const
+                                        i64,     // 15: val_dict_n
+                                        i64,     // 16: sum_abs_lim
+                                        ptr_ty,  // 17: out_overflow
+                                    },
+                                    false);
+        llvm::Function* impl_fn =
+            llvm::Function::Create(impl_ty, llvm::Function::InternalLinkage,
+                                   "collapsed_probe_agg_impl", mod.get());
+        impl_fn->addFnAttr(llvm::Attribute::NoInline);
+        for (unsigned p = 0; p < 9; ++p) {
+          impl_fn->addParamAttr(p, llvm::Attribute::NoAlias);
+          impl_fn->addParamAttr(p, llvm::Attribute::ReadOnly);
         }
-        case ValEnc::kForI64: {
-          if (spec.val_has_null) {
-            llvm::Value* vn =
-                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
-            llvm::BasicBlock* vload_bb =
-                llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
-            b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vload_bb, latch_bb);
-            b.SetInsertPoint(vload_bb);
+        impl_fn->addParamAttr(9, llvm::Attribute::NoAlias);
+        impl_fn->addParamAttr(17, llvm::Attribute::NoAlias);
+
+        llvm::Value* join_codes = impl_fn->getArg(0);
+        llvm::Value* join_nulls = impl_fn->getArg(1);
+        llvm::Value* dict_weights = impl_fn->getArg(2);
+        llvm::Value* group_codes = impl_fn->getArg(3);
+        llvm::Value* group_nulls = impl_fn->getArg(4);
+        llvm::Value* group_remap = impl_fn->getArg(5);
+        llvm::Value* val_data = impl_fn->getArg(6);
+        llvm::Value* val_nulls = impl_fn->getArg(7);
+        llvm::Value* val_dict_ints = impl_fn->getArg(8);
+        llvm::Value* slots = impl_fn->getArg(9);
+        llvm::Value* row_count = impl_fn->getArg(10);
+        llvm::Value* join_dict_n = impl_fn->getArg(11);
+        llvm::Value* group_dict_n = impl_fn->getArg(12);
+        llvm::Value* null_gid = impl_fn->getArg(13);
+        llvm::Value* val_for_base_or_const = impl_fn->getArg(14);
+        llvm::Value* val_dict_n = impl_fn->getArg(15);
+        llvm::Value* sum_abs_lim = impl_fn->getArg(16);
+        llvm::Value* out_overflow = impl_fn->getArg(17);
+
+        llvm::BasicBlock* entry =
+            llvm::BasicBlock::Create(*ctx, "entry", impl_fn);
+        llvm::BasicBlock* exit_bb =
+            llvm::BasicBlock::Create(*ctx, "exit", impl_fn);
+        const bool emit_bound_check =
+            use_slot64 && spec.has_sum && spec.sum_check_bound;
+        llvm::BasicBlock* overflow_bb =
+            emit_bound_check
+                ? llvm::BasicBlock::Create(*ctx, "sum_ovf", impl_fn)
+                : nullptr;
+        llvm::IRBuilder<> b(entry);
+
+        llvm::Value* zero8 = llvm::ConstantInt::get(i8, 0);
+        llvm::Value* zero64 = llvm::ConstantInt::get(i64, 0);
+        llvm::Value* one64 = llvm::ConstantInt::get(i64, 1);
+        llvm::Value* sentinel_u8 = llvm::ConstantInt::get(i64, 255);
+        llvm::Value* zero128 = llvm::ConstantInt::get(i128, 0);
+
+        llvm::Function* prefetch_fn =
+            spec.prefetch_dist > 0
+                ? IntrinsicDecl(mod.get(), llvm::Intrinsic::prefetch, {ptr_ty})
+                : nullptr;
+
+        const bool skip_join_bounds =
+            !spec.join_has_null && spec.assume_join_codes_in_bounds;
+        const bool skip_group_bounds =
+            !spec.group_has_null && spec.assume_group_codes_in_bounds;
+
+        auto emit_row = [&](llvm::Value* idx64, llvm::BasicBlock* cur_bb,
+                            llvm::BasicBlock* latch_bb, bool do_prefetch) {
+          b.SetInsertPoint(cur_bb);
+
+          // Software prefetch `dict_weights[join_codes[i + prefetch_dist]]`.
+          if (do_prefetch) {
+            llvm::Value* pf_idx = b.CreateAdd(
+                idx64, llvm::ConstantInt::get(i64, spec.prefetch_dist));
+            llvm::Value* pf_raw = EmitLoadCollapsedCode64(
+                b, *ctx, join_codes, pf_idx, spec.join_code_enc);
+            llvm::Value* pf_safe = pf_raw;
+            if (!skip_join_bounds) {
+              llvm::Value* pf_ok = b.CreateICmpULT(pf_raw, join_dict_n);
+              pf_safe = b.CreateSelect(pf_ok, pf_raw, zero64);
+            }
+            llvm::Value* pf_ptr =
+                b.CreateInBoundsGEP(i64, dict_weights, pf_safe);
+            b.CreateCall(prefetch_fn, {pf_ptr, llvm::ConstantInt::get(i32, 0),
+                                       llvm::ConstantInt::get(i32, 3),
+                                       llvm::ConstantInt::get(i32, 1)});
           }
-          if (spec.val_for_width == 0) {
-            val64 = val_for_base_or_const;
-          } else if (spec.val_for_width == 1) {
-            llvm::Value* d =
-                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_data, idx64));
-            val64 = b.CreateAdd(val_for_base_or_const, b.CreateZExt(d, i64));
-          } else if (spec.val_for_width == 2) {
-            llvm::Value* d = b.CreateAlignedLoad(
-                i16, b.CreateInBoundsGEP(i16, val_data, idx64), llvm::Align(1));
-            val64 = b.CreateAdd(val_for_base_or_const, b.CreateZExt(d, i64));
-          } else if (spec.val_for_width == 4) {
-            llvm::Value* d = b.CreateAlignedLoad(
-                i32, b.CreateInBoundsGEP(i32, val_data, idx64), llvm::Align(1));
-            val64 = b.CreateAdd(val_for_base_or_const, b.CreateZExt(d, i64));
+
+          // 1. Join key NULL bitmap check (if present).
+          if (spec.join_has_null && spec.join_has_null_bitmap) {
+            llvm::Value* jn =
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, join_nulls, idx64));
+            llvm::BasicBlock* jcode_bb =
+                llvm::BasicBlock::Create(*ctx, "jcode", impl_fn);
+            b.CreateCondBr(b.CreateICmpEQ(jn, zero8), jcode_bb, latch_bb);
+            b.SetInsertPoint(jcode_bb);
+          }
+
+          // 2. Join code load + range/sentinel check.
+          llvm::Value* jcode = EmitLoadCollapsedCode64(
+              b, *ctx, join_codes, idx64, spec.join_code_enc);
+          if (!skip_join_bounds) {
+            llvm::Value* jvalid = b.CreateICmpULT(jcode, join_dict_n);
+            if (spec.join_has_null &&
+                spec.join_code_enc == CodeEnc::kU8Borrowed) {
+              jvalid = b.CreateAnd(jvalid, b.CreateICmpNE(jcode, sentinel_u8));
+            }
+            llvm::BasicBlock* weight_bb =
+                llvm::BasicBlock::Create(*ctx, "weight", impl_fn);
+            b.CreateCondBr(jvalid, weight_bb, latch_bb);
+            b.SetInsertPoint(weight_bb);
+          }
+
+          // 3. Collapsed probe weight lookup + zero-weight early skip.
+          llvm::Value* weight =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, dict_weights, jcode));
+          llvm::BasicBlock* group_bb =
+              llvm::BasicBlock::Create(*ctx, "group", impl_fn);
+          b.CreateCondBr(b.CreateICmpNE(weight, zero64), group_bb, latch_bb);
+
+          // 4. Group key resolution -> `gid` (direct array index).
+          b.SetInsertPoint(group_bb);
+          llvm::Value* gid = nullptr;
+          if (skip_group_bounds) {
+            llvm::Value* gcode = EmitLoadCollapsedCode64(
+                b, *ctx, group_codes, idx64, spec.group_code_enc);
+            if (spec.group_has_remap) {
+              llvm::Value* remapped32 = b.CreateLoad(
+                  i32, b.CreateInBoundsGEP(i32, group_remap, gcode));
+              gid = b.CreateZExt(remapped32, i64);
+            } else {
+              gid = gcode;
+            }
+          } else if (spec.group_has_remap ||
+                     (spec.group_has_null && spec.group_has_null_bitmap)) {
+            llvm::BasicBlock* accum_bb =
+                llvm::BasicBlock::Create(*ctx, "accum", impl_fn);
+            llvm::SmallVector<std::pair<llvm::Value*, llvm::BasicBlock*>, 3>
+                gid_incomings;
+
+            llvm::BasicBlock* gdecode_bb = group_bb;
+            if (spec.group_has_null && spec.group_has_null_bitmap) {
+              llvm::Value* gn =
+                  b.CreateLoad(i8, b.CreateInBoundsGEP(i8, group_nulls, idx64));
+              gdecode_bb = llvm::BasicBlock::Create(*ctx, "gdecode", impl_fn);
+              gid_incomings.emplace_back(null_gid, group_bb);
+              b.CreateCondBr(b.CreateICmpNE(gn, zero8), accum_bb, gdecode_bb);
+              b.SetInsertPoint(gdecode_bb);
+            }
+
+            llvm::Value* gcode = EmitLoadCollapsedCode64(
+                b, *ctx, group_codes, idx64, spec.group_code_enc);
+            llvm::Value* gvalid = b.CreateICmpULT(gcode, group_dict_n);
+            if (spec.group_has_null &&
+                spec.group_code_enc == CodeEnc::kU8Borrowed) {
+              gvalid = b.CreateAnd(gvalid, b.CreateICmpNE(gcode, sentinel_u8));
+            }
+
+            if (spec.group_has_remap) {
+              llvm::BasicBlock* gremap_bb =
+                  llvm::BasicBlock::Create(*ctx, "gremap", impl_fn);
+              gid_incomings.emplace_back(null_gid, gdecode_bb);
+              b.CreateCondBr(gvalid, gremap_bb, accum_bb);
+
+              b.SetInsertPoint(gremap_bb);
+              llvm::Value* remapped32 = b.CreateLoad(
+                  i32, b.CreateInBoundsGEP(i32, group_remap, gcode));
+              llvm::Value* remapped64 = b.CreateZExt(remapped32, i64);
+              gid_incomings.emplace_back(remapped64, gremap_bb);
+              b.CreateBr(accum_bb);
+            } else {
+              llvm::Value* direct_gid = b.CreateSelect(gvalid, gcode, null_gid);
+              gid_incomings.emplace_back(direct_gid, gdecode_bb);
+              b.CreateBr(accum_bb);
+            }
+
+            b.SetInsertPoint(accum_bb);
+            llvm::PHINode* gid_phi = b.CreatePHI(
+                i64, static_cast<unsigned>(gid_incomings.size()), "gid");
+            for (const auto& [val_in, pred_bb] : gid_incomings) {
+              gid_phi->addIncoming(val_in, pred_bb);
+            }
+            gid = gid_phi;
           } else {
-            // width == 8: raw int64_t stored directly (ignores for_base).
-            val64 = b.CreateAlignedLoad(
-                i64, b.CreateInBoundsGEP(i64, val_data, idx64), llvm::Align(1));
+            llvm::Value* gcode = EmitLoadCollapsedCode64(
+                b, *ctx, group_codes, idx64, spec.group_code_enc);
+            llvm::Value* gvalid = b.CreateICmpULT(gcode, group_dict_n);
+            if (spec.group_has_null &&
+                spec.group_code_enc == CodeEnc::kU8Borrowed) {
+              gvalid = b.CreateAnd(gvalid, b.CreateICmpNE(gcode, sentinel_u8));
+            }
+            gid = b.CreateSelect(gvalid, gcode, null_gid);
           }
-          break;
-        }
-        case ValEnc::kDictI64U8:
-        case ValEnc::kDictI64U32: {
-          if (spec.val_has_null && spec.val_has_null_bitmap) {
-            llvm::Value* vn =
-                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
-            llvm::BasicBlock* vcode_bb =
-                llvm::BasicBlock::Create(*ctx, "vcode", impl_fn);
-            b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vcode_bb, latch_bb);
-            b.SetInsertPoint(vcode_bb);
+
+          // 5. Slot pointer & COUNT(*) accumulation.
+          llvm::Value* slot_ptr = b.CreateInBoundsGEP(slot_ty, slots, gid);
+          if (spec.has_count_star) {
+            llvm::Value* cs_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 0);
+            llvm::Value* old_cs = b.CreateLoad(i64, cs_ptr);
+            b.CreateStore(b.CreateAdd(old_cs, weight), cs_ptr);
           }
-          const CodeEnc v_code_enc = (spec.val_enc == ValEnc::kDictI64U8)
-                                         ? CodeEnc::kU8Borrowed
-                                         : CodeEnc::kU32Vec;
-          llvm::Value* vcode =
-              EmitLoadCollapsedCode64(b, *ctx, val_data, idx64, v_code_enc);
-          llvm::Value* vvalid = b.CreateICmpULT(vcode, val_dict_n);
-          if (spec.val_has_null && spec.val_enc == ValEnc::kDictI64U8) {
-            vvalid = b.CreateAnd(vvalid, b.CreateICmpNE(vcode, sentinel_u8));
+
+          // 6. Value decode + SUM / agg_count accumulation (64-bit fast path or
+          //    exact i128 overflow-sound path).
+          if (spec.has_sum || spec.track_agg_count) {
+            llvm::Value* val64 = nullptr;
+            switch (spec.val_enc) {
+              case ValEnc::kFlatI64: {
+                if (spec.val_has_null) {
+                  llvm::Value* vn = b.CreateLoad(
+                      i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
+                  llvm::BasicBlock* vload_bb =
+                      llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
+                  b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vload_bb, latch_bb);
+                  b.SetInsertPoint(vload_bb);
+                }
+                val64 = b.CreateLoad(i64,
+                                     b.CreateInBoundsGEP(i64, val_data, idx64));
+                break;
+              }
+              case ValEnc::kForI64: {
+                if (spec.val_has_null) {
+                  llvm::Value* vn = b.CreateLoad(
+                      i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
+                  llvm::BasicBlock* vload_bb =
+                      llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
+                  b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vload_bb, latch_bb);
+                  b.SetInsertPoint(vload_bb);
+                }
+                if (spec.val_for_width == 0) {
+                  val64 = val_for_base_or_const;
+                } else if (spec.val_for_width == 1) {
+                  llvm::Value* d = b.CreateLoad(
+                      i8, b.CreateInBoundsGEP(i8, val_data, idx64));
+                  val64 =
+                      b.CreateAdd(val_for_base_or_const, b.CreateZExt(d, i64));
+                } else if (spec.val_for_width == 2) {
+                  llvm::Value* d = b.CreateAlignedLoad(
+                      i16, b.CreateInBoundsGEP(i16, val_data, idx64),
+                      llvm::Align(1));
+                  val64 =
+                      b.CreateAdd(val_for_base_or_const, b.CreateZExt(d, i64));
+                } else if (spec.val_for_width == 4) {
+                  llvm::Value* d = b.CreateAlignedLoad(
+                      i32, b.CreateInBoundsGEP(i32, val_data, idx64),
+                      llvm::Align(1));
+                  val64 =
+                      b.CreateAdd(val_for_base_or_const, b.CreateZExt(d, i64));
+                } else {
+                  // width == 8: raw int64_t stored directly (ignores for_base).
+                  val64 = b.CreateAlignedLoad(
+                      i64, b.CreateInBoundsGEP(i64, val_data, idx64),
+                      llvm::Align(1));
+                }
+                break;
+              }
+              case ValEnc::kDictI64U8:
+              case ValEnc::kDictI64U32: {
+                if (spec.val_has_null && spec.val_has_null_bitmap) {
+                  llvm::Value* vn = b.CreateLoad(
+                      i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
+                  llvm::BasicBlock* vcode_bb =
+                      llvm::BasicBlock::Create(*ctx, "vcode", impl_fn);
+                  b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vcode_bb, latch_bb);
+                  b.SetInsertPoint(vcode_bb);
+                }
+                const CodeEnc v_code_enc = (spec.val_enc == ValEnc::kDictI64U8)
+                                               ? CodeEnc::kU8Borrowed
+                                               : CodeEnc::kU32Vec;
+                llvm::Value* vcode = EmitLoadCollapsedCode64(b, *ctx, val_data,
+                                                             idx64, v_code_enc);
+                llvm::Value* vvalid = b.CreateICmpULT(vcode, val_dict_n);
+                if (spec.val_has_null && spec.val_enc == ValEnc::kDictI64U8) {
+                  vvalid =
+                      b.CreateAnd(vvalid, b.CreateICmpNE(vcode, sentinel_u8));
+                }
+                llvm::BasicBlock* vload_bb =
+                    llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
+                b.CreateCondBr(vvalid, vload_bb, latch_bb);
+                b.SetInsertPoint(vload_bb);
+                val64 = b.CreateLoad(
+                    i64, b.CreateInBoundsGEP(i64, val_dict_ints, vcode));
+                break;
+              }
+              case ValEnc::kConstI64: {
+                if (spec.val_has_null && spec.val_has_null_bitmap) {
+                  llvm::Value* vn = b.CreateLoad(
+                      i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
+                  llvm::BasicBlock* vload_bb =
+                      llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
+                  b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vload_bb, latch_bb);
+                  b.SetInsertPoint(vload_bb);
+                }
+                val64 = val_for_base_or_const;
+                break;
+              }
+              case ValEnc::kNone:
+                break;
+            }
+
+            if (use_slot64) {
+              if (spec.has_sum && val64 != nullptr) {
+                if (emit_bound_check) {
+                  llvm::Value* shifted = b.CreateAdd(val64, sum_abs_lim);
+                  llvm::Value* two_lim = b.CreateShl(sum_abs_lim, one64);
+                  llvm::Value* oob = b.CreateICmpUGT(shifted, two_lim);
+                  llvm::BasicBlock* sum_ok_bb =
+                      llvm::BasicBlock::Create(*ctx, "sum_ok", impl_fn);
+                  b.CreateCondBr(oob, overflow_bb, sum_ok_bb);
+                  b.SetInsertPoint(sum_ok_bb);
+                }
+                llvm::Value* prod64 = b.CreateMul(val64, weight);
+                llvm::Value* sum_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 1);
+                llvm::Value* old_sum = b.CreateLoad(i64, sum_ptr);
+                b.CreateStore(b.CreateAdd(old_sum, prod64), sum_ptr);
+              }
+              if (spec.track_agg_count) {
+                llvm::Value* ac_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 2);
+                llvm::Value* old_ac = b.CreateLoad(i64, ac_ptr);
+                b.CreateStore(b.CreateAdd(old_ac, weight), ac_ptr);
+              }
+            } else {
+              if (spec.track_agg_count) {
+                llvm::Value* ac_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 1);
+                llvm::Value* old_ac = b.CreateLoad(i64, ac_ptr);
+                b.CreateStore(b.CreateAdd(old_ac, weight), ac_ptr);
+              }
+              if (spec.has_sum && val64 != nullptr) {
+                llvm::Value* val128 = b.CreateSExt(val64, i128);
+                llvm::Value* w128 = b.CreateZExt(weight, i128);
+                llvm::Value* prod = b.CreateMul(val128, w128);
+
+                llvm::Value* sum_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 2);
+                llvm::Value* old_sum = b.CreateLoad(i128, sum_ptr);
+                b.CreateStore(b.CreateAdd(old_sum, prod), sum_ptr);
+
+                llvm::Value* is_pos = b.CreateICmpSGT(prod, zero128);
+                llvm::Value* pos_delta = b.CreateSelect(is_pos, prod, zero128);
+                llvm::Value* pos_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 3);
+                llvm::Value* old_pos = b.CreateLoad(i128, pos_ptr);
+                b.CreateStore(b.CreateAdd(old_pos, pos_delta), pos_ptr);
+
+                llvm::Value* is_neg = b.CreateICmpSLT(prod, zero128);
+                llvm::Value* neg_delta = b.CreateSelect(is_neg, prod, zero128);
+                llvm::Value* neg_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 4);
+                llvm::Value* old_neg = b.CreateLoad(i128, neg_ptr);
+                b.CreateStore(b.CreateAdd(old_neg, neg_delta), neg_ptr);
+              }
+            }
           }
-          llvm::BasicBlock* vload_bb =
-              llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
-          b.CreateCondBr(vvalid, vload_bb, latch_bb);
-          b.SetInsertPoint(vload_bb);
-          val64 =
-              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, val_dict_ints, vcode));
-          break;
+
+          b.CreateBr(latch_bb);
+        };
+
+        llvm::Value* non_empty =
+            b.CreateAnd(b.CreateICmpNE(row_count, zero64),
+                        b.CreateICmpNE(join_dict_n, zero64));
+        llvm::BasicBlock* run_bb =
+            llvm::BasicBlock::Create(*ctx, "run", impl_fn);
+        b.CreateCondBr(non_empty, run_bb, exit_bb);
+
+        b.SetInsertPoint(run_bb);
+        if (spec.prefetch_dist > 0) {
+          llvm::Value* pf_dist =
+              llvm::ConstantInt::get(i64, spec.prefetch_dist);
+          llvm::Value* has_main = b.CreateICmpUGT(row_count, pf_dist);
+          llvm::Value* main_n =
+              b.CreateSelect(has_main, b.CreateSub(row_count, pf_dist), zero64);
+
+          llvm::BasicBlock* main_hdr =
+              llvm::BasicBlock::Create(*ctx, "main_hdr", impl_fn);
+          llvm::BasicBlock* main_body =
+              llvm::BasicBlock::Create(*ctx, "main_body", impl_fn);
+          llvm::BasicBlock* main_latch =
+              llvm::BasicBlock::Create(*ctx, "main_latch", impl_fn);
+          llvm::BasicBlock* tail_check =
+              llvm::BasicBlock::Create(*ctx, "tail_check", impl_fn);
+          llvm::BasicBlock* tail_body =
+              llvm::BasicBlock::Create(*ctx, "tail_body", impl_fn);
+          llvm::BasicBlock* tail_latch =
+              llvm::BasicBlock::Create(*ctx, "tail_latch", impl_fn);
+
+          b.CreateCondBr(has_main, main_hdr, tail_check);
+
+          b.SetInsertPoint(main_hdr);
+          llvm::PHINode* mi = b.CreatePHI(i64, 2, "mi");
+          mi->addIncoming(zero64, run_bb);
+          b.CreateBr(main_body);
+
+          emit_row(mi, main_body, main_latch, /*do_prefetch=*/true);
+
+          b.SetInsertPoint(main_latch);
+          llvm::Value* next_mi = b.CreateAdd(mi, one64);
+          mi->addIncoming(next_mi, main_latch);
+          b.CreateCondBr(b.CreateICmpULT(next_mi, main_n), main_hdr,
+                         tail_check);
+
+          b.SetInsertPoint(tail_check);
+          b.CreateCondBr(b.CreateICmpULT(main_n, row_count), tail_body,
+                         exit_bb);
+
+          b.SetInsertPoint(tail_body);
+          llvm::PHINode* ti = b.CreatePHI(i64, 2, "ti");
+          ti->addIncoming(main_n, tail_check);
+          llvm::BasicBlock* tail_work =
+              llvm::BasicBlock::Create(*ctx, "tail_work", impl_fn);
+          b.CreateBr(tail_work);
+
+          emit_row(ti, tail_work, tail_latch, /*do_prefetch=*/false);
+
+          b.SetInsertPoint(tail_latch);
+          llvm::Value* next_ti = b.CreateAdd(ti, one64);
+          ti->addIncoming(next_ti, tail_latch);
+          b.CreateCondBr(b.CreateICmpULT(next_ti, row_count), tail_body,
+                         exit_bb);
+        } else {
+          llvm::BasicBlock* loop_hdr =
+              llvm::BasicBlock::Create(*ctx, "loop_hdr", impl_fn);
+          llvm::BasicBlock* loop_body =
+              llvm::BasicBlock::Create(*ctx, "loop_body", impl_fn);
+          llvm::BasicBlock* loop_latch =
+              llvm::BasicBlock::Create(*ctx, "loop_latch", impl_fn);
+
+          b.CreateBr(loop_hdr);
+
+          b.SetInsertPoint(loop_hdr);
+          llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
+          i->addIncoming(zero64, run_bb);
+          b.CreateBr(loop_body);
+
+          emit_row(i, loop_body, loop_latch, /*do_prefetch=*/false);
+
+          b.SetInsertPoint(loop_latch);
+          llvm::Value* next_i = b.CreateAdd(i, one64);
+          i->addIncoming(next_i, loop_latch);
+          b.CreateCondBr(b.CreateICmpULT(next_i, row_count), loop_hdr, exit_bb);
         }
-        case ValEnc::kConstI64: {
-          if (spec.val_has_null && spec.val_has_null_bitmap) {
-            llvm::Value* vn =
-                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_nulls, idx64));
-            llvm::BasicBlock* vload_bb =
-                llvm::BasicBlock::Create(*ctx, "vload", impl_fn);
-            b.CreateCondBr(b.CreateICmpEQ(vn, zero8), vload_bb, latch_bb);
-            b.SetInsertPoint(vload_bb);
-          }
-          val64 = val_for_base_or_const;
-          break;
+
+        if (emit_bound_check) {
+          b.SetInsertPoint(overflow_bb);
+          b.CreateStore(llvm::ConstantInt::get(i8, 1), out_overflow);
+          b.CreateRetVoid();
         }
-        case ValEnc::kNone:
-          break;
-      }
 
-      if (use_slot64) {
-        if (spec.has_sum && val64 != nullptr) {
-          if (emit_bound_check) {
-            llvm::Value* shifted = b.CreateAdd(val64, sum_abs_lim);
-            llvm::Value* two_lim = b.CreateShl(sum_abs_lim, one64);
-            llvm::Value* oob = b.CreateICmpUGT(shifted, two_lim);
-            llvm::BasicBlock* sum_ok_bb =
-                llvm::BasicBlock::Create(*ctx, "sum_ok", impl_fn);
-            b.CreateCondBr(oob, overflow_bb, sum_ok_bb);
-            b.SetInsertPoint(sum_ok_bb);
-          }
-          llvm::Value* prod64 = b.CreateMul(val64, weight);
-          llvm::Value* sum_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 1);
-          llvm::Value* old_sum = b.CreateLoad(i64, sum_ptr);
-          b.CreateStore(b.CreateAdd(old_sum, prod64), sum_ptr);
-        }
-        if (spec.track_agg_count) {
-          llvm::Value* ac_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 2);
-          llvm::Value* old_ac = b.CreateLoad(i64, ac_ptr);
-          b.CreateStore(b.CreateAdd(old_ac, weight), ac_ptr);
-        }
-      } else {
-        if (spec.track_agg_count) {
-          llvm::Value* ac_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 1);
-          llvm::Value* old_ac = b.CreateLoad(i64, ac_ptr);
-          b.CreateStore(b.CreateAdd(old_ac, weight), ac_ptr);
-        }
-        if (spec.has_sum && val64 != nullptr) {
-          llvm::Value* val128 = b.CreateSExt(val64, i128);
-          llvm::Value* w128 = b.CreateZExt(weight, i128);
-          llvm::Value* prod = b.CreateMul(val128, w128);
+        b.SetInsertPoint(exit_bb);
+        b.CreateRetVoid();
 
-          llvm::Value* sum_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 2);
-          llvm::Value* old_sum = b.CreateLoad(i128, sum_ptr);
-          b.CreateStore(b.CreateAdd(old_sum, prod), sum_ptr);
+        // External C-ABI wrapper `void collapsed_probe_agg(const Args* args)`.
+        llvm::FunctionType* wrap_ty =
+            llvm::FunctionType::get(void_ty, {ptr_ty}, false);
+        llvm::Function* wrap_fn =
+            llvm::Function::Create(wrap_ty, llvm::Function::ExternalLinkage,
+                                   "collapsed_probe_agg", mod.get());
+        wrap_fn->addParamAttr(0, llvm::Attribute::ReadOnly);
 
-          llvm::Value* is_pos = b.CreateICmpSGT(prod, zero128);
-          llvm::Value* pos_delta = b.CreateSelect(is_pos, prod, zero128);
-          llvm::Value* pos_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 3);
-          llvm::Value* old_pos = b.CreateLoad(i128, pos_ptr);
-          b.CreateStore(b.CreateAdd(old_pos, pos_delta), pos_ptr);
+        llvm::BasicBlock* w_entry =
+            llvm::BasicBlock::Create(*ctx, "entry", wrap_fn);
+        llvm::IRBuilder<> wb(w_entry);
+        llvm::Value* args_ptr = wrap_fn->getArg(0);
 
-          llvm::Value* is_neg = b.CreateICmpSLT(prod, zero128);
-          llvm::Value* neg_delta = b.CreateSelect(is_neg, prod, zero128);
-          llvm::Value* neg_ptr = b.CreateStructGEP(slot_ty, slot_ptr, 4);
-          llvm::Value* old_neg = b.CreateLoad(i128, neg_ptr);
-          b.CreateStore(b.CreateAdd(old_neg, neg_delta), neg_ptr);
-        }
-      }
-    }
+        auto load_field = [&](size_t byte_off, llvm::Type* ty) -> llvm::Value* {
+          llvm::Value* p =
+              wb.CreateConstInBoundsGEP1_64(i8, args_ptr, byte_off);
+          return wb.CreateLoad(ty, p);
+        };
 
-    b.CreateBr(latch_bb);
-  };
+        llvm::Value* a_join_codes =
+            load_field(offsetof(Args, join_codes), ptr_ty);
+        llvm::Value* a_join_nulls =
+            load_field(offsetof(Args, join_nulls), ptr_ty);
+        llvm::Value* a_dict_weights =
+            load_field(offsetof(Args, dict_weights), ptr_ty);
+        llvm::Value* a_join_dict_n =
+            wb.CreateZExt(load_field(offsetof(Args, join_dict_n), i32), i64);
 
-  llvm::Value* non_empty = b.CreateAnd(b.CreateICmpNE(row_count, zero64),
-                                       b.CreateICmpNE(join_dict_n, zero64));
-  llvm::BasicBlock* run_bb = llvm::BasicBlock::Create(*ctx, "run", impl_fn);
-  b.CreateCondBr(non_empty, run_bb, exit_bb);
+        llvm::Value* a_group_codes =
+            load_field(offsetof(Args, group_codes), ptr_ty);
+        llvm::Value* a_group_nulls =
+            load_field(offsetof(Args, group_nulls), ptr_ty);
+        llvm::Value* a_group_remap =
+            load_field(offsetof(Args, group_remap), ptr_ty);
+        llvm::Value* a_group_dict_n =
+            wb.CreateZExt(load_field(offsetof(Args, group_dict_n), i32), i64);
+        llvm::Value* a_null_gid =
+            wb.CreateZExt(load_field(offsetof(Args, null_gid), i32), i64);
 
-  b.SetInsertPoint(run_bb);
-  if (spec.prefetch_dist > 0) {
-    llvm::Value* pf_dist = llvm::ConstantInt::get(i64, spec.prefetch_dist);
-    llvm::Value* has_main = b.CreateICmpUGT(row_count, pf_dist);
-    llvm::Value* main_n =
-        b.CreateSelect(has_main, b.CreateSub(row_count, pf_dist), zero64);
+        llvm::Value* a_val_data = load_field(offsetof(Args, val_data), ptr_ty);
+        llvm::Value* a_val_nulls =
+            load_field(offsetof(Args, val_nulls), ptr_ty);
+        llvm::Value* a_val_dict_ints =
+            load_field(offsetof(Args, val_dict_ints), ptr_ty);
+        llvm::Value* a_val_base_const =
+            load_field(offsetof(Args, val_for_base_or_const), i64);
+        llvm::Value* a_val_dict_n =
+            wb.CreateZExt(load_field(offsetof(Args, val_dict_n), i32), i64);
 
-    llvm::BasicBlock* main_hdr =
-        llvm::BasicBlock::Create(*ctx, "main_hdr", impl_fn);
-    llvm::BasicBlock* main_body =
-        llvm::BasicBlock::Create(*ctx, "main_body", impl_fn);
-    llvm::BasicBlock* main_latch =
-        llvm::BasicBlock::Create(*ctx, "main_latch", impl_fn);
-    llvm::BasicBlock* tail_check =
-        llvm::BasicBlock::Create(*ctx, "tail_check", impl_fn);
-    llvm::BasicBlock* tail_body =
-        llvm::BasicBlock::Create(*ctx, "tail_body", impl_fn);
-    llvm::BasicBlock* tail_latch =
-        llvm::BasicBlock::Create(*ctx, "tail_latch", impl_fn);
+        llvm::Value* a_row_count = load_field(offsetof(Args, row_count), i64);
+        llvm::Value* a_slots = load_field(
+            use_slot64 ? offsetof(Args, slots64) : offsetof(Args, slots),
+            ptr_ty);
+        llvm::Value* a_sum_abs_lim =
+            load_field(offsetof(Args, sum_abs_lim), i64);
+        llvm::Value* a_out_overflow =
+            load_field(offsetof(Args, out_overflow), ptr_ty);
 
-    b.CreateCondBr(has_main, main_hdr, tail_check);
+        llvm::CallInst* call = wb.CreateCall(
+            impl_fn, {a_join_codes, a_join_nulls, a_dict_weights, a_group_codes,
+                      a_group_nulls, a_group_remap, a_val_data, a_val_nulls,
+                      a_val_dict_ints, a_slots, a_row_count, a_join_dict_n,
+                      a_group_dict_n, a_null_gid, a_val_base_const,
+                      a_val_dict_n, a_sum_abs_lim, a_out_overflow});
+        call->setTailCall(true);
+        wb.CreateRetVoid();
 
-    b.SetInsertPoint(main_hdr);
-    llvm::PHINode* mi = b.CreatePHI(i64, 2, "mi");
-    mi->addIncoming(zero64, run_bb);
-    b.CreateBr(main_body);
-
-    emit_row(mi, main_body, main_latch, /*do_prefetch=*/true);
-
-    b.SetInsertPoint(main_latch);
-    llvm::Value* next_mi = b.CreateAdd(mi, one64);
-    mi->addIncoming(next_mi, main_latch);
-    b.CreateCondBr(b.CreateICmpULT(next_mi, main_n), main_hdr, tail_check);
-
-    b.SetInsertPoint(tail_check);
-    b.CreateCondBr(b.CreateICmpULT(main_n, row_count), tail_body, exit_bb);
-
-    b.SetInsertPoint(tail_body);
-    llvm::PHINode* ti = b.CreatePHI(i64, 2, "ti");
-    ti->addIncoming(main_n, tail_check);
-    llvm::BasicBlock* tail_work =
-        llvm::BasicBlock::Create(*ctx, "tail_work", impl_fn);
-    b.CreateBr(tail_work);
-
-    emit_row(ti, tail_work, tail_latch, /*do_prefetch=*/false);
-
-    b.SetInsertPoint(tail_latch);
-    llvm::Value* next_ti = b.CreateAdd(ti, one64);
-    ti->addIncoming(next_ti, tail_latch);
-    b.CreateCondBr(b.CreateICmpULT(next_ti, row_count), tail_body, exit_bb);
-  } else {
-    llvm::BasicBlock* loop_hdr =
-        llvm::BasicBlock::Create(*ctx, "loop_hdr", impl_fn);
-    llvm::BasicBlock* loop_body =
-        llvm::BasicBlock::Create(*ctx, "loop_body", impl_fn);
-    llvm::BasicBlock* loop_latch =
-        llvm::BasicBlock::Create(*ctx, "loop_latch", impl_fn);
-
-    b.CreateBr(loop_hdr);
-
-    b.SetInsertPoint(loop_hdr);
-    llvm::PHINode* i = b.CreatePHI(i64, 2, "i");
-    i->addIncoming(zero64, run_bb);
-    b.CreateBr(loop_body);
-
-    emit_row(i, loop_body, loop_latch, /*do_prefetch=*/false);
-
-    b.SetInsertPoint(loop_latch);
-    llvm::Value* next_i = b.CreateAdd(i, one64);
-    i->addIncoming(next_i, loop_latch);
-    b.CreateCondBr(b.CreateICmpULT(next_i, row_count), loop_hdr, exit_bb);
-  }
-
-  if (emit_bound_check) {
-    b.SetInsertPoint(overflow_bb);
-    b.CreateStore(llvm::ConstantInt::get(i8, 1), out_overflow);
-    b.CreateRetVoid();
-  }
-
-  b.SetInsertPoint(exit_bb);
-  b.CreateRetVoid();
-
-  // External C-ABI wrapper `void collapsed_probe_agg(const Args* args)`.
-  llvm::FunctionType* wrap_ty =
-      llvm::FunctionType::get(void_ty, {ptr_ty}, false);
-  llvm::Function* wrap_fn =
-      llvm::Function::Create(wrap_ty, llvm::Function::ExternalLinkage,
-                             "collapsed_probe_agg", mod.get());
-  wrap_fn->addParamAttr(0, llvm::Attribute::ReadOnly);
-
-  llvm::BasicBlock* w_entry = llvm::BasicBlock::Create(*ctx, "entry", wrap_fn);
-  llvm::IRBuilder<> wb(w_entry);
-  llvm::Value* args_ptr = wrap_fn->getArg(0);
-
-  auto load_field = [&](size_t byte_off, llvm::Type* ty) -> llvm::Value* {
-    llvm::Value* p = wb.CreateConstInBoundsGEP1_64(i8, args_ptr, byte_off);
-    return wb.CreateLoad(ty, p);
-  };
-
-  llvm::Value* a_join_codes = load_field(offsetof(Args, join_codes), ptr_ty);
-  llvm::Value* a_join_nulls = load_field(offsetof(Args, join_nulls), ptr_ty);
-  llvm::Value* a_dict_weights =
-      load_field(offsetof(Args, dict_weights), ptr_ty);
-  llvm::Value* a_join_dict_n =
-      wb.CreateZExt(load_field(offsetof(Args, join_dict_n), i32), i64);
-
-  llvm::Value* a_group_codes = load_field(offsetof(Args, group_codes), ptr_ty);
-  llvm::Value* a_group_nulls = load_field(offsetof(Args, group_nulls), ptr_ty);
-  llvm::Value* a_group_remap = load_field(offsetof(Args, group_remap), ptr_ty);
-  llvm::Value* a_group_dict_n =
-      wb.CreateZExt(load_field(offsetof(Args, group_dict_n), i32), i64);
-  llvm::Value* a_null_gid =
-      wb.CreateZExt(load_field(offsetof(Args, null_gid), i32), i64);
-
-  llvm::Value* a_val_data = load_field(offsetof(Args, val_data), ptr_ty);
-  llvm::Value* a_val_nulls = load_field(offsetof(Args, val_nulls), ptr_ty);
-  llvm::Value* a_val_dict_ints =
-      load_field(offsetof(Args, val_dict_ints), ptr_ty);
-  llvm::Value* a_val_base_const =
-      load_field(offsetof(Args, val_for_base_or_const), i64);
-  llvm::Value* a_val_dict_n =
-      wb.CreateZExt(load_field(offsetof(Args, val_dict_n), i32), i64);
-
-  llvm::Value* a_row_count = load_field(offsetof(Args, row_count), i64);
-  llvm::Value* a_slots = load_field(
-      use_slot64 ? offsetof(Args, slots64) : offsetof(Args, slots), ptr_ty);
-  llvm::Value* a_sum_abs_lim = load_field(offsetof(Args, sum_abs_lim), i64);
-  llvm::Value* a_out_overflow =
-      load_field(offsetof(Args, out_overflow), ptr_ty);
-
-  llvm::CallInst* call = wb.CreateCall(
-      impl_fn,
-      {a_join_codes, a_join_nulls, a_dict_weights, a_group_codes, a_group_nulls,
-       a_group_remap, a_val_data, a_val_nulls, a_val_dict_ints, a_slots,
-       a_row_count, a_join_dict_n, a_group_dict_n, a_null_gid, a_val_base_const,
-       a_val_dict_n, a_sum_abs_lim, a_out_overflow});
-  call->setTailCall(true);
-  wb.CreateRetVoid();
-
-  auto entry_ptr = std::make_shared<CollapsedProbeAggEntry>();
-  entry_ptr->jit = CompileModuleO3(std::move(mod), std::move(ctx),
-                                   "pax_collapsed_probe_agg");
-  if (entry_ptr->jit) {
-    if (auto sym = entry_ptr->jit->lookup("collapsed_probe_agg")) {
-      entry_ptr->fn = sym->toPtr<PaxCompressedJit::CollapsedProbeAggFn>();
-    } else {
-      llvm::consumeError(sym.takeError());
-      entry_ptr->jit.reset();
-    }
-  }
-  auto [it, inserted] = cache.emplace(spec, entry_ptr);
-  return it->second ? it->second->fn : nullptr;
+        return CompileKernelOwner(std::move(mod), std::move(ctx),
+                                  "collapsed_probe_agg",
+                                  "pax_collapsed_probe_agg");
+      },
+      KernelOwnerBytes);
+  return KernelLease<PaxCompressedJit::CollapsedProbeAggFn>(std::move(owner));
 }
 
 #endif  // TINYLAMB_HAS_LLVM
@@ -19592,7 +19360,7 @@ PaxCompressedJit::GetCollapsedProbeAggKernel(
     return nullptr;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  return BuildCollapsedProbeAggKernel(spec);
+  return BuildCollapsedProbeAggKernel(spec).fn;
 #else
   return nullptr;
 #endif
@@ -19663,12 +19431,16 @@ bool PaxCompressedJit::CollapsedProbeAggChunk(
         return false;
     }
   }
-  CollapsedProbeAggFn fn = GetCollapsedProbeAggKernel(spec);
+#ifdef TINYLAMB_HAS_LLVM
+  auto fn = BuildCollapsedProbeAggKernel(spec);
   if (fn == nullptr) {
     return false;
   }
   fn(&args);
   return true;
+#else
+  return false;
+#endif
 }
 
 }  // namespace tinylamb

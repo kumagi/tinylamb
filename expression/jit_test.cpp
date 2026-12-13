@@ -19,11 +19,13 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
 #include "common/test_util.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
+#include "expression/jit_runtime.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -2472,6 +2474,132 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
             << "x\n";
 #if defined(__APPLE__) && defined(__aarch64__)
   EXPECT_LT(tpde_total_ms, llvm_total_ms);
+#endif
+}
+
+TEST(JitTest, BranchlessProgramCompilesVariantsOnDemand) {
+  const Schema schema("lazy_var", {Column("a", ValueType::kInt64),
+                                   Column("b", ValueType::kInt64)});
+  const Expression expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{7}))),
+      BinaryOperation::kAdd, ColumnValueExp("b"));
+  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
+  const ScopedEnvVar disable_tpde("TINYLAMB_DISABLE_TPDE_JIT", "1");
+  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
+  if (!prog.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const size_t initial_variants = prog->CompiledVariantCountForTest();
+  const std::array<int64_t, 4> a{1, 2, 3, 4};
+  const std::array<int64_t, 4> b{10, 20, 30, 40};
+  const std::array<uint8_t, 4> a_null{0, 1, 0, 0};
+  const std::array<JitColumnInput, 2> nonnull_cols{
+      {{.values = a.data()}, {.values = b.data()}}};
+  const std::array<JitColumnInput, 2> nullable_cols{
+      {{.values = a.data(), .nulls = a_null.data(), .has_nulls = true},
+       {.values = b.data()}}};
+  std::array<int64_t, 4> out_v{};
+  std::array<uint8_t, 4> out_n{};
+  bool any_null = false;
+  ASSERT_TRUE(
+      prog->Evaluate(nonnull_cols, 4, out_v.data(), out_n.data(), &any_null));
+  const size_t after_eval_variants = prog->CompiledVariantCountForTest();
+  std::array<uint8_t, 4> keep{};
+  ASSERT_TRUE(prog->Filter(nullable_cols, 4, keep.data()));
+  const size_t after_filter_variants = prog->CompiledVariantCountForTest();
+
+  EXPECT_LE(initial_variants, 1U);
+  EXPECT_EQ(after_eval_variants, 1U);
+  EXPECT_EQ(after_filter_variants, 2U);
+  EXPECT_FALSE(any_null);
+  EXPECT_EQ(out_v[0], 17);
+  EXPECT_EQ(out_v[3], 68);
+  EXPECT_EQ(keep[0], 1);
+  EXPECT_EQ(keep[1], 0);
+  EXPECT_EQ(keep[2], 1);
+  EXPECT_EQ(keep[3], 1);
+}
+
+TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
+  const Schema schema("sf_par", {Column("a", ValueType::kInt64),
+                                 Column("b", ValueType::kInt64)});
+  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
+  const ScopedEnvVar disable_tpde("TINYLAMB_DISABLE_TPDE_JIT", "1");
+  constexpr size_t kWorkers = 8;
+  std::array<int64_t, kWorkers> shared_out{};
+  std::array<int64_t, kWorkers> distinct_out{};
+  std::array<std::optional<JitBranchlessProgram>, kWorkers> held_progs;
+  const Expression shared_expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{19}))),
+      BinaryOperation::kAdd, ColumnValueExp("b"));
+
+  const Status st = RunParallelTasks(kWorkers, [&](size_t wid) {
+    const std::array<int64_t, 1> a{static_cast<int64_t>(wid + 1)};
+    const std::array<int64_t, 1> b{5};
+    const std::array<JitColumnInput, 2> cols{
+        {{.values = a.data()}, {.values = b.data()}}};
+    int64_t v = 0;
+    uint8_t n = 0;
+    bool any_null = false;
+
+    auto sp = JitBranchlessProgram::TryCompile(shared_expr, schema);
+    if (sp.has_value() && sp->Evaluate(cols, 1, &v, &n, &any_null)) {
+      shared_out[wid] = v;
+    }
+
+    Expression uniq = ColumnValueExp("a");
+    for (size_t k = 0; k <= wid; ++k) {
+      uniq = BinaryExpressionExp(
+          uniq, BinaryOperation::kAdd,
+          ConstantValueExp(Value(static_cast<int64_t>(101 + k))));
+    }
+    const std::array<JitColumnInput, 1> a_col{{{.values = a.data()}}};
+    auto dp = JitBranchlessProgram::TryCompile(uniq, schema);
+    if (dp.has_value() && dp->Evaluate(a_col, 1, &v, &n, &any_null)) {
+      distinct_out[wid] = v;
+      held_progs[wid] = std::move(*dp);
+    }
+  });
+  ASSERT_TRUE(st.ok());
+  const size_t before_reclaim_bytes =
+      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+#ifdef TINYLAMB_HAS_LLVM
+  const uint64_t removals_before =
+      jit_detail::SharedOrcJitEngine::Global().TotalRemovalsForTest();
+#endif
+  const size_t reclaimed =
+      jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  for (size_t wid = 0; wid < kWorkers; ++wid) {
+    EXPECT_EQ(shared_out[wid], static_cast<int64_t>((wid + 1) * 19 + 5));
+    int64_t expected_distinct = static_cast<int64_t>(wid + 1);
+    for (size_t k = 0; k <= wid; ++k) {
+      expected_distinct += static_cast<int64_t>(101 + k);
+    }
+    EXPECT_EQ(distinct_out[wid], expected_distinct);
+    ASSERT_TRUE(held_progs[wid].has_value());
+    const std::array<int64_t, 1> a{static_cast<int64_t>(wid + 1)};
+    const std::array<JitColumnInput, 1> a_col{{{.values = a.data()}}};
+    int64_t v = 0;
+    uint8_t n = 0;
+    bool any_null = false;
+    EXPECT_TRUE(held_progs[wid]->Evaluate(a_col, 1, &v, &n, &any_null));
+    EXPECT_EQ(v, expected_distinct);
+  }
+  for (auto& prog : held_progs) {
+    prog.reset();
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  EXPECT_GT(before_reclaim_bytes, 0U);
+  EXPECT_GT(reclaimed, 0U);
+  EXPECT_GT(jit_detail::SharedOrcJitEngine::Global().TotalRemovalsForTest(),
+            removals_before);
+#else
+  (void)before_reclaim_bytes;
+  (void)reclaimed;
 #endif
 }
 

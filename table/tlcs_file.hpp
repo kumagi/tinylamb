@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -303,7 +304,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   }
   void BindLayoutGeneration(uint64_t generation) noexcept {
     layout_generation_.store(generation, std::memory_order_release);
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     if (resident_store_ != nullptr) {
       resident_store_->layout_generation.store(generation,
                                                std::memory_order_release);
@@ -354,12 +355,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     return EvictDecodedCacheForReclaim(target_bytes);
   }
   [[nodiscard]] bool HasResidentMmapForTest() const noexcept {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     return resident_mmap_ != nullptr && resident_mmap_->IsValid();
   }
   [[nodiscard]] slot_t ColumnCount() const noexcept { return column_count_; }
   [[nodiscard]] bool IsPaged() const noexcept {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     return resident_store_ == nullptr;
   }
   [[nodiscard]] bool IsPagedDirectory() const noexcept {
@@ -369,7 +370,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   }
   [[nodiscard]] std::shared_ptr<const LSTableStore> ResidentStore()
       const noexcept {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     return resident_store_;
   }
   [[nodiscard]] std::string_view SerializedColumnStats() const noexcept {
@@ -385,7 +386,20 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] uint32_t FormatVersion() const noexcept {
     return format_version_;
   }
-  [[nodiscard]] StatusOr<uint32_t> BlockRowCount(uint32_t idx) const;
+  struct DirGroup;
+
+  // Per-worker lockless read context caching the pinned read-only mmap and
+  // current DirGroup across consecutive blocks (eliminates per-block
+  // `resident_mu_` / `dir_cache_mu_` mutex contention across parallel workers).
+  struct MmapReadContext {
+    std::shared_ptr<const platform::MemoryMap> mmap_pin;
+    std::shared_ptr<const DirGroup> cached_dg;
+    uint32_t cached_dg_idx{std::numeric_limits<uint32_t>::max()};
+    bool mmap_checked{false};
+  };
+
+  [[nodiscard]] StatusOr<uint32_t> BlockRowCount(
+      uint32_t idx, MmapReadContext* read_ctx = nullptr) const;
   [[nodiscard]] bool BlockAllRowsMatchPeek(
       uint32_t block_idx,
       const std::vector<IntegerPeekCompare>& peek_compares) const noexcept;
@@ -450,7 +464,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       std::span<const uint8_t> varchar_lengths_only,
       bool read_projected_streams_directly = false,
       std::span<const uint32_t> varchar_rows = {},
-      bool allow_zero_copy_cache = false) const;
+      bool allow_zero_copy_cache = false,
+      MmapReadContext* read_ctx = nullptr) const;
 
   // Sparse O(|rows|) direct gather from resident mmap for fixed-width numeric
   // encodings (kFor, kRawDouble, non-varchar kNarrowDict). Returns true on
@@ -482,18 +497,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     bool is_const_code{false};
     bool is_unsigned{false};
     bool has_null{false};
-  };
-
-  struct DirGroup;
-
-  // Per-worker lockless read context caching the pinned read-only mmap and
-  // current DirGroup across consecutive blocks (eliminates per-block
-  // `resident_mu_` / `dir_cache_mu_` mutex contention across parallel workers).
-  struct MmapReadContext {
-    std::shared_ptr<const platform::MemoryMap> mmap_pin;
-    std::shared_ptr<const DirGroup> cached_dg;
-    uint32_t cached_dg_idx{std::numeric_limits<uint32_t>::max()};
-    bool mmap_checked{false};
   };
 
   [[nodiscard]] bool TryGetMmapPaxNativeColumn(
@@ -645,9 +648,20 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       Schema* schema_out);
 
   struct CachedDirGroup {
+    CachedDirGroup(std::shared_ptr<const DirGroup> g, size_t b,
+                   std::list<uint32_t>::iterator it)
+        : group(std::move(g)), bytes(b), lru_it(it), referenced(true) {}
     std::shared_ptr<const DirGroup> group;
     size_t bytes{0};
     std::list<uint32_t>::iterator lru_it;
+    mutable std::atomic<bool> referenced{false};
+  };
+
+  struct InflightDirLoad {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done{false};
+    StatusOr<std::shared_ptr<const DirGroup>> result{Status::kSuccess};
   };
 
   struct CachedBlock {
@@ -743,7 +757,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // locks: each critical section is separate and sequential, never nested.
   // Multiple lock sites in one function are not an ABBA hazard and need no
   // combined std::scoped_lock — see table/AGENTS.md.
-  mutable std::mutex resident_mu_;
+  mutable std::shared_mutex resident_mu_;
   mutable std::shared_ptr<const platform::MemoryMap> resident_mmap_;
   mutable std::shared_ptr<LSTableStore> resident_store_;
   size_t meta_reserved_bytes_{0};
@@ -757,10 +771,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   ScopedReclaimHook cache_reclaim_hook_;
   size_t EvictDecodedCacheForReclaim(size_t target_bytes) const noexcept;
 
-  mutable std::mutex dir_cache_mu_;
+  mutable std::shared_mutex dir_cache_mu_;
   mutable std::list<uint32_t> dir_cache_lru_;
   mutable std::unordered_map<uint32_t, CachedDirGroup> dir_cache_map_;
   mutable size_t dir_cache_bytes_{0};
+  mutable std::mutex dir_inflight_mu_;
+  mutable std::unordered_map<uint32_t, std::shared_ptr<InflightDirLoad>>
+      dir_inflight_;
 
   mutable std::mutex cache_mu_;
   mutable std::list<uint32_t> cache_lru_;

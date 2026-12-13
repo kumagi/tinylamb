@@ -82,9 +82,12 @@ class JitLiteralSearch {
 
  private:
   using FindFn = uint64_t (*)(const uint8_t*, uint64_t);
-  JitLiteralSearch(FindFn find, size_t length) : find_(find), length_(length) {}
-  FindFn find_;  // Owned by the process-lifetime ORC cache.
+  JitLiteralSearch(FindFn find, size_t length,
+                   std::shared_ptr<const void> owner = {})
+      : find_(find), length_(length), owner_(std::move(owner)) {}
+  FindFn find_;
   size_t length_;
+  std::shared_ptr<const void> owner_;
 };
 
 class JitDelimitedCapture {
@@ -95,8 +98,11 @@ class JitDelimitedCapture {
 
  private:
   using CaptureFn = uint64_t (*)(const char*, uint64_t);
-  explicit JitDelimitedCapture(CaptureFn capture) : capture_(capture) {}
-  CaptureFn capture_;  // Owned by the process-lifetime ORC cache.
+  explicit JitDelimitedCapture(CaptureFn capture,
+                               std::shared_ptr<const void> owner = {})
+      : capture_(capture), owner_(std::move(owner)) {}
+  CaptureFn capture_;
+  std::shared_ptr<const void> owner_;
 };
 
 class JitGroupHash {
@@ -107,8 +113,10 @@ class JitGroupHash {
 
  private:
   using HashFn = void (*)(const int64_t*, uint64_t*, uint64_t, uint64_t);
-  explicit JitGroupHash(HashFn hash) : hash_(hash) {}
-  HashFn hash_;  // Owned by the process-lifetime ORC cache.
+  explicit JitGroupHash(HashFn hash, std::shared_ptr<const void> owner = {})
+      : hash_(hash), owner_(std::move(owner)) {}
+  HashFn hash_;
+  std::shared_ptr<const void> owner_;
 };
 
 class JitDatePartHash {
@@ -122,8 +130,10 @@ class JitDatePartHash {
  private:
   using HashFn = void (*)(const int64_t*, const char*, const uint32_t*,
                           int64_t*, uint64_t*, uint64_t, uint64_t);
-  explicit JitDatePartHash(HashFn hash) : hash_(hash) {}
+  explicit JitDatePartHash(HashFn hash, std::shared_ptr<const void> owner = {})
+      : hash_(hash), owner_(std::move(owner)) {}
   HashFn hash_;
+  std::shared_ptr<const void> owner_;
 };
 
 class JitStringFingerprint {
@@ -138,8 +148,11 @@ class JitStringFingerprint {
  private:
   using HashFn = void (*)(const char*, uint64_t, const uint32_t*,
                           const uint32_t*, uint64_t*, uint64_t, uint64_t);
-  explicit JitStringFingerprint(HashFn hash) : hash_(hash) {}
+  explicit JitStringFingerprint(HashFn hash,
+                                std::shared_ptr<const void> owner = {})
+      : hash_(hash), owner_(std::move(owner)) {}
   HashFn hash_;
+  std::shared_ptr<const void> owner_;
 };
 
 class JitInt64Kernels {
@@ -349,6 +362,7 @@ class JitBranchlessProgram {
 
   [[nodiscard]] double CompileMilliseconds() const noexcept;
   [[nodiscard]] bool HasUncheckedFastPath() const noexcept;
+  [[nodiscard]] size_t CompiledVariantCountForTest() const noexcept;
 
  private:
   JitBranchlessProgram(std::shared_ptr<Impl> impl,
@@ -642,8 +656,11 @@ class JitDenseSplitRadixAgg {
 
    private:
     friend class JitDenseSplitRadixAgg;
-    explicit ExtractKernel(ExtractFn fn) noexcept : fn_(fn) {}
-    ExtractFn fn_;  // Owned by the process-lifetime ORC cache.
+    explicit ExtractKernel(ExtractFn fn,
+                           std::shared_ptr<const void> owner = {}) noexcept
+        : fn_(fn), owner_(std::move(owner)) {}
+    ExtractFn fn_;
+    std::shared_ptr<const void> owner_;
   };
 
   class ScatterKernel {
@@ -654,8 +671,11 @@ class JitDenseSplitRadixAgg {
 
    private:
     friend class JitDenseSplitRadixAgg;
-    explicit ScatterKernel(ScatterFn fn) noexcept : fn_(fn) {}
-    ScatterFn fn_;  // Owned by the process-lifetime ORC cache.
+    explicit ScatterKernel(ScatterFn fn,
+                           std::shared_ptr<const void> owner = {}) noexcept
+        : fn_(fn), owner_(std::move(owner)) {}
+    ScatterFn fn_;
+    std::shared_ptr<const void> owner_;
   };
 
   class AccumKernel {
@@ -669,8 +689,11 @@ class JitDenseSplitRadixAgg {
 
    private:
     friend class JitDenseSplitRadixAgg;
-    explicit AccumKernel(AccumFn fn) noexcept : fn_(fn) {}
-    AccumFn fn_;  // Owned by the process-lifetime ORC cache.
+    explicit AccumKernel(AccumFn fn,
+                         std::shared_ptr<const void> owner = {}) noexcept
+        : fn_(fn), owner_(std::move(owner)) {}
+    AccumFn fn_;
+    std::shared_ptr<const void> owner_;
   };
 
   [[nodiscard]] static std::optional<ExtractKernel> CompileExtract(
@@ -704,8 +727,11 @@ class JitPacked2x32HashProbe {
              uint64_t ht_mask, uint32_t* out_heads) const noexcept;
 
  private:
-  explicit JitPacked2x32HashProbe(ProbeFn fn) noexcept : fn_(fn) {}
-  ProbeFn fn_;  // Owned by the process-lifetime ORC cache.
+  explicit JitPacked2x32HashProbe(
+      ProbeFn fn, std::shared_ptr<const void> owner = {}) noexcept
+      : fn_(fn), owner_(std::move(owner)) {}
+  ProbeFn fn_;
+  std::shared_ptr<const void> owner_;
 };
 
 // Proof-backed LLVM ORC JIT kernels for 2-key packed int32x32 radix partition
@@ -740,8 +766,11 @@ class JitPacked2x32RadixDedup {
 
    private:
     friend class JitPacked2x32RadixDedup;
-    explicit PackKernel(PackFn fn) noexcept : fn_(fn) {}
+    explicit PackKernel(PackFn fn,
+                        std::shared_ptr<const void> owner = {}) noexcept
+        : fn_(fn), owner_(std::move(owner)) {}
     PackFn fn_;
+    std::shared_ptr<const void> owner_;
   };
 
   class ScatterKernel {
@@ -751,8 +780,11 @@ class JitPacked2x32RadixDedup {
 
    private:
     friend class JitPacked2x32RadixDedup;
-    explicit ScatterKernel(ScatterFn fn) noexcept : fn_(fn) {}
+    explicit ScatterKernel(ScatterFn fn,
+                           std::shared_ptr<const void> owner = {}) noexcept
+        : fn_(fn), owner_(std::move(owner)) {}
     ScatterFn fn_;
+    std::shared_ptr<const void> owner_;
   };
 
   class DedupKernel {
@@ -767,8 +799,11 @@ class JitPacked2x32RadixDedup {
 
    private:
     friend class JitPacked2x32RadixDedup;
-    explicit DedupKernel(DedupFn fn) noexcept : fn_(fn) {}
+    explicit DedupKernel(DedupFn fn,
+                         std::shared_ptr<const void> owner = {}) noexcept
+        : fn_(fn), owner_(std::move(owner)) {}
     DedupFn fn_;
+    std::shared_ptr<const void> owner_;
   };
 
   [[nodiscard]] static std::optional<PackKernel> CompilePack(
@@ -807,8 +842,11 @@ class JitRadixKeyDoubleAgg {
                                     uint32_t* n_occ) const noexcept;
 
  private:
-  explicit JitRadixKeyDoubleAgg(AggFn fn) noexcept : fn_(fn) {}
-  AggFn fn_;  // Owned by the process-lifetime ORC cache.
+  explicit JitRadixKeyDoubleAgg(AggFn fn,
+                                std::shared_ptr<const void> owner = {}) noexcept
+      : fn_(fn), owner_(std::move(owner)) {}
+  AggFn fn_;
+  std::shared_ptr<const void> owner_;
 };
 
 }  // namespace tinylamb

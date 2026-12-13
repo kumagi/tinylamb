@@ -1621,4 +1621,83 @@ TEST_F(TableStatisticsTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(TableStatisticsTest, FullStringHllNdvAndUtf8SafePrefixTruncation) {
+  TransactionContext ctx = db_->BeginContext();
+  Schema sc("url_utf8_tbl", {Column("url", ValueType::kVarChar),
+                             Column("utf8_text", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(ctx, sc));
+  const std::string kPrefix = "https://example.com/very/long/shared/prefix/";
+  // 30 ASCII bytes + 3-byte UTF-8 'あ' (E3 81 82) straddles byte 32.
+  const std::string kUtf8Str =
+      std::string(30, 'a') + "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86";
+  constexpr int kRows = 5000;
+  for (int i = 0; i < kRows; ++i) {
+    ASSERT_SUCCESS(
+        table
+            .Insert(ctx.txn_, Row({Value(kPrefix + std::to_string(i)),
+                                   Value(std::string(kUtf8Str))}))
+            .GetStatus());
+  }
+
+  TableStatistics stats(sc);
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+
+  EXPECT_EQ(stats.Rows(), static_cast<size_t>(kRows));
+  EXPECT_GE(stats.Column(0).Distinct(), 4500U);
+  EXPECT_LE(stats.Column(0).Distinct(), 5500U);
+  EXPECT_EQ(stats.Column(1).Distinct(), 1U);
+  ASSERT_FALSE(stats.Column(1).LowestValues().empty());
+  const std::string_view stored =
+      stats.Column(1).LowestValues().front().value.value.varchar_value;
+  EXPECT_EQ(stored.size(), 30U);
+  EXPECT_EQ(stored, std::string(30, 'a'));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(TableStatisticsTest,
+       ParallelAnalyzePreservesExactCorrelationBoundsAndNdv) {
+  TransactionContext ctx = db_->BeginContext();
+  Schema sc("parallel_stats_tbl", {Column("asc_id", ValueType::kInt64),
+                                   Column("desc_id", ValueType::kInt64),
+                                   Column("long_cat", ValueType::kVarChar),
+                                   Column("pad", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(ctx, sc));
+  const std::string kLongPrefix =
+      "shared-prefix-exceeding-thirty-two-bytes-boundary-";
+  const std::string kPad(220, 'p');
+  constexpr int64_t kRows = 6000;
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_SUCCESS(
+        table
+            .Insert(ctx.txn_, Row({Value(i), Value(kRows - 1 - i),
+                                   Value(kLongPrefix + std::to_string(i % 200)),
+                                   Value(std::string(kPad))}))
+            .GetStatus());
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(Table, ro_table,
+                              db_->GetTable(ro, "parallel_stats_tbl"));
+  const auto morsels = ro_table.BuildScanMorsels(ro.txn_, 8);
+  ASSERT_GE(morsels.size(), 2U);
+  TableStatistics stats(sc);
+  ASSERT_SUCCESS(stats.Update(ro.txn_, ro_table));
+
+  EXPECT_EQ(stats.Rows(), static_cast<size_t>(kRows));
+  EXPECT_DOUBLE_EQ(stats.Column(0).Correlation(), 1.0);
+  EXPECT_DOUBLE_EQ(stats.Column(1).Correlation(), 0.0);
+  ASSERT_FALSE(stats.Column(0).LowestValues().empty());
+  EXPECT_EQ(stats.Column(0).LowestValues().front().value, Value(int64_t{0}));
+  EXPECT_EQ(stats.Column(0).LowestValues().front().count, 1U);
+  ASSERT_FALSE(stats.Column(0).HighestValues().empty());
+  EXPECT_EQ(stats.Column(0).HighestValues().back().value,
+            Value(int64_t{kRows - 1}));
+  EXPECT_EQ(stats.Column(0).HighestValues().back().count, 1U);
+  EXPECT_GE(stats.Column(0).Distinct(), 5400U);
+  EXPECT_LE(stats.Column(0).Distinct(), static_cast<size_t>(kRows));
+  EXPECT_EQ(stats.Column(2).Distinct(), 200U);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
 }  // namespace tinylamb

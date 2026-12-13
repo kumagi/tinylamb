@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "common/incarnation.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
@@ -1920,6 +1921,159 @@ TEST_F(DatabaseExtraTest, CollectOutOfLineGarbagePreservesTempTableValues) {
     }
     ASSERT_SUCCESS(iter.GetStatus());
     EXPECT_EQ(count, 3);
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       MintedTempNamesPreserveMoreThanSixtyFourAndSessionTempVisibleToWorker) {
+  std::vector<std::string> minted;
+  minted.reserve(100);
+  for (int i = 0; i < 100; ++i) {
+    minted.push_back(
+        MakeTempTablePhysicalName(777, "batch_temp_" + std::to_string(i)));
+  }
+
+  for (const std::string& name : minted) {
+    EXPECT_TRUE(ConsumeMintedTempTablePhysicalName(name));
+  }
+
+  const uint64_t prev_scope = TempTableSessionScope();
+  SetTempTableSessionScope(9001);
+  const uint64_t db_id = db_->CatalogInstanceId();
+  const std::string phys = MakeTempTablePhysicalName(9001, "worker_vis");
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        db_->CreateTable(ctx, Schema(phys, {Column("id", ValueType::kInt64)}))
+            .HasValue());
+    TempTableRegistry(db_id)["worker_vis"] = phys;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext session_ctx = db_->BeginReadOnlyContext();
+  std::atomic<bool> worker_saw_table{false};
+  std::thread worker([&] {
+    // Worker thread has tl_temp_table_session_scope == 0, yet must resolve the
+    // session temp table captured on session_ctx.
+    EXPECT_EQ(TempTableSessionScope(), 0U);
+    auto tbl_or = session_ctx.GetTable("worker_vis");
+    worker_saw_table.store(tbl_or.HasValue() &&
+                           tbl_or.Value()->GetSchema().Name() == phys);
+  });
+  worker.join();
+  EXPECT_TRUE(worker_saw_table.load());
+
+  {
+    TransactionContext drop_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(drop_ctx, phys));
+    ASSERT_SUCCESS(drop_ctx.PreCommit());
+  }
+  ClearSessionTempTables();
+  SetTempTableSessionScope(prev_scope);
+}
+
+TEST_F(DatabaseExtraTest,
+       StreamFallbackExternalSortRebuildsHighDuplicityIndex) {
+  const Schema schema("dup_compact_tbl", {Column("id", ValueType::kInt64),
+                                          Column("grp", ValueType::kInt64),
+                                          Column("pad", ValueType::kVarChar)});
+  constexpr int64_t kRows = 6000;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, schema));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "dup_compact_tbl",
+        IndexSchema("idx_grp", {1}, {0}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl_idx,
+                          db_->GetTable(ctx, "dup_compact_tbl"));
+    const std::string pad(128, 'd');
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_TRUE(tbl_idx
+                      .Insert(ctx.txn_, Row({Value(i), Value(i % 2),
+                                             Value(std::string(pad))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Tighten storage pool limit so staging in CompactTableToTlcs spills to the
+  // multi-run SpillStore external-merge stream_fallback path (X-16) and
+  // rebuilds the high-duplicity non-unique secondary index cleanly.
+  {
+    const auto prev_storage_limit =
+        ProcessMemoryBudget::Global().StoragePoolLimit();
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(size_t{32} * 1024);
+    TransactionContext ctx = db_->BeginContext();
+    const Status st = db_->CompactTableToTlcs(ctx, "dup_compact_tbl");
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(
+        prev_storage_limit);
+    ASSERT_SUCCESS(st);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "dup_compact_tbl"));
+    ASSERT_EQ(tbl.IndexCount(), 1U);
+    Iterator it = tbl.BeginIndexScan(ro.txn_, tbl.GetIndex(0),
+                                     Value(int64_t{1}), Value(int64_t{1}));
+    size_t matched = 0;
+    while (it.IsValid()) {
+      EXPECT_EQ((*it)[1].value.int_value, 1);
+      ++matched;
+      ++it;
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    EXPECT_EQ(matched, static_cast<size_t>(kRows / 2));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, ConcurrentGetTableAndCreateIndexSucceedSafely) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(
+            ctx, Schema("conc_ddl_tbl", {Column("a", ValueType::kInt64),
+                                         Column("b", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 3)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> reader_failed{false};
+  std::thread reader([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      TransactionContext rctx = db_->BeginReadOnlyContext();
+      auto tbl_or = db_->GetTable(rctx, "conc_ddl_tbl");
+      if (!tbl_or.HasValue()) {
+        reader_failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+  });
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateIndex(ctx, "conc_ddl_tbl",
+                         IndexSchema("idx_b", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  reader.join();
+  EXPECT_FALSE(reader_failed.load());
+
+  {
+    TransactionContext verify = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(verify, "conc_ddl_tbl"));
+    EXPECT_EQ(tbl.IndexCount(), 1U);
+    ASSERT_SUCCESS(verify.PreCommit());
   }
 }
 
