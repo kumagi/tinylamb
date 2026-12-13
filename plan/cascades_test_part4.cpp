@@ -1,8 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <string_view>
 
+#include "common/random_string.hpp"
 #include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/parameter_slot.hpp"
+#include "index/index.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -2761,6 +2765,214 @@ TEST(CascadesTest,
   // Must not collapse to the false scaled-L2 bound (~15,625) when MCVs were
   // stripped by ScaleCardinality on filtered inputs.
   EXPECT_DOUBLE_EQ(best_unset->estimated_rows, best_disabled->estimated_rows);
+}
+
+TEST(CascadesTest, SpillCostScalesSubQuadraticallyAndIsMonotone) {
+  const MemoryBudget budget{.max_memory_bytes = 64.0 * 1024.0 * 1024.0,
+                            .row_size_bytes = 128.0};
+  const double m = budget.max_memory_bytes / budget.row_size_bytes;
+
+  for (const OperatorCostKind kind :
+       {OperatorCostKind::kHashJoin, OperatorCostKind::kSort}) {
+    const double s_below = EstimateMemorySpillCost(kind, 0.9 * m, budget);
+    const double s_exact = EstimateMemorySpillCost(kind, 1.0 * m, budget);
+    const double s_just_over = EstimateMemorySpillCost(kind, 1.01 * m, budget);
+    const double s_2x = EstimateMemorySpillCost(kind, 2.0 * m, budget);
+    const double s_10x = EstimateMemorySpillCost(kind, 10.0 * m, budget);
+    const double s_100x = EstimateMemorySpillCost(kind, 100.0 * m, budget);
+    const double s_1000x = EstimateMemorySpillCost(kind, 1000.0 * m, budget);
+
+    EXPECT_DOUBLE_EQ(s_below, 0.0);
+    EXPECT_DOUBLE_EQ(s_exact, 0.0);
+    EXPECT_GT(s_just_over, 0.0);
+    EXPECT_LT(s_just_over, s_2x);
+    EXPECT_LT(s_2x, s_10x);
+    EXPECT_LT(s_10x, s_100x);
+    EXPECT_LT(s_100x, s_1000x);
+    EXPECT_LT(s_1000x / s_100x, 20.0);
+  }
+}
+
+TEST(CascadesTest,
+     CompositeKeyEquiJoinBackoffReducesSelectivityAndRespectsUniqueIndex) {
+  const Schema sa(
+      "a", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  StreamingStatsCollector col_a(sa);
+  StreamingStatsCollector col_b(sb);
+  for (int i = 0; i < 1000; ++i) {
+    col_a.AddRow(Row({Value(int64_t{i % 10}), Value(int64_t{(i / 10) % 10})}));
+    col_b.AddRow(Row({Value(int64_t{i % 10}), Value(int64_t{(i / 10) % 10})}));
+  }
+  auto stats_a = std::make_shared<TableStatistics>(sa);
+  stats_a->Assign(static_cast<size_t>(col_a.RowCount()), col_a.FinishStats());
+  auto stats_b = std::make_shared<TableStatistics>(sb);
+  stats_b->Assign(static_cast<size_t>(col_b.RowCount()), col_b.FinishStats());
+  auto tbl_a = std::make_shared<Table>(sa, 1);
+  auto tbl_b = std::make_shared<Table>(sb, 2);
+
+  auto optimize_join = [&](const std::shared_ptr<Table>& right_table,
+                           const std::shared_ptr<TableStatistics>& right_stats,
+                           const Expression& predicate) {
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId join_g = memo.EnsureDerivedGroup({"a", "b"}, "comp_join");
+    memo.AddExpression(join_g,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {ga, gb},
+                                         .predicate = predicate});
+    RuleContext ctx;
+    ctx.tables = {{"a", tbl_a}, {"b", right_table}};
+    ctx.statistics = {{"a", stats_a}, {"b", right_stats}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(join_g, PhysicalProperties{},
+                           tinylamb::DefaultImplementationRules(), ctx);
+  };
+
+  const Expression eq1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k1")));
+  const Expression eq2 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k2")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k2")));
+  const Expression comp_pred =
+      BinaryExpressionExp(eq1, BinaryOperation::kAnd, eq2);
+
+  const auto single_best = optimize_join(tbl_b, stats_b, eq1);
+  const auto comp_best = optimize_join(tbl_b, stats_b, comp_pred);
+
+  ASSERT_TRUE(single_best.has_value());
+  ASSERT_TRUE(comp_best.has_value());
+  EXPECT_LT(comp_best->estimated_rows, single_best->estimated_rows * 0.5);
+  EXPECT_GT(comp_best->estimated_rows, 5000.0);
+
+  const std::string db_prefix = "cascades_comp_uniq_" + RandomString();
+  auto db = Database::Create(db_prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, created_b, db->CreateTable(ctx, sb));
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(created_b
+                         .Insert(ctx.txn_, Row({Value(int64_t{i % 10}),
+                                                Value(int64_t{(i / 10) % 10})}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db->CreateIndex(ctx, "b", IndexSchema("uniq_b_k1k2", {0, 1}, {})));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "b"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, uniq_b, ctx.GetTable("b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, uniq_stats_b,
+                          ctx.GetStats("b"));
+
+    const auto uniq_best = optimize_join(uniq_b, uniq_stats_b, comp_pred);
+
+    ASSERT_TRUE(uniq_best.has_value());
+    EXPECT_GE(uniq_best->estimated_rows, 999.0);
+    EXPECT_LE(uniq_best->estimated_rows, 5000.0);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(CascadesTest,
+     EnumerateJoinGroupGeneratesBothOrientationsForThreeAndFourTables) {
+  for (const std::vector<std::string>& relations :
+       {std::vector<std::string>{"a", "b", "c"},
+        std::vector<std::string>{"a", "b", "c", "d"}}) {
+    std::vector<ConjunctInfo> conjuncts;
+    for (size_t i = 0; i + 1 < relations.size(); ++i) {
+      conjuncts.push_back(
+          {BinaryExpressionExp(ColumnValueExp(relations[i] + ".x"),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(relations[i + 1] + ".x")),
+           {relations[i], relations[i + 1]}});
+    }
+    Memo memo;
+    const GroupId root = memo.Build(relations, conjuncts);
+    RuleSet rules = RuleSet::Default();
+    ASSERT_TRUE(rules.Remove("join_associativity_left"));
+    ASSERT_TRUE(rules.Remove("join_associativity_right"));
+    SearchEngine search(std::move(memo), rules);
+
+    search.Explore(root);
+
+    const uint64_t a_mask = search.GetMemo().RelationMask({"a"});
+    bool saw_a_on_left = false;
+    bool saw_a_on_right = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(root).expressions) {
+      if (expr.operation != LogicalOperator::kJoin ||
+          expr.children.size() != 2) {
+        continue;
+      }
+      if ((search.GetMemo().Get(expr.children[0]).relation_mask & a_mask) !=
+          0) {
+        saw_a_on_left = true;
+      }
+      if ((search.GetMemo().Get(expr.children[1]).relation_mask & a_mask) !=
+          0) {
+        saw_a_on_right = true;
+      }
+    }
+    EXPECT_TRUE(saw_a_on_left) << "size=" << relations.size();
+    EXPECT_TRUE(saw_a_on_right) << "size=" << relations.size();
+  }
+}
+
+TEST(CascadesTest, SignedUnsignedEquiJoinProducesValidPhysicalPlan) {
+  Column signed_k("k", ValueType::kInt64);
+  Column unsigned_k("k", ValueType::kInt64);
+  unsigned_k.SetUnsigned(true);
+  const Schema ss("s", {signed_k, Column("sv", ValueType::kInt64)});
+  const Schema su("u", {unsigned_k, Column("uv", ValueType::kInt64)});
+  auto stats_s = std::make_shared<TableStatistics>(ss);
+  stats_s->Assign(100, {ColumnStats(), ColumnStats()});
+  auto stats_u = std::make_shared<TableStatistics>(su);
+  stats_u->Assign(100, {ColumnStats(), ColumnStats()});
+  auto tbl_s = std::make_shared<Table>(ss, 1);
+  auto tbl_u = std::make_shared<Table>(su, 2);
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("s", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("u", "k")));
+
+  for (const LogicalOperator op :
+       {LogicalOperator::kJoin, LogicalOperator::kOuterJoin,
+        LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
+    Memo memo;
+    (void)memo.Build({"s", "u"});
+    memo.SetTableSchemas({{"s", ss}, {"u", su}});
+    const GroupId gs = memo.EnsureGroup({"s"});
+    const GroupId gu = memo.EnsureGroup({"u"});
+    const GroupId root = memo.EnsureDerivedGroup(
+        {"s", "u"}, "mixed_sign_" + std::to_string(static_cast<int>(op)));
+    LogicalExpression expr{.operation = op, .children = {gs, gu}};
+    expr.predicate = pred;
+    if (op == LogicalOperator::kOuterJoin) {
+      expr.join_type = 0;  // LEFT OUTER
+    }
+    memo.AddExpression(root, std::move(expr));
+    RuleContext ctx;
+    ctx.tables = {{"s", tbl_s}, {"u", tbl_u}};
+    ctx.statistics = {{"s", stats_s}, {"u", stats_u}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+
+    const auto best =
+        search.Optimize(root, PhysicalProperties{},
+                        tinylamb::DefaultImplementationRules(), ctx);
+
+    ASSERT_TRUE(best.has_value()) << "op=" << static_cast<int>(op);
+    ASSERT_NE(best->plan, nullptr) << "op=" << static_cast<int>(op);
+  }
 }
 
 }  // namespace tinylamb::cascades

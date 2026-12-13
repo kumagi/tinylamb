@@ -970,11 +970,14 @@ TEST(CascadesTest, JoinEnumerationKeepsChainSplitsConnected) {
 
   search.Explore(root);
 
-  // 5 contiguous cuts, each swapped by commutativity. The initial connected
-  // split is one of those cuts.
-  EXPECT_LE(search.GetMemo().ExpressionCount(root), 12U);
-  EXPECT_GE(search.GetMemo().ExpressionCount(root), 5U);
+  // 5 contiguous cuts, each in both orientations (10 raw joins), plus at most
+  // one bloom-probe variant per oriented join (20 total).
+  EXPECT_LE(search.GetMemo().ExpressionCount(root), 20U);
+  EXPECT_GE(search.GetMemo().ExpressionCount(root), 10U);
   bool saw_disconnected = false;
+  bool saw_a_on_left = false;
+  bool saw_a_on_right = false;
+  const uint64_t a_mask = search.GetMemo().RelationMask({"a"});
   for (const LogicalExpression& expression :
        search.GetMemo().Get(root).expressions) {
     if (expression.operation != LogicalOperator::kJoin ||
@@ -985,12 +988,20 @@ TEST(CascadesTest, JoinEnumerationKeepsChainSplitsConnected) {
         search.GetMemo().Get(expression.children[0]).relation_mask;
     const uint64_t right =
         search.GetMemo().Get(expression.children[1]).relation_mask;
+    if ((left & a_mask) != 0) {
+      saw_a_on_left = true;
+    }
+    if ((right & a_mask) != 0) {
+      saw_a_on_right = true;
+    }
     if (!search.GetMemo().InducedSubgraphConnected(left) ||
         !search.GetMemo().InducedSubgraphConnected(right)) {
       saw_disconnected = true;
     }
   }
   EXPECT_FALSE(saw_disconnected);
+  EXPECT_TRUE(saw_a_on_left);
+  EXPECT_TRUE(saw_a_on_right);
 }
 
 TEST(CascadesTest, BushyBipartitionsAppearWithAndWithoutEnumeration) {

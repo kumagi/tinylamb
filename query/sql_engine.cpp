@@ -17,6 +17,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -35,8 +36,10 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/time_format.hpp"
+#include "common/query_grant.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -1196,9 +1199,11 @@ constexpr size_t kMaxCachedTemplates = 1024;
 constexpr size_t kTemplateCacheShards = 16;
 constexpr size_t kMaxCachedTemplatesPerShard =
     kMaxCachedTemplates / kTemplateCacheShards;
-// Also bound total key bytes: a few very long fingerprints (huge IN lists)
-// can otherwise blow the count-based limit's memory budget.
-constexpr size_t kMaxCachedTemplateKeyBytes = 64ULL << 20;
+// Bound total key bytes per shard and per thread so long fingerprints (e.g.
+// large IN lists) stay strictly bounded without ballooning RSS across 32+
+// worker threads (X-18).
+constexpr size_t kMaxShardCachedTemplateKeyBytes = 4ULL << 20;
+constexpr size_t kMaxLocalCachedTemplateKeyBytes = 4ULL << 20;
 
 // A SELECT with an explicit LIMIT 0 must never enter the template cache:
 // BindSelect reconstructs statements from size_t Limit() and would drop the
@@ -1234,130 +1239,143 @@ bool CanBindZeroLimitExpression(const Expression& expression) {
 // valid for the schema generation it was parsed under.  Database epochs start
 // from a per-database range (next_database_epoch_base), so the stamp also
 // identifies the database; a view DDL bumps it and orphans stale entries.
-struct CachedTemplate {
+struct TemplateLruEntry {
+  std::string key;
   std::shared_ptr<Statement> statement;
   uint64_t epoch{0};
-  // Monotonic use stamp; shared-shard eviction picks the oldest entry rather
-  // than an arbitrary unordered_map bucket (T1715 sibling fix).
-  uint64_t last_used{0};
 };
 
-std::atomic<uint64_t> g_template_use_clock{0};
+// Exact O(1) LRU store tracking cumulative key bytes (eliminates both the
+// global atomic use-clock contention and the O(K^2) linear eviction scans).
+class TemplateLruMap {
+ public:
+  std::shared_ptr<Statement> FindAndTouch(std::string_view key, uint64_t epoch,
+                                          bool erase_stale) {
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+      return nullptr;
+    }
+    if (it->second->epoch != epoch) {
+      if (erase_stale) {
+        EraseIterator(it);
+      }
+      return nullptr;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->statement;
+  }
 
-struct TemplateShard {
+  size_t Put(const std::string& key, std::shared_ptr<Statement> statement,
+             uint64_t epoch, size_t max_entries, size_t max_key_bytes) {
+    if (key.size() > max_key_bytes || max_entries == 0) {
+      return 0;
+    }
+    size_t evicted = 0;
+    if (const auto existing = index_.find(key); existing != index_.end()) {
+      existing->second->statement = std::move(statement);
+      existing->second->epoch = epoch;
+      lru_.splice(lru_.begin(), lru_, existing->second);
+      while (lru_.size() > 1 && key_bytes_ > max_key_bytes) {
+        EraseBack();
+        ++evicted;
+      }
+      return evicted;
+    }
+    while (!lru_.empty() && (lru_.size() >= max_entries ||
+                             key_bytes_ + key.size() > max_key_bytes)) {
+      EraseBack();
+      ++evicted;
+    }
+    lru_.push_front(TemplateLruEntry{
+        .key = key, .statement = std::move(statement), .epoch = epoch});
+    key_bytes_ += lru_.front().key.size();
+    index_.emplace(std::string_view(lru_.front().key), lru_.begin());
+    return evicted;
+  }
+
+ private:
+  using List = std::list<TemplateLruEntry>;
+  using Index = std::unordered_map<std::string_view, List::iterator>;
+
+  void EraseIterator(Index::iterator it) {
+    const List::iterator node = it->second;
+    key_bytes_ -= std::min(key_bytes_, node->key.size());
+    index_.erase(it);
+    lru_.erase(node);
+  }
+
+  void EraseBack() {
+    const auto last = std::prev(lru_.end());
+    const std::string_view sv(last->key);
+    key_bytes_ -= std::min(key_bytes_, sv.size());
+    index_.erase(sv);
+    lru_.erase(last);
+  }
+
+  List lru_;
+  Index index_;
+  size_t key_bytes_{0};
+};
+
+struct alignas(64) TemplateShard {
   std::mutex mutex;
-  std::unordered_map<std::string, CachedTemplate> cache;
+  TemplateLruMap cache;
 };
 
 std::array<TemplateShard, kTemplateCacheShards> template_shards;
-thread_local std::unordered_map<std::string, CachedTemplate> local_templates;
-thread_local uint64_t local_template_use_clock = 0;
-
-// The shared shards bound both entry count and total key bytes. A thread-local
-// mirror must apply the same two limits: a handful of very long fingerprints
-// (huge IN lists) otherwise bypass the 64 MB shard guard and hold hundreds of
-// MB per thread.
-void EvictLocalTemplatesFor(const std::string& fingerprint) {
-  const bool replacing = local_templates.contains(fingerprint);
-  size_t key_bytes = 0;
-  for (const auto& [key, value] : local_templates) {
-    key_bytes += key.size();
-  }
-  while (
-      !local_templates.empty() &&
-      (local_templates.size() + (replacing ? 0U : 1U) > kMaxCachedTemplates ||
-       key_bytes + (replacing ? 0U : fingerprint.size()) >
-           kMaxCachedTemplateKeyBytes)) {
-    auto oldest = local_templates.end();
-    for (auto it = local_templates.begin(); it != local_templates.end(); ++it) {
-      // Never evict the entry we are about to (re)insert.
-      if (replacing && it->first == fingerprint) {
-        continue;
-      }
-      if (oldest == local_templates.end() ||
-          it->second.last_used < oldest->second.last_used) {
-        oldest = it;
-      }
-    }
-    if (oldest == local_templates.end()) {
-      break;
-    }
-    key_bytes -= std::min(key_bytes, oldest->first.size());
-    local_templates.erase(oldest);
-  }
-}
+thread_local TemplateLruMap local_templates;
 
 void RememberLocalTemplate(const std::string& fingerprint,
-                           CachedTemplate entry) {
-  EvictLocalTemplatesFor(fingerprint);
-  entry.last_used = local_template_use_clock++;
-  local_templates.insert_or_assign(fingerprint, std::move(entry));
+                           std::shared_ptr<Statement> statement,
+                           uint64_t epoch) {
+  (void)local_templates.Put(fingerprint, std::move(statement), epoch,
+                            kMaxCachedTemplates,
+                            kMaxLocalCachedTemplateKeyBytes);
 }
 
-TemplateShard& ShardFor(const std::string& fingerprint) {
-  return template_shards[std::hash<std::string>{}(fingerprint) %
+TemplateShard& ShardFor(std::string_view fingerprint) {
+  return template_shards[std::hash<std::string_view>{}(fingerprint) %
                          kTemplateCacheShards];
 }
 
 void RememberTemplate(const std::string& fingerprint,
                       std::unique_ptr<Statement> statement, uint64_t epoch) {
-  if (fingerprint.size() > kMaxCachedTemplateKeyBytes) {
+  if (fingerprint.size() > kMaxShardCachedTemplateKeyBytes) {
     return;
   }
-  // NOLINTNEXTLINE(modernize-use-designated-initializers) positional init is
-  // clear
-  const CachedTemplate shared{
-      .statement = std::shared_ptr<Statement>(std::move(
-          statement)),  // NOLINT(modernize-use-designated-initializers)
-      .epoch = epoch,
-      .last_used =
-          g_template_use_clock.fetch_add(1, std::memory_order_relaxed)};
-  RememberLocalTemplate(fingerprint, shared);
-  TemplateShard& shard = ShardFor(fingerprint);
-  std::scoped_lock lock(shard.mutex);
-  size_t key_bytes = 0;
-  for (const auto& [key, value] : shard.cache) {
-    key_bytes += key.size();
+  std::shared_ptr<Statement> shared_stmt(std::move(statement));
+  RememberLocalTemplate(fingerprint, shared_stmt, epoch);
+  size_t evicted = 0;
+  {
+    TemplateShard& shard = ShardFor(fingerprint);
+    std::scoped_lock lock(shard.mutex);
+    evicted = shard.cache.Put(fingerprint, std::move(shared_stmt), epoch,
+                              kMaxCachedTemplatesPerShard,
+                              kMaxShardCachedTemplateKeyBytes);
   }
-  while (shard.cache.size() >= kMaxCachedTemplatesPerShard ||
-         key_bytes + fingerprint.size() > kMaxCachedTemplateKeyBytes) {
-    if (shard.cache.empty()) {
-      break;
-    }
-    auto oldest = shard.cache.begin();
-    for (auto it = std::next(oldest); it != shard.cache.end(); ++it) {
-      if (it->second.last_used < oldest->second.last_used) {
-        oldest = it;
-      }
-    }
-    key_bytes -= std::min(key_bytes, oldest->first.size());
-    shard.cache.erase(oldest);
-    PlanCacheStats().template_evictions.fetch_add(1, std::memory_order_relaxed);
+  if (evicted > 0) {
+    PlanCacheStats().template_evictions.fetch_add(evicted,
+                                                  std::memory_order_relaxed);
   }
-  shard.cache.insert_or_assign(fingerprint, shared);
 }
 
 std::shared_ptr<Statement> FindTemplate(const std::string& fingerprint,
                                         uint64_t epoch) {
-  if (const auto local = local_templates.find(fingerprint);
-      local != local_templates.end()) {
-    if (local->second.epoch == epoch) {
-      // Local eviction tracks hits without a shared counter or shard lock.
-      local->second.last_used = local_template_use_clock++;
-      return local->second.statement;
-    }
-    local_templates.erase(local);
+  if (std::shared_ptr<Statement> hit = local_templates.FindAndTouch(
+          fingerprint, epoch, /*erase_stale=*/true)) {
+    return hit;
   }
-  TemplateShard& shard = ShardFor(fingerprint);
-  std::scoped_lock lock(shard.mutex);
-  const auto cached = shard.cache.find(fingerprint);
-  if (cached == shard.cache.end() || cached->second.epoch != epoch) {
-    return nullptr;
+  std::shared_ptr<Statement> shared_hit;
+  {
+    TemplateShard& shard = ShardFor(fingerprint);
+    std::scoped_lock lock(shard.mutex);
+    shared_hit =
+        shard.cache.FindAndTouch(fingerprint, epoch, /*erase_stale=*/false);
   }
-  cached->second.last_used =
-      g_template_use_clock.fetch_add(1, std::memory_order_relaxed);
-  RememberLocalTemplate(fingerprint, cached->second);
-  return cached->second.statement;
+  if (shared_hit != nullptr) {
+    RememberLocalTemplate(fingerprint, shared_hit, epoch);
+  }
+  return shared_hit;
 }
 
 bool PipelineEngineEnabled() noexcept {
@@ -1366,6 +1384,33 @@ bool PipelineEngineEnabled() noexcept {
     return true;
   }
   return std::string_view(env) != "legacy";
+}
+
+// Computes the requested pipeline DOP for a lowered plan from its subtree work
+// estimate while honoring forced single-threaded/always-spill mode, explicit
+// operator memory overrides, CpuSet affinity, and concurrent query parallelism
+// budgets (PIPE-01).
+size_t PipelineRequestedDopForPlan(const Plan& plan) {
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.AlwaysSpillEnabled()) {
+    return 1;
+  }
+  if (plan != nullptr &&
+      dynamic_cast<const EmptyPlan*>(plan.get()) != nullptr) {
+    return 1;
+  }
+  const size_t work_rows =
+      plan != nullptr ? std::max(plan->AccessRowCount(), plan->EmitRowCount())
+                      : size_t{0};
+  const size_t dop_tasks = work_rows == 0
+                               ? std::numeric_limits<size_t>::max()
+                               : std::max<size_t>(1, work_rows / 4096);
+  size_t requested = ParallelWorkerCount(dop_tasks);
+  if (budget.OpMemoryOverrideBytes() > 0) {
+    requested = QueryMemoryGrant::ComputeEffectiveDop(
+        requested, budget.OpMemoryOverrideBytes(), size_t{64} << 10);
+  }
+  return std::max<size_t>(1, requested);
 }
 
 bool GroupedPipelineDisabled() noexcept {
@@ -1511,6 +1556,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
       return direct_columnar;
     }
     PipelineLoweringOptions opts;
+    opts.requested_dop = PipelineRequestedDopForPlan(plan);
     opts.keep_plan_explain_text = keep_plan_explain_text;
     opts.apply_post_distinct = need_distinct;
     if (need_distinct && visible_columns != final_select_size) {
@@ -3450,6 +3496,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     result_column_types_ = unified_types;
     result_columns_.clear();
 
+    opts.requested_dop = PipelineRequestedDopForPlan(root_plan);
     ASSIGN_OR_RETURN(Executor, lowered,
                      PipelineLowering::LowerToExecutor(root_plan, ctx, opts));
     if (select.WithTies() && !ties_keys.empty()) {
@@ -3510,10 +3557,17 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
         if (ctx.txn_.HasStatementTimeout()) {
           RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
         }
-        // T4751: batch sizes are known before the copy loop; reserving to
-        // rows.size() + batch.Size() per batch drops the geometric regrowth
-        // (and the Row-vector moves it entails) to zero.
-        rows.reserve(rows.size() + batch.Size());
+        // Use geometric capacity growth across batches so accumulating many
+        // batches stays O(N) instead of O(N^2) from exact size+batch reserves.
+        const size_t batch_size = batch.Size();
+        if (rows.capacity() - rows.size() < batch_size) {
+          const size_t needed = rows.size() + batch_size;
+          const size_t doubled =
+              rows.capacity() <= std::numeric_limits<size_t>::max() / 2
+                  ? rows.capacity() * 2
+                  : std::numeric_limits<size_t>::max();
+          rows.reserve(std::max(needed, doubled));
+        }
         for (size_t i = 0; i < batch.Size(); ++i) {
           Row row = batch.RowAt(i);
           // Capture a concrete type from the operand rows before the fold: a
@@ -4661,8 +4715,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     // Sequenced: emit while the plan is alive, then hand both to the
     // explain wrapper so the plan tree outlives the executor.
     if (PipelineEngineEnabled()) {
-      ASSIGN_OR_RETURN(Executor, pipe_exec,
-                       PipelineLowering::LowerToExecutor(relational_plan, ctx));
+      PipelineLoweringOptions opts;
+      opts.requested_dop = PipelineRequestedDopForPlan(relational_plan);
+      ASSIGN_OR_RETURN(
+          Executor, pipe_exec,
+          PipelineLowering::LowerToExecutor(relational_plan, ctx, opts));
       return WithPlanExplain(std::move(pipe_exec), std::move(relational_plan),
                              &result_column_types_, &result_columns_);
     }
@@ -4762,8 +4819,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     if (grouped.HasValue()) {
       Plan plan = std::move(grouped.Value());
       if (PipelineEngineEnabled()) {
+        PipelineLoweringOptions opts;
+        opts.requested_dop = PipelineRequestedDopForPlan(plan);
         ASSIGN_OR_RETURN(Executor, pipe_exec,
-                         PipelineLowering::LowerToExecutor(plan, ctx));
+                         PipelineLowering::LowerToExecutor(plan, ctx, opts));
         return WithPlanExplain(std::move(pipe_exec), std::move(plan),
                                &result_column_types_, &result_columns_);
       }
@@ -4795,8 +4854,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                                &result_column_types_, &result_columns_);
       }
     }
-    ASSIGN_OR_RETURN(Executor, pipe_exec,
-                     PipelineLowering::LowerToExecutor(finish, ctx));
+    PipelineLoweringOptions finish_opts;
+    finish_opts.requested_dop = PipelineRequestedDopForPlan(finish);
+    ASSIGN_OR_RETURN(
+        Executor, pipe_exec,
+        PipelineLowering::LowerToExecutor(finish, ctx, finish_opts));
     return WithPlanExplain(std::move(pipe_exec), std::move(finish),
                            &result_column_types_, &result_columns_);
   }
@@ -5528,6 +5590,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
   Executor executor;
   if (PipelineEngineEnabled()) {
     PipelineLoweringOptions opts;
+    opts.requested_dop = PipelineRequestedDopForPlan(explain_plan);
     if (needs_hidden_order_columns) {
       const Schema& schema = best->plan->GetSchema();
       std::vector<Column> vis_cols;
@@ -7081,8 +7144,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       relational_plan->SetExplainInfo(std::move(info));
     }
     if (PipelineEngineEnabled()) {
-      ASSIGN_OR_RETURN(Executor, pipe_exec,
-                       PipelineLowering::LowerToExecutor(relational_plan, ctx));
+      PipelineLoweringOptions opts;
+      opts.requested_dop = PipelineRequestedDopForPlan(relational_plan);
+      ASSIGN_OR_RETURN(
+          Executor, pipe_exec,
+          PipelineLowering::LowerToExecutor(relational_plan, ctx, opts));
       return WithPlanExplain(std::move(pipe_exec), std::move(relational_plan),
                              &result_column_types_, &result_columns_);
     }

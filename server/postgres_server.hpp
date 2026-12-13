@@ -27,7 +27,7 @@ struct PostgresServerOptions {
   // Shared pool for snapshot reads and ordinary DML/transaction messages.
   // One message per session is in flight. TEMP/UDF sessions and DDL retain
   // the frontend's thread-local affinity on the event loop.
-  // Unset selects std::thread::hardware_concurrency() (capped at 16); an
+  // Unset selects available CPU concurrency (clamped to 1..kMaxReadWorkers); an
   // explicit 0 starts no worker threads (reads, DML/transactions, and cleanup
   // tasks all run inline on the event loop; SQLSTATE 53000 is only returned if
   // a worker-dispatched task races with server shutdown).
@@ -71,7 +71,7 @@ struct PostgresServerOptions {
 
 // Upper bound on the shared read/DML worker pool regardless of the requested
 // read_worker_threads value.
-inline constexpr size_t kMaxReadWorkers = 16;
+inline constexpr size_t kMaxReadWorkers = 128;
 
 class PostgresServer {
  public:

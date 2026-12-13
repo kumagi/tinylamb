@@ -1979,21 +1979,24 @@ std::vector<PlanAlternative> ScanAlternatives(
     std::vector<IntegerPeekCompare> scan_peeks =
         relational_detail::BuildIntegerPeeks(peek_filter, nullptr, schema);
     // Required-column narrowing (decode floor): when the required
-    // list is a strict subset of plain table columns, emit only those
-    // columns from the scan itself (the iterator skips the others before
-    // deserialize). A ProjectionPlan wrapper would decode every column of
-    // every row first, which dominates wide-table scans. The narrowed scan
-    // keeps table-column order so its statistics subset stays positionally
-    // aligned; DML sources (require_row_position maps to lock_rows) and
-    // peek-compare scans keep the previous shapes.
+    // columns (projection + filter + peek compares) form a strict subset of
+    // plain table columns, emit only those columns from the scan itself (the
+    // iterator skips the others before deserialize, while still applying
+    // scan_peeks on physical table slots). Preserve the full-width scan when
+    // an ordering request can exploit a provable clustered order (narrowed
+    // scans intentionally drop the clustered-order claim).
     std::vector<slot_t> scan_slots;
-    scan_slots.reserve(fallback_select.size());
+    scan_slots.reserve(fallback_select.size() + scan_peeks.size());
+    const bool keep_clustered_order =
+        !required.ordering.empty() &&
+        ClusteredOrderColumn(table, statistics) != kNoClusteredColumn;
     // Narrow full scans to the required columns at the iterator by default
     // (disable via TINYLAMB_SCAN_PROJECTION=0 / false / off).
-    bool narrow_scan = ScanProjectionEnabled() &&
-                       !required.require_row_position && scan_peeks.empty() &&
-                       fallback_select.size() < schema.ColumnCount();
+    bool narrow_scan =
+        ScanProjectionEnabled() && !required.require_row_position &&
+        !keep_clustered_order && fallback_select.size() < schema.ColumnCount();
     if (narrow_scan) {
+      std::set<slot_t> needed_slots;
       for (const auto& named : fallback_select) {
         const int offset =
             named.expression &&
@@ -2005,15 +2008,46 @@ std::vector<PlanAlternative> ScanAlternatives(
           narrow_scan = false;
           break;
         }
-        scan_slots.push_back(static_cast<slot_t>(offset));
+        needed_slots.insert(static_cast<slot_t>(offset));
+      }
+      if (narrow_scan && filter) {
+        for (const ColumnName& col : filter->TouchedColumns()) {
+          const int offset = schema.Offset(col);
+          if (offset < 0) {
+            narrow_scan = false;
+            break;
+          }
+          needed_slots.insert(static_cast<slot_t>(offset));
+        }
+      }
+      if (narrow_scan) {
+        for (const IntegerPeekCompare& peek : scan_peeks) {
+          if (peek.column >= schema.ColumnCount()) {
+            narrow_scan = false;
+            break;
+          }
+          needed_slots.insert(peek.column);
+        }
+      }
+      if (narrow_scan && needed_slots.size() < schema.ColumnCount()) {
+        scan_slots.assign(needed_slots.begin(), needed_slots.end());
+      } else {
+        narrow_scan = false;
       }
     }
     Plan full_scan;
     if (narrow_scan) {
-      const FullScanPlan base(table, statistics, scan_limit,
-                              required.require_row_position,
-                              required.wait_for_write_intent);
-      full_scan = std::make_shared<FullScanPlan>(base, std::move(scan_slots));
+      if (scan_peeks.empty()) {
+        const FullScanPlan base(table, statistics, scan_limit,
+                                required.require_row_position,
+                                required.wait_for_write_intent);
+        full_scan = std::make_shared<FullScanPlan>(base, std::move(scan_slots));
+      } else {
+        const FullScanPlan base(table, statistics, std::move(scan_peeks),
+                                scan_limit, required.require_row_position,
+                                required.wait_for_write_intent);
+        full_scan = std::make_shared<FullScanPlan>(base, std::move(scan_slots));
+      }
     } else {
       full_scan = scan_peeks.empty()
                       ? static_cast<Plan>(std::make_shared<FullScanPlan>(
@@ -2029,7 +2063,25 @@ std::vector<PlanAlternative> ScanAlternatives(
       full_scan = std::make_shared<SelectionPlan>(full_scan, filter,
                                                   full_scan->GetStats());
     }
-    if (fallback_select.size() != full_scan->GetSchema().ColumnCount()) {
+    const bool matches_fallback_schema = [&]() {
+      const Schema& cur_schema = full_scan->GetSchema();
+      if (fallback_select.size() != cur_schema.ColumnCount()) {
+        return false;
+      }
+      for (size_t i = 0; i < fallback_select.size(); ++i) {
+        if (!fallback_select[i].expression ||
+            fallback_select[i].expression->Type() != TypeTag::kColumnValue) {
+          return false;
+        }
+        if (cur_schema.Offset(fallback_select[i]
+                                  .expression->AsColumnValue()
+                                  .GetColumnName()) != static_cast<int>(i)) {
+          return false;
+        }
+      }
+      return true;
+    }();
+    if (!matches_fallback_schema) {
       full_scan = std::make_shared<ProjectionPlan>(full_scan, fallback_select);
     }
     full_scan = finalize(full_scan);
@@ -2112,18 +2164,95 @@ double JoinCardinality(
   if (!key_selectivities.empty()) {
     const double backoff =
         cascades::EstimateEquijoinSelectivity(key_selectivities);
-    // Composite equality keys within one join conjunct are rarely
-    // independent: they are typically a composite foreign key meeting a
-    // unique key ((l_partkey, l_suppkey) = (ps_partkey, ps_suppkey)), so the
-    // per-key selectivities are strongly correlated. The independence
-    // backoff multiplies them into the ground (observed 100x under-estimates
-    // on TPC-H/TPC-DS FK joins), which poisons join order and build-side
-    // choices. Floor the combination at the most selective single key: under
-    // correlation the strongest key alone bounds the matching pairs from
-    // below, and the cross-product cap still applies. Single-key joins are
-    // unaffected (the floor equals the key itself).
-    const double min_key = *std::ranges::min_element(key_selectivities);
-    estimate = std::min(cross, cross * std::max(backoff, min_key));
+    double combined_selectivity = backoff;
+    // Exponential backoff (s1 * s2^(1/2) * s3^(1/4) ...) already damps
+    // multi-key correlation without ignoring trailing keys. When the equality
+    // columns cover a declared composite UNIQUE/PK index on either base table
+    // (e.g. TPC-H (partkey, suppkey) against partsupp's composite PK), the
+    // composite key domain cannot exceed that table's base row count: cap the
+    // backoff floor at 1 / unique_base_rows (bounded by min_key) so composite
+    // FK-PK joins are not underestimated while non-unique composite joins keep
+    // the full backoff reduction.
+    if (key_selectivities.size() >= 2) {
+      const auto find_composite_unique_base_rows =
+          [](const Plan& root, const auto& cols, bool take_left) -> double {
+        Plan cur = root;
+        while (cur != nullptr) {
+          if (cur->ScanSource() != nullptr) {
+            const Table* tbl = cur->ScanSource();
+            const Schema& phys = tbl->GetSchema();
+            std::set<slot_t> key_slots;
+            for (const auto& pair : cols) {
+              const ColumnName& col = take_left ? pair.first : pair.second;
+              int off = phys.Offset(col);
+              if (off < 0) {
+                off = phys.Offset(ColumnName("", col.name));
+              }
+              if (off >= 0) {
+                key_slots.insert(static_cast<slot_t>(off));
+              }
+            }
+            for (size_t idx = 0; idx < tbl->IndexCount(); ++idx) {
+              const Index& index = tbl->GetIndex(idx);
+              if (!index.IsUnique() || index.sc_.key_.size() < 2) {
+                continue;
+              }
+              const bool covered = std::ranges::all_of(
+                  index.sc_.key_,
+                  [&](slot_t slot) { return key_slots.contains(slot); });
+              if (covered) {
+                const auto base_rows =
+                    static_cast<double>(cur->GetStats().Rows());
+                if (base_rows > 0.0) {
+                  return base_rows;
+                }
+              }
+            }
+            return 0.0;
+          }
+          if (const auto* sel = dynamic_cast<const SelectionPlan*>(cur.get())) {
+            cur = sel->Src();
+          } else if (const auto* proj =
+                         dynamic_cast<const ProjectionPlan*>(cur.get())) {
+            cur = proj->GetSource();
+          } else if (const auto* ren =
+                         dynamic_cast<const RelationRenamePlan*>(cur.get())) {
+            cur = ren->GetSource();
+          } else if (const auto* lim =
+                         dynamic_cast<const LimitPlan*>(cur.get())) {
+            cur = lim->Src();
+          } else if (const auto* sort =
+                         dynamic_cast<const SortPlan*>(cur.get())) {
+            cur = sort->Child();
+          } else if (const auto* inc_sort =
+                         dynamic_cast<const IncrementalSortPlan*>(cur.get())) {
+            cur = inc_sort->Child();
+          } else if (const auto* topn =
+                         dynamic_cast<const TopNPlan*>(cur.get())) {
+            cur = topn->Child();
+          } else if (const auto* dist =
+                         dynamic_cast<const DistinctPlan*>(cur.get())) {
+            cur = dist->Child();
+          } else if (const auto* sdist =
+                         dynamic_cast<const SortDistinctPlan*>(cur.get())) {
+            cur = sdist->Child();
+          } else {
+            return 0.0;
+          }
+        }
+        return 0.0;
+      };
+      const double unique_base = std::max(
+          find_composite_unique_base_rows(left.plan, equalities, true),
+          find_composite_unique_base_rows(right.plan, equalities, false));
+      if (unique_base > 0.0) {
+        const double min_key = *std::ranges::min_element(key_selectivities);
+        const double composite_unique_sel =
+            std::min(min_key, 1.0 / unique_base);
+        combined_selectivity = std::max(backoff, composite_unique_sel);
+      }
+    }
+    estimate = std::min(cross, cross * combined_selectivity);
   }
   // LpBound / CorrBound (SIGMOD 2025/2026): cap the join cardinality estimate
   // with sound per-key Holder-inequality upper bounds across equality keys:
@@ -2385,7 +2514,7 @@ double JoinCardinality(
       }
     }
     if (touches_left && touches_right) {
-      return estimate;
+      continue;
     }
     const BestPlan& side = touches_right ? right : left;
     residual_factor *= std::clamp(side.plan->GetStats().EstimateSelectivity(
@@ -2424,7 +2553,9 @@ bool SamePhysicalJoinType(const Schema& left_schema, const ColumnName& left,
   const Column& lcol = left_schema.GetColumn(static_cast<size_t>(left_offset));
   const Column& rcol =
       right_schema.GetColumn(static_cast<size_t>(right_offset));
-  return lcol.Type() == rcol.Type() && lcol.IsUnsigned() == rcol.IsUnsigned();
+  return lcol.Type() == rcol.Type() && lcol.IsUnsigned() == rcol.IsUnsigned() &&
+         lcol.IsInterval() == rcol.IsInterval() &&
+         lcol.IsVector() == rcol.IsVector();
 }
 
 // MergeJoin compares keys under ResolveCollation(lhs, rhs), while each side's
@@ -3072,9 +3203,26 @@ std::vector<PlanAlternative> JoinAlternatives(
               ? std::numeric_limits<size_t>::max()
               : (build_bytes <= 0.0 ? size_t{0}
                                     : static_cast<size_t>(build_bytes));
-      if (mode == HashJoinMode::kInMemory && !std::isnan(build_bytes) &&
-          PreferHybridHashJoin(clamped_build_bytes)) {
-        local_cost += r_rows * 3;
+      cascades::MemoryBudget join_budget;
+      join_budget.row_size_bytes =
+          static_cast<double>(kHashJoinRowBytesEstimate);
+      const double build_spill = cascades::EstimateMemorySpillCost(
+          cascades::OperatorCostKind::kHashJoin, r_rows, join_budget);
+      double hybrid_spill = build_spill;
+      if (build_spill > 0.0 && r_rows > 0.0 && std::isfinite(r_rows)) {
+        const double capacity_rows =
+            join_budget.max_memory_bytes / join_budget.row_size_bytes;
+        const double spill_frac =
+            std::clamp(1.0 - (capacity_rows / r_rows), 0.0, 1.0);
+        hybrid_spill +=
+            l_rows * spill_frac * join_budget.io_spill_cost_multiplier;
+      }
+      const double hybrid_overhead = hybrid_spill + (r_rows * 0.05);
+      if (mode == HashJoinMode::kHybrid) {
+        local_cost += hybrid_overhead;
+      } else if (!std::isnan(build_bytes) &&
+                 PreferHybridHashJoin(clamped_build_bytes)) {
+        local_cost += std::max(r_rows * 3.0, hybrid_overhead + r_rows);
       }
       if (auto* pp = dynamic_cast<ProductPlan*>(join.get())) {
         pp->SetJoinNotes(equality_null_safe, residual);
@@ -3924,7 +4072,13 @@ std::vector<PlanAlternative> BandJoinAlternative(
       cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
       right.plan->IsOrderedBy({right_order}, ascending);
   const auto sort_cost = [](double rows) {
-    return rows * std::log2(std::max(2.0, rows));
+    const SortMemoryPolicy memory;
+    cascades::MemoryBudget budget;
+    budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
+    budget.row_size_bytes = static_cast<double>(kSortEstimatedRowBytes);
+    return (rows * std::log2(std::max(2.0, rows))) +
+           cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
+                                             rows, budget);
   };
 
   Plan left_plan = left.plan;
@@ -4067,7 +4221,13 @@ std::vector<PlanAlternative> MergeJoinAlternative(
       right.plan->IsOrderedBy(ordering_right, ascending);
 
   const auto sort_cost = [](double rows) {
-    return rows * std::log2(std::max(2.0, rows));
+    const SortMemoryPolicy memory;
+    cascades::MemoryBudget budget;
+    budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
+    budget.row_size_bytes = static_cast<double>(kSortEstimatedRowBytes);
+    return (rows * std::log2(std::max(2.0, rows))) +
+           cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
+                                             rows, budget);
   };
   Plan left_plan = left.plan;
   Plan right_plan = right.plan;
@@ -4157,14 +4317,18 @@ std::vector<PlanAlternative> MergeJoinAlternative(
                           .estimated_rows = estimated_rows}};
 }
 
-// True when the predicate holds at least one equi column-pair spanning the
-// two children (mirrors the equi detection in JoinAlternatives, including
-// IS NOT DISTINCT FROM). Hash/merge implementations own those shapes; the
-// blocked nested loop only competes where no equi pair exists.
-bool HasEquiColumnPair(const Expression& predicate, const Plan& left,
-                       const Plan& right) {
+// True when the predicate holds at least one spanning equi column-pair whose
+// physical types match what Hash/Merge/Index join operators can hash and
+// compare directly (`SamePhysicalJoinType`, including signedness/interval/
+// vector). Mixed-type equalities such as `INT64 = UINT64` or `INT64 = DOUBLE`
+// are declined by Hash/Merge/Index rules and MUST return false here so
+// `batch_nested_loop` / `nested_loop_join` remain available as fallback plans.
+bool HasPhysicalTypeCompatibleEquiPair(const Expression& predicate,
+                                       const Plan& left, const Plan& right) {
+  const Schema& ls = left->GetSchema();
+  const Schema& rs = right->GetSchema();
   return std::ranges::any_of(
-      SplitConjuncts(predicate), [&left, &right](const Expression& conjunct) {
+      SplitConjuncts(predicate), [&ls, &rs](const Expression& conjunct) {
         if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
           return false;
         }
@@ -4172,53 +4336,20 @@ bool HasEquiColumnPair(const Expression& predicate, const Plan& left,
         const bool null_safe =
             binary.Op() == BinaryOperation::kIsNotDistinctFrom;
         if ((binary.Op() != BinaryOperation::kEquals && !null_safe) ||
+            !binary.Left() || !binary.Right() ||
             binary.Left()->Type() != TypeTag::kColumnValue ||
             binary.Right()->Type() != TypeTag::kColumnValue) {
           return false;
         }
         const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
         const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-        return (left->GetSchema().Offset(lhs) >= 0 &&
-                right->GetSchema().Offset(rhs) >= 0) ||
-               (left->GetSchema().Offset(rhs) >= 0 &&
-                right->GetSchema().Offset(lhs) >= 0);
-      });
-}
-
-bool HasCatalogTypeCompatibleEqui(const cascades::Memo& memo,
-                                  const Expression& predicate) {
-  const auto column_type =
-      [&](const ColumnName& column) -> std::optional<ValueType> {
-    if (column.schema.empty()) {
-      return std::nullopt;
-    }
-    const auto found = memo.GetTableSchemas().find(column.schema);
-    if (found == memo.GetTableSchemas().end()) {
-      return std::nullopt;
-    }
-    const int offset = found->second.Offset(ColumnName("", column.name));
-    if (offset < 0) {
-      return std::nullopt;
-    }
-    return found->second.GetColumn(static_cast<size_t>(offset)).Type();
-  };
-  return std::ranges::any_of(
-      SplitConjuncts(predicate), [&](const Expression& conjunct) {
-        if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-          return false;
+        if (ls.Offset(lhs) >= 0 && rs.Offset(rhs) >= 0) {
+          return SamePhysicalJoinType(ls, lhs, rs, rhs);
         }
-        const auto& binary = conjunct->AsBinaryExpression();
-        if ((binary.Op() != BinaryOperation::kEquals &&
-             binary.Op() != BinaryOperation::kIsNotDistinctFrom) ||
-            binary.Left()->Type() != TypeTag::kColumnValue ||
-            binary.Right()->Type() != TypeTag::kColumnValue) {
-          return false;
+        if (ls.Offset(rhs) >= 0 && rs.Offset(lhs) >= 0) {
+          return SamePhysicalJoinType(ls, rhs, rs, lhs);
         }
-        const auto left =
-            column_type(binary.Left()->AsColumnValue().GetColumnName());
-        const auto right =
-            column_type(binary.Right()->AsColumnValue().GetColumnName());
-        return left && right && *left == *right;
+        return false;
       });
 }
 
@@ -4251,7 +4382,7 @@ std::vector<PlanAlternative> BatchNestedLoopFor(
       return {};
     }
   }
-  if (HasEquiColumnPair(predicate, left.plan, right.plan)) {
+  if (HasPhysicalTypeCompatibleEquiPair(predicate, left.plan, right.plan)) {
     return {};
   }
   const double l_rows = left.estimated_rows;
@@ -4806,12 +4937,16 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           if (!children.empty()) {
             return std::vector<PlanAlternative>{};
           }
-          Plan plan = std::make_shared<ValuesPlan>(logical.output_schema,
-                                                   logical.values);
+          const size_t row_count = logical.ValuesRows().size();
+          Plan plan = logical.shared_values
+                          ? std::make_shared<ValuesPlan>(logical.output_schema,
+                                                         logical.shared_values)
+                          : std::make_shared<ValuesPlan>(logical.output_schema,
+                                                         logical.values);
           return std::vector<PlanAlternative>{PlanAlternative{
               .plan = std::move(plan),
-              .local_cost = static_cast<double>(logical.values.size()),
-              .estimated_rows = static_cast<double>(logical.values.size())}};
+              .local_cost = static_cast<double>(row_count),
+              .estimated_rows = static_cast<double>(row_count)}};
         },
         c::LogicalOperator::kValues));
     built.Add(c::ImplementationRule(
@@ -5136,7 +5271,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                 break;
               }
             }
-            if (scan != nullptr && scan->CanNarrow() &&
+            if (scan != nullptr && scan->CanNarrowForProjection() &&
                 ScanProjectionEnabled()) {
               scan_schema = &scan->GetSchema();
               needed.clear();
@@ -5150,6 +5285,11 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               }
               for (const auto& target : effective_targets) {
                 collect(target.expression);
+              }
+              for (const IntegerPeekCompare& peek : scan->PeekCompares()) {
+                if (peek.column < scan_schema->ColumnCount()) {
+                  needed.insert(peek.column);
+                }
               }
               if (!needed.empty() &&
                   needed.size() < scan->GetSchema().ColumnCount()) {
@@ -5429,8 +5569,11 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           // selectable by rule disabling or a hint.
           Plan sort =
               std::make_shared<SortAggregatePlan>(aggregate_input, payload);
-          const double sort_cost =
-              (rows * std::log2(std::max(2.0, rows))) + rows;
+          const double sort_cost = (rows * std::log2(std::max(2.0, rows))) +
+                                   rows +
+                                   cascades::EstimateMemorySpillCost(
+                                       cascades::OperatorCostKind::kSort, rows,
+                                       AggregateMemoryBudget());
           std::vector<PlanAlternative> agg_alternatives{
               PlanAlternative{.plan = std::move(hash),
                               .local_cost = hash_cost + count_argument_cost,
@@ -5538,9 +5681,18 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             }
           }
           const double rows = children[0].estimated_rows;
+          const WindowMemoryPolicy win_policy = WindowPolicyForRows(rows);
           Plan window = std::make_shared<WindowPlan>(
-              children[0].plan, logical.target_list, WindowPolicyForRows(rows));
-          const double cost = rows * std::log2(std::max(2.0, rows));
+              children[0].plan, logical.target_list, win_policy);
+          cascades::MemoryBudget win_budget;
+          win_budget.max_memory_bytes =
+              static_cast<double>(win_policy.memory_budget_bytes);
+          win_budget.row_size_bytes =
+              static_cast<double>(kWindowEstimatedRowBytes);
+          const double cost =
+              (rows * std::log2(std::max(2.0, rows))) +
+              cascades::EstimateMemorySpillCost(
+                  cascades::OperatorCostKind::kSort, rows, win_budget);
           return std::vector<PlanAlternative>{
               PlanAlternative{.plan = std::move(window),
                               .local_cost = cost,
@@ -5712,9 +5864,14 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           const double output_rows =
               EstimateDistinctRows(children[0].plan, columns);
           Plan distinct = std::make_shared<DistinctPlan>(children[0].plan);
+          const double distinct_cost =
+              children[0].estimated_rows +
+              cascades::EstimateMemorySpillCost(
+                  cascades::OperatorCostKind::kHashJoin, output_rows,
+                  AggregateMemoryBudget());
           return std::vector<PlanAlternative>{
               PlanAlternative{.plan = std::move(distinct),
-                              .local_cost = children[0].estimated_rows,
+                              .local_cost = distinct_cost,
                               .estimated_rows = output_rows}};
         },
         c::LogicalOperator::kDistinct));
@@ -5752,7 +5909,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                   CollationOfOrdering(ordering, schema) ||
               !input->IsOrderedBy(ordering, ascending)) {
             const double rows = children[0].estimated_rows;
-            cost += rows * std::log2(std::max(2.0, rows));
+            const SortMemoryPolicy memory;
+            cascades::MemoryBudget sort_budget;
+            sort_budget.max_memory_bytes =
+                static_cast<double>(memory.memory_budget_bytes);
+            sort_budget.row_size_bytes =
+                static_cast<double>(kSortEstimatedRowBytes);
+            cost += (rows * std::log2(std::max(2.0, rows))) +
+                    cascades::EstimateMemorySpillCost(
+                        cascades::OperatorCostKind::kSort, rows, sort_budget);
             input = MakeSortPlan(std::move(input), std::move(keys), rows);
           }
           const double output_rows =
@@ -6272,9 +6437,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
            const c::RuleContext& context) {
           if (children.size() != 2 || required.require_row_position ||
               (logical.predicate && *logical.predicate &&
-               HasEquiColumnPair(*logical.predicate, children[0].plan,
-                                 children[1].plan) &&
-               HasCatalogTypeCompatibleEqui(memo, *logical.predicate))) {
+               HasPhysicalTypeCompatibleEquiPair(
+                   *logical.predicate, children[0].plan, children[1].plan))) {
             return std::vector<PlanAlternative>{};
           }
           return JoinAlternatives(memo, logical.children[1], logical.predicate,

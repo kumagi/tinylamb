@@ -31,10 +31,16 @@ TableStatistics MakeStats(const Schema& schema, size_t rows) {
 }  // namespace
 
 ValuesPlan::ValuesPlan(Schema schema, std::vector<Row> rows)
+    : ValuesPlan(std::move(schema),
+                 std::make_shared<const std::vector<Row>>(std::move(rows))) {}
+
+ValuesPlan::ValuesPlan(Schema schema,
+                       std::shared_ptr<const std::vector<Row>> rows)
     : schema_(std::move(schema)),
-      rows_(std::move(rows)),
-      stats_(MakeStats(schema_, rows_.size())) {
-  for (const Row& row : rows_) {
+      rows_(rows ? std::move(rows)
+                 : std::make_shared<const std::vector<Row>>()),
+      stats_(MakeStats(schema_, rows_->size())) {
+  for (const Row& row : *rows_) {
     if (row.values_.size() != schema_.ColumnCount()) {
       CHECK_MSG(false, "ValuesPlan row/schema width mismatch: row=" +
                            std::to_string(row.values_.size()) +
@@ -50,11 +56,11 @@ bool ValuesPlan::IsOrderedBy(const std::vector<Expression>& expressions,
 
 void ValuesPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent))
-         << "Values (rows=" << rows_.size() << ")";
+         << "Values (rows=" << Rows().size() << ")";
 }
 
 std::string ValuesPlan::ToString() const {
-  return "Values (rows=" + std::to_string(rows_.size()) + ")";
+  return "Values (rows=" + std::to_string(Rows().size()) + ")";
 }
 
 DummyScanPlan::DummyScanPlan()

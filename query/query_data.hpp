@@ -46,7 +46,14 @@ struct MaterializedCte {
   // Alias-qualified output schema (one entry per output column, in row
   // order) shared by every reference site.
   Schema schema;
-  std::vector<Row> rows;
+  // Shared immutable row backing across all reference sites of one CTE body
+  // (avoids per-reference-site deep copies).
+  std::shared_ptr<const std::vector<Row>> rows;
+
+  [[nodiscard]] const std::vector<Row>& Rows() const {
+    static const std::vector<Row> kEmpty;
+    return rows ? *rows : kEmpty;
+  }
 };
 
 // An opaque recursive-CTE leaf (M4): the fixpoint still executes through
@@ -117,7 +124,7 @@ struct QueryData {
     }
     for (const auto& [alias, cte] : q.lifted_ctes_.cells) {
       o << "\nMATERIALIZED " << alias
-        << " rows=" << (cte ? cte->rows.size() : 0);
+        << " rows=" << (cte ? cte->Rows().size() : 0);
     }
     for (const auto& [alias, ref] : q.lifted_ctes_.recursive) {
       o << "\nRECURSIVE " << alias << " schema=" << ref.output_schema;

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/unwind_guard.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -489,6 +490,54 @@ TEST(PlanCacheToggleInvalidationTest,
   EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_b),
             plan_b);
   ForgetThreadCompiledPlan(fp, opt_bits, settings_b);
+}
+
+TEST(PlanCacheToggleInvalidationTest, EnvGenerationCacheHitsAndInvalidates) {
+  const char* prev_lp =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_LPBOUND");
+  const std::optional<std::string> saved_lp =
+      prev_lp != nullptr ? std::optional<std::string>(prev_lp) : std::nullopt;
+  const UnwindGuard restore([&] {
+    SetBytecodeDisabledForProcess(false);
+    if (saved_lp.has_value()) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_LPBOUND",
+                                   saved_lp->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_LPBOUND");
+    }
+  });
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_LPBOUND");
+  plan_cache_detail::CachedPlanOptToggleBits cache;
+
+  const uint64_t initial = plan_cache_detail::LookupOrComputePlanOptToggleBits(
+      &cache, uint64_t{0}, true);
+  ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_LPBOUND", "1", 1);
+  const uint64_t same_gen_hit =
+      plan_cache_detail::LookupOrComputePlanOptToggleBits(&cache, uint64_t{0},
+                                                          true);
+  const uint64_t bumped_gen =
+      plan_cache_detail::LookupOrComputePlanOptToggleBits(&cache, uint64_t{1},
+                                                          true);
+  const uint64_t bytecode_off =
+      plan_cache_detail::LookupOrComputePlanOptToggleBits(&cache, uint64_t{1},
+                                                          false);
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_LPBOUND");
+  const uint64_t uncached_live =
+      plan_cache_detail::LookupOrComputePlanOptToggleBits(&cache, std::nullopt,
+                                                          true);
+
+  EXPECT_TRUE(cache.valid);
+  EXPECT_EQ(same_gen_hit, initial);
+  EXPECT_NE(bumped_gen, initial);
+  EXPECT_EQ(bumped_gen & (uint64_t{1} << 30U), uint64_t{1} << 30U);
+  EXPECT_EQ(bytecode_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
+  EXPECT_EQ(uncached_live, initial);
+
+  const uint64_t live_on = CurrentPlanOptToggleBits();
+  SetBytecodeDisabledForProcess(true);
+  const uint64_t live_off = CurrentPlanOptToggleBits();
+  EXPECT_NE(live_on, live_off);
+  EXPECT_EQ(live_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
 }
 
 }  // namespace tinylamb

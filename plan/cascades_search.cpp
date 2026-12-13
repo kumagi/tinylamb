@@ -560,7 +560,7 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
         break;
       }
       case LogicalOperator::kValues: {
-        if (expr.values.size() <= 1) {
+        if (expr.ValuesRows().size() <= 1) {
           props.max_1_row = true;
         }
         break;
@@ -1139,19 +1139,22 @@ double EstimateMemorySpillCost(OperatorCostKind kind, double input_rows,
     return 0.0;
   }
   const double excess_ratio = data_bytes / budget.max_memory_bytes;
+  // External merge / recursive partitioning I/O scales as O(N * log_F(N / M))
+  // over the rows that exceed the in-memory budget, with fan-in/fan-out F in
+  // [2, 32] (matching ooca-v2.md). Anchoring spilled_rows at (N - M_rows) and
+  // log_F(excess_ratio) at 0 for excess_ratio == 1 keeps the cost continuous
+  // across the memory boundary and strictly monotone in input_rows.
+  constexpr double kSpillBufferBytes = 65536.0;
+  const double fan =
+      std::clamp(budget.max_memory_bytes / kSpillBufferBytes, 2.0, 32.0);
+  const double capacity_rows = budget.max_memory_bytes / budget.row_size_bytes;
+  const double spilled_rows = std::max(0.0, input_rows - capacity_rows);
+  const double extra_passes = std::log(excess_ratio) / std::log(fan);
   double multiplier = budget.io_spill_cost_multiplier;
-  if (kind == OperatorCostKind::kSort) {
-    // The excess ratio is >1 here, so anchoring at 1.0 makes the spill cost
-    // grow continuously from zero with the amount spilled. Floor 2.0 charged
-    // every sub-2x spill the same 1.0 multiplier as an exactly 2x spill.
-    // The continuity is deliberate: a plan one byte over the budget must not
-    // be priced as if it spilled 2x, and the (excess_ratio - 1.0) factor still
-    // makes tiny spills nearly free without a discontinuous cost cliff.
-    multiplier *= std::log2(std::max(1.0, excess_ratio));
-  } else if (kind == OperatorCostKind::kHashJoin) {
+  if (kind == OperatorCostKind::kHashJoin) {
     multiplier *= 1.5;
   }
-  const double spill_cost = input_rows * (excess_ratio - 1.0) * multiplier;
+  const double spill_cost = spilled_rows * (1.0 + extra_passes) * multiplier;
   return std::isfinite(spill_cost) ? spill_cost
                                    : kConservativeNonFiniteSpillPenalty;
 }
@@ -2101,11 +2104,15 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
                                               required_ascending,
                                               properties.sort_nulls_first) ||
                !SatisfiesOrderingCollation(alternative.plan, properties))) {
-            // The enforcer sorts this alternative's output.
+            // The enforcer sorts this alternative's output (including external
+            // merge spill when the output exceeds memory).
             const double rows = std::isfinite(alternative.estimated_rows)
                                     ? std::max(0.0, alternative.estimated_rows)
                                     : 0.0;
-            score += rows * std::log2(std::max(2.0, rows));
+            const MemoryBudget sort_budget{};
+            score += (rows * std::log2(std::max(2.0, rows))) +
+                     EstimateMemorySpillCost(OperatorCostKind::kSort, rows,
+                                             sort_budget);
           }
           if (!std::isfinite(cost) || !std::isfinite(score)) {
             continue;

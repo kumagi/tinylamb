@@ -51,7 +51,8 @@ the server CMake target is not restricted to Linux.
   thread-local). DoS caps: pre-auth input 10,004 B, queued output 4 MiB,
   there is no hard 1M-row result cap; large results are governed by query memory grants. `StatusCode::kMemoryLimitExceeded`
   maps to PostgreSQL SQLSTATE `53200` (`out_of_memory`), and `kNoSpace` maps to
-  `53100` (`disk_full`). An unset `read_worker_threads` uses hardware concurrency (1–16 workers).
+  `53100` (`disk_full`). An unset `read_worker_threads` uses available CPU
+  concurrency via `ParallelWorkerCount` (1–128 workers).
   An explicit zero starts no worker threads: reads, DML/transactions, and
   cleanup tasks all run inline on the event loop (`53000` is only returned if a
   worker-dispatched task races with server shutdown).

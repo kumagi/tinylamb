@@ -36,6 +36,7 @@
 #include "common/exception_status.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/cpu_affinity.hpp"
 #include "common/platform/event_poller.hpp"
 #include "common/platform/file_io.hpp"
@@ -974,7 +975,7 @@ class ShardedFingerprintCache {
     if (it == shard.entries.end()) {
       return std::nullopt;
     }
-    it->second.last_used = clock_.fetch_add(1, std::memory_order_relaxed);
+    it->second.last_used = shard.clock++;
     return it->second.value;
   }
 
@@ -994,9 +995,7 @@ class ShardedFingerprintCache {
       }
       shard.entries.erase(oldest);
     }
-    shard.entries.insert_or_assign(
-        key, Entry{std::move(value),
-                   clock_.fetch_add(1, std::memory_order_relaxed)});
+    shard.entries.insert_or_assign(key, Entry{std::move(value), shard.clock++});
   }
 
  private:
@@ -1004,8 +1003,9 @@ class ShardedFingerprintCache {
     ValueT value;
     uint64_t last_used{0};
   };
-  struct Shard {
+  struct alignas(64) Shard {
     std::mutex mu;
+    uint64_t clock{1};
     std::unordered_map<std::string, Entry> entries;
   };
 
@@ -1014,7 +1014,6 @@ class ShardedFingerprintCache {
   }
 
   std::array<Shard, kShards> shards_;
-  std::atomic<uint64_t> clock_{1};
 };
 
 ShardedFingerprintCache<std::vector<uint8_t>>& BoolMaskCache() {
@@ -1187,8 +1186,22 @@ void AnnotateBooleanColumnsFromSql(std::string_view sql,
 struct IoCpuMasks {
   platform::CpuSet available;
   platform::CpuSet io;
+  mutable bool widened{false};
 };
 thread_local const IoCpuMasks* current_io_masks = nullptr;
+thread_local std::optional<platform::CpuSet> current_applied_affinity;
+
+bool ApplyThreadAffinityIfChanged(const platform::CpuSet& target) {
+  if (current_applied_affinity.has_value() &&
+      *current_applied_affinity == target) {
+    return true;
+  }
+  if (!target.ApplyToCurrentThread()) {
+    return false;
+  }
+  current_applied_affinity = target;
+  return true;
+}
 
 class ScopedIoCpuAffinity {
  public:
@@ -1203,12 +1216,13 @@ class ScopedIoCpuAffinity {
       return;
     }
     masks_.available = *available;
+    current_applied_affinity = masks_.available;
     const int cpu = masks_.available.First();
     if (cpu < 0) {
       return;
     }
     masks_.io = platform::CpuSet::Single(cpu);
-    if (masks_.io.ApplyToCurrentThread()) {
+    if (ApplyThreadAffinityIfChanged(masks_.io)) {
       previous_ = current_io_masks;
       current_io_masks = &masks_;
       cpu_ = cpu;
@@ -1219,7 +1233,24 @@ class ScopedIoCpuAffinity {
       return;
     }
     current_io_masks = previous_;
-    if (!masks_.available.ApplyToCurrentThread()) {
+    if (!ApplyThreadAffinityIfChanged(masks_.available)) {
+      const int restore_errno = errno;
+      LOG(WARN) << "could not restore I/O thread CPU affinity: "
+                << ::tinylamb::platform::StrError(restore_errno);
+    }
+    if (previous_ == nullptr) {
+      current_applied_affinity.reset();
+    }
+  }
+  // Restores single-CPU I/O pinning once before blocking in epoll/kqueue when
+  // one or more inline SQL statements widened the event-loop thread during the
+  // preceding event batch (avoids 2x sched_setaffinity per pipelined message).
+  void RestoreIoAffinityIfDeferred() {
+    if (cpu_ < 0 || !masks_.widened) {
+      return;
+    }
+    masks_.widened = false;
+    if (!ApplyThreadAffinityIfChanged(masks_.io)) {
       const int restore_errno = errno;
       LOG(WARN) << "could not restore I/O thread CPU affinity: "
                 << ::tinylamb::platform::StrError(restore_errno);
@@ -1239,31 +1270,20 @@ class ScopedIoCpuAffinity {
 
 class ScopedSqlCpuAffinity {
  public:
-  ScopedSqlCpuAffinity() : masks_(current_io_masks) {
-    if ((masks_ != nullptr) && masks_->available.ApplyToCurrentThread()) {
-      current_io_masks = nullptr;
-    } else {
-      masks_ = nullptr;
-    }
-  }
-  ~ScopedSqlCpuAffinity() {
-    if (masks_ == nullptr) {
+  ScopedSqlCpuAffinity() {
+    const IoCpuMasks* masks = current_io_masks;
+    if (masks == nullptr || masks->widened) {
       return;
     }
-    if (!masks_->io.ApplyToCurrentThread()) {
-      const int restore_errno = errno;
-      LOG(WARN) << "could not restore SQL thread CPU affinity: "
-                << ::tinylamb::platform::StrError(restore_errno);
+    if (ApplyThreadAffinityIfChanged(masks->available)) {
+      masks->widened = true;
     }
-    current_io_masks = masks_;
   }
+  ~ScopedSqlCpuAffinity() = default;
   ScopedSqlCpuAffinity(const ScopedSqlCpuAffinity&) = delete;
   ScopedSqlCpuAffinity& operator=(const ScopedSqlCpuAffinity&) = delete;
   ScopedSqlCpuAffinity(ScopedSqlCpuAffinity&&) = delete;
   ScopedSqlCpuAffinity& operator=(ScopedSqlCpuAffinity&&) = delete;
-
- private:
-  const IoCpuMasks* masks_;
 };
 
 std::string ErrnoMessage(std::string_view operation) {
@@ -1991,9 +2011,8 @@ class PostgresServer::
                   << "; using " << kMaxReadWorkers;
       }
     } else {
-      read_worker_count_ =
-          std::min(kMaxReadWorkers,
-                   std::max<size_t>(1, std::thread::hardware_concurrency()));
+      read_worker_count_ = std::clamp<size_t>(
+          ParallelWorkerCount(kMaxReadWorkers), size_t{1}, kMaxReadWorkers);
     }
     if (options_.max_connections >
         std::numeric_limits<size_t>::max() / kClientTxBufferFloorBytes) {
@@ -2206,6 +2225,7 @@ class PostgresServer::
       }
     }
     while (!stopping_.load()) {
+      affinity.RestoreIoAffinityIfDeferred();
       // Bounded wait so the idle-connection and pre-auth deadline sweeps below
       // keep running even when no events arrive.
       const int count = poller_.Wait(events, poll_wait_ms);
@@ -8510,13 +8530,13 @@ class PostgresServer::
         }
         const auto preferred = static_cast<size_t>(task.client_id % count);
         chosen = preferred;
-        if (read_worker_running_[preferred] ||
-            !read_tasks_[preferred].empty()) {
-          size_t best = read_tasks_[preferred].size() +
-                        (read_worker_running_[preferred] ? 1 : 0);
+        if (read_worker_slots_[preferred]->running ||
+            !read_worker_slots_[preferred]->tasks.empty()) {
+          size_t best = read_worker_slots_[preferred]->tasks.size() +
+                        (read_worker_slots_[preferred]->running ? 1 : 0);
           for (size_t worker = 0; worker < count; ++worker) {
-            const size_t load = read_tasks_[worker].size() +
-                                (read_worker_running_[worker] ? 1 : 0);
+            const size_t load = read_worker_slots_[worker]->tasks.size() +
+                                (read_worker_slots_[worker]->running ? 1 : 0);
             if (load < best) {
               best = load;
               chosen = worker;
@@ -8524,7 +8544,7 @@ class PostgresServer::
           }
         }
         const bool potential_commit = task.potential_commit;
-        read_tasks_[chosen].push_back(std::move(task));
+        read_worker_slots_[chosen]->tasks.push_back(std::move(task));
         pending_worker_tasks_.fetch_add(1);
         if (potential_commit) {
           potential_commit_tasks_.fetch_add(1, std::memory_order_relaxed);
@@ -8543,7 +8563,7 @@ class PostgresServer::
     }
     // Quiet connections reuse a recently active worker. Busy workers steal
     // pending work after finishing, so a long query cannot pin an idle pool.
-    read_task_ready_[chosen].notify_one();
+    read_worker_slots_[chosen]->ready.notify_one();
   }
 
   void ScheduleReadQuery(Client& client,
@@ -8665,6 +8685,13 @@ class PostgresServer::
     }
     try {
       read_workers_.reserve(read_worker_count_);
+      std::vector<std::unique_ptr<ReadWorkerSlot>> slots;
+      slots.reserve(read_worker_count_);
+      for (size_t i = 0; i < read_worker_count_; ++i) {
+        slots.push_back(std::make_unique<ReadWorkerSlot>());
+      }
+      std::scoped_lock lock(read_task_mutex_);
+      read_worker_slots_ = std::move(slots);
     } catch (...) {
       read_worker_count_ = 0;
       deferred_commits_enabled_.store(false, std::memory_order_release);
@@ -8803,8 +8830,8 @@ class PostgresServer::
       std::scoped_lock lock(read_task_mutex_);
       read_workers_stopping_ = true;
     }
-    for (auto& ready : read_task_ready_) {
-      ready.notify_all();
+    for (auto& slot : read_worker_slots_) {
+      slot->ready.notify_all();
     }
     for (std::thread& worker : read_workers_) {
       if (worker.joinable()) {
@@ -8848,26 +8875,27 @@ class PostgresServer::
       {
         std::unique_lock lock(read_task_mutex_);
         const auto pending = [&] {
-          return std::ranges::any_of(
-              read_tasks_, [](const auto& queue) { return !queue.empty(); });
+          return std::ranges::any_of(read_worker_slots_, [](const auto& slot) {
+            return !slot->tasks.empty();
+          });
         };
-        read_task_ready_[worker].wait(
+        read_worker_slots_[worker]->ready.wait(
             lock, [&] { return read_workers_stopping_ || pending(); });
         if (read_workers_stopping_ && !pending()) {
           return;
         }
         size_t owner = worker;
-        if (read_tasks_[owner].empty()) {
-          for (size_t other = 0; other < read_tasks_.size(); ++other) {
-            if (!read_tasks_[other].empty()) {
+        if (read_worker_slots_[owner]->tasks.empty()) {
+          for (size_t other = 0; other < read_worker_slots_.size(); ++other) {
+            if (!read_worker_slots_[other]->tasks.empty()) {
               owner = other;
               break;
             }
           }
         }
-        task = std::move(read_tasks_[owner].front());
-        read_tasks_[owner].pop_front();
-        read_worker_running_[worker] = true;
+        task = std::move(read_worker_slots_[owner]->tasks.front());
+        read_worker_slots_[owner]->tasks.pop_front();
+        read_worker_slots_[worker]->running = true;
       }
       if (task.cleanup_only) {
         if (task.session) {
@@ -8881,14 +8909,14 @@ class PostgresServer::
         pending_worker_tasks_.fetch_sub(1);
         {
           std::scoped_lock lock(read_task_mutex_);
-          read_worker_running_[worker] = false;
+          read_worker_slots_[worker]->running = false;
         }
         continue;
       }
       // The admission count includes pending durability replies: a writer
       // waiting for its barrier must retain CPU headroom for its next step.
-      const size_t cpu_slots = std::max<size_t>(
-          8, static_cast<size_t>(std::thread::hardware_concurrency()));
+      const size_t cpu_slots =
+          std::max<size_t>(1, ParallelWorkerCount(kMaxReadWorkers));
       ScopedQueryParallelismBudget parallelism(
           &pending_worker_tasks_, cpu_slots, &active_read_queries_);
       const auto execution_begin =
@@ -9006,7 +9034,7 @@ class PostgresServer::
 
       {
         std::scoped_lock lock(read_task_mutex_);
-        read_worker_running_[worker] = false;
+        read_worker_slots_[worker]->running = false;
       }
       struct PotentialCommitGuard {
         bool& active;
@@ -10098,16 +10126,20 @@ class PostgresServer::
   // docs/lock_order.md -- no storage/txn latch is ever held under them):
   // every acquisition of durability_mutex_, read_task_mutex_, and
   // read_completion_mutex_ is in its own scope with no nested lock edges.
-  std::mutex durability_mutex_;
-  std::mutex read_task_mutex_;
-  std::mutex read_completion_mutex_;
+  struct alignas(64) ReadWorkerSlot {
+    std::condition_variable ready;
+    std::deque<ReadTask> tasks;
+    bool running{false};
+  };
+  alignas(64) std::mutex durability_mutex_;
+  alignas(64) std::mutex read_task_mutex_;
+  alignas(64) std::mutex read_completion_mutex_;
   std::condition_variable durability_ready_;
   std::unordered_map<platform::SocketFd, Client> clients_;
   std::deque<ReadCompletion> durability_tasks_;
   PostgresServerOptions options_;
   std::deque<ReadCompletion> read_completions_;
-  std::array<std::condition_variable, kMaxReadWorkers> read_task_ready_;
-  std::array<std::deque<ReadTask>, kMaxReadWorkers> read_tasks_;
+  std::vector<std::unique_ptr<ReadWorkerSlot>> read_worker_slots_;
   // Seeded in the Impl ctor body: std::random_device can throw (entropy
   // exhaustion), and a member initializer would let that escape the ctor —
   // bypassing the startup_error_ reporting contract every other failure uses.
@@ -10128,7 +10160,6 @@ class PostgresServer::
   [[maybe_unused]] bool listener_shed_due_to_fd_pressure_{false};
   std::atomic<bool> stopping_{false};
   bool read_workers_stopping_{false};
-  std::array<bool, 16> read_worker_running_{};
 };
 
 PostgresServer::PostgresServer(const std::string& database_path,
