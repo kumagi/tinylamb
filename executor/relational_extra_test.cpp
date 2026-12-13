@@ -1,19 +1,26 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
+#include "common/test_util.hpp"
 #include "executor/batch_nested_loop_join.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/detail/grouped_numeric_hash.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/merge_join.hpp"
 #include "executor/parallel_merge_join.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
@@ -222,6 +229,44 @@ TEST(RelationSpillOrderExtraTest, SpilledShardFollowsDestinationPrefix) {
     EXPECT_EQ(file->ForEachRow(visit), Status::kSuccess);
   }
   EXPECT_EQ(actual, (std::vector<int64_t>{1, 2, 3, 4, 5}));
+}
+
+TEST(RelationSpillOrderExtraTest, SpillFailureLatchesWithoutRetryStorm) {
+  const std::filesystem::path blocker =
+      std::filesystem::temp_directory_path() /
+      ("relation_spill_blocker_" + RandomString(12));
+  {
+    std::ofstream out(blocker);
+    ASSERT_TRUE(out.good());
+  }
+  const ScopeExit cleanup([&]() {
+    std::error_code ec;
+    std::filesystem::remove(blocker, ec);
+  });
+  const std::string bad_temp = (blocker / "nested").string();
+  const ScopedEnvVar temp_override("TINYLAMB_TEMP", bad_temp.c_str());
+
+  const size_t saved_limit = QueryMemoryBudget::Global().Limit();
+  const ScopeExit restore_budget([saved_limit]() {
+    QueryMemoryBudget::Global().ResetForTest(saved_limit);
+  });
+  QueryMemoryBudget::Global().ResetForTest(size_t{4096});
+
+  relational_detail::ExecutionRuntime runtime;
+  relational_detail::Relation rel(&runtime);
+  const std::string payload(256, 'a');
+
+  constexpr size_t kInsertRows = 2000;
+  for (size_t i = 0; i < kInsertRows; ++i) {
+    rel.AddRow(
+        Row({Value(static_cast<int64_t>(i)), Value(std::string(payload))}));
+  }
+  rel.EnsureSpill();
+
+  EXPECT_NE(rel.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(runtime.relation_spills, 1U);
+  EXPECT_LT(rel.TotalRows(), kInsertRows);
+  EXPECT_EQ(rel.ForEachRow([](const Row&) {}), rel.GetStatus());
 }
 
 TEST(GroupedNumericHashExtraTest, RejectedBeginDisablesMatchesAndPush) {

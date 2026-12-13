@@ -2516,15 +2516,14 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         StatementUsesOnlyScopes(context, *statement.Sources()[0].query, {},
                                 ctes);
     if (statement.Sources().empty() ||
-        std::ranges::any_of(statement.Sources(),
-                            [allow_derived_unnest](const SelectSource& source) {
-                              return (!allow_derived_unnest &&
-                                      source.query != nullptr) ||
-                                     source.unnest != nullptr ||
-                                     source.is_lateral ||
-                                     source.sample.has_value() ||
-                                     source.vector_search.has_value();
-                            }) ||
+        std::ranges::any_of(
+            statement.Sources(),
+            [allow_derived_unnest](const SelectSource& source) {
+              return (!allow_derived_unnest && source.query != nullptr) ||
+                     source.unnest != nullptr || source.is_lateral ||
+                     source.sample.has_value() ||
+                     source.vector_search.has_value();
+            }) ||
         !statement.UnionAll().empty() ||
         statement.GetSetOperationTree() != nullptr || statement.Qualify() ||
         HasWindowFunctions(statement) ||
@@ -3599,6 +3598,12 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
               !source.EnsureRowsMaterialized().ok()) {
             return std::nullopt;
           }
+          // EnsureRowsMaterialized() may stream directly into a SpillFile and
+          // leave InMemoryRows() empty while returning kSuccess. Never index
+          // build_vector[ri] across spilled or under-sized buffers.
+          if (source.HasSpill() || source.InMemoryRows().size() < build_rows) {
+            return std::nullopt;
+          }
           std::vector<BuildWorker> build_workers(workers);
           for (BuildWorker& local : build_workers) {
             local.int_groups.set_use_flat(use_flat_groups);
@@ -3626,7 +3631,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                       }
                       const size_t begin = ci * chunk_rows;
                       const size_t end =
-                          std::min(build_rows, begin + chunk_rows);
+                          std::min({build_rows, build_vector.size(),
+                                    begin + chunk_rows});
                       for (size_t ri = begin; ri < end; ++ri) {
                         const Row& row = build_vector[ri];
                         if (HasNullKey(row, created->local_columns)) {
@@ -4212,8 +4218,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       }
       created->exists_key_set = true;
     } else if (!generalized_residual_unnest && quantified_probe != nullptr &&
-               quantified_answer != nullptr &&
-               !exists_only &&
+               quantified_answer != nullptr && !exists_only &&
                !SubqueryEnvDisabled(
                    "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY") &&
                !aggregate_only &&
@@ -4293,8 +4298,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       created->quantified_value_type = proj_type;
       created->has_quantified_int_summaries = true;
     } else if (!generalized_residual_unnest && scalar_answer != nullptr &&
-               scalar_error != nullptr &&
-               !exists_only && quantified_probe == nullptr &&
+               scalar_error != nullptr && !exists_only &&
+               quantified_probe == nullptr &&
                !SubqueryEnvDisabled("TINYLAMB_DISABLE_DEMAND_SCALAR") &&
                !aggregate_only &&
                std::ranges::all_of(

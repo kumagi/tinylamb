@@ -382,6 +382,9 @@ void Relation::ReleaseCharge() {
 }
 
 void Relation::EnsureSpill() {
+  if (spill_error_ != Status::kSuccess) {
+    return;
+  }
   if (columnar != nullptr || shared_rows != nullptr) {
     if (EnsureRowsMaterializedChecked() != Status::kSuccess) {
       return;
@@ -463,6 +466,9 @@ void Relation::AddRow(Row row) {
 
 void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
                                    size_t flush_granularity) {
+  if (spill_error_ != Status::kSuccess) {
+    return;
+  }
   if (columnar != nullptr || shared_rows != nullptr) {
     // T4539: on materialization failure keep the columnar/shared side intact
     // and drop the incoming row: the failure is latched in spill_error_, so
@@ -485,17 +491,14 @@ void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
       EnsureSpill();
     }
     if (!spill_tail_) {
-      // EnsureSpill failed (e.g. disk quota).  Keep rows in memory.
+      // EnsureSpill failed (e.g. disk quota). Latch the sticky error and drop
+      // incoming rows instead of retrying EnsureSpill() on every subsequent row
+      // (O(N^2) disk write storm) or accumulating unbounded RAM via
+      // ReserveForced().
       if (spill_error_ == Status::kSuccess) {
-        spill_error_ = StatusError(StatusCode::kNoSpace,
-                                   "relation spill failed; keeping rows in "
-                                   "memory");
+        spill_error_ =
+            StatusError(StatusCode::kNoSpace, "relation spill failed");
       }
-      charged_bytes_ += bytes;
-      pending_charge_ += bytes;
-      FlushPendingCharge();
-      rows.push_back(std::move(row));
-      peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
       return;
     }
     if (Status append = spill_tail_->Append(row); append != Status::kSuccess) {
@@ -740,6 +743,9 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
       }
     } else {
       out->MergeInMemoryShard(std::move(shard));
+      if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
+        first_error = out->GetStatus();
+      }
       shard.ResetContents();  // NOLINT(bugprone-use-after-move)
     }
   }

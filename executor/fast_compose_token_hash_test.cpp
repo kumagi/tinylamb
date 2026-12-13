@@ -30,8 +30,8 @@ namespace tinylamb {
 namespace {
 
 TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
-  Schema schema("t", {Column("a", ValueType::kInt64),
-                      Column("b", ValueType::kInt64)});
+  Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
 
   // Prepare 1024 input rows.
   constexpr size_t kRows = 1024;
@@ -129,8 +129,8 @@ TEST(FastComposeTest, StructuralStencilCacheReusesCompiledNativeCode) {
   const double off_ms =
       std::chrono::duration<double, std::milli>(t3 - t2).count();
   std::cout << "[FastCompose Microbench 20 distinct-constant JIT compiles] "
-            << "FastCompose=" << fc_ms << "ms vs Cold LLVM=" << off_ms
-            << "ms (" << (off_ms / std::max(0.001, fc_ms))
+            << "FastCompose=" << fc_ms << "ms vs Cold LLVM=" << off_ms << "ms ("
+            << (off_ms / std::max(0.001, fc_ms))
             << "x speedup, hits=" << fc_stats.stencil_hits
             << " misses=" << fc_stats.stencil_misses << ")\n";
 }
@@ -152,8 +152,9 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
   auto make_dict_rel = [&](const std::string& name, size_t nrows,
                            bool share_dict) {
     relational_detail::Relation rel(ctx.execution_runtime());
-    rel.schema = Schema(name, {Column(ColumnName(name, "k"), ValueType::kVarChar),
-                               Column(ColumnName(name, "v"), ValueType::kInt64)});
+    rel.schema =
+        Schema(name, {Column(ColumnName(name, "k"), ValueType::kVarChar),
+                      Column(ColumnName(name, "v"), ValueType::kInt64)});
     auto tbl = std::make_shared<relational_detail::ColumnarTable>();
     relational_detail::ColumnarChunk ch;
     ch.rows = nrows;
@@ -237,8 +238,9 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
   }
   auto make_big_rel = [&](const std::string& name, size_t nrows) {
     relational_detail::Relation rel(ctx.execution_runtime());
-    rel.schema = Schema(name, {Column(ColumnName(name, "k"), ValueType::kVarChar),
-                               Column(ColumnName(name, "v"), ValueType::kInt64)});
+    rel.schema =
+        Schema(name, {Column(ColumnName(name, "k"), ValueType::kVarChar),
+                      Column(ColumnName(name, "v"), ValueType::kInt64)});
     auto tbl = std::make_shared<relational_detail::ColumnarTable>();
     relational_detail::ColumnarChunk ch;
     ch.rows = nrows;
@@ -302,8 +304,120 @@ TEST(TokenHashJoinTest, SameAndCrossDictDirectTokenHashParityAndSpeed) {
   const double off_ms =
       std::chrono::duration<double, std::milli>(t2 - t1).count() / kIters;
   std::cout << "[Compressed-Token Direct Hash Microbench 16Kx131K nd=16384] "
-            << "TokenHash=" << on_ms << "ms vs StringHash=" << off_ms
-            << "ms (" << (off_ms / std::max(0.001, on_ms)) << "x speedup)\n";
+            << "TokenHash=" << on_ms << "ms vs StringHash=" << off_ms << "ms ("
+            << (off_ms / std::max(0.001, on_ms)) << "x speedup)\n";
+
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(TokenHashJoinTest, ParallelSameDictBuildAndOutOfRangeCodeSafety) {
+  const std::string db_path = "token_hash_par_oob-" + RandomString(12);
+  auto db = Database::Create(db_path).MoveValue();
+  TransactionContext ctx = db->BeginContext();
+
+  auto shared_dict = std::make_shared<LSTableColumnDictionary>();
+  shared_dict->active = true;
+  shared_dict->value_type = ValueType::kVarChar;
+  constexpr uint32_t kNd = 256U;
+  for (uint32_t d = 0; d < kNd; ++d) {
+    shared_dict->entries.push_back("shared_token_key_" + std::to_string(d));
+  }
+
+  auto make_rel = [&](const std::string& name, size_t nrows,
+                      std::shared_ptr<LSTableColumnDictionary> dict_owner,
+                      bool has_null_flag, bool inject_oob_codes) {
+    relational_detail::Relation rel(ctx.execution_runtime());
+    rel.schema =
+        Schema(name, {Column(ColumnName(name, "k"), ValueType::kVarChar),
+                      Column(ColumnName(name, "v"), ValueType::kInt64)});
+    auto tbl = std::make_shared<relational_detail::ColumnarTable>();
+    relational_detail::ColumnarChunk ch;
+    ch.rows = nrows;
+    ch.columns.resize(2);
+
+    auto& kcol = ch.columns[0];
+    kcol.type = ValueType::kVarChar;
+    kcol.is_uniform = true;
+    kcol.encoding = relational_detail::ColumnarColumn::Encoding::kDictionary;
+    kcol.has_null = has_null_flag;
+    kcol.dict = dict_owner.get();
+    kcol.encoding_owner = std::move(dict_owner);
+    kcol.dict_codes.resize(nrows);
+
+    auto& vcol = ch.columns[1];
+    vcol.type = ValueType::kInt64;
+    vcol.is_uniform = true;
+    vcol.encoding = relational_detail::ColumnarColumn::Encoding::kFlat;
+    vcol.ints.resize(nrows);
+
+    for (size_t r = 0; r < nrows; ++r) {
+      if (inject_oob_codes && (r % 97U == 0U)) {
+        kcol.dict_codes[r] = kNd + 5U;
+      } else if (inject_oob_codes && (r % 101U == 0U)) {
+        kcol.dict_codes[r] = relational_detail::ColumnarColumn::kNullDictCode;
+      } else {
+        kcol.dict_codes[r] = static_cast<uint32_t>(r % kNd);
+      }
+      vcol.ints[r] = static_cast<int64_t>(r);
+    }
+    tbl->AppendChunk(std::move(ch));
+    rel.SetColumnarTable(std::move(tbl), false);
+    return rel;
+  };
+
+  auto run_join = [&](relational_detail::Relation& probe,
+                      relational_detail::Relation& build) -> size_t {
+    relational_detail::Relation seed(ctx.execution_runtime());
+    auto res = relational_detail::TryColumnarHashJoin(
+        ctx, probe, build, /*flip=*/false, false, false, false, false, {0}, {0},
+        {0}, {0}, {}, std::nullopt, nullptr, seed);
+    EXPECT_TRUE(res.HasValue());
+    EXPECT_TRUE(res.Value().has_value());
+    return res.Value()->TotalRows();
+  };
+
+  // Large build (>= 16384) exercises parallel sharded token_heads build and
+  // verifies out-of-range dict codes are rejected even when has_null == false.
+  constexpr size_t kLargeRows = 20000;
+  auto probe_same =
+      make_rel("p", kLargeRows, shared_dict, /*has_null_flag=*/false,
+               /*inject_oob_codes=*/true);
+  auto build_same =
+      make_rel("b", kLargeRows, shared_dict, /*has_null_flag=*/false,
+               /*inject_oob_codes=*/true);
+
+  const size_t par_token_rows = run_join(probe_same, build_same);
+  size_t par_str_rows = 0;
+  {
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
+    par_str_rows = run_join(probe_same, build_same);
+  }
+
+  EXPECT_GT(par_token_rows, 0U);
+  EXPECT_EQ(par_token_rows, par_str_rows);
+
+  // Large cross-dictionary join must keep parity with
+  // TINYLAMB_DISABLE_TOKEN_HASH.
+  auto other_dict = std::make_shared<LSTableColumnDictionary>();
+  other_dict->active = true;
+  other_dict->value_type = ValueType::kVarChar;
+  for (int d = static_cast<int>(kNd) - 1; d >= 0; --d) {
+    other_dict->entries.push_back("shared_token_key_" + std::to_string(d));
+  }
+  auto build_cross =
+      make_rel("bc", kLargeRows, other_dict, /*has_null_flag=*/false,
+               /*inject_oob_codes=*/true);
+
+  const size_t cross_on_rows = run_join(probe_same, build_cross);
+  size_t cross_off_rows = 0;
+  {
+    const ScopedEnvVar disable("TINYLAMB_DISABLE_TOKEN_HASH", "1");
+    cross_off_rows = run_join(probe_same, build_cross);
+  }
+
+  EXPECT_GT(cross_on_rows, 0U);
+  EXPECT_EQ(cross_on_rows, cross_off_rows);
 
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   db->DeleteAll();

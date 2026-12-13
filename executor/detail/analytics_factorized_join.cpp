@@ -1450,13 +1450,18 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
       (key_type == ValueType::kInt64 || key_type == ValueType::kDate);
 
   // Adaptive Factorization Using Linear-Chained Hash Tables (CIDR 2025):
-  // For single-int64-payload INNER grouped joins with 0 or 1 int64/date probe
-  // group key, build a LinearChainedHashTable over the build side and
-  // adaptively choose lazy per-chain cached factorization (ShouldFactorize)
-  // versus collision-free flat chain traversal.
-  const bool lcht_enabled =
-      ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION") == nullptr;
+  // Opt-in only (`TINYLAMB_ENABLE_LINEAR_CHAINED_FACTORIZATION=1`) because this
+  // path runs single-threaded and unbudgeted, preempting the parallel / JIT
+  // collapsed-probe path below when left enabled by default.
+  const bool lcht_enabled = [] {
+    const auto is_truthy = [](const char* name) {
+      const char* env = ::tinylamb::platform::GetEnv(name);
+      return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+             std::string_view(env) != "false";
+    };
+    return is_truthy("TINYLAMB_ENABLE_LINEAR_CHAINED_FACTORIZATION") &&
+           !is_truthy("TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION");
+  }();
   if (lcht_enabled && join_type == JoinType::kInner && is_int_join_key &&
       build_rel.TotalRows() > 0 && n_build_aggs > 0 &&
       fusion->group_keys.size() <= 1) {

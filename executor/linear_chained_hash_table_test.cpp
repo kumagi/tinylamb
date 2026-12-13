@@ -274,7 +274,8 @@ TEST(LinearChainedHashTableTest, CyclicTriangleIntersectionParity) {
   EXPECT_GT(lcht_triangles, 0U);
 }
 
-TEST(LinearChainedHashTableTest, RealSqlGroupedJoinAdaptiveFactorizationParity) {
+TEST(LinearChainedHashTableTest,
+     RealSqlGroupedJoinAdaptiveFactorizationParity) {
   const std::string prefix =
       "lcht_real_sql_test_" +
       std::to_string(
@@ -336,16 +337,45 @@ TEST(LinearChainedHashTableTest, RealSqlGroupedJoinAdaptiveFactorizationParity) 
     return rows;
   };
 
-  relational_detail::ResetLinearChainedFactorizedJoinHitsForTest();
-  const std::vector<Row> lcht_grouped = run_query(q_grouped);
-  const std::vector<Row> lcht_grouped_jkey = run_query(q_grouped_jkey);
-  const std::vector<Row> lcht_scalar = run_query(q_scalar);
-  EXPECT_GE(relational_detail::LinearChainedFactorizedJoinHitsForTest(), 2U);
-  EXPECT_FALSE(lcht_grouped.empty());
-  EXPECT_FALSE(lcht_grouped_jkey.empty());
-  EXPECT_EQ(lcht_scalar.size(), 1U);
+  // Default must be OFF so the single-threaded LCHT path does not preempt the
+  // parallel/JIT collapsed-probe path.
+  {
+    ScopedEnvVar unset_enable("TINYLAMB_ENABLE_LINEAR_CHAINED_FACTORIZATION",
+                              nullptr);
+    ScopedEnvVar unset_disable("TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION",
+                               nullptr);
+    relational_detail::ResetLinearChainedFactorizedJoinHitsForTest();
+    const std::vector<Row> default_grouped = run_query(q_grouped);
+    const std::vector<Row> default_grouped_jkey = run_query(q_grouped_jkey);
+    const std::vector<Row> default_scalar = run_query(q_scalar);
+    EXPECT_EQ(relational_detail::LinearChainedFactorizedJoinHitsForTest(), 0U);
+    EXPECT_FALSE(default_grouped.empty());
+    EXPECT_FALSE(default_grouped_jkey.empty());
+    EXPECT_EQ(default_scalar.size(), 1U);
+  }
 
-  // Compare bit-for-bit against standard collapsed join (LCHT disabled).
+  // Opt-in via TINYLAMB_ENABLE_LINEAR_CHAINED_FACTORIZATION=1 must activate
+  // and match bit-for-bit against standard collapsed and general join paths.
+  std::vector<Row> lcht_grouped;
+  std::vector<Row> lcht_grouped_jkey;
+  std::vector<Row> lcht_scalar;
+  {
+    ScopedEnvVar enable_lcht("TINYLAMB_ENABLE_LINEAR_CHAINED_FACTORIZATION",
+                             "1");
+    ScopedEnvVar unset_disable("TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION",
+                               nullptr);
+    relational_detail::ResetLinearChainedFactorizedJoinHitsForTest();
+    lcht_grouped = run_query(q_grouped);
+    lcht_grouped_jkey = run_query(q_grouped_jkey);
+    lcht_scalar = run_query(q_scalar);
+    EXPECT_GE(relational_detail::LinearChainedFactorizedJoinHitsForTest(), 2U);
+    EXPECT_FALSE(lcht_grouped.empty());
+    EXPECT_FALSE(lcht_grouped_jkey.empty());
+    EXPECT_EQ(lcht_scalar.size(), 1U);
+  }
+
+  // Compare bit-for-bit against standard collapsed join (default OFF / LCHT
+  // disabled).
   {
     ScopedEnvVar disable_lcht("TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION",
                               "1");

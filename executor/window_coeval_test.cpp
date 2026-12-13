@@ -87,10 +87,9 @@ class WindowCoEvalTest : public ::testing::Test {
 };
 
 TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
-  const Schema schema("t", {Column("g", ValueType::kInt64),
-                            Column("ts", ValueType::kInt64),
-                            Column("v", ValueType::kInt64),
-                            Column("d", ValueType::kDouble)});
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+            Column("v", ValueType::kInt64), Column("d", ValueType::kDouble)});
   auto rng = SeededTestRng<std::mt19937_64>(12345);
   std::vector<Row> rows;
   rows.reserve(2048);
@@ -101,9 +100,8 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
         (i % 23 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 15));
     Value v =
         (i % 13 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 200) - 50);
-    Value d = (i % 17 == 0)
-                  ? Value()
-                  : Value(static_cast<double>(rng() % 1000) * 0.25);
+    Value d = (i % 17 == 0) ? Value()
+                            : Value(static_cast<double>(rng() % 1000) * 0.25);
     rows.emplace_back(Row({g, ts, v, d}));
   }
 
@@ -155,9 +153,9 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
 }
 
 TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
-  const Schema schema("ov", {Column("g", ValueType::kInt64),
-                             Column("ts", ValueType::kInt64),
-                             Column("v", ValueType::kInt64)});
+  const Schema schema(
+      "ov", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
   std::vector<Row> rows = {
       Row({Value(int64_t{1}), Value(int64_t{1}),
            Value(std::numeric_limits<int64_t>::max())}),
@@ -177,20 +175,58 @@ TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
   EXPECT_NE(s_coeval, Status::kSuccess);
 }
 
+TEST_F(WindowCoEvalTest,
+       CumeDistFinalRowIsExactlyOneForReciprocalInexactSizes) {
+  const Schema schema(
+      "cd", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64)});
+  auto w_cume = MakeWindow("CUME_DIST", "", true, false);
+  auto w_rn = MakeWindow("ROW_NUMBER", "", true, false);
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {w_cume.get(),
+                                                                 w_rn.get()};
+
+  for (const size_t part_size :
+       {size_t{29}, size_t{49}, size_t{59}, size_t{98}}) {
+    SCOPED_TRACE(part_size);
+    std::vector<Row> rows;
+    rows.reserve(part_size);
+    for (size_t i = 0; i < part_size; ++i) {
+      rows.emplace_back(
+          Row({Value(int64_t{1}), Value(static_cast<int64_t>(i))}));
+    }
+
+    std::vector<std::vector<Value>> legacy_out;
+    std::vector<std::vector<Value>> coeval_out;
+    ASSERT_EQ(
+        relational_detail::ComputeWindowColumns(
+            *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+        Status::kSuccess);
+    ASSERT_EQ(
+        relational_detail::ComputeWindowColumns(*context_, ptrs, rows, schema,
+                                                nullptr, {}, &coeval_out, true),
+        Status::kSuccess);
+
+    ASSERT_EQ(coeval_out[0].size(), part_size);
+    for (size_t r = 0; r < part_size; ++r) {
+      EXPECT_EQ(coeval_out[0][r], legacy_out[0][r]) << "r=" << r;
+    }
+    ASSERT_EQ(coeval_out[0][part_size - 1].type, ValueType::kDouble);
+    EXPECT_EQ(coeval_out[0][part_size - 1].value.double_value, 1.0);
+  }
+}
+
 TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
   constexpr size_t kNumRows = 200000;
   constexpr int64_t kNumPartitions = 2000;
-  const Schema schema("bench", {Column("g", ValueType::kInt64),
-                                Column("ts", ValueType::kInt64),
-                                Column("v", ValueType::kInt64)});
+  const Schema schema(
+      "bench", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+                Column("v", ValueType::kInt64)});
   auto rng = SeededTestRng<std::mt19937_64>(777);
   std::vector<Row> rows;
   rows.reserve(kNumRows);
   for (size_t i = 0; i < kNumRows; ++i) {
-    rows.emplace_back(
-        Row({Value(static_cast<int64_t>(rng() % kNumPartitions)),
-             Value(static_cast<int64_t>(rng() % 500)),
-             Value(static_cast<int64_t>(rng() % 10000))}));
+    rows.emplace_back(Row({Value(static_cast<int64_t>(rng() % kNumPartitions)),
+                           Value(static_cast<int64_t>(rng() % 500)),
+                           Value(static_cast<int64_t>(rng() % 10000))}));
   }
 
   // 8 window functions mixing ROW_NUMBER, RANK, DENSE_RANK, ROWS prefix,

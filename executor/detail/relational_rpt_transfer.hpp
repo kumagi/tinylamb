@@ -46,6 +46,12 @@ struct RelationalRptTransferResult {
   size_t backward_edges_executed{0};
 };
 
+// Builds a selectivity-ordered ScanRuntimeFilter binding from candidate RPT
+// filters matching `proj`, skipping empty and dynamically bypassed filters.
+ScanRuntimeFilter BuildScanBindingFromRptFilters(
+    const std::vector<RelationalRptFilter>& filters,
+    const std::vector<slot_t>& proj);
+
 // Executes Robust Predicate Transfer (Forward + Backward) over the inner-join
 // graph of `statement` before `BuildInput` materializes base tables.
 // Respects `TINYLAMB_DISABLE_RPT` and `TINYLAMB_DISABLE_RPT_BACKWARD`.

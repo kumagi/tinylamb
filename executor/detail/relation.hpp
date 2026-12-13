@@ -131,8 +131,9 @@ struct Relation {
 
   void AddRow(Row row);
   void AddRowWithKnownBytes(Row row, size_t bytes, size_t flush_granularity) {
-    if (columnar == nullptr && shared_rows == nullptr && !spill &&
-        !spill_tail_ && extra_spills.empty() &&
+    if (spill_error_ == Status::kSuccess && columnar == nullptr &&
+        shared_rows == nullptr && !spill && !spill_tail_ &&
+        extra_spills.empty() &&
         (charged_bytes_ + bytes <= kMaxResidentRelationBytes ||
          charged_bytes_ + bytes <= MaxResidentRelationBytes()) &&
         QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_) &&

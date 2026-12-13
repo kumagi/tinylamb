@@ -38,6 +38,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/partitioned_aggregate_internal.hpp"
 #include "executor/detail/planning_heuristics.hpp"
+#include "executor/detail/zippy_topk_agg.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/collation.hpp"
 #include "expression/pax_jit.hpp"
@@ -6740,6 +6741,9 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
 
 StatusOr<std::optional<Relation>> TryRunZippyTopKAggregateRequest(
     const PartitionedColumnarAggRequest& req) {
+  if (!IsZippyTopKEnabled()) {
+    return std::optional<Relation>{};
+  }
   if (req.candidate_blocks.empty() || req.key_specs.size() != 1 ||
       !req.stmt.HasLimit() || req.stmt.Limit() == 0 ||
       req.order_bindings.empty() || !req.positional_having.empty() ||

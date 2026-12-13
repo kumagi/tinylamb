@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1572,14 +1573,26 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         fact_may_have_strings = true;
       }
       const size_t ndims = dimensions.size();
-      // Dense array probes are already cheap. Only prefilter stars with
-      // at least two sparse PK maps, and only when the scratch space fits.
+      // PVLDB 2025 Parachute prefilter: opt-in only
+      // (`TINYLAMB_ENABLE_PARACHUTE_FILTER=1`) because the 4-bit nibble mask
+      // saturates rapidly at high cardinality and adds per-chunk overhead.
+      const bool parachute_enabled = [] {
+        const auto is_truthy = [](const char* name) {
+          const char* env = ::tinylamb::platform::GetEnv(name);
+          return env != nullptr && env[0] != '\0' &&
+                 std::string_view(env) != "0" &&
+                 std::string_view(env) != "false";
+        };
+        return is_truthy("TINYLAMB_ENABLE_PARACHUTE_FILTER") &&
+               !is_truthy("TINYLAMB_DISABLE_PARACHUTE_FILTER");
+      }();
       std::array<ParachuteKeyMask, 8> allowed{};
       auto fingerprint_charge =
-          total >= 512 && std::ranges::count_if(dimensions,
-                                                [](const Dimension& d) {
-                                                  return d.dense_rows.empty();
-                                                }) >= 2
+          parachute_enabled && total >= 512 &&
+                  std::ranges::count_if(dimensions,
+                                        [](const Dimension& d) {
+                                          return d.dense_rows.empty();
+                                        }) >= 2
               ? TryReserveQueryMemory(workers * kColumnarChunkRows *
                                       (2 * sizeof(uint16_t) + sizeof(uint32_t)))
               : nullptr;

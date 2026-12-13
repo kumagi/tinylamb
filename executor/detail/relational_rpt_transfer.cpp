@@ -2,11 +2,14 @@
 #include "executor/detail/relational_rpt_transfer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,6 +70,8 @@ void ObserveRelationIntColumn(const Relation& rel, slot_t col_idx,
   }
 }
 
+}  // namespace
+
 ScanRuntimeFilter BuildScanBindingFromRptFilters(
     const std::vector<RelationalRptFilter>& filters,
     const std::vector<slot_t>& proj) {
@@ -74,32 +79,40 @@ ScanRuntimeFilter BuildScanBindingFromRptFilters(
   if (filters.empty()) {
     return binding;
   }
-  // RPT+ selectivity-ordered probing: prefer RejectAll, then lowest observed
-  // runtime pass rate (if already sampled), then smallest DistinctKeys.
-  // Skip filters already proven unselective and dynamically bypassed.
-  std::vector<size_t> order(filters.size());
+  // RPT+ selectivity-ordered probing: prefer RejectAll, then sampled filters
+  // ordered by lowest observed runtime pass rate, then unsampled filters
+  // ordered by smallest DistinctKeys. Snapshot keys up front so the sort
+  // comparator is a strict total order even if RuntimeFilterGroup counters
+  // update concurrently.
+  struct OrderKey {
+    bool not_reject_all{true};
+    bool unsampled{true};
+    double pass_rate{0.0};
+    size_t distinct_keys{std::numeric_limits<size_t>::max()};
+    size_t index{0};
+  };
+  std::vector<OrderKey> order;
+  order.reserve(filters.size());
   for (size_t i = 0; i < filters.size(); ++i) {
-    order[i] = i;
+    const auto& g = filters[i].group;
+    const double raw_rate = g ? g->ObservedPassRate() : -1.0;
+    const bool sampled = raw_rate >= 0.0 && std::isfinite(raw_rate);
+    order.push_back(OrderKey{
+        .not_reject_all = !(g && g->RejectsAll()),
+        .unsampled = !sampled,
+        .pass_rate = sampled ? raw_rate : 0.0,
+        .distinct_keys =
+            g ? g->DistinctKeys() : std::numeric_limits<size_t>::max(),
+        .index = i,
+    });
   }
-  std::ranges::sort(order, [&](size_t a, size_t b) {
-    const auto& fa = filters[a].group;
-    const auto& fb = filters[b].group;
-    const bool ra = fa && fa->RejectsAll();
-    const bool rb = fb && fb->RejectsAll();
-    if (ra != rb) {
-      return ra > rb;
-    }
-    const double pa = fa ? fa->ObservedPassRate() : -1.0;
-    const double pb = fb ? fb->ObservedPassRate() : -1.0;
-    if (pa >= 0.0 && pb >= 0.0 && pa != pb) {
-      return pa < pb;
-    }
-    const size_t da = fa ? fa->DistinctKeys() : SIZE_MAX;
-    const size_t db = fb ? fb->DistinctKeys() : SIZE_MAX;
-    return da < db;
+  std::ranges::sort(order, [](const OrderKey& a, const OrderKey& b) {
+    return std::tie(a.not_reject_all, a.unsampled, a.pass_rate, a.distinct_keys,
+                    a.index) < std::tie(b.not_reject_all, b.unsampled,
+                                        b.pass_rate, b.distinct_keys, b.index);
   });
-  for (const size_t fi : order) {
-    const RelationalRptFilter& rf = filters[fi];
+  for (const OrderKey& key : order) {
+    const RelationalRptFilter& rf = filters[key.index];
     if (!rf.group || rf.group->empty() || rf.group->IsDynamicallyBypassed()) {
       continue;
     }
@@ -122,8 +135,6 @@ ScanRuntimeFilter BuildScanBindingFromRptFilters(
   }
   return binding;
 }
-
-}  // namespace
 
 StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
     TransactionContext& context, const SelectStatement& statement,
@@ -154,8 +165,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
   size_t largest_unpred_base_rows = 0;
   std::vector<RptGraphNode> nodes(n);
   for (size_t i = 0; i < n; ++i) {
-    const bool is_direct_base =
-        base_sources[i] && !deferred_derived[i] && !statement.Sources()[i].sample;
+    const bool is_direct_base = base_sources[i] && !deferred_derived[i] &&
+                                !statement.Sources()[i].sample;
     const bool is_loaded_in_mem = loaded[i] && !relations[i].HasSpill();
     nodes[i].eligible_src = is_loaded_in_mem || is_direct_base;
     nodes[i].eligible_dst = !loaded[i] && is_direct_base;
@@ -252,8 +263,9 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
       ge.u = u;
       ge.v = v;
       // Single-hop small->large Forward RFs are already built for free by
-      // BuildInput's load_order loop; mark them covered so SolveRptTransferGraph
-      // only pre-scans them when a Backward pass or multi-hop chain needs them.
+      // BuildInput's load_order loop; mark them covered so
+      // SolveRptTransferGraph only pre-scans them when a Backward pass or
+      // multi-hop chain needs them.
       ge.covered_by_existing_df_u_to_v =
           (nodes[u].est_rows < nodes[v].est_rows);
       ge.covered_by_existing_df_v_to_u =
@@ -327,8 +339,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
       continue;
     }
     const bool src_in_memory = loaded[src] && !relations[src].HasSpill();
-    const bool reusable_src =
-        !src_in_memory && src < can_reuse_source.size() && can_reuse_source[src];
+    const bool reusable_src = !src_in_memory && src < can_reuse_source.size() &&
+                              can_reuse_source[src];
 
     // Cost-based Backward gate before scanning a non-reusable large source:
     // if scanning `src` cannot be reused into BuildInput, paying an extra full
@@ -352,8 +364,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
       src_rel_ptr = &cached_scans[src].rel;
       src_proj_ptr = &cached_scans[src].proj;
     } else {
-      const bool no_future_incoming = (last_incoming_edge[src] == SIZE_MAX ||
-                                       last_incoming_edge[src] < ei);
+      const bool no_future_incoming =
+          (last_incoming_edge[src] == SIZE_MAX || last_incoming_edge[src] < ei);
       // Gather all key slots needed by outgoing edges from `src` in the
       // current phase (until any future incoming edge to `src`).
       std::vector<slot_t> needed_keys;
@@ -464,8 +476,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
             static_cast<slot_t>(std::distance(src_proj_ptr->begin(), pit));
       }
       RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
-          nullptr) {
+      if (::tinylamb::platform::GetEnv(
+              "TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") == nullptr) {
         builder.EnableDynamicFlatOnOverflow(true);
       }
       builder.Reserve(src_rows);
