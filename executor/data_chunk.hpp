@@ -212,6 +212,12 @@ class DataChunk {
   // chunk the layout is inferred from the source column types.
   void AppendGather(const DataChunk& source, const uint32_t* selection,
                     size_t count);
+  // Appends joined rows gathered from `(left[left_sel[i]] ||
+  // right[right_sel[i]])` column-wise without materializing intermediate Rows.
+  // Both inputs must be materialized (`!HasSelection()`).
+  void AppendJoinedGather(const DataChunk& left, const uint32_t* left_sel,
+                          const DataChunk& right, const uint32_t* right_sel,
+                          size_t count, bool position_from_left);
   // Appends all rows of `source` column-wise (slice copy + zone-map merge),
   // inferring layout and column names on an empty chunk.
   void AppendChunk(const DataChunk& source);
@@ -244,6 +250,9 @@ class DataChunk {
   }
   [[nodiscard]] bool Empty() const { return Size() == 0; }
   [[nodiscard]] size_t PhysicalSize() const noexcept { return size_; }
+  [[nodiscard]] bool RebindsOnFirstRow() const noexcept {
+    return rebind_on_first_row_;
+  }
   [[nodiscard]] bool HasSelection() const noexcept { return has_selection_; }
   [[nodiscard]] std::span<const uint32_t> Selection() const noexcept {
     return selection_;

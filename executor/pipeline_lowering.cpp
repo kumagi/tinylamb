@@ -17,7 +17,6 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/batch_nested_loop_join.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -1649,12 +1648,17 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           nullptr) {
     const bool explain_as_parallel =
         fsp->GetStats().Rows() >= kParallelScanMinRows;
+    const bool fresh_stats =
+        fsp->GetStats().Rows() > 0 && fsp->GetStats().LayoutGeneration() ==
+                                          fsp->ScanSource()->LayoutGeneration();
+    const std::optional<size_t> est_rows =
+        fresh_stats ? std::optional<size_t>(fsp->GetStats().Rows())
+                    : std::nullopt;
     auto src = std::make_shared<ParallelTableScanSource>(
         fsp->ScanSource(), fsp->GetSchema(), fsp->Projection(),
         explain_as_parallel ? fsp->PeekCompares()
                             : std::vector<IntegerPeekCompare>{},
-        /*pages_per_morsel=*/8, explain_as_parallel,
-        /*estimated_rows=*/std::nullopt, fsp->ToString());
+        /*pages_per_morsel=*/8, explain_as_parallel, est_rows, fsp->ToString());
     out->source = src;
     out->operators.clear();
     out->schema = plan->GetSchema();
@@ -2818,27 +2822,45 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                   PipelineContext* pctx) -> StatusOr<Executor> {
                 auto guard =
                     pctx->txn->txn_.AcquireIndexReadGuard(ridx->Root());
-                Executor left_exec = std::make_shared<PipelineStreamExecutor>(
-                    pctx, lsrc, lops, "PipelineLeft");
                 if (!guard.HoldsLock() ||
                     pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
                   guard = TransactionManager::IndexReadGuard{};
-                  const Schema& right_schema = rtbl->GetSchema();
+                  OocHashJoinSpec spec;
+                  spec.left_cols = lkeys;
+                  spec.right_cols = rkeys;
+                  spec.left_schema = left_schema;
+                  spec.right_schema = rtbl->GetSchema();
+                  spec.kind = kind;
+                  spec.key_null_safe = key_null_safe;
+                  spec.residual_predicate = residual;
+                  spec.residual_schema = left_schema + rtbl->GetSchema();
+                  spec.build_left = false;
+                  auto join_ctx =
+                      std::make_shared<OocHashJoinContext>(std::move(spec));
+                  auto build_sink =
+                      std::make_shared<OocHashBuildSink>(join_ctx, "HashBuild");
+                  RETURN_IF_FAIL(build_sink->Init(pctx, 1));
                   auto full_right =
                       std::make_shared<FullScan>(pctx->txn->txn_, *rtbl);
-                  const size_t workers = ParallelWorkerCount(size_t{256});
-                  auto join = std::make_shared<HashJoin>(
-                      std::move(left_exec), lkeys, std::move(full_right), rkeys,
-                      HashJoinMode::kInMemory, kind, workers,
-                      right_schema.ColumnCount(), left_schema.ColumnCount());
-                  join->SetJoinAnnotations(key_null_safe, residual);
-                  if (residual && (kind == JoinKind::kLeftOuter ||
-                                   kind == JoinKind::kRightOuter ||
-                                   kind == JoinKind::kFullOuter)) {
-                    join->SetJoinResidual(residual, left_schema + right_schema);
+                  DataChunk build_chunk(rtbl->GetSchema(), kDefaultVectorSize);
+                  while (full_right->NextBatch(&build_chunk,
+                                               kDefaultVectorSize) > 0) {
+                    RETURN_IF_FAIL(build_sink->Consume(pctx, 0, build_chunk));
+                    build_chunk.Reset();
                   }
-                  return Executor(std::move(join));
+                  if (const Status st = full_right->GetStatus(); !st.ok()) {
+                    return st;
+                  }
+                  RETURN_IF_FAIL(build_sink->Finalize(pctx).GetStatus());
+                  auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+                      std::move(join_ctx), lsrc, lops, "HashJoin");
+                  return Executor(std::make_shared<PipelineStreamExecutor>(
+                      pctx, std::move(probe_src),
+                      std::vector<std::shared_ptr<PipelineOperator>>{},
+                      "LookupHashFallback"));
                 }
+                Executor left_exec = std::make_shared<PipelineStreamExecutor>(
+                    pctx, lsrc, lops, "PipelineLeft");
                 return Executor(std::make_shared<LookupJoin>(
                     pctx->txn->txn_, std::move(left_exec), probe_left, *rtbl,
                     *ridx, probe_right, range_pos, range_op, second_range_col,
@@ -3297,9 +3319,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
            unique = lm->UniqueWinner(), left_schema = lm->Left()->GetSchema(),
            out_schema =
                lm->GetSchema()](PipelineContext* pctx) -> StatusOr<Executor> {
-            Executor left_exec = std::make_shared<PipelineStreamExecutor>(
-                pctx, lsrc, lops, "PipelineLeft");
             if (ident == LateMaterializationIdentity::kRowId) {
+              Executor left_exec = std::make_shared<PipelineStreamExecutor>(
+                  pctx, lsrc, lops, "PipelineLeft");
               return Executor(std::make_shared<LateMaterializationJoin>(
                   pctx->txn->txn_, std::move(left_exec), *rtbl, out_schema,
                   rowid, rproj, pred));
@@ -3328,10 +3350,34 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               }
               right_scan = std::make_shared<Projection>(
                   std::move(proj_items), right_phys, std::move(right_scan));
-              return Executor(std::make_shared<BatchNestedLoopJoin>(
-                  std::move(left_exec), left_schema, std::move(right_scan),
-                  right_out, pred, JoinKind::kInner));
+              auto right_src = std::make_shared<StreamingExecutorSource>(
+                  std::move(right_scan), "RightScan");
+              auto cross_ctx = std::make_shared<OocCrossJoinContext>();
+              cross_ctx->kind = JoinKind::kInner;
+              cross_ctx->left_width = left_schema.ColumnCount();
+              cross_ctx->right_width = right_out.ColumnCount();
+              cross_ctx->left_schema = left_schema;
+              cross_ctx->right_schema = right_out;
+              cross_ctx->combined_schema = left_schema + right_out;
+              cross_ctx->output_schema = out_schema;
+              cross_ctx->residual = pred;
+              cross_ctx->residual_conjuncts = SplitConjuncts(pred);
+              cross_ctx->prefer_bnl = true;
+              cross_ctx->right_source_explain = right_src;
+              auto cross_src = std::make_shared<OocLazyCrossJoinSource>(
+                  std::move(cross_ctx),
+                  OocSetOpInputStream{
+                      .source = lsrc, .operators = lops, .schema = left_schema},
+                  OocSetOpInputStream{.source = std::move(right_src),
+                                      .operators = {},
+                                      .schema = right_out});
+              return Executor(std::make_shared<PipelineStreamExecutor>(
+                  pctx, std::move(cross_src),
+                  std::vector<std::shared_ptr<PipelineOperator>>{},
+                  "LateMatCrossFallback"));
             }
+            Executor left_exec = std::make_shared<PipelineStreamExecutor>(
+                pctx, lsrc, lops, "PipelineLeft");
             return Executor(std::make_shared<LateMaterializationJoin>(
                 pctx->txn->txn_, std::move(left_exec), lcols, *rtbl, *ridx,
                 rcols, out_schema, pred, unique, rproj, std::move(guard)));

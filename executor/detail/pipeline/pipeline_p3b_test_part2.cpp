@@ -8491,5 +8491,284 @@ TEST(PipelineP3bTest, WindowSinkStreamingVarianceAndSequentialIndexedSpill) {
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest, ParallelTableScanRowFilterTypedBatchParity) {
+  const std::string db_name = "p3_scan_filt_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  SqlEngine engine(*db);
+  std::vector<std::pair<int64_t, int64_t>> expected;
+  {
+    auto ctx = db->BeginContext();
+    auto r0 =
+        engine.Execute(ctx, "CREATE TABLE sf (k INT64, v INT64, s VARCHAR);");
+    ASSERT_TRUE(r0.HasValue());
+    (void)r0.Value().Drain();
+    for (int base = 0; base < 2400; base += 300) {
+      std::string ins = "INSERT INTO sf VALUES ";
+      for (int i = 0; i < 300; ++i) {
+        if (i > 0) {
+          ins += ',';
+        }
+        const int id = base + i;
+        if (id % 11 == 0) {
+          ins += "(" + std::to_string(id) + ", NULL, 'n')";
+        } else {
+          const int64_t v = id * 5 + 3;
+          ins += "(" + std::to_string(id) + ", " + std::to_string(v) + ", 'r" +
+                 std::to_string(id % 7) + "')";
+          if (id > 100 && (v % 3) == 0) {
+            expected.emplace_back(id, v);
+          }
+        }
+      }
+      ins += ";";
+      auto ri = engine.Execute(ctx, ins);
+      ASSERT_TRUE(ri.HasValue());
+      (void)ri.Value().Drain();
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  std::vector<Row> rows;
+  {
+    auto ro = db->BeginReadOnlyContext();
+    auto r = engine.Execute(
+        ro, "SELECT k, v FROM sf WHERE k > 100 AND MOD(v, 3) = 0 ORDER BY k;");
+    ASSERT_TRUE(r.HasValue()) << engine.LastError();
+    rows = r.Value().Collect();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+
+  ASSERT_EQ(rows.size(), expected.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(rows[i][0].value.int_value, expected[i].first);
+    EXPECT_EQ(rows[i][1].value.int_value, expected[i].second);
+  }
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, VectorizedInt64HashProbeInnerSemiAndBuildLeftParity) {
+  Schema build_schema("b", {Column("bk", ValueType::kInt64),
+                            Column("bval", ValueType::kVarChar)});
+  Schema probe_schema("p", {Column("pk", ValueType::kInt64),
+                            Column("pval", ValueType::kInt64)});
+
+  std::vector<Row> build_rows;
+  build_rows.emplace_back(std::vector<Value>{Value(int64_t{10}), Value("b1")});
+  build_rows.emplace_back(std::vector<Value>{Value(int64_t{10}), Value("b2")});
+  build_rows.emplace_back(std::vector<Value>{Value(int64_t{10}), Value("b3")});
+  build_rows.emplace_back(std::vector<Value>{Value(int64_t{10}), Value("b4")});
+  build_rows.emplace_back(std::vector<Value>{Value(int64_t{20}), Value("b5")});
+  build_rows.emplace_back(std::vector<Value>{Value(), Value("bnull")});
+
+  std::vector<DataChunk> probe_chunks;
+  for (int c = 0; c < 4; ++c) {
+    DataChunk ch(probe_schema, 16);
+    if (c == 0) {
+      ch.Append(Row({Value(int64_t{10}), Value(int64_t{1})}));
+      ch.Append(Row({Value(), Value(int64_t{2})}));
+      ch.Append(Row({Value(int64_t{99}), Value(int64_t{3})}));
+    } else if (c == 1) {
+      ch.Append(Row({Value(int64_t{20}), Value(int64_t{4})}));
+      ch.Append(Row({Value(int64_t{10}), Value(int64_t{5})}));
+    } else {
+      ch.Append(Row({Value(int64_t{10}), Value(int64_t{6 + c})}));
+      ch.Append(Row({Value(int64_t{30}), Value(int64_t{9 + c})}));
+    }
+    probe_chunks.push_back(std::move(ch));
+  }
+
+  auto run_join = [&](JoinKind kind, bool build_left, bool parallel_pull,
+                      size_t max_rows) -> std::vector<Row> {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.build_left = build_left;
+    spec.left_schema = build_left ? build_schema : probe_schema;
+    spec.right_schema = build_left ? probe_schema : build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto join_ctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_sink =
+        std::make_shared<OocHashBuildSink>(join_ctx, "VecProbeBuild");
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    EXPECT_EQ(build_sink->Init(&pctx, 1), Status::kSuccess);
+    DataChunk bchunk(build_schema, build_rows.size());
+    for (const Row& br : build_rows) {
+      bchunk.Append(br);
+    }
+    EXPECT_EQ(build_sink->Consume(&pctx, 0, bchunk), Status::kSuccess);
+    EXPECT_TRUE(build_sink->Finalize(&pctx).HasValue());
+    EXPECT_TRUE(join_ctx->build_chunk.has_value());
+
+    auto probe_src = std::make_shared<ChunkVectorSource>(probe_chunks);
+    OocAdaptiveHashProbeSource join_src(join_ctx, std::move(probe_src), {},
+                                        "VecProbeSource");
+    std::vector<Row> out;
+    if (parallel_pull) {
+      EXPECT_TRUE(join_src.SupportsParallelPull());
+      EXPECT_EQ(join_src.OpenParallel(&pctx, 3), Status::kSuccess);
+      for (size_t w = 0; w < 3; ++w) {
+        DataChunk ch;
+        while (true) {
+          auto has = join_src.NextBatchParallel(&pctx, w, &ch, max_rows);
+          EXPECT_TRUE(has.HasValue());
+          if (!has.Value()) {
+            break;
+          }
+          for (size_t i = 0; i < ch.Size(); ++i) {
+            out.push_back(ch.RowAt(i));
+          }
+        }
+      }
+    } else {
+      EXPECT_EQ(join_src.Open(&pctx), Status::kSuccess);
+      DataChunk ch;
+      while (true) {
+        auto has = join_src.NextBatch(&pctx, &ch, max_rows);
+        EXPECT_TRUE(has.HasValue());
+        if (!has.Value()) {
+          break;
+        }
+        for (size_t i = 0; i < ch.Size(); ++i) {
+          out.push_back(ch.RowAt(i));
+        }
+      }
+    }
+    return out;
+  };
+
+  auto sort_rows = [](std::vector<Row>& rows) {
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      for (size_t i = 0; i < std::min(a.Count(), b.Count()); ++i) {
+        if (a[i] != b[i]) {
+          return a[i] < b[i];
+        }
+      }
+      return a.Count() < b.Count();
+    });
+  };
+
+  // kInner build_left=false with max_rows=3 forces mid-chain splits on k=10.
+  auto inner_serial = run_join(JoinKind::kInner, false, false, 3);
+  auto inner_par = run_join(JoinKind::kInner, false, true, 3);
+  sort_rows(inner_serial);
+  sort_rows(inner_par);
+  ASSERT_EQ(inner_serial.size(), 17U);
+  EXPECT_EQ(inner_par, inner_serial);
+
+  auto left_build = run_join(JoinKind::kInner, true, true, 3);
+  sort_rows(left_build);
+  ASSERT_EQ(left_build.size(), 17U);
+
+  auto semi_par = run_join(JoinKind::kSemi, false, true, 2);
+  sort_rows(semi_par);
+  ASSERT_EQ(semi_par.size(), 5U);
+}
+
+TEST(PipelineP3bTest, CompactMultiKeyGroupAggBytecodeChildAndSpillParity) {
+  Schema in_schema(
+      "in", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+             Column("d", ValueType::kDouble)});
+  Schema out_schema(
+      "out",
+      {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+       Column("cnt", ValueType::kInt64), Column("cx", ValueType::kInt64),
+       Column("sum_xy", ValueType::kInt64), Column("avg_d", ValueType::kDouble),
+       Column("min_x", ValueType::kInt64), Column("max_y", ValueType::kInt64)});
+
+  std::vector<Expression> group_keys = {
+      ColumnValueExp(ColumnName("k1")),
+      ColumnValueExp(ColumnName("k2")),
+  };
+  Expression sum_child = std::make_shared<BinaryExpression>(
+      ColumnValueExp(ColumnName("x")), BinaryOperation::kAdd,
+      ColumnValueExp(ColumnName("y")));
+  std::vector<Expression> agg_exprs = {
+      std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                            ColumnValueExp(ColumnName("*"))),
+      std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                            ColumnValueExp(ColumnName("x"))),
+      std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                            std::move(sum_child)),
+      std::make_shared<AggregateExpression>(AggregationType::kAvg,
+                                            ColumnValueExp(ColumnName("d"))),
+      std::make_shared<AggregateExpression>(AggregationType::kMin,
+                                            ColumnValueExp(ColumnName("x"))),
+      std::make_shared<AggregateExpression>(AggregationType::kMax,
+                                            ColumnValueExp(ColumnName("y"))),
+  };
+
+  std::vector<Row> input_rows;
+  input_rows.reserve(4000);
+  for (int i = 0; i < 4000; ++i) {
+    Value k1 = (i % 25 == 0) ? Value() : Value(static_cast<int64_t>(i % 19));
+    Value k2 = (i % 17 == 0) ? Value() : Value(static_cast<int64_t>(i % 23));
+    Value x = (i % 13 == 0) ? Value() : Value(static_cast<int64_t>(i - 500));
+    Value y = Value(static_cast<int64_t>((i * 7) % 100));
+    Value d = (i % 9 == 0) ? Value() : Value(static_cast<double>(i) * 0.25);
+    input_rows.emplace_back(std::vector<Value>{k1, k2, x, y, d});
+  }
+
+  auto run_agg = [&](bool force_spill) -> std::vector<Row> {
+    std::optional<TestKnobsGuard> knobs;
+    if (force_spill) {
+      knobs.emplace(16ULL << 10, /*always_spill=*/true);
+    }
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in_schema, group_keys, agg_exprs, out_schema, "CompactMultiKeyTest");
+    Status st = Status::kSuccess;
+    std::vector<Row> out =
+        ExecuteSink(out_schema, input_rows, std::move(sink), &st);
+    EXPECT_EQ(st, Status::kSuccess);
+    std::sort(out.begin(), out.end(), [](const Row& a, const Row& b) {
+      for (size_t i = 0; i < 2; ++i) {
+        if (a[i].IsNull() != b[i].IsNull()) {
+          return a[i].IsNull();
+        }
+        if (!a[i].IsNull() && a[i] != b[i]) {
+          return a[i] < b[i];
+        }
+      }
+      return false;
+    });
+    return out;
+  };
+
+  std::vector<Row> resident = run_agg(false);
+  std::vector<Row> spilled = run_agg(true);
+
+  ASSERT_FALSE(resident.empty());
+  ASSERT_EQ(resident.size(), spilled.size());
+  for (size_t i = 0; i < resident.size(); ++i) {
+    EXPECT_TRUE(RowsApproxEqual(resident[i], spilled[i])) << "row " << i;
+  }
+}
+
+TEST(PipelineP3bTest, CompactGroupAggSumInt64OverflowRaisesIsInfinity) {
+  Schema in_schema(
+      "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  std::vector<Expression> group_keys = {ColumnValueExp(ColumnName("k"))};
+  std::vector<Expression> agg_exprs = {std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp(ColumnName("v")))};
+
+  std::vector<Row> input_rows;
+  input_rows.reserve(6000);
+  for (int i = 0; i < 6000; ++i) {
+    input_rows.emplace_back(std::vector<Value>{
+        Value(int64_t{7}),
+        Value(i % 2 == 0 ? std::numeric_limits<int64_t>::max() : int64_t{1})});
+  }
+
+  auto sink = std::make_shared<OocGroupAggSink>(
+      in_schema, group_keys, agg_exprs, out_schema, "CompactOverflowTest");
+  Status st = Status::kSuccess;
+  (void)ExecuteSink(out_schema, std::move(input_rows), std::move(sink), &st);
+
+  EXPECT_EQ(st, Status::kIsInfinity);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <optional>
@@ -15,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/join_kind.hpp"
 #include "common/query_grant.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/set_operation.hpp"
@@ -27,7 +29,6 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/grouped_aggregate.hpp"
 #include "executor/hash_join.hpp"
-#include "executor/join_kind.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -288,10 +289,105 @@ class OocGroupAggSink final : public PipelineSink {
     bool is_count_star{false};
     std::optional<slot_t> child_slot;
   };
+  struct FlatInt64GroupMap {
+    struct Entry {
+      int64_t key{0};
+      uint32_t gid{kEmpty};
+    };
+    static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+
+    [[nodiscard]] static uint64_t MixKey(int64_t k) noexcept {
+      uint64_t x = static_cast<uint64_t>(k) * 0x9e3779b97f4a7c15ULL;
+      x ^= x >> 30;
+      x *= 0xbf58476d1ce4e5b9ULL;
+      x ^= x >> 27;
+      return x;
+    }
+
+    void Reserve(size_t expected) {
+      size_t cap = 16;
+      const size_t target = (expected * 10) / 7 + 8;
+      while (cap < target) {
+        cap <<= 1;
+      }
+      if (cap > table.size()) {
+        Rehash(cap);
+      }
+    }
+
+    [[nodiscard]] uint32_t Find(int64_t key) const noexcept {
+      if (table.empty()) {
+        return kEmpty;
+      }
+      const size_t mask = table.size() - 1;
+      size_t idx = static_cast<size_t>(MixKey(key)) & mask;
+      while (table[idx].gid != kEmpty) {
+        if (table[idx].key == key) {
+          return table[idx].gid;
+        }
+        idx = (idx + 1) & mask;
+      }
+      return kEmpty;
+    }
+
+    void Insert(int64_t key, uint32_t gid) {
+      if ((count + 1) * 10 >= table.size() * 7) {
+        Rehash(table.empty() ? 16 : table.size() * 2);
+      }
+      const size_t mask = table.size() - 1;
+      size_t idx = static_cast<size_t>(MixKey(key)) & mask;
+      while (table[idx].gid != kEmpty) {
+        if (table[idx].key == key) {
+          table[idx].gid = gid;
+          return;
+        }
+        idx = (idx + 1) & mask;
+      }
+      table[idx] = Entry{.key = key, .gid = gid};
+      ++count;
+    }
+
+    void Clear() noexcept {
+      std::vector<Entry>().swap(table);
+      count = 0;
+    }
+
+    void Rehash(size_t new_cap) {
+      std::vector<Entry> next(new_cap);
+      const size_t mask = new_cap - 1;
+      for (const Entry& e : table) {
+        if (e.gid == kEmpty) {
+          continue;
+        }
+        size_t idx = static_cast<size_t>(MixKey(e.key)) & mask;
+        while (next[idx].gid != kEmpty) {
+          idx = (idx + 1) & mask;
+        }
+        next[idx] = e;
+      }
+      table.swap(next);
+    }
+
+    std::vector<Entry> table;
+    size_t count{0};
+  };
+  struct CompactState;
+
   [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
                                                  Row* canonical_out) const;
   [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
   void ResetInt64KeyIndex() noexcept;
+  void ChargeMemBytes(size_t delta) noexcept;
+  void ReleaseMemBytes(size_t delta) noexcept;
+  void ResetAllMemBytes() noexcept;
+  [[nodiscard]] bool HasPendingGroups() const noexcept;
+  [[nodiscard]] Status DemoteCompactToAggTable();
+  [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
+  [[nodiscard]] Status TryConsumeCompactChunk(PipelineContext* ctx,
+                                              const DataChunk& input,
+                                              size_t active_rows,
+                                              bool use_selection,
+                                              bool always_spill, bool* handled);
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -323,8 +419,11 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<DirectAggSlot> agg_direct_slots_;
+  std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;
   bool all_aggregates_direct_{false};
   bool all_combinable_{false};
+  bool compact_capable_{false};
+  bool compact_active_{false};
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
   std::vector<size_t> shared_distinct_agg_indices_;
@@ -343,14 +442,18 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> output_groups_;
 
   std::unique_ptr<AggregateGroupTable> agg_table_;
+  std::unique_ptr<CompactState> compact_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
   ValueType int64_key_type_{ValueType::kNull};
-  std::unordered_map<int64_t, size_t> int64_group_index_;
+  FlatInt64GroupMap int64_group_index_;
   std::optional<size_t> int64_null_group_id_;
   uint64_t int64_fast_key_rows_{0};
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
+  std::atomic<size_t> shared_worker_mem_bytes_{0};
+  std::atomic<size_t>* shared_mem_counter_{nullptr};
+  size_t parent_budget_bytes_{0};
   size_t last_reported_peak_bytes_{0};
   size_t flushed_groups_{0};
   std::unique_ptr<RecursivePartitioner> partitioner_;
@@ -588,6 +691,7 @@ struct OocHashJoinContext {
 
   // In-memory fast-path build state (`!spilled`):
   JoinHashIndex hash_index;
+  std::optional<DataChunk> build_chunk;
   OocHashJoinSpec spec;
   uint32_t root_fanout_bits{4};
   bool finalized{false};
@@ -953,6 +1057,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   // Streaming in-memory probe state:
   DataChunk active_probe_chunk_;
   size_t active_probe_row_{0};
+  size_t batch_chain_cursor_{JoinHashIndex::kNil};
+  std::vector<uint32_t> probe_match_indices_;
+  std::vector<uint32_t> build_match_indices_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
   struct FilteredProbePredicate {
@@ -1044,6 +1151,8 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
     std::vector<std::shared_ptr<PipelineOperator>> post_ops;
     std::string key_scratch;
     OocAdaptiveHashProbeSource::ActiveProbeRowState probe_state;
+    std::vector<uint32_t> probe_match_indices;
+    std::vector<uint32_t> build_match_indices;
     std::vector<FastScalarAggState> fast_aggs;
     size_t actual_probe_rows{0};
     size_t join_matches{0};

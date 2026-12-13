@@ -9,13 +9,27 @@
 
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
 
 namespace {
+
+bool AdjacentRowsEqual(const Row& a, const Row& b) {
+  if (a.values_.size() != b.values_.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.values_.size(); ++i) {
+    if (!EqualUnderCollation(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 struct ScanBatchedRejectCounts {
   static constexpr size_t kInline = 8;
@@ -442,6 +456,24 @@ void ParallelTableScanSource::SetRowFilter(
       filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
   peek_compares_.insert(peek_compares_.end(), peeks.begin(), peeks.end());
   row_filter_conjuncts_ = std::move(conjuncts);
+  row_filter_bytecode_.reset();
+  if (!row_filter_conjuncts_.empty() && BytecodeEnabled()) {
+    Expression combined = row_filter_conjuncts_[0];
+    for (size_t i = 1; i < row_filter_conjuncts_.size(); ++i) {
+      if (combined && row_filter_conjuncts_[i]) {
+        combined =
+            BinaryExpressionExp(std::move(combined), BinaryOperation::kAnd,
+                                row_filter_conjuncts_[i]);
+      } else {
+        combined.reset();
+        break;
+      }
+    }
+    if (combined) {
+      row_filter_bytecode_ = BytecodeCompiler::Compile(
+          combined, output_schema_, BytecodeCompiler::Context::kFilter);
+    }
+  }
   row_filter_ = std::make_unique<relational_detail::CompiledScanFilter>(
       std::move(filter));
   row_filter_programs_ =
@@ -661,9 +693,9 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
     return Status::kSuccess;
   }
   out->Reset(output_schema_, count);
-  std::array<int64_t, kDefaultVectorSize> ints{};
-  std::array<double, kDefaultVectorSize> doubles{};
-  std::array<uint8_t, kDefaultVectorSize> nulls{};
+  std::array<int64_t, kDefaultVectorSize> ints;
+  std::array<double, kDefaultVectorSize> doubles;
+  std::array<uint8_t, kDefaultVectorSize> nulls;
   std::array<std::string_view, kDefaultVectorSize> strings;
   size_t variable_slot = 0;
   for (size_t col = 0; col < batch->stride; ++col) {
@@ -753,7 +785,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
     return false;
   }
   Transaction& txn = ctx->txn->txn_;
-  const bool use_typed_fast_path = typed_decode_ok_ && row_filter_ == nullptr &&
+  const bool use_typed_fast_path = typed_decode_ok_ &&
                                    varchar_runtime_filters_.empty() &&
                                    composite_runtime_filters_.empty();
 
@@ -823,7 +855,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
       }
     }
 
-    if (use_typed_fast_path && out->Empty()) {
+    if (use_typed_fast_path && row_filter_ == nullptr && out->Empty()) {
       RETURN_IF_FAIL(FillTypedBatch(&*w.iter, &w.typed_batch, out, max_rows));
       if (!out->Empty()) {
         return true;
@@ -838,6 +870,101 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
       }
       // Fall through to row-by-row decode if typed decode declined a layout
       // while rows remain valid.
+    } else if (use_typed_fast_path && row_filter_ != nullptr &&
+               out->Size() < max_rows) {
+      w.typed_chunk.Reset();
+      const size_t remaining = max_rows - out->Size();
+      RETURN_IF_FAIL(
+          FillTypedBatch(&*w.iter, &w.typed_batch, &w.typed_chunk, remaining));
+      if (!w.typed_chunk.Empty()) {
+        const size_t n = w.typed_chunk.Size();
+        w.filter_sel.clear();
+        w.filter_sel.reserve(n);
+        bool used_bytecode = false;
+        if (row_filter_bytecode_.has_value() &&
+            w.typed_chunk.ColumnCount() == output_schema_.ColumnCount()) {
+          StatusOr<ColumnVector> eval_or =
+              row_filter_bytecode_->TryEvaluateBatch(w.typed_chunk);
+          if (eval_or.HasValue()) {
+            used_bytecode = true;
+            const ColumnVector& col = eval_or.Value();
+            if (col.Type() == ValueType::kInt64 && !col.IsHeterogeneous() &&
+                col.IntegerData().size() == n) {
+              const int64_t* bits = col.IntegerData().data();
+              if (col.NullBitmap().empty()) {
+                for (size_t i = 0; i < n; ++i) {
+                  if (bits[i] != 0) {
+                    w.filter_sel.push_back(static_cast<uint32_t>(i));
+                  }
+                }
+              } else {
+                for (size_t i = 0; i < n; ++i) {
+                  if (!col.IsNull(i) && bits[i] != 0) {
+                    w.filter_sel.push_back(static_cast<uint32_t>(i));
+                  }
+                }
+              }
+            } else {
+              for (size_t i = 0; i < n; ++i) {
+                const Value v = col.ValueAt(i);
+                if (!v.IsNull() && v.Truthy()) {
+                  w.filter_sel.push_back(static_cast<uint32_t>(i));
+                }
+              }
+            }
+          }
+        }
+        if (!used_bytecode) {
+          for (size_t i = 0; i < n; ++i) {
+            const Row row = w.typed_chunk.RowAt(i);
+            const int verdict = relational_detail::MatchScanFilterWorker(
+                row, output_schema_, *row_filter_, *row_filter_programs_);
+            if (verdict == 1) {
+              w.filter_sel.push_back(static_cast<uint32_t>(i));
+            } else if (verdict == 2) {
+              ASSIGN_OR_RETURN(bool, matched,
+                               relational_detail::EvaluateConjunctsTolerant(
+                                   row_filter_conjuncts_,
+                                   [&](const Expression& e) -> StatusOr<Value> {
+                                     return e->TryEvaluate(row, output_schema_);
+                                   }));
+              if (matched) {
+                w.filter_sel.push_back(static_cast<uint32_t>(i));
+              }
+            }
+          }
+        }
+        if (w.filter_sel.size() == n && out->Empty()) {
+          std::swap(*out, w.typed_chunk);
+          w.typed_chunk.Reset();
+          return true;
+        }
+        if (!w.filter_sel.empty()) {
+          out->AppendGather(w.typed_chunk, w.filter_sel.data(),
+                            w.filter_sel.size());
+        }
+        w.typed_chunk.Reset();
+        if (!w.iter->IsValid()) {
+          const Status st = w.iter->GetStatus();
+          w.iter.reset();
+          if (!st.ok()) {
+            return st;
+          }
+        }
+        if (out->Size() >= max_rows || out->Size() >= 256) {
+          return true;
+        }
+        continue;
+      }
+      if (!w.iter->IsValid()) {
+        const Status st = w.iter->GetStatus();
+        w.iter.reset();
+        if (!st.ok()) {
+          return st;
+        }
+        continue;
+      }
+      // Fall through to row-by-row decode if typed decode declined a layout.
     }
 
     if (out->ColumnCount() == 0) {
@@ -1804,7 +1931,7 @@ Status AdjacentDistinctOp::Process(PipelineContext* /*ctx*/,
   output->Reserve(input.Size());
   for (size_t r = 0; r < input.Size(); ++r) {
     Row row = input.RowAt(r);
-    if (!have_prev_ || !DistinctRowEqual{}(prev_, row)) {
+    if (!have_prev_ || !AdjacentRowsEqual(prev_, row)) {
       prev_ = row;
       have_prev_ = true;
       output->Append(std::move(row), input.PositionAt(r));
