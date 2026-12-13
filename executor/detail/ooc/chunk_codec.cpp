@@ -449,6 +449,10 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
 namespace {
 
 Status ValidateChunkColumns(const DataChunk& chunk) {
+  if (chunk.HasSelection()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "DataChunk spill input must materialize selection");
+  }
   for (size_t i = 0; i < chunk.ColumnCount(); ++i) {
     const ColumnVector& column = chunk.ColumnAt(i);
     if (column.Size() != chunk.Size() ||

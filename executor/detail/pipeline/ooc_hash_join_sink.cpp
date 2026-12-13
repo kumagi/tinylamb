@@ -19,6 +19,7 @@
 
 #include "common/join_hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
@@ -761,6 +762,7 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   std::vector<RowPosition>().swap(build_positions);
   std::vector<uint8_t>().swap(build_matched);
   hash_index = JoinHashIndex();
+  hybrid_p0_resident = false;
   resident_grant_cache.reset();
   resident_guard.reset();
   semi_probe_domain.reset();
@@ -780,8 +782,9 @@ OocHashJoinContext::~OocHashJoinContext() {
   std::vector<OocBuildSpillBucket> buckets;
   buckets.swap(build_buckets);
   for (const OocBuildSpillBucket& b : buckets) {
-    SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive,
-                                   b.segment_id);
+    for (const SpillSegmentId seg : b.segment_ids) {
+      SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, seg);
+    }
   }
   ReleaseResidentMemory();
 }
@@ -810,7 +813,7 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
       budget_bytes_ > 0
           ? std::min<size_t>(
                 QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                std::max<size_t>(65536, budget_bytes_ / 4))
+                std::max<size_t>(16384, budget_bytes_ / 4))
           : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
   grant_cache_.emplace(&ctx->grant, refill);
 
@@ -960,6 +963,10 @@ OocHashBuildSink::~OocHashBuildSink() {
   }
   bucket_writers_.clear();
   bucket_chunks_.clear();
+  if (spill_grant_cache_ != nullptr) {
+    spill_grant_cache_->ReleaseAll();
+    spill_grant_cache_.reset();
+  }
   if (join_ctx_ != nullptr && !join_ctx_->finalized) {
     join_ctx_->ReleaseResidentMemory();
   }
@@ -979,7 +986,7 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
       budget_bytes_ > 0
           ? std::min<size_t>(
                 QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                std::max<size_t>(65536, budget_bytes_ / 4))
+                std::max<size_t>(16384, budget_bytes_ / 4))
           : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
   join_ctx_->resident_grant_cache =
       std::make_unique<QueryMemoryGrant::LocalBatchCache>(&ctx->grant, refill);
@@ -987,27 +994,29 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   join_ctx_->root_fanout_bits = RecursivePartitioner::ComputeFanoutBits(
       budget_bytes_, &join_ctx_->io_buf_bytes);
   workers_.clear();
+  combined_ = false;
+  hybrid_p0_active_ = false;
+  hybrid_p0_budget_bytes_ = 0;
+  spill_grant_cache_.reset();
   worker_count_ = std::max<size_t>(1, worker_count);
   if (worker_count_ > 1 && !join_ctx_->semi_intake_completed) {
-    const std::vector<slot_t>& build_cols = join_ctx_->spec.build_left
-                                                ? join_ctx_->spec.left_cols
-                                                : join_ctx_->spec.right_cols;
     const size_t per_worker_budget =
         std::max<size_t>(size_t{16} << 10, budget_bytes_ / worker_count_);
     const size_t w_refill =
         per_worker_budget > 0
             ? std::min<size_t>(
                   {QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-
                    per_worker_budget,
                    std::max<size_t>(4096, per_worker_budget / 4)})
             : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
     workers_.resize(worker_count_);
     for (WorkerState& w : workers_) {
       w.budget_bytes = per_worker_budget;
-      w.build_key_ci.assign(build_cols.size(), 0);
-      w.grant_cache = std::make_unique<QueryMemoryGrant::LocalBatchCache>(
-          &ctx->grant, w_refill);
+      w.refill_bytes = w_refill;
+      w.initialized = false;
+    }
+    if (join_ctx_->resident_grant_cache != nullptr) {
+      join_ctx_->resident_grant_cache->FlushUnusedCache();
     }
     return Status::kSuccess;
   }
@@ -1016,8 +1025,67 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   return Status::kSuccess;
 }
 
-Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
+void OocHashBuildSink::EnsureWorkerInitialized(PipelineContext* ctx,
+                                               WorkerState* w) {
+  if (w->initialized) {
+    return;
+  }
+  w->initialized = true;
+  const std::vector<slot_t>& build_cols = join_ctx_->spec.build_left
+                                              ? join_ctx_->spec.left_cols
+                                              : join_ctx_->spec.right_cols;
+  w->build_key_ci.assign(build_cols.size(), 0);
+  if (ctx != nullptr) {
+    w->grant_cache = std::make_unique<QueryMemoryGrant::LocalBatchCache>(
+        &ctx->grant, w->refill_bytes);
+  }
+}
+
+Status OocHashBuildSink::SpillHybridPartitionZero(PipelineContext* ctx) {
+  if (!hybrid_p0_active_) {
+    return Status::kSuccess;
+  }
+  hybrid_p0_active_ = false;
+  if (join_ctx_->build_rows.empty()) {
+    mem_bytes_ = 0;
+    if (join_ctx_->resident_grant_cache != nullptr) {
+      join_ctx_->resident_grant_cache->ReleaseAll();
+    }
+    return Status::kSuccess;
+  }
+  const size_t fanout = bucket_writers_.size();
+  const size_t active_budget =
+      join_ctx_->planned_budget_bytes > 0
+          ? join_ctx_->planned_budget_bytes
+          : (ctx != nullptr ? ctx->OperatorBudgetBytes() : budget_bytes_);
+  const size_t batch_cap = GraceWriteBatchBytesFor(active_budget, fanout);
+  const size_t total_cap = GraceTotalStagingCapFor(active_budget);
+  if (join_ctx_->resident_grant_cache != nullptr) {
+    join_ctx_->resident_grant_cache->ReleaseAll();
+  }
+  for (size_t i = 0; i < join_ctx_->build_rows.size(); ++i) {
+    Row& row = join_ctx_->build_rows[i];
+    const RowPosition pos = join_ctx_->build_positions[i];
+    const size_t rb = EstimateRowMemoryBytes(row) + sizeof(RowPosition);
+    join_ctx_->total_build_bytes += rb;
+    RETURN_IF_FAIL(AppendToGraceBuckets(
+        bucket_writers_, bucket_chunks_, bucket_batch_bytes_,
+        bucket_row_counts_, bucket_est_bytes_, &bucket_total_batch_bytes_,
+        batch_cap, total_cap, spill_grant_cache_.get(), /*bucket=*/0,
+        std::move(row), pos, rb, &codec_scratch_, true));
+  }
+  std::vector<Row>().swap(join_ctx_->build_rows);
+  std::vector<RowPosition>().swap(join_ctx_->build_positions);
+  mem_bytes_ = 0;
+  return Status::kSuccess;
+}
+
+Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
+                                           bool allow_hybrid_p0) {
   if (spilled_) {
+    if (!allow_hybrid_p0 && hybrid_p0_active_) {
+      RETURN_IF_FAIL(SpillHybridPartitionZero(ctx));
+    }
     return Status::kSuccess;
   }
   const size_t fanout = size_t{1} << join_ctx_->root_fanout_bits;
@@ -1034,7 +1102,8 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
   std::vector<size_t> batch_bytes(fanout);
   std::vector<uint64_t> row_counts(fanout), estimated_bytes(fanout);
   size_t total_batch_bytes = 0;
-  QueryMemoryGrant::LocalBatchCache staging(&ctx->grant, wbuf);
+  auto staging =
+      std::make_unique<QueryMemoryGrant::LocalBatchCache>(&ctx->grant, wbuf);
   for (auto& writer : writers) {
     writer = std::make_unique<SpillSegmentWriter>(&ctx->spill_store, wbuf);
   }
@@ -1045,6 +1114,28 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
   const std::vector<bool>* ns =
       join_ctx_->any_null_safe ? &join_ctx_->spec.key_null_safe : nullptr;
 
+  // Hybrid Hash Join (`OOC-08`): keep partition 0 resident in RAM up to half
+  // the operator budget when not in always-spill or reclaim mode.
+  const bool try_hybrid_p0 =
+      allow_hybrid_p0 && !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+      !join_ctx_->semi_intake_completed &&
+      join_ctx_->spec.kind != JoinKind::kNullAwareAnti &&
+      active_budget >= (size_t{256} << 10) &&
+      (ctx == nullptr || !ctx->grant.SpillRequested());
+  const size_t p0_budget = try_hybrid_p0 ? (active_budget / 2) : 0;
+  bool keep_p0 = try_hybrid_p0;
+  std::vector<size_t> p0_indices;
+  size_t p0_mem_bytes = 0;
+  size_t spilled_build_bytes = 0;
+  std::unique_ptr<QueryMemoryGrant::LocalBatchCache> p0_grant;
+  if (keep_p0 && ctx != nullptr) {
+    const size_t refill =
+        std::min<size_t>(QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                         std::max<size_t>(65536, active_budget / 4));
+    p0_grant = std::make_unique<QueryMemoryGrant::LocalBatchCache>(&ctx->grant,
+                                                                   refill);
+  }
+
   for (size_t i = 0; i < join_ctx_->build_rows.size(); ++i) {
     const Row& row = join_ctx_->build_rows[i];
     const RowPosition& pos = join_ctx_->build_positions[i];
@@ -1053,10 +1144,39 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
     const uint32_t bucket = RecursivePartitioner::RadixBucket(
         h, /*depth=*/0, join_ctx_->root_fanout_bits);
     const size_t rb = EstimateRowMemoryBytes(row) + sizeof(RowPosition);
+    if (bucket == 0 && keep_p0) {
+      const size_t next_p0_idx =
+          EstimateJoinHashIndexBytes(p0_indices.size() + 1);
+      if (p0_mem_bytes + rb + next_p0_idx <= p0_budget &&
+          (p0_grant == nullptr || p0_grant->Reserve(rb))) {
+        p0_indices.push_back(i);
+        p0_mem_bytes += rb;
+        continue;
+      }
+      // Partition 0 exceeded hybrid cap: flush buffered p0 rows to bucket 0.
+      keep_p0 = false;
+      if (p0_grant != nullptr) {
+        p0_grant->ReleaseAll();
+        p0_grant.reset();
+      }
+      for (const size_t pi : p0_indices) {
+        const Row& prow = join_ctx_->build_rows[pi];
+        const size_t prb = EstimateRowMemoryBytes(prow) + sizeof(RowPosition);
+        RETURN_IF_FAIL(AppendToGraceBuckets(
+            writers, chunks, batch_bytes, row_counts, estimated_bytes,
+            &total_batch_bytes, batch_cap, total_cap, staging.get(), 0,
+            Row(prow), join_ctx_->build_positions[pi], prb, &codec_scratch_,
+            true));
+        spilled_build_bytes += prb;
+      }
+      p0_indices.clear();
+      p0_mem_bytes = 0;
+    }
     RETURN_IF_FAIL(AppendToGraceBuckets(
         writers, chunks, batch_bytes, row_counts, estimated_bytes,
-        &total_batch_bytes, batch_cap, total_cap, &staging, bucket, Row(row),
-        pos, rb, &codec_scratch_, true));
+        &total_batch_bytes, batch_cap, total_cap, staging.get(), bucket,
+        Row(row), pos, rb, &codec_scratch_, true));
+    spilled_build_bytes += rb;
   }
 
   bucket_writers_ = std::move(writers);
@@ -1065,11 +1185,38 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
   bucket_row_counts_ = std::move(row_counts);
   bucket_est_bytes_ = std::move(estimated_bytes);
   bucket_total_batch_bytes_ = total_batch_bytes;
-  std::vector<Row>().swap(join_ctx_->build_rows);
-  std::vector<RowPosition>().swap(join_ctx_->build_positions);
-  *join_ctx_->resident_grant_cache = std::move(staging);
-  join_ctx_->total_build_bytes += mem_bytes_;
-  mem_bytes_ = 0;
+  spill_grant_cache_ = std::move(staging);
+  join_ctx_->total_build_bytes += spilled_build_bytes;
+  if (keep_p0) {
+    std::vector<Row> p0_rows;
+    std::vector<RowPosition> p0_positions;
+    p0_rows.reserve(p0_indices.size());
+    p0_positions.reserve(p0_indices.size());
+    for (const size_t pi : p0_indices) {
+      p0_rows.push_back(std::move(join_ctx_->build_rows[pi]));
+      p0_positions.push_back(join_ctx_->build_positions[pi]);
+    }
+    join_ctx_->build_rows = std::move(p0_rows);
+    join_ctx_->build_positions = std::move(p0_positions);
+    if (join_ctx_->resident_grant_cache != nullptr) {
+      join_ctx_->resident_grant_cache->ReleaseAll();
+      if (p0_grant != nullptr) {
+        *join_ctx_->resident_grant_cache = std::move(*p0_grant);
+      }
+    }
+    mem_bytes_ = p0_mem_bytes;
+    hybrid_p0_active_ = true;
+    hybrid_p0_budget_bytes_ = p0_budget;
+  } else {
+    std::vector<Row>().swap(join_ctx_->build_rows);
+    std::vector<RowPosition>().swap(join_ctx_->build_positions);
+    mem_bytes_ = 0;
+    hybrid_p0_active_ = false;
+    hybrid_p0_budget_bytes_ = 0;
+    if (join_ctx_->resident_grant_cache != nullptr) {
+      join_ctx_->resident_grant_cache->ReleaseAll();
+    }
+  }
   spilled_ = true;
   return Status::kSuccess;
 }
@@ -1138,6 +1285,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
   if (input.Empty()) {
     return Status::kSuccess;
   }
+  EnsureWorkerInitialized(ctx, w);
   const std::vector<slot_t>& build_cols = join_ctx_->spec.build_left
                                               ? join_ctx_->spec.left_cols
                                               : join_ctx_->spec.right_cols;
@@ -1212,6 +1360,79 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
   return Status::kSuccess;
 }
 
+Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx) {
+  if (!workers_.empty()) {
+    for (size_t wi = 0; wi < workers_.size(); ++wi) {
+      RETURN_IF_FAIL(OnSpillRequested(ctx, wi));
+    }
+    if (join_ctx_->resident_grant_cache != nullptr) {
+      join_ctx_->resident_grant_cache->FlushUnusedCache();
+    }
+    return Status::kSuccess;
+  }
+  if (!spilled_) {
+    if (!join_ctx_->build_rows.empty()) {
+      RETURN_IF_FAIL(TransitionToSpill(ctx, /*allow_hybrid_p0=*/false));
+    }
+  } else if (hybrid_p0_active_) {
+    RETURN_IF_FAIL(SpillHybridPartitionZero(ctx));
+  }
+  if (spilled_ && !bucket_writers_.empty()) {
+    for (size_t b = 0; b < bucket_writers_.size(); ++b) {
+      RETURN_IF_FAIL(
+          FlushGraceBucket(b, bucket_writers_, bucket_chunks_,
+                           bucket_batch_bytes_, &bucket_total_batch_bytes_,
+                           spill_grant_cache_.get(), &codec_scratch_));
+    }
+    if (spill_grant_cache_ != nullptr) {
+      spill_grant_cache_->FlushUnusedCache();
+    }
+  }
+  if (join_ctx_->resident_grant_cache != nullptr) {
+    join_ctx_->resident_grant_cache->FlushUnusedCache();
+  }
+  return Status::kSuccess;
+}
+
+Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx,
+                                          size_t worker_id) {
+  if (workers_.empty()) {
+    return OnSpillRequested(ctx);
+  }
+  if (worker_id >= workers_.size()) {
+    return Status::kSuccess;
+  }
+  WorkerState& w = workers_[worker_id];
+  if (!w.initialized) {
+    return Status::kSuccess;
+  }
+  if (!w.spilled && !w.build_rows.empty()) {
+    RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+  }
+  if (w.spilled && !w.bucket_writers.empty()) {
+    for (size_t b = 0; b < w.bucket_writers.size(); ++b) {
+      RETURN_IF_FAIL(FlushGraceBucket(
+          b, w.bucket_writers, w.bucket_chunks, w.bucket_batch_bytes,
+          &w.bucket_total_batch_bytes, w.grant_cache.get(), &w.codec_scratch));
+    }
+  }
+  if (w.grant_cache != nullptr) {
+    w.grant_cache->FlushUnusedCache();
+  }
+  return Status::kSuccess;
+}
+
+Status OocHashBuildSink::Combine(PipelineContext* ctx) {
+  if (combined_) {
+    return Status::kSuccess;
+  }
+  combined_ = true;
+  if (!workers_.empty()) {
+    return MergeWorkersIntoContext(ctx);
+  }
+  return Status::kSuccess;
+}
+
 Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
   for (WorkerState& w : workers_) {
     FlushBatchedPeakMemory(
@@ -1227,7 +1448,10 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
   bool any_spilled = false;
   size_t total_in_mem_rows = 0;
   size_t total_in_mem_bytes = 0;
-  for (const WorkerState& w : workers_) {
+  std::vector<size_t> active_workers;
+  active_workers.reserve(workers_.size());
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    const WorkerState& w = workers_[wi];
     join_ctx_->build_total_rows += w.build_total_rows;
     join_ctx_->build_has_null_key |= w.build_has_null_key;
     for (size_t i = 0; i < build_cols.size() && i < w.build_key_ci.size();
@@ -1237,6 +1461,9 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     any_spilled |= w.spilled;
     total_in_mem_rows += w.build_rows.size();
     total_in_mem_bytes += w.mem_bytes;
+    if (w.spilled || !w.build_rows.empty()) {
+      active_workers.push_back(wi);
+    }
   }
 
   const size_t est_index_bytes = EstimateJoinHashIndexBytes(total_in_mem_rows);
@@ -1245,21 +1472,53 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
                       total_in_mem_bytes + est_index_bytes > budget_bytes_);
 
   if (!need_spill) {
-    join_ctx_->build_rows.reserve(total_in_mem_rows);
-    join_ctx_->build_positions.reserve(total_in_mem_rows);
     for (WorkerState& w : workers_) {
       if (w.grant_cache != nullptr) {
         w.grant_cache->ReleaseAll();
         w.grant_cache.reset();
       }
-      for (size_t i = 0; i < w.build_rows.size(); ++i) {
-        join_ctx_->build_rows.push_back(std::move(w.build_rows[i]));
-        join_ctx_->build_positions.push_back(w.build_positions[i]);
-      }
-      std::vector<Row>().swap(w.build_rows);
-      std::vector<RowPosition>().swap(w.build_positions);
       mem_bytes_ += w.mem_bytes;
       w.mem_bytes = 0;
+    }
+    if (active_workers.size() == 1) {
+      WorkerState& only = workers_[active_workers[0]];
+      join_ctx_->build_rows = std::move(only.build_rows);
+      join_ctx_->build_positions = std::move(only.build_positions);
+    } else if (total_in_mem_rows >= 4096 && active_workers.size() >= 2) {
+      // Parallel disjoint-slice row transfer (`PIPE-03`).
+      std::vector<size_t> offsets(active_workers.size(), 0);
+      size_t cursor = 0;
+      for (size_t ai = 0; ai < active_workers.size(); ++ai) {
+        offsets[ai] = cursor;
+        cursor += workers_[active_workers[ai]].build_rows.size();
+      }
+      join_ctx_->build_rows.resize(total_in_mem_rows);
+      join_ctx_->build_positions.resize(total_in_mem_rows);
+      const Status par_st =
+          RunParallelTasks(active_workers.size(), [&](size_t ai) {
+            WorkerState& w = workers_[active_workers[ai]];
+            const size_t base = offsets[ai];
+            const size_t n = w.build_rows.size();
+            for (size_t i = 0; i < n; ++i) {
+              join_ctx_->build_rows[base + i] = std::move(w.build_rows[i]);
+              join_ctx_->build_positions[base + i] = w.build_positions[i];
+            }
+            std::vector<Row>().swap(w.build_rows);
+            std::vector<RowPosition>().swap(w.build_positions);
+          });
+      RETURN_IF_FAIL(par_st);
+    } else {
+      join_ctx_->build_rows.reserve(total_in_mem_rows);
+      join_ctx_->build_positions.reserve(total_in_mem_rows);
+      for (const size_t wi : active_workers) {
+        WorkerState& w = workers_[wi];
+        for (size_t i = 0; i < w.build_rows.size(); ++i) {
+          join_ctx_->build_rows.push_back(std::move(w.build_rows[i]));
+          join_ctx_->build_positions.push_back(w.build_positions[i]);
+        }
+        std::vector<Row>().swap(w.build_rows);
+        std::vector<RowPosition>().swap(w.build_positions);
+      }
     }
     workers_.clear();
     if (join_ctx_->resident_grant_cache != nullptr && mem_bytes_ > 0 &&
@@ -1269,8 +1528,9 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     return Status::kSuccess;
   }
 
-  // Spill any worker that stayed in memory so all non-empty workers share the
-  // identical root_fanout_bits bucket layout, then merge per bucket cleanly.
+  // Spill any worker that stayed in memory and finish all worker spill writers
+  // in parallel (`PIPE-03`), then collect per-bucket segment IDs directly
+  // without any 16 KiB serial segment re-copy (`OOC-08`).
   const size_t fanout = size_t{1} << join_ctx_->root_fanout_bits;
   std::vector<std::vector<OocBuildSpillBucket>> worker_buckets(workers_.size());
   struct WorkerSegmentsGuard {
@@ -1290,36 +1550,48 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       }
       for (auto& wb : *buckets) {
         for (OocBuildSpillBucket& b : wb) {
-          if (b.segment_id != kInvalidSpillSegmentId) {
-            store->DropSegment(b.segment_id);
-            b.segment_id = kInvalidSpillSegmentId;
+          for (const SpillSegmentId seg : b.segment_ids) {
+            if (seg != kInvalidSpillSegmentId) {
+              store->DropSegment(seg);
+            }
           }
+          b.segment_ids.clear();
         }
       }
     }
   } guard(ctx->spill_store, worker_buckets);
 
-  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::vector<Status> flush_statuses(active_workers.size(), Status::kSuccess);
+  auto flush_one_worker = [&](size_t ai) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    OocQueryScope ooc_scope(&ctx->ooc_metrics);
+    const size_t wi = active_workers[ai];
     WorkerState& w = workers_[wi];
+    Status st = Status::kSuccess;
     if (!w.spilled && !w.build_rows.empty()) {
-      RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
+      st = TransitionWorkerToSpill(ctx, &w);
     }
-    join_ctx_->total_build_bytes += w.total_build_bytes;
     worker_buckets[wi].resize(fanout);
-    if (w.spilled) {
+    if (st.ok() && w.spilled) {
       for (size_t b = 0; b < fanout; ++b) {
-        RETURN_IF_FAIL(FlushGraceBucket(b, w.bucket_writers, w.bucket_chunks,
-                                        w.bucket_batch_bytes,
-                                        &w.bucket_total_batch_bytes,
-                                        w.grant_cache.get(), &w.codec_scratch));
+        st = FlushGraceBucket(b, w.bucket_writers, w.bucket_chunks,
+                              w.bucket_batch_bytes, &w.bucket_total_batch_bytes,
+                              w.grant_cache.get(), &w.codec_scratch);
+        if (!st.ok()) {
+          break;
+        }
         if (w.bucket_row_counts[b] > 0) {
-          ASSIGN_OR_RETURN(SpillSegmentId, seg,
-                           w.bucket_writers[b]->Finish(false));
-          worker_buckets[wi][b] = OocBuildSpillBucket{
-              .segment_id = seg,
-              .row_count = w.bucket_row_counts[b],
-              .estimated_bytes = w.bucket_est_bytes[b],
-          };
+          auto seg_or = w.bucket_writers[b]->Finish(false);
+          if (!seg_or.HasValue()) {
+            st = seg_or.GetStatus();
+            break;
+          }
+          OocBuildSpillBucket bucket;
+          bucket.segment_ids.push_back(seg_or.Value());
+          bucket.row_count = w.bucket_row_counts[b];
+          bucket.estimated_bytes = w.bucket_est_bytes[b];
+          worker_buckets[wi][b] = std::move(bucket);
         } else {
           w.bucket_writers[b]->Abort();
         }
@@ -1331,62 +1603,38 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       w.grant_cache->ReleaseAll();
       w.grant_cache.reset();
     }
+    flush_statuses[ai] = st;
+  };
+  if (active_workers.size() >= 2) {
+    RETURN_IF_FAIL(RunParallelTasks(active_workers.size(), flush_one_worker));
+  } else if (active_workers.size() == 1) {
+    flush_one_worker(0);
+  }
+  for (const Status& st : flush_statuses) {
+    RETURN_IF_FAIL(st);
+  }
+  for (const size_t wi : active_workers) {
+    join_ctx_->total_build_bytes += workers_[wi].total_build_bytes;
   }
   workers_.clear();
 
   join_ctx_->build_buckets.assign(fanout, OocBuildSpillBucket{});
-  std::vector<char> copy_buf(16384);
-  const size_t io_buf = std::max<size_t>(4096, join_ctx_->io_buf_bytes);
   for (size_t b = 0; b < fanout; ++b) {
-    size_t non_empty_count = 0;
-    size_t sole_worker = 0;
-    uint64_t total_rows = 0;
-    uint64_t total_est_bytes = 0;
-    for (size_t wi = 0; wi < worker_buckets.size(); ++wi) {
-      if (worker_buckets[wi][b].row_count > 0) {
-        ++non_empty_count;
-        sole_worker = wi;
-        total_rows += worker_buckets[wi][b].row_count;
-        total_est_bytes += worker_buckets[wi][b].estimated_bytes;
-      }
-    }
-    if (non_empty_count == 0) {
-      continue;
-    }
-    if (non_empty_count == 1) {
-      join_ctx_->build_buckets[b] = worker_buckets[sole_worker][b];
-      worker_buckets[sole_worker][b].segment_id = kInvalidSpillSegmentId;
-      continue;
-    }
-    SpillSegmentWriter merged_writer(&ctx->spill_store, io_buf);
-    for (auto& worker_bucket : worker_buckets) {
-      OocBuildSpillBucket& wb = worker_bucket[b];
-      if (wb.row_count == 0 || wb.segment_id == kInvalidSpillSegmentId) {
+    OocBuildSpillBucket& dst = join_ctx_->build_buckets[b];
+    for (const size_t wi : active_workers) {
+      OocBuildSpillBucket& wb = worker_buckets[wi][b];
+      if (wb.row_count == 0 || wb.segment_ids.empty()) {
         continue;
       }
-      SpillSegmentReader reader(&ctx->spill_store, wb.segment_id, io_buf);
-      RETURN_IF_FAIL(reader.Open());
-      size_t copy_blocks = 0;
-      while (true) {
-        if ((copy_blocks++ & 63U) == 0) {
-          RETURN_IF_FAIL(ctx->CheckCancelled());
+      for (const SpillSegmentId seg : wb.segment_ids) {
+        if (seg != kInvalidSpillSegmentId) {
+          dst.segment_ids.push_back(seg);
         }
-        ASSIGN_OR_RETURN(size_t, got,
-                         reader.ReadUpTo(copy_buf.data(), copy_buf.size()));
-        if (got == 0) {
-          break;
-        }
-        RETURN_IF_FAIL(merged_writer.Write(copy_buf.data(), got));
       }
-      ctx->spill_store.DropSegment(wb.segment_id);
-      wb.segment_id = kInvalidSpillSegmentId;
+      dst.row_count += wb.row_count;
+      dst.estimated_bytes += wb.estimated_bytes;
+      wb.segment_ids.clear();
     }
-    ASSIGN_OR_RETURN(SpillSegmentId, merged_seg, merged_writer.Finish(false));
-    join_ctx_->build_buckets[b] = OocBuildSpillBucket{
-        .segment_id = merged_seg,
-        .row_count = total_rows,
-        .estimated_bytes = total_est_bytes,
-    };
   }
 
   spilled_ = true;
@@ -1522,11 +1770,26 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
           srow, build_cols, ns, join_ctx_->any_null_safe, &key_scratch_);
       const uint32_t bucket = RecursivePartitioner::RadixBucket(
           h, /*depth=*/0, join_ctx_->root_fanout_bits);
+      if (bucket == 0 && hybrid_p0_active_) {
+        const size_t next_p0_idx =
+            EstimateJoinHashIndexBytes(join_ctx_->build_rows.size() + 1);
+        if (mem_bytes_ + rb + next_p0_idx <= hybrid_p0_budget_bytes_ &&
+            (join_ctx_->resident_grant_cache == nullptr ||
+             join_ctx_->resident_grant_cache->Reserve(rb))) {
+          join_ctx_->build_rows.push_back(std::move(srow));
+          join_ctx_->build_positions.push_back(pos);
+          mem_bytes_ += rb;
+          ObserveBatchedPeakMemory(mem_bytes_ + next_p0_idx,
+                                   &last_reported_peak_bytes_);
+          return Status::kSuccess;
+        }
+        RETURN_IF_FAIL(SpillHybridPartitionZero(ctx));
+      }
       join_ctx_->total_build_bytes += rb;
       return AppendToGraceBuckets(
           bucket_writers_, bucket_chunks_, bucket_batch_bytes_,
           bucket_row_counts_, bucket_est_bytes_, &bucket_total_batch_bytes_,
-          batch_cap, total_cap, join_ctx_->resident_grant_cache.get(), bucket,
+          batch_cap, total_cap, spill_grant_cache_.get(), bucket,
           std::move(srow), pos, rb, &codec_scratch_);
     };
     if (spilled_) {
@@ -1592,22 +1855,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   }
 
   if (spilled_) {
+    // Hybrid Hash Join (`OOC-08`): if partition 0 stayed resident, index it in
+    // memory when its hash index also fits inside hybrid_p0_budget_bytes_ and
+    // the query grant; otherwise spill partition 0 cleanly to bucket 0.
+    bool keep_hybrid_p0 = false;
+    if (hybrid_p0_active_) {
+      if (join_ctx_->build_rows.empty()) {
+        // Partition 0 has 0 build rows: no disk bucket needed for partition 0,
+        // and no resident memory needed either.
+        hybrid_p0_active_ = false;
+        if (join_ctx_->resident_grant_cache != nullptr) {
+          join_ctx_->resident_grant_cache->ReleaseAll();
+        }
+      } else {
+        const size_t est_p0_idx =
+            EstimateJoinHashIndexBytes(join_ctx_->build_rows.size());
+        const bool fits_p0 =
+            (mem_bytes_ + est_p0_idx <= hybrid_p0_budget_bytes_) &&
+            (join_ctx_->resident_grant_cache == nullptr ||
+             join_ctx_->resident_grant_cache->Reserve(est_p0_idx));
+        if (fits_p0) {
+          keep_hybrid_p0 = true;
+        } else {
+          RETURN_IF_FAIL(SpillHybridPartitionZero(ctx));
+        }
+      }
+    }
     if (!bucket_writers_.empty()) {
       const size_t fanout = bucket_writers_.size();
       join_ctx_->build_buckets.resize(fanout);
       for (size_t b = 0; b < fanout; ++b) {
-        RETURN_IF_FAIL(FlushGraceBucket(
-            b, bucket_writers_, bucket_chunks_, bucket_batch_bytes_,
-            &bucket_total_batch_bytes_, join_ctx_->resident_grant_cache.get(),
-            &codec_scratch_));
+        RETURN_IF_FAIL(
+            FlushGraceBucket(b, bucket_writers_, bucket_chunks_,
+                             bucket_batch_bytes_, &bucket_total_batch_bytes_,
+                             spill_grant_cache_.get(), &codec_scratch_));
         if (bucket_row_counts_[b] > 0) {
           ASSIGN_OR_RETURN(SpillSegmentId, seg,
                            bucket_writers_[b]->Finish(false));
-          join_ctx_->build_buckets[b] = OocBuildSpillBucket{
-              .segment_id = seg,
-              .row_count = bucket_row_counts_[b],
-              .estimated_bytes = bucket_est_bytes_[b],
-          };
+          OocBuildSpillBucket bucket;
+          bucket.segment_ids.push_back(seg);
+          bucket.row_count = bucket_row_counts_[b];
+          bucket.estimated_bytes = bucket_est_bytes_[b];
+          join_ctx_->build_buckets[b] = std::move(bucket);
         } else {
           bucket_writers_[b]->Abort();
         }
@@ -1615,15 +1904,73 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       bucket_writers_.clear();
       bucket_chunks_.clear();
     }
-    if (join_ctx_->resident_grant_cache != nullptr) {
-      join_ctx_->resident_grant_cache->ReleaseAll();
+    if (spill_grant_cache_ != nullptr) {
+      spill_grant_cache_->ReleaseAll();
+      spill_grant_cache_.reset();
+    }
+    if (keep_hybrid_p0) {
+      // Build resident hash index for partition 0.
+      bool all_same_int = true;
+      ValueType first_t = ValueType::kNull;
+      if (build_cols.size() == 1 && !join_ctx_->any_null_safe) {
+        for (const Row& row : join_ctx_->build_rows) {
+          const slot_t c = build_cols[0];
+          if (c >= row.Count() || row[c].IsNull()) {
+            continue;
+          }
+          const Value& v = row[c];
+          if ((v.type != ValueType::kInt64 && v.type != ValueType::kDate) ||
+              (v.IsUnsigned() && v.value.int_value < 0)) {
+            all_same_int = false;
+            break;
+          }
+          if (first_t == ValueType::kNull) {
+            first_t = v.type;
+          } else if (v.type != first_t) {
+            all_same_int = false;
+            break;
+          }
+        }
+        if (all_same_int && first_t != ValueType::kNull) {
+          join_ctx_->key_mode = JoinHashIndex::KeyMode::kInt64;
+          join_ctx_->int_key_type = first_t;
+        } else {
+          join_ctx_->key_mode = JoinHashIndex::KeyMode::kBytes;
+        }
+      } else {
+        join_ctx_->key_mode = JoinHashIndex::KeyMode::kBytes;
+      }
+      join_ctx_->hash_index.Init(join_ctx_->key_mode,
+                                 join_ctx_->build_rows.size());
+      for (size_t i = join_ctx_->build_rows.size(); i > 0; --i) {
+        const size_t idx = i - 1;
+        const ExtractedJoinKey k = ExtractJoinKey(
+            join_ctx_->build_rows[idx], build_cols, join_ctx_->key_mode,
+            join_ctx_->int_key_type, &key_scratch_, ns,
+            join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+        if (k.valid) {
+          join_ctx_->hash_index.Insert(k.hash, k.int_key, key_scratch_, idx);
+        }
+      }
+      if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
+        join_ctx_->build_matched.assign(join_ctx_->build_rows.size(), 0);
+      }
+      join_ctx_->hybrid_p0_resident = true;
+      join_ctx_->used_hybrid_p0 = true;
+      join_ctx_->resident_guard = std::move(consumer_guard_);
+      consumer_guard_.reset();
+    } else {
+      if (join_ctx_->resident_grant_cache != nullptr) {
+        join_ctx_->resident_grant_cache->ReleaseAll();
+      }
+      join_ctx_->hybrid_p0_resident = false;
+      consumer_guard_.reset();
     }
     join_ctx_->spilled = true;
     join_ctx_->finalized = true;
     if (spec.dynamic_filter) {
       join_ctx_->dynamic_filter_description = "skipped=build_spilled";
     }
-    consumer_guard_.reset();
     return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
                                                "BuildSpilled");
   }
@@ -2404,7 +2751,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   size_t budget_bytes{0};
   size_t io_buf_bytes{16384};
 
-  SpillSegmentId build_seg{kInvalidSpillSegmentId};
+  std::vector<SpillSegmentId> build_segs;
+  size_t next_build_seg_idx{0};
+  size_t reader_seg_idx{std::numeric_limits<size_t>::max()};
+  size_t pending_chunk_disk_seg_idx{0};
   SpillSegmentId probe_seg{kInvalidSpillSegmentId};
   uint64_t probe_row_count{0};
 
@@ -2457,7 +2807,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     if (grant_cache != nullptr) {
       grant_cache->ReleaseAll();
     }
-    SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, build_seg);
+    for (const SpillSegmentId seg : build_segs) {
+      SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, seg);
+    }
+    build_segs.clear();
     SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, probe_seg);
   }
 
@@ -2473,17 +2826,30 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     if (grant_cache != nullptr) {
       grant_cache->ReleaseAll();
     }
-    if (build_eof || build_seg == kInvalidSpillSegmentId) {
+    if (build_eof || build_segs.empty()) {
       build_eof = true;
       return Status::kSuccess;
     }
     loading_build_slice = true;
-    if (!build_slice_reader) {
-      build_slice_reader = std::make_unique<SpillSegmentReader>(
-          spill_store, build_seg, io_buf_bytes);
+    size_t work_seg_idx = next_build_seg_idx;
+    uint64_t work_seg_offset = next_build_offset;
+    auto open_reader_at = [&](size_t seg_idx, uint64_t offset) -> Status {
+      if (!build_slice_reader || reader_seg_idx != seg_idx) {
+        build_slice_reader = std::make_unique<SpillSegmentReader>(
+            spill_store, build_segs[seg_idx], io_buf_bytes);
+        reader_seg_idx = seg_idx;
+      }
+      return build_slice_reader->Seek(offset);
+    };
+    while (work_seg_idx < build_segs.size() &&
+           build_segs[work_seg_idx] == kInvalidSpillSegmentId) {
+      ++work_seg_idx;
+      work_seg_offset = 0;
     }
-    RETURN_IF_FAIL(build_slice_reader->Seek(next_build_offset));
-    bool reached_eof = false;
+    if (work_seg_idx < build_segs.size()) {
+      RETURN_IF_FAIL(open_reader_at(work_seg_idx, work_seg_offset));
+    }
+    bool reached_eof = (work_seg_idx >= build_segs.size());
     const size_t bitmap_bytes = probe_matched_bits.capacity();
     const size_t avail_for_slice =
         budget_bytes > bitmap_bytes ? (budget_bytes - bitmap_bytes) : 0;
@@ -2494,10 +2860,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             : std::numeric_limits<size_t>::max();
     size_t slice_bytes = 0;
     // Stage chunk cursor in locals so a failed ReadDataChunk / Reserve / Open
-    // leaves (pending_build_chunk, pending_build_row, next_build_offset,
-    // pending_build_skip_rows) untouched for a clean retry.
+    // leaves committed cursor state untouched for a clean retry.
     DataChunk work_chunk;
     size_t work_row = pending_build_row;
+    size_t cur_chunk_disk_seg_idx = pending_chunk_disk_seg_idx;
     uint64_t cur_chunk_disk_offset = pending_chunk_disk_offset;
     size_t cur_chunk_disk_base_row = pending_chunk_disk_row;
     size_t skip_rows = pending_build_skip_rows;
@@ -2512,14 +2878,31 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     while (true) {
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       if (work_row >= work_chunk.Size()) {
-        cur_chunk_disk_offset = build_slice_reader->Offset();
-        cur_chunk_disk_base_row = 0;
-        ASSIGN_OR_RETURN(bool, has,
-                         ReadDataChunk(build_slice_reader.get(), &work_chunk,
-                                       &codec_scratch));
-        work_row = std::min(skip_rows, work_chunk.Size());
-        skip_rows = 0;
-        if (!has) {
+        bool got_chunk = false;
+        while (work_seg_idx < build_segs.size()) {
+          if (build_segs[work_seg_idx] == kInvalidSpillSegmentId) {
+            ++work_seg_idx;
+            continue;
+          }
+          if (!build_slice_reader || reader_seg_idx != work_seg_idx) {
+            RETURN_IF_FAIL(open_reader_at(work_seg_idx, 0));
+          }
+          cur_chunk_disk_seg_idx = work_seg_idx;
+          cur_chunk_disk_offset = build_slice_reader->Offset();
+          cur_chunk_disk_base_row = 0;
+          ASSIGN_OR_RETURN(bool, has,
+                           ReadDataChunk(build_slice_reader.get(), &work_chunk,
+                                         &codec_scratch));
+          if (has) {
+            work_row = std::min(skip_rows, work_chunk.Size());
+            skip_rows = 0;
+            got_chunk = true;
+            break;
+          }
+          ++work_seg_idx;
+          skip_rows = 0;
+        }
+        if (!got_chunk) {
           work_chunk.Reset();
           reached_eof = true;
           break;
@@ -2550,13 +2933,14 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         break;
       }
     }
-    // Reset `work_chunk` once fully consumed; otherwise compact it down to its
-    // unconsumed suffix so `pending_bytes` never double-counts rows already
-    // copied into `slice_build_rows`. Under tight grants, drop the cached
-    // suffix and resume via `(cur_chunk_disk_offset, cur_chunk_disk_row)`.
     size_t pending_bytes = 0;
-    uint64_t commit_build_offset = build_slice_reader->Offset();
+    size_t commit_build_seg_idx = work_seg_idx;
+    uint64_t commit_build_offset =
+        (build_slice_reader != nullptr && reader_seg_idx == work_seg_idx)
+            ? build_slice_reader->Offset()
+            : 0;
     size_t commit_skip_rows = 0;
+    size_t commit_chunk_disk_seg_idx = cur_chunk_disk_seg_idx;
     uint64_t commit_chunk_disk_offset = cur_chunk_disk_offset;
     size_t commit_chunk_disk_row = cur_chunk_disk_base_row + work_row;
     if (work_row >= work_chunk.Size()) {
@@ -2584,6 +2968,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           work_chunk.Reset();
           work_row = 0;
           pending_bytes = 0;
+          commit_build_seg_idx = commit_chunk_disk_seg_idx;
           commit_build_offset = commit_chunk_disk_offset;
           commit_skip_rows = commit_chunk_disk_row;
           commit_chunk_disk_row = 0;
@@ -2675,8 +3060,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     draining_unmatched_build = false;
     pending_build_chunk = std::move(work_chunk);
     pending_build_row = work_row;
+    pending_chunk_disk_seg_idx = commit_chunk_disk_seg_idx;
     pending_chunk_disk_offset = commit_chunk_disk_offset;
     pending_chunk_disk_row = commit_chunk_disk_row;
+    next_build_seg_idx = commit_build_seg_idx;
     next_build_offset = commit_build_offset;
     pending_build_skip_rows = commit_skip_rows;
     build_eof = reached_eof &&
@@ -2908,6 +3295,40 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   }
 };
 
+struct OocAdaptiveHashProbeSource::HybridGraceProbeState {
+  std::vector<std::unique_ptr<SpillSegmentWriter>> p_writers;
+  std::vector<DataChunk> p_chunks;
+  std::vector<size_t> p_chunk_bytes;
+  std::vector<uint64_t> p_row_counts;
+  std::vector<uint64_t> p_est_bytes;
+  size_t total_chunk_bytes{0};
+  size_t batch_cap{kGraceWriteBatchBytes};
+  size_t total_cap{kGraceWriteBatchBytes * 64};
+  std::string codec_scratch;
+  bool draining_p0_unmatched{false};
+  size_t p0_unmatched_idx{0};
+
+  ~HybridGraceProbeState() {
+    for (auto& w : p_writers) {
+      if (w != nullptr) {
+        w->Abort();
+      }
+    }
+    p_writers.clear();
+    p_chunks.clear();
+  }
+};
+
+struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
+  std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
+  DataChunk active_probe_chunk;
+  DataChunk scratch_chunk;
+  size_t active_probe_row{0};
+  bool probe_eof{false};
+  ActiveProbeRowState probe_state;
+  std::string key_scratch;
+};
+
 OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
     std::shared_ptr<OocHashJoinContext> join_ctx,
     std::shared_ptr<PipelineSource> probe_source,
@@ -2918,6 +3339,8 @@ OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
       label_(std::move(label)) {}
 
 OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
+  hybrid_state_.reset();
+  parallel_workers_.clear();
   active_pair_cursor_.reset();
   CleanupGracePairs();
   if (grant_cache_.has_value()) {
@@ -2932,8 +3355,10 @@ OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
 void OocAdaptiveHashProbeSource::CleanupGracePairs() noexcept {
   if (join_ctx_) {
     for (const PendingJoinPair& p : pending_pairs_) {
-      SpillStore::DropSegmentIfAlive(join_ctx_->spill_store,
-                                     join_ctx_->spill_store_alive, p.build_seg);
+      for (const SpillSegmentId seg : p.build_segs) {
+        SpillStore::DropSegmentIfAlive(join_ctx_->spill_store,
+                                       join_ctx_->spill_store_alive, seg);
+      }
       SpillStore::DropSegmentIfAlive(join_ctx_->spill_store,
                                      join_ctx_->spill_store_alive, p.probe_seg);
     }
@@ -3220,6 +3645,155 @@ bool OocAdaptiveHashProbeSource::StartFilteredProbe(const DataChunk& batch) {
   return true;
 }
 
+Status OocAdaptiveHashProbeSource::OpenHybridGraceProbe(PipelineContext* ctx) {
+  const size_t fanout = join_ctx_->build_buckets.size();
+  const size_t active_budget = join_ctx_->planned_budget_bytes > 0
+                                   ? join_ctx_->planned_budget_bytes
+                                   : ctx->OperatorBudgetBytes();
+  const size_t wbuf =
+      GraceWriterBufferBytesFor(active_budget, fanout, join_ctx_->io_buf_bytes);
+  auto hs = std::make_unique<HybridGraceProbeState>();
+  hs->batch_cap = GraceWriteBatchBytesFor(active_budget, fanout);
+  hs->total_cap = GraceTotalStagingCapFor(active_budget);
+  hs->p_writers.resize(fanout);
+  hs->p_chunks.resize(fanout);
+  hs->p_chunk_bytes.assign(fanout, 0);
+  hs->p_row_counts.assign(fanout, 0);
+  hs->p_est_bytes.assign(fanout, 0);
+  for (size_t b = 1; b < fanout; ++b) {
+    hs->p_writers[b] =
+        std::make_unique<SpillSegmentWriter>(&ctx->spill_store, wbuf);
+  }
+  hybrid_state_ = std::move(hs);
+  return Status::kSuccess;
+}
+
+Status OocAdaptiveHashProbeSource::FinishHybridGracePartitioning(
+    PipelineContext* ctx) {
+  if (hybrid_state_ == nullptr) {
+    return Status::kSuccess;
+  }
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  const size_t fanout = join_ctx_->build_buckets.size();
+  QueryMemoryGrant::LocalBatchCache* cache_ptr =
+      grant_cache_.has_value() ? &*grant_cache_ : nullptr;
+  std::vector<SpillSegmentId> finished_probe_segs(fanout,
+                                                  kInvalidSpillSegmentId);
+  struct ProbeSegGuard {
+    SpillStore* store{nullptr};
+    std::vector<SpillSegmentId>* segs{nullptr};
+    bool committed{false};
+    ProbeSegGuard(SpillStore* s, std::vector<SpillSegmentId>* sg)
+        : store(s), segs(sg) {}
+    ProbeSegGuard(const ProbeSegGuard&) = delete;
+    ProbeSegGuard& operator=(const ProbeSegGuard&) = delete;
+    ProbeSegGuard(ProbeSegGuard&&) = delete;
+    ProbeSegGuard& operator=(ProbeSegGuard&&) = delete;
+    ~ProbeSegGuard() {
+      if (!committed && store != nullptr && segs != nullptr) {
+        for (SpillSegmentId seg : *segs) {
+          if (seg != kInvalidSpillSegmentId) {
+            store->DropSegment(seg);
+          }
+        }
+      }
+    }
+  } probe_seg_guard(&ctx->spill_store, &finished_probe_segs);
+
+  for (size_t b = 1; b < fanout; ++b) {
+    RETURN_IF_FAIL(FlushGraceBucket(
+        b, hybrid_state_->p_writers, hybrid_state_->p_chunks,
+        hybrid_state_->p_chunk_bytes, &hybrid_state_->total_chunk_bytes,
+        cache_ptr, &hybrid_state_->codec_scratch));
+    const OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
+    if (hybrid_state_->p_row_counts[b] == 0) {
+      hybrid_state_->p_writers[b]->Abort();
+      continue;
+    }
+    if (bb.row_count == 0 &&
+        !ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
+      hybrid_state_->p_writers[b]->Abort();
+      continue;
+    }
+    ASSIGN_OR_RETURN(SpillSegmentId, pseg,
+                     hybrid_state_->p_writers[b]->Finish(false));
+    finished_probe_segs[b] = pseg;
+  }
+
+  try {
+    ReserveGeometric(pending_pairs_, fanout);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "Grace hash join pending_pairs_ out of memory");
+  }
+  for (size_t b = 1; b < fanout; ++b) {
+    OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
+    if (hybrid_state_->p_row_counts[b] == 0) {
+      if (bb.row_count > 0 &&
+          ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
+        pending_pairs_.push_back(PendingJoinPair{
+            .build_segs = std::move(bb.segment_ids),
+            .build_rows = bb.row_count,
+            .build_bytes = bb.estimated_bytes,
+            .build_parent_bytes = join_ctx_->total_build_bytes,
+            .probe_seg = kInvalidSpillSegmentId,
+            .probe_rows = 0,
+            .probe_bytes = 0,
+            .depth = 0,
+            .bit_offset = join_ctx_->root_fanout_bits,
+        });
+        bb.segment_ids.clear();
+      } else {
+        for (const SpillSegmentId seg : bb.segment_ids) {
+          if (seg != kInvalidSpillSegmentId) {
+            ctx->spill_store.DropSegment(seg);
+          }
+        }
+        bb.segment_ids.clear();
+      }
+      continue;
+    }
+    if (bb.row_count == 0) {
+      if (ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
+        pending_pairs_.push_back(PendingJoinPair{
+            .build_segs = {},
+            .build_rows = 0,
+            .build_bytes = 0,
+            .build_parent_bytes = join_ctx_->total_build_bytes,
+            .probe_seg = finished_probe_segs[b],
+            .probe_rows = hybrid_state_->p_row_counts[b],
+            .probe_bytes = hybrid_state_->p_est_bytes[b],
+            .depth = 0,
+            .bit_offset = join_ctx_->root_fanout_bits,
+        });
+        finished_probe_segs[b] = kInvalidSpillSegmentId;
+      }
+      continue;
+    }
+    pending_pairs_.push_back(PendingJoinPair{
+        .build_segs = std::move(bb.segment_ids),
+        .build_rows = bb.row_count,
+        .build_bytes = bb.estimated_bytes,
+        .build_parent_bytes = join_ctx_->total_build_bytes,
+        .probe_seg = finished_probe_segs[b],
+        .probe_rows = hybrid_state_->p_row_counts[b],
+        .probe_bytes = hybrid_state_->p_est_bytes[b],
+        .depth = 0,
+        .bit_offset = join_ctx_->root_fanout_bits,
+    });
+    bb.segment_ids.clear();
+    finished_probe_segs[b] = kInvalidSpillSegmentId;
+  }
+  probe_seg_guard.committed = true;
+  hybrid_state_.reset();
+  if (cache_ptr != nullptr) {
+    cache_ptr->ReleaseAll();
+  }
+  // Free partition 0's resident memory BEFORE Grace partitions 1..F-1 load.
+  join_ctx_->ReleaseResidentMemory();
+  return Status::kSuccess;
+}
+
 Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     PipelineContext* ctx) {
   if (ctx == nullptr) {
@@ -3230,10 +3804,12 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   if (spec.kind == JoinKind::kNullAwareAnti && join_ctx_->build_has_null_key) {
     // Drop all build buckets immediately: NOT IN with NULL returns 0 rows.
     for (OocBuildSpillBucket& b : join_ctx_->build_buckets) {
-      if (b.segment_id != kInvalidSpillSegmentId) {
-        ctx->spill_store.DropSegment(b.segment_id);
-        b.segment_id = kInvalidSpillSegmentId;
+      for (const SpillSegmentId seg : b.segment_ids) {
+        if (seg != kInvalidSpillSegmentId) {
+          ctx->spill_store.DropSegment(seg);
+        }
       }
+      b.segment_ids.clear();
     }
     probe_eof_ = true;
     return Status::kSuccess;
@@ -3361,7 +3937,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
       if (bb.row_count > 0 &&
           ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
         pending_pairs_.push_back(PendingJoinPair{
-            .build_seg = bb.segment_id,
+            .build_segs = std::move(bb.segment_ids),
             .build_rows = bb.row_count,
             .build_bytes = bb.estimated_bytes,
             .build_parent_bytes = join_ctx_->total_build_bytes,
@@ -3371,17 +3947,21 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
             .depth = 0,
             .bit_offset = join_ctx_->root_fanout_bits,
         });
-        bb.segment_id = kInvalidSpillSegmentId;
-      } else if (bb.segment_id != kInvalidSpillSegmentId) {
-        ctx->spill_store.DropSegment(bb.segment_id);
-        bb.segment_id = kInvalidSpillSegmentId;
+        bb.segment_ids.clear();
+      } else {
+        for (const SpillSegmentId seg : bb.segment_ids) {
+          if (seg != kInvalidSpillSegmentId) {
+            ctx->spill_store.DropSegment(seg);
+          }
+        }
+        bb.segment_ids.clear();
       }
       continue;
     }
     if (bb.row_count == 0) {
       if (ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
         pending_pairs_.push_back(PendingJoinPair{
-            .build_seg = kInvalidSpillSegmentId,
+            .build_segs = {},
             .build_rows = 0,
             .build_bytes = 0,
             .build_parent_bytes = join_ctx_->total_build_bytes,
@@ -3396,7 +3976,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
       continue;
     }
     pending_pairs_.push_back(PendingJoinPair{
-        .build_seg = bb.segment_id,
+        .build_segs = std::move(bb.segment_ids),
         .build_rows = bb.row_count,
         .build_bytes = bb.estimated_bytes,
         .build_parent_bytes = join_ctx_->total_build_bytes,
@@ -3406,7 +3986,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
         .depth = 0,
         .bit_offset = join_ctx_->root_fanout_bits,
     });
-    bb.segment_id = kInvalidSpillSegmentId;
+    bb.segment_ids.clear();
     finished_probe_segs[b] = kInvalidSpillSegmentId;
   }
   probe_seg_guard.committed = true;
@@ -3448,7 +4028,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->build_total_rows = join_ctx_->build_total_rows;
     cur->budget_bytes = budget;
     cur->io_buf_bytes = join_ctx_->io_buf_bytes;
-    cur->build_seg = pair.build_seg;
+    cur->build_segs = pair.build_segs;
     cur->probe_seg = pair.probe_seg;
     cur->probe_row_count = pair.probe_rows;
     cur->chunked_skew_mode = false;
@@ -3473,12 +4053,14 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     }
     if (open_st.GetCode() != StatusCode::kMemoryLimitExceeded ||
         pair.build_rows == 0) {
+      cur->build_segs.clear();
+      cur->probe_seg = kInvalidSpillSegmentId;
       return open_st;
     }
     // Actual slice+index bytes exceeded remaining grant (e.g., concurrent
     // consumer holding grant bytes). Release cursor memory without dropping
     // pair's segments and fall through to recursive split / chunked skew mode.
-    cur->build_seg = kInvalidSpillSegmentId;
+    cur->build_segs.clear();
     cur->probe_seg = kInvalidSpillSegmentId;
     cur.reset();
     if (cache_ptr != nullptr) {
@@ -3502,7 +4084,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->build_total_rows = join_ctx_->build_total_rows;
     cur->budget_bytes = budget;
     cur->io_buf_bytes = join_ctx_->io_buf_bytes;
-    cur->build_seg = pair.build_seg;
+    cur->build_segs = pair.build_segs;
     cur->probe_seg = pair.probe_seg;
     cur->probe_row_count = pair.probe_rows;
     cur->chunked_skew_mode = true;
@@ -3513,17 +4095,26 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
           (pair.probe_rows / 8) +
           static_cast<uint64_t>(pair.probe_rows % 8 != 0);
       if (match_bytes > cur->probe_matched_bits.max_size()) {
+        cur->build_segs.clear();
+        cur->probe_seg = kInvalidSpillSegmentId;
         return StatusError(StatusCode::kTooBigData,
                            "spill join match bitmap is too large");
       }
       if (cache_ptr != nullptr && match_bytes > 0 &&
           !cache_ptr->Reserve(static_cast<size_t>(match_bytes))) {
+        cur->build_segs.clear();
+        cur->probe_seg = kInvalidSpillSegmentId;
         return StatusError(StatusCode::kMemoryLimitExceeded,
                            "OOC hash join: probe match bitmap grant exhausted");
       }
       cur->probe_matched_bits.assign(static_cast<size_t>(match_bytes), 0);
     }
-    RETURN_IF_FAIL(cur->LoadNextBuildSlice());
+    Status load_st = cur->LoadNextBuildSlice();
+    if (!load_st.ok()) {
+      cur->build_segs.clear();
+      cur->probe_seg = kInvalidSpillSegmentId;
+      return load_st;
+    }
     // The pending pair owns its segments until the cursor is ready.
     cur->spill_store_alive = ctx->spill_store.LifetimeToken();
     pending_pairs_.pop_back();
@@ -3542,7 +4133,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   const size_t batch_cap = GraceWriteBatchBytesFor(budget, fanout);
   const size_t total_cap = GraceTotalStagingCapFor(budget);
 
-  auto partition_side = [&](SpillSegmentId src_seg,
+  auto partition_side = [&](std::span<const SpillSegmentId> src_segs,
                             const std::vector<slot_t>& cols,
                             std::vector<SpillSegmentId>* out_segs,
                             std::vector<uint64_t>* out_counts,
@@ -3551,7 +4142,14 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
       out_segs->assign(fanout, kInvalidSpillSegmentId);
       out_counts->assign(fanout, 0);
       out_bytes->assign(fanout, 0);
-      if (src_seg == kInvalidSpillSegmentId) {
+      bool any_valid = false;
+      for (const SpillSegmentId seg : src_segs) {
+        if (seg != kInvalidSpillSegmentId) {
+          any_valid = true;
+          break;
+        }
+      }
+      if (!any_valid) {
         return Status::kSuccess;
       }
       std::vector<std::unique_ptr<SpillSegmentWriter>> writers(fanout);
@@ -3563,28 +4161,33 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
         writers[i] =
             std::make_unique<SpillSegmentWriter>(&ctx->spill_store, wbuf);
       }
-      SpillSegmentReader reader(&ctx->spill_store, src_seg, wbuf);
       const std::vector<bool>* ns =
           join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
       DataChunk c;
-      while (true) {
-        RETURN_IF_FAIL(ctx->CheckCancelled());
-        ASSIGN_OR_RETURN(bool, has, ReadDataChunk(&reader, &c, &scratch));
-        if (!has) {
-          break;
+      for (const SpillSegmentId src_seg : src_segs) {
+        if (src_seg == kInvalidSpillSegmentId) {
+          continue;
         }
-        for (size_t r = 0; r < c.Size(); ++r) {
-          Row row = c.RowAt(r);
-          const RowPosition pos = c.PositionAt(r);
-          const uint64_t h = PartitionHashForRow(
-              row, cols, ns, join_ctx_->any_null_safe, &key_scratch_);
-          const uint32_t bk = RecursivePartitioner::RadixBucketAtOffset(
-              h, pair.bit_offset, fbits);
-          const size_t rb = EstimateRowMemoryBytes(row) + sizeof(RowPosition);
-          RETURN_IF_FAIL(AppendToGraceBuckets(
-              writers, chunks, cbytes, *out_counts, *out_bytes, &total_cbytes,
-              batch_cap, total_cap, cache_ptr, bk, std::move(row), pos, rb,
-              &scratch));
+        SpillSegmentReader reader(&ctx->spill_store, src_seg, wbuf);
+        while (true) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+          ASSIGN_OR_RETURN(bool, has, ReadDataChunk(&reader, &c, &scratch));
+          if (!has) {
+            break;
+          }
+          for (size_t r = 0; r < c.Size(); ++r) {
+            Row row = c.RowAt(r);
+            const RowPosition pos = c.PositionAt(r);
+            const uint64_t h = PartitionHashForRow(
+                row, cols, ns, join_ctx_->any_null_safe, &key_scratch_);
+            const uint32_t bk = RecursivePartitioner::RadixBucketAtOffset(
+                h, pair.bit_offset, fbits);
+            const size_t rb = EstimateRowMemoryBytes(row) + sizeof(RowPosition);
+            RETURN_IF_FAIL(AppendToGraceBuckets(
+                writers, chunks, cbytes, *out_counts, *out_bytes, &total_cbytes,
+                batch_cap, total_cap, cache_ptr, bk, std::move(row), pos, rb,
+                &scratch));
+          }
         }
       }
       for (size_t i = 0; i < fanout; ++i) {
@@ -3620,9 +4223,11 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   } catch (const std::bad_alloc&) {
     return Status::kMemoryLimitExceeded;
   }
-  Status st = partition_side(pair.build_seg, bcols, &b_segs, &b_cnts, &b_bytes);
+  Status st =
+      partition_side(pair.build_segs, bcols, &b_segs, &b_cnts, &b_bytes);
   if (st == Status::kSuccess) {
-    st = partition_side(pair.probe_seg, pcols, &p_segs, &p_cnts, &p_bytes);
+    const std::array<SpillSegmentId, 1> probe_span{pair.probe_seg};
+    st = partition_side(probe_span, pcols, &p_segs, &p_cnts, &p_bytes);
   }
   if (st != Status::kSuccess) {
     for (SpillSegmentId id : b_segs) {
@@ -3637,7 +4242,11 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     return st;
   }
   pending_pairs_.pop_back();
-  ctx->spill_store.DropSegment(pair.build_seg);
+  for (const SpillSegmentId seg : pair.build_segs) {
+    if (seg != kInvalidSpillSegmentId) {
+      ctx->spill_store.DropSegment(seg);
+    }
+  }
   ctx->spill_store.DropSegment(pair.probe_seg);
 
   for (size_t i = fanout; i > 0; --i) {
@@ -3655,8 +4264,12 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
       ctx->spill_store.DropSegment(b_segs[b]);
       continue;
     }
+    std::vector<SpillSegmentId> next_b_segs;
+    if (b_segs[b] != kInvalidSpillSegmentId) {
+      next_b_segs.push_back(b_segs[b]);
+    }
     pending_pairs_.push_back(PendingJoinPair{
-        .build_seg = b_segs[b],
+        .build_segs = std::move(next_b_segs),
         .build_rows = b_cnts[b],
         .build_bytes = b_bytes[b],
         .build_parent_bytes = pair.build_bytes,
@@ -3733,7 +4346,11 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
     }
   }
   if (join_ctx_->spilled) {
-    RETURN_IF_FAIL(PrepareGracePartitions(ctx));
+    if (join_ctx_->hybrid_p0_resident) {
+      RETURN_IF_FAIL(OpenHybridGraceProbe(ctx));
+    } else {
+      RETURN_IF_FAIL(PrepareGracePartitions(ctx));
+    }
   } else if (join_ctx_->spec.kind == JoinKind::kNullAwareAnti &&
              join_ctx_->build_has_null_key) {
     probe_eof_ = true;
@@ -3744,6 +4361,219 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   }
   opened_ = true;
   return Status::kSuccess;
+}
+
+bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
+  if (join_ctx_ == nullptr || !join_ctx_->finalized || join_ctx_->spilled ||
+      join_ctx_->semi_intake_completed || probe_source_ == nullptr ||
+      !probe_source_->SupportsParallelPull()) {
+    return false;
+  }
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
+    return false;
+  }
+  if (spec.residual_predicate &&
+      relational_detail::ContainsQuery(spec.residual_predicate)) {
+    return false;
+  }
+  if (!std::ranges::all_of(probe_ops_, [](const auto& op) {
+        return op != nullptr && op->IsParallelSafe();
+      })) {
+    return false;
+  }
+  // If key_mode is kBytes and any probe key column could be a VARCHAR not yet
+  // promoted to CI, keep serial so runtime CI rebuild stays single-threaded.
+  if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+      !join_ctx_->build_rows.empty()) {
+    const Schema& pschema =
+        spec.build_left ? spec.right_schema : spec.left_schema;
+    const std::vector<slot_t>& pcols =
+        spec.build_left ? spec.right_cols : spec.left_cols;
+    for (size_t i = 0; i < pcols.size(); ++i) {
+      if (i < join_ctx_->build_key_ci.size() &&
+          join_ctx_->build_key_ci[i] != 0U) {
+        continue;
+      }
+      if (pcols[i] >= pschema.ColumnCount() ||
+          pschema.GetColumn(pcols[i]).Type() == ValueType::kVarChar) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::optional<size_t> OocAdaptiveHashProbeSource::MaxParallelWorkers(
+    PipelineContext* ctx) {
+  if (!SupportsParallelPull()) {
+    // Spilled Grace/Hybrid probes are serial and dynamically reserve grant
+    // memory per partition slice; keep downstream blocking sinks serial when
+    // a bounded grant is active so sibling worker caches cannot starve slice
+    // allocation.
+    if (join_ctx_ != nullptr && join_ctx_->spilled && ctx != nullptr &&
+        ctx->grant.GrantedBytes() > 0 &&
+        ctx->grant.GrantedBytes() < (size_t{4} << 20)) {
+      return size_t{1};
+    }
+    return std::nullopt;
+  }
+  if (probe_source_ == nullptr) {
+    return std::nullopt;
+  }
+  return probe_source_->MaxParallelWorkers(ctx);
+}
+
+Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
+                                                size_t worker_count) {
+  if (!SupportsParallelPull()) {
+    return Open(ctx);
+  }
+  if (!consumer_guard_.has_value()) {
+    if (join_ctx_->resident_guard.has_value()) {
+      consumer_guard_ = std::move(join_ctx_->resident_guard);
+      join_ctx_->resident_guard.reset();
+    } else if (ctx != nullptr) {
+      consumer_guard_.emplace(&ctx->grant);
+    }
+  }
+  const size_t nworkers = std::max<size_t>(1, worker_count);
+  parallel_workers_.clear();
+  parallel_workers_.reserve(nworkers);
+  for (size_t w = 0; w < nworkers; ++w) {
+    parallel_workers_.push_back(std::make_unique<ParallelProbeWorkerState>());
+  }
+  if (join_ctx_->spec.kind == JoinKind::kInner && join_ctx_->finalized &&
+      join_ctx_->build_total_rows == 0) {
+    join_ctx_->probe_opened = false;
+    for (auto& pw : parallel_workers_) {
+      pw->probe_eof = true;
+    }
+    join_ctx_->ReleaseResidentMemory();
+    consumer_guard_.reset();
+    opened_ = true;
+    return Status::kSuccess;
+  }
+  if (join_ctx_->spec.kind == JoinKind::kNullAwareAnti &&
+      join_ctx_->build_has_null_key) {
+    for (auto& pw : parallel_workers_) {
+      pw->probe_eof = true;
+    }
+    join_ctx_->ReleaseResidentMemory();
+    consumer_guard_.reset();
+    opened_ = true;
+    return Status::kSuccess;
+  }
+  join_ctx_->probe_opened = true;
+  RETURN_IF_FAIL(probe_source_->OpenParallel(ctx, nworkers));
+  for (const auto& op : probe_ops_) {
+    bool opened_shared = false;
+    for (size_t w = 0; w < nworkers; ++w) {
+      if (std::unique_ptr<PipelineOperator> cloned = op->CloneForWorker();
+          cloned != nullptr) {
+        std::shared_ptr<PipelineOperator> shared_clone(std::move(cloned));
+        RETURN_IF_FAIL(shared_clone->Open(ctx));
+        parallel_workers_[w]->probe_ops.push_back(std::move(shared_clone));
+      } else {
+        if (!opened_shared) {
+          RETURN_IF_FAIL(op->Open(ctx));
+          opened_shared = true;
+        }
+        parallel_workers_[w]->probe_ops.push_back(op);
+      }
+    }
+  }
+  opened_ = true;
+  return Status::kSuccess;
+}
+
+StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
+    PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  if (worker_id >= parallel_workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "hash probe worker_id out of range");
+  }
+  ParallelProbeWorkerState& pw = *parallel_workers_[worker_id];
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  const std::vector<slot_t>& probe_cols =
+      spec.build_left ? spec.right_cols : spec.left_cols;
+  const std::vector<bool>* ns =
+      join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
+
+  while (out->Size() < max_rows) {
+    if (ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    } else {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
+    while (!pw.probe_state.active) {
+      while (pw.active_probe_row >= pw.active_probe_chunk.Size()) {
+        if (pw.probe_eof) {
+          break;
+        }
+        pw.active_probe_chunk.Reset();
+        ASSIGN_OR_RETURN(bool, has,
+                         probe_source_->NextBatchParallel(
+                             ctx, worker_id, &pw.active_probe_chunk));
+        if (!has) {
+          pw.probe_eof = true;
+          break;
+        }
+        for (const auto& op : pw.probe_ops) {
+          if (pw.active_probe_chunk.Empty()) {
+            break;
+          }
+          if (op->IsPassThrough()) {
+            continue;
+          }
+          bool exhausted = false;
+          bool passed_through = false;
+          pw.scratch_chunk.Reset();
+          RETURN_IF_FAIL(op->ProcessPassThrough(ctx, pw.active_probe_chunk,
+                                                &pw.scratch_chunk, &exhausted,
+                                                &passed_through));
+          if (!passed_through) {
+            std::swap(pw.active_probe_chunk, pw.scratch_chunk);
+          }
+          if (exhausted) {
+            pw.probe_eof = true;
+          }
+        }
+        pw.active_probe_row = 0;
+      }
+      if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_chunk.Size()) {
+        break;
+      }
+      pw.probe_state.row = pw.active_probe_chunk.RowAt(pw.active_probe_row);
+      pw.probe_state.pos =
+          pw.active_probe_chunk.PositionAt(pw.active_probe_row);
+      ++pw.active_probe_row;
+      const ExtractedJoinKey pk =
+          ExtractJoinKey(pw.probe_state.row, probe_cols, join_ctx_->key_mode,
+                         join_ctx_->int_key_type, &pw.key_scratch, ns,
+                         join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+      pw.probe_state.active = true;
+      pw.probe_state.matched_any = false;
+      pw.probe_state.has_non_safe_null = pk.has_non_safe_null;
+      pw.probe_state.next_entry =
+          (pk.valid && !join_ctx_->build_rows.empty())
+              ? join_ctx_->hash_index.Find(pk.hash, pk.int_key, pw.key_scratch)
+              : JoinHashIndex::kNil;
+    }
+    if (!pw.probe_state.active) {
+      break;
+    }
+    RETURN_IF_FAIL(StepActiveProbeRow(
+        spec, join_ctx_->hash_index, join_ctx_->build_rows,
+        join_ctx_->build_positions, /*build_matched=*/nullptr,
+        /*chunked_skew_mode=*/false, join_ctx_->build_total_rows, nullptr,
+        &pw.probe_state, out, max_rows));
+  }
+  return !out->Empty();
 }
 
 StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
@@ -3766,8 +4596,142 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
   const OocHashJoinSpec& spec = join_ctx_->spec;
 
   if (join_ctx_->spilled) {
+    const std::vector<slot_t>& probe_cols =
+        spec.build_left ? spec.right_cols : spec.left_cols;
+    const std::vector<bool>* ns =
+        join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
     while (out->Size() < max_rows) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (hybrid_state_ != nullptr) {
+        // Hybrid Hash Join (`OOC-08`): probe partition 0 in-memory while
+        // spilling partitions 1..fanout-1 to disk in a single probe pass.
+        if (hybrid_state_->draining_p0_unmatched) {
+          const size_t null_probe_w = spec.build_left
+                                          ? spec.right_schema.ColumnCount()
+                                          : spec.left_schema.ColumnCount();
+          while (out->Size() < max_rows && hybrid_state_->p0_unmatched_idx <
+                                               join_ctx_->build_rows.size()) {
+            const size_t bi = hybrid_state_->p0_unmatched_idx++;
+            if (join_ctx_->build_matched[bi] == 0) {
+              AppendNullPaddedRow(out, join_ctx_->build_rows[bi], null_probe_w,
+                                  /*null_on_left=*/!spec.build_left,
+                                  spec.build_left
+                                      ? join_ctx_->build_positions[bi]
+                                      : RowPosition());
+            }
+          }
+          if (hybrid_state_->p0_unmatched_idx < join_ctx_->build_rows.size()) {
+            break;
+          }
+          RETURN_IF_FAIL(FinishHybridGracePartitioning(ctx));
+          if (!out->Empty()) {
+            break;
+          }
+          continue;
+        }
+        while (out->Size() < max_rows) {
+          while (!active_probe_state_.active) {
+            while (active_probe_row_ >= active_probe_chunk_.Size()) {
+              if (probe_eof_) {
+                break;
+              }
+              RETURN_IF_FAIL(PullNextProbeChunk(ctx, &active_probe_chunk_));
+              if (active_probe_chunk_.Empty()) {
+                probe_eof_ = true;
+                break;
+              }
+              active_probe_row_ = 0;
+            }
+            if (probe_eof_ && active_probe_row_ >= active_probe_chunk_.Size()) {
+              break;
+            }
+            Row prow = active_probe_chunk_.RowAt(active_probe_row_);
+            const RowPosition ppos =
+                active_probe_chunk_.PositionAt(active_probe_row_);
+            ++active_probe_row_;
+            const uint64_t h = PartitionHashForRow(
+                prow, probe_cols, ns, join_ctx_->any_null_safe, &key_scratch_);
+            const uint32_t bucket = RecursivePartitioner::RadixBucket(
+                h, /*depth=*/0, join_ctx_->root_fanout_bits);
+            if (bucket == 0) {
+              // Check CI promotion for partition 0's resident hash index.
+              bool promoted_ci = false;
+              for (size_t i = 0; i < probe_cols.size(); ++i) {
+                const slot_t c = probe_cols[i];
+                if (i < join_ctx_->build_key_ci.size() &&
+                    join_ctx_->build_key_ci[i] == 0U && c < prow.Count() &&
+                    !prow[c].IsNull() && prow[c].IsCaseInsensitive()) {
+                  join_ctx_->build_key_ci[i] = 1;
+                  promoted_ci = true;
+                }
+              }
+              if (promoted_ci &&
+                  join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+                const std::vector<slot_t>& build_cols =
+                    spec.build_left ? spec.left_cols : spec.right_cols;
+                join_ctx_->hash_index.Init(join_ctx_->key_mode,
+                                           join_ctx_->build_rows.size());
+                for (size_t i = join_ctx_->build_rows.size(); i > 0; --i) {
+                  const size_t idx = i - 1;
+                  const ExtractedJoinKey bk = ExtractJoinKey(
+                      join_ctx_->build_rows[idx], build_cols,
+                      join_ctx_->key_mode, join_ctx_->int_key_type,
+                      &key_scratch_, ns, join_ctx_->any_null_safe,
+                      &join_ctx_->build_key_ci);
+                  if (bk.valid) {
+                    join_ctx_->hash_index.Insert(bk.hash, bk.int_key,
+                                                 key_scratch_, idx);
+                  }
+                }
+              }
+              active_probe_state_.row = std::move(prow);
+              active_probe_state_.pos = ppos;
+              const ExtractedJoinKey pk = ExtractJoinKey(
+                  active_probe_state_.row, probe_cols, join_ctx_->key_mode,
+                  join_ctx_->int_key_type, &key_scratch_, ns,
+                  join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+              active_probe_state_.active = true;
+              active_probe_state_.matched_any = false;
+              active_probe_state_.has_non_safe_null = pk.has_non_safe_null;
+              active_probe_state_.next_entry =
+                  (pk.valid && !join_ctx_->build_rows.empty())
+                      ? join_ctx_->hash_index.Find(pk.hash, pk.int_key,
+                                                   key_scratch_)
+                      : JoinHashIndex::kNil;
+              break;
+            }
+            const size_t rb =
+                EstimateRowMemoryBytes(prow) + sizeof(RowPosition);
+            QueryMemoryGrant::LocalBatchCache* cache_ptr =
+                grant_cache_.has_value() ? &*grant_cache_ : nullptr;
+            RETURN_IF_FAIL(AppendToGraceBuckets(
+                hybrid_state_->p_writers, hybrid_state_->p_chunks,
+                hybrid_state_->p_chunk_bytes, hybrid_state_->p_row_counts,
+                hybrid_state_->p_est_bytes, &hybrid_state_->total_chunk_bytes,
+                hybrid_state_->batch_cap, hybrid_state_->total_cap, cache_ptr,
+                bucket, std::move(prow), ppos, rb,
+                &hybrid_state_->codec_scratch));
+          }
+          if (!active_probe_state_.active) {
+            if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
+              hybrid_state_->draining_p0_unmatched = true;
+              hybrid_state_->p0_unmatched_idx = 0;
+            } else {
+              RETURN_IF_FAIL(FinishHybridGracePartitioning(ctx));
+            }
+            break;
+          }
+          RETURN_IF_FAIL(StepActiveProbeRow(
+              spec, join_ctx_->hash_index, join_ctx_->build_rows,
+              join_ctx_->build_positions, &join_ctx_->build_matched,
+              /*chunked_skew_mode=*/false, join_ctx_->build_total_rows, nullptr,
+              &active_probe_state_, out, max_rows));
+        }
+        if (!out->Empty()) {
+          break;
+        }
+        continue;
+      }
       if (active_pair_cursor_ != nullptr) {
         RETURN_IF_FAIL(active_pair_cursor_->NextBatch(out, max_rows));
         if (active_pair_cursor_->finished) {
@@ -4256,7 +5220,33 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
                        "spilled fused hash probe agg requires a context");
   }
   spilled_build_ = join_ctx_->spilled;
+  hybrid_p0_active_ = spilled_build_ && join_ctx_->hybrid_p0_resident;
   worker_count_ = spilled_build_ ? 1 : std::max<size_t>(1, worker_count);
+
+  // OOC-09: determine statically whether any probe key column can ever trigger
+  // runtime VARCHAR CI promotion so non-VARCHAR joins skip `ci_index_mu_`.
+  has_possible_varchar_probe_key_ = false;
+  bool all_vc_ci = true;
+  {
+    const OocHashJoinSpec& spec = join_ctx_->spec;
+    const Schema& pschema =
+        spec.build_left ? spec.right_schema : spec.left_schema;
+    const std::vector<slot_t>& pcols =
+        spec.build_left ? spec.right_cols : spec.left_cols;
+    for (size_t i = 0; i < pcols.size(); ++i) {
+      const slot_t c = pcols[i];
+      if (c >= pschema.ColumnCount() ||
+          pschema.GetColumn(c).Type() == ValueType::kVarChar) {
+        has_possible_varchar_probe_key_ = true;
+        if (i >= join_ctx_->build_key_ci.size() ||
+            join_ctx_->build_key_ci[i] == 0U) {
+          all_vc_ci = false;
+        }
+      }
+    }
+  }
+  all_varchar_keys_ci_.store(!has_possible_varchar_probe_key_ || all_vc_ci,
+                             std::memory_order_release);
 
   if (!consumer_guard_.has_value()) {
     if (join_ctx_->resident_guard.has_value()) {
@@ -4410,7 +5400,8 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
       spilled_state_->p_chunk_bytes.assign(fanout, 0);
       spilled_state_->p_row_counts.assign(fanout, 0);
       spilled_state_->p_est_bytes.assign(fanout, 0);
-      for (size_t b = 0; b < fanout; ++b) {
+      const size_t start_bucket = hybrid_p0_active_ ? 1 : 0;
+      for (size_t b = start_bucket; b < fanout; ++b) {
         spilled_state_->p_writers[b] =
             std::make_unique<SpillSegmentWriter>(&ctx->spill_store, wbuf);
       }
@@ -4661,10 +5652,13 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
   const std::vector<bool>* ns =
       join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
 
-  const bool need_ci_lock =
-      worker_count_ > 1 &&
+  // OOC-09: only acquire `ci_index_mu_` when a VARCHAR probe key can still
+  // promote `join_ctx_->build_key_ci` at runtime.
+  const bool may_promote_ci =
       join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
-      !join_ctx_->build_rows.empty();
+      !join_ctx_->build_rows.empty() && has_possible_varchar_probe_key_ &&
+      !all_varchar_keys_ci_.load(std::memory_order_acquire);
+  const bool need_ci_lock = worker_count_ > 1 && may_promote_ci;
   std::shared_lock<std::shared_mutex> rlock(ci_index_mu_, std::defer_lock);
   if (need_ci_lock) {
     rlock.lock();
@@ -4672,8 +5666,7 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
 
   // Check if any probe key column introduces a case-insensitive VARCHAR that
   // was not yet reflected in `join_ctx_->build_key_ci`.
-  if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
-      !join_ctx_->build_rows.empty()) {
+  if (may_promote_ci) {
     bool needs_promote = false;
     for (size_t i = 0; i < probe_cols.size() && !needs_promote; ++i) {
       const slot_t c = probe_cols[i];
@@ -4747,6 +5740,24 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
         }
         if (probe_only_scalar_fast_path_) {
           RebuildChainCounts(&w->key_scratch);
+        }
+        // Check if every VARCHAR probe key is now promoted to CI so future
+        // batches can skip `ci_index_mu_` entirely.
+        const Schema& pschema =
+            spec.build_left ? spec.right_schema : spec.left_schema;
+        bool now_all_ci = true;
+        for (size_t i = 0; i < probe_cols.size(); ++i) {
+          const slot_t c = probe_cols[i];
+          if ((c >= pschema.ColumnCount() ||
+               pschema.GetColumn(c).Type() == ValueType::kVarChar) &&
+              (i >= join_ctx_->build_key_ci.size() ||
+               join_ctx_->build_key_ci[i] == 0U)) {
+            now_all_ci = false;
+            break;
+          }
+        }
+        if (now_all_ci) {
+          all_varchar_keys_ci_.store(true, std::memory_order_release);
         }
       }
       if (need_ci_lock) {
@@ -4826,7 +5837,7 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
   return FlushJoinedChunk(ctx, worker_id, w);
 }
 
-Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* /*ctx*/,
+Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* ctx,
                                                 const DataChunk& input) {
   if (input.Empty() || spilled_state_ == nullptr ||
       spilled_state_->p_writers.empty()) {
@@ -4848,6 +5859,60 @@ Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* /*ctx*/,
         row, probe_cols, ns, join_ctx_->any_null_safe, &w->key_scratch);
     const uint32_t bucket = RecursivePartitioner::RadixBucket(
         h, /*depth=*/0, join_ctx_->root_fanout_bits);
+    if (bucket == 0 && hybrid_p0_active_) {
+      bool promoted_ci = false;
+      for (size_t i = 0; i < probe_cols.size(); ++i) {
+        const slot_t c = probe_cols[i];
+        if (i < join_ctx_->build_key_ci.size() &&
+            join_ctx_->build_key_ci[i] == 0U && c < row.Count() &&
+            !row[c].IsNull() && row[c].IsCaseInsensitive()) {
+          join_ctx_->build_key_ci[i] = 1;
+          promoted_ci = true;
+        }
+      }
+      if (promoted_ci &&
+          join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+        const std::vector<slot_t>& build_cols =
+            spec.build_left ? spec.left_cols : spec.right_cols;
+        join_ctx_->hash_index.Init(join_ctx_->key_mode,
+                                   join_ctx_->build_rows.size());
+        for (size_t i = join_ctx_->build_rows.size(); i > 0; --i) {
+          const size_t idx = i - 1;
+          const ExtractedJoinKey bk = ExtractJoinKey(
+              join_ctx_->build_rows[idx], build_cols, join_ctx_->key_mode,
+              join_ctx_->int_key_type, &w->key_scratch, ns,
+              join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+          if (bk.valid) {
+            join_ctx_->hash_index.Insert(bk.hash, bk.int_key, w->key_scratch,
+                                         idx);
+          }
+        }
+      }
+      w->probe_state.row = std::move(row);
+      w->probe_state.pos = pos;
+      const ExtractedJoinKey pk =
+          ExtractJoinKey(w->probe_state.row, probe_cols, join_ctx_->key_mode,
+                         join_ctx_->int_key_type, &w->key_scratch, ns,
+                         join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+      w->probe_state.active = true;
+      w->probe_state.matched_any = false;
+      w->probe_state.has_non_safe_null = pk.has_non_safe_null;
+      w->probe_state.next_entry =
+          (pk.valid && !join_ctx_->build_rows.empty())
+              ? join_ctx_->hash_index.Find(pk.hash, pk.int_key, w->key_scratch)
+              : JoinHashIndex::kNil;
+      while (w->probe_state.active) {
+        RETURN_IF_FAIL(StepActiveProbeRow(
+            spec, join_ctx_->hash_index, join_ctx_->build_rows,
+            join_ctx_->build_positions, &join_ctx_->build_matched,
+            /*chunked_skew_mode=*/false, join_ctx_->build_total_rows, nullptr,
+            &w->probe_state, &w->joined_scratch, kDefaultVectorSize));
+        if (w->joined_scratch.Size() >= kDefaultVectorSize) {
+          RETURN_IF_FAIL(FlushJoinedChunk(ctx, 0, w));
+        }
+      }
+      continue;
+    }
     const size_t rb = EstimateRowMemoryBytes(row) + sizeof(RowPosition);
     RETURN_IF_FAIL(AppendToGraceBuckets(
         spilled_state_->p_writers, spilled_state_->p_chunks,
@@ -4855,6 +5920,9 @@ Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* /*ctx*/,
         spilled_state_->p_est_bytes, &spilled_state_->total_chunk_bytes,
         spilled_state_->batch_cap, spilled_state_->total_cap, cache_ptr, bucket,
         std::move(row), pos, rb, &spilled_state_->codec_scratch));
+  }
+  if (hybrid_p0_active_) {
+    RETURN_IF_FAIL(FlushJoinedChunk(ctx, 0, w));
   }
   return Status::kSuccess;
 }
@@ -4867,9 +5935,44 @@ Status OocFusedHashProbeAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   return ConsumeInMemory(ctx, worker_id, input);
 }
 
+Status OocFusedHashProbeAggSink::Combine(PipelineContext* ctx) {
+  if (!spilled_build_ && !probe_only_scalar_fast_path_ &&
+      agg_sink_ != nullptr) {
+    return agg_sink_->Combine(ctx);
+  }
+  return Status::kSuccess;
+}
+
 Status OocFusedHashProbeAggSink::OnSpillRequested(PipelineContext* ctx) {
+  if (spilled_build_ && spilled_state_ != nullptr) {
+    QueryMemoryGrant::LocalBatchCache* cache_ptr =
+        grant_cache_.has_value() ? &*grant_cache_ : nullptr;
+    const size_t start_bucket = hybrid_p0_active_ ? 1 : 0;
+    for (size_t b = start_bucket; b < spilled_state_->p_writers.size(); ++b) {
+      if (spilled_state_->p_writers[b] != nullptr) {
+        RETURN_IF_FAIL(FlushGraceBucket(
+            b, spilled_state_->p_writers, spilled_state_->p_chunks,
+            spilled_state_->p_chunk_bytes, &spilled_state_->total_chunk_bytes,
+            cache_ptr, &spilled_state_->codec_scratch));
+      }
+    }
+    if (cache_ptr != nullptr) {
+      cache_ptr->FlushUnusedCache();
+    }
+  }
   if (agg_sink_ != nullptr) {
     return agg_sink_->OnSpillRequested(ctx);
+  }
+  return Status::kSuccess;
+}
+
+Status OocFusedHashProbeAggSink::OnSpillRequested(PipelineContext* ctx,
+                                                  size_t worker_id) {
+  if (spilled_build_) {
+    return OnSpillRequested(ctx);
+  }
+  if (agg_sink_ != nullptr) {
+    return agg_sink_->OnSpillRequested(ctx, worker_id);
   }
   return Status::kSuccess;
 }
@@ -4882,6 +5985,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
                          "spilled fused hash probe agg requires a context");
     }
     const OocHashJoinSpec& spec = join_ctx_->spec;
+    if (hybrid_p0_active_) {
+      WorkerState* w = workers_.data();
+      if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
+        const size_t null_probe_w = spec.build_left
+                                        ? spec.right_schema.ColumnCount()
+                                        : spec.left_schema.ColumnCount();
+        for (size_t bi = 0; bi < join_ctx_->build_rows.size(); ++bi) {
+          if (join_ctx_->build_matched[bi] == 0) {
+            AppendNullPaddedRow(&w->joined_scratch, join_ctx_->build_rows[bi],
+                                null_probe_w,
+                                /*null_on_left=*/!spec.build_left,
+                                spec.build_left ? join_ctx_->build_positions[bi]
+                                                : RowPosition());
+            if (w->joined_scratch.Size() >= kDefaultVectorSize) {
+              RETURN_IF_FAIL(FlushJoinedChunk(ctx, 0, w));
+            }
+          }
+        }
+      }
+      RETURN_IF_FAIL(FlushJoinedChunk(ctx, 0, w));
+      join_ctx_->ReleaseResidentMemory();
+      hybrid_p0_active_ = false;
+    }
     const size_t fanout = join_ctx_->build_buckets.size();
     std::vector<OocAdaptiveHashProbeSource::PendingJoinPair> pairs;
     if (spilled_state_ != nullptr && fanout > 0) {
@@ -4911,6 +6037,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
       } probe_seg_guard(&ctx->spill_store, &finished_probe_segs);
 
       for (size_t b = 0; b < fanout; ++b) {
+        if (spilled_state_->p_writers[b] == nullptr) {
+          continue;
+        }
         RETURN_IF_FAIL(FlushGraceBucket(
             b, spilled_state_->p_writers, spilled_state_->p_chunks,
             spilled_state_->p_chunk_bytes, &spilled_state_->total_chunk_bytes,
@@ -4934,16 +6063,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
       for (size_t b = 0; b < fanout; ++b) {
         OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
         if (spilled_state_->p_row_counts[b] == 0) {
-          if (bb.segment_id != kInvalidSpillSegmentId) {
-            ctx->spill_store.DropSegment(bb.segment_id);
-            bb.segment_id = kInvalidSpillSegmentId;
+          for (const SpillSegmentId seg : bb.segment_ids) {
+            if (seg != kInvalidSpillSegmentId) {
+              ctx->spill_store.DropSegment(seg);
+            }
           }
+          bb.segment_ids.clear();
           continue;
         }
         if (bb.row_count == 0) {
           if (ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
             pairs.push_back(OocAdaptiveHashProbeSource::PendingJoinPair{
-                .build_seg = kInvalidSpillSegmentId,
+                .build_segs = {},
                 .build_rows = 0,
                 .build_bytes = 0,
                 .build_parent_bytes = join_ctx_->total_build_bytes,
@@ -4958,7 +6089,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
           continue;
         }
         pairs.push_back(OocAdaptiveHashProbeSource::PendingJoinPair{
-            .build_seg = bb.segment_id,
+            .build_segs = std::move(bb.segment_ids),
             .build_rows = bb.row_count,
             .build_bytes = bb.estimated_bytes,
             .build_parent_bytes = join_ctx_->total_build_bytes,
@@ -4968,7 +6099,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
             .depth = 0,
             .bit_offset = join_ctx_->root_fanout_bits,
         });
-        bb.segment_id = kInvalidSpillSegmentId;
+        bb.segment_ids.clear();
         finished_probe_segs[b] = kInvalidSpillSegmentId;
       }
       probe_seg_guard.committed = true;

@@ -46,6 +46,11 @@ class SpillableStore {
   [[nodiscard]] Status AppendRow(const Row& row,
                                  RowPosition pos = RowPosition());
 
+  // Cooperatively flushes in-memory buffered chunks and staging rows to disk
+  // and releases unused grant headroom (used by
+  // PipelineSink::OnSpillRequested).
+  [[nodiscard]] Status ForceSpill();
+
   // Finalizes appends (flushes staging buffers and seals any spill segment).
   [[nodiscard]] Status Seal();
 

@@ -1850,7 +1850,14 @@ TEST(OocPrimitivesSorterTest,
   });
   constexpr int64_t kRows = 160;
   for (int64_t i = kRows - 1; i >= 0; --i) {
-    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(512, 'x'))})),
+    // Distinct per-row payload so columnar spill compression keeps multi-block
+    // spill reads active across NextRow().
+    std::string payload(512, static_cast<char>('a' + (i % 26)));
+    for (size_t j = 0; j < payload.size(); j += 17) {
+      payload[j] =
+          static_cast<char>('A' + ((i * 7 + static_cast<int64_t>(j)) % 26));
+    }
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::move(payload))})),
               Status::kSuccess);
   }
   ASSERT_EQ(sorter.Finish(), Status::kSuccess);
@@ -1898,7 +1905,14 @@ TEST(OocPrimitivesTest,
   });
   constexpr int64_t kRows = 160;
   for (int64_t i = kRows - 1; i >= 0; --i) {
-    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(512, 'x'))})),
+    // Distinct per-row payload so columnar spill compression keeps multi-block
+    // spill reads active across NextRow().
+    std::string payload(512, static_cast<char>('a' + (i % 26)));
+    for (size_t j = 0; j < payload.size(); j += 17) {
+      payload[j] =
+          static_cast<char>('A' + ((i * 7 + static_cast<int64_t>(j)) % 26));
+    }
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::move(payload))})),
               Status::kSuccess);
   }
   ASSERT_EQ(sorter.Finish(), Status::kSuccess);
@@ -2143,6 +2157,154 @@ TEST(RecursivePartitionerTest, FinalizeCancelsOnExpiredThreadDeadline) {
   const Status st = part.Finalize(&leaves);
 
   EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST(ExternalSorterTest,
+     NormalizedKeyPreviewPreservesExactOrderAcrossTypesAndDirections) {
+  TempDirGuard dir("ooc_sorter_preview");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+
+  auto verify_sort = [&](const std::vector<Row>& input,
+                         std::vector<OocSortKey> keys) {
+    ExternalSorter::Options opts;
+    opts.spill_store = &store;
+    opts.memory_budget_bytes = 4096;
+    opts.keys = keys;
+    opts.force_spill = true;
+    ExternalSorter sorter(opts);
+    for (const Row& r : input) {
+      ASSERT_EQ(sorter.AddRow(r), Status::kSuccess);
+    }
+    ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+    ASSERT_TRUE(sorter.Spilled());
+
+    std::vector<Row> actual;
+    Row r;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&r));
+      if (!has) {
+        break;
+      }
+      actual.push_back(std::move(r));
+    }
+
+    std::vector<Row> expected = input;
+    std::vector<SortKeyOrder> orders;
+    for (const OocSortKey& k : keys) {
+      orders.push_back(MakeSortKeyOrder(k));
+    }
+    std::stable_sort(expected.begin(), expected.end(),
+                     [&](const Row& a, const Row& b) {
+                       for (size_t i = 0; i < orders.size(); ++i) {
+                         const int c = orders[i].Compare(
+                             a[keys[i].column_index], b[keys[i].column_index]);
+                         if (c != 0) {
+                           return c < 0;
+                         }
+                       }
+                       return false;
+                     });
+
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      for (size_t k = 0; k < keys.size(); ++k) {
+        EXPECT_EQ(orders[k].Compare(actual[i][keys[k].column_index],
+                                    expected[i][keys[k].column_index]),
+                  0)
+            << "mismatch at row " << i << " key " << k;
+      }
+    }
+  };
+
+  std::vector<Row> dbl_rows;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<double> special_dbls = {nan, -inf, -100.5, -0.0,
+                                            0.0, 1.25, inf};
+  for (int i = 0; i < 200; ++i) {
+    Value v =
+        (i % 11 == 0)
+            ? Value()
+            : Value(special_dbls[static_cast<size_t>(i) % special_dbls.size()]);
+    dbl_rows.push_back(Row({v, Value(int64_t{i})}));
+  }
+
+  verify_sort(
+      dbl_rows,
+      {OocSortKey{.column_index = 0, .ascending = true, .nulls_first = true},
+       OocSortKey{.column_index = 1, .ascending = true}});
+  verify_sort(
+      dbl_rows,
+      {OocSortKey{.column_index = 0, .ascending = false, .nulls_first = false},
+       OocSortKey{.column_index = 1, .ascending = true}});
+
+  std::vector<Row> str_rows;
+  const std::vector<std::string> base_strs = {"prefix_01_alpha",
+                                              "prefix_01_BETA",
+                                              "prefix_01_gamma",
+                                              std::string("a\0b", 3),
+                                              "a",
+                                              "a\0",
+                                              "short",
+                                              "zzzzzzzz_long_suffix"};
+  for (int i = 0; i < 200; ++i) {
+    const std::string& s = base_strs[static_cast<size_t>(i) % base_strs.size()];
+    Value v = (i % 13 == 0) ? Value() : Value(std::string(s));
+    str_rows.push_back(Row({v, Value(int64_t{i})}));
+  }
+
+  verify_sort(str_rows, {OocSortKey{.column_index = 0, .ascending = true},
+                         OocSortKey{.column_index = 1, .ascending = true}});
+  verify_sort(str_rows, {OocSortKey{.column_index = 0,
+                                    .ascending = false,
+                                    .collation = Collation::kCaseInsensitive},
+                         OocSortKey{.column_index = 1, .ascending = true}});
+}
+
+TEST(ExternalSorterTest, ForceSpillCurrentRunFlushesBufferAndReleasesGrant) {
+  TempDirGuard dir("ooc_sorter_force_spill");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(4ULL << 20, 256ULL << 10));
+  ExternalSorter::Options opts;
+  opts.spill_store = &store;
+  opts.memory_budget_bytes = 2ULL << 20;
+  opts.grant = &grant;
+  opts.keys = {OocSortKey{.column_index = 0, .ascending = true}};
+  ExternalSorter sorter(opts);
+
+  for (int64_t i = 400; i > 0; --i) {
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(256, 'p'))})),
+              Status::kSuccess);
+  }
+  const size_t used_before = grant.UsedBytes();
+  ASSERT_FALSE(sorter.Spilled());
+
+  ASSERT_EQ(sorter.ForceSpillCurrentRun(), Status::kSuccess);
+  const size_t used_after = grant.UsedBytes();
+
+  EXPECT_TRUE(sorter.Spilled());
+  EXPECT_GE(sorter.RunCount(), 1U);
+  EXPECT_LT(used_after, used_before);
+
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+  int64_t expected = 1;
+  Row row;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&row));
+    if (!has) {
+      break;
+    }
+    EXPECT_EQ(row[0].AsInt64(), expected++);
+  }
+  EXPECT_EQ(expected, 401);
 }
 
 }  // namespace

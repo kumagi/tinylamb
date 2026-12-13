@@ -182,6 +182,30 @@ Status SpillableStore::TransitionToSpill() {
   return Status::kSuccess;
 }
 
+Status SpillableStore::ForceSpill() {
+  if (failure_status_ != Status::kSuccess) {
+    return failure_status_;
+  }
+  if (sealed_ || options_.spill_store == nullptr) {
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
+    return Status::kSuccess;
+  }
+  if (!spilled_) {
+    if (!mem_chunks_.empty() || !staging_chunk_.Empty()) {
+      RETURN_IF_FAIL(TransitionToSpill());
+    }
+  }
+  if (!staging_chunk_.Empty()) {
+    RETURN_IF_FAIL(FlushStagingChunk());
+  }
+  if (grant_cache_.has_value()) {
+    grant_cache_->FlushUnusedCache();
+  }
+  return Status::kSuccess;
+}
+
 template <typename ChunkRef>
 Status SpillableStore::AppendChunkImpl(ChunkRef&& chunk) {
   if (failure_status_ != Status::kSuccess) {

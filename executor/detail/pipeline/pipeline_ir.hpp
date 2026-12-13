@@ -120,6 +120,31 @@ class PipelineSource {
     return false;
   }
 
+  [[nodiscard]] virtual bool SupportsParallelPull() const noexcept {
+    return false;
+  }
+  [[nodiscard]] virtual Status OpenParallel(PipelineContext* ctx,
+                                            size_t worker_count) {
+    (void)worker_count;
+    return Open(ctx);
+  }
+  [[nodiscard]] virtual StatusOr<bool> NextBatchParallel(
+      PipelineContext* ctx, size_t worker_id, DataChunk* out,
+      size_t max_rows = kDefaultVectorSize) {
+    (void)worker_id;
+    return NextBatch(ctx, out, max_rows);
+  }
+  // Optional exact or estimated input row count for small-input DOP scaling.
+  [[nodiscard]] virtual std::optional<uint64_t> EstimatedRowCount()
+      const noexcept {
+    return std::nullopt;
+  }
+  // Optional upper bound on useful parallel pull workers (e.g. morsel count).
+  [[nodiscard]] virtual std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) {
+    (void)ctx;
+    return std::nullopt;
+  }
   [[nodiscard]] virtual bool IsLegacy() const noexcept { return false; }
   [[nodiscard]] virtual bool RequiresBufferMemoryGrant() const noexcept {
     return false;
@@ -172,6 +197,24 @@ class PipelineOperator {
                                                   bool* passed_through) {
     *passed_through = false;
     return Process(ctx, input, output, exhausted);
+  }
+  // True when this operator can consume and preserve a DataChunk with a lazy
+  // SelectionVector attached (zero-copy filtering / slicing).
+  [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
+    return false;
+  }
+  // Optional zero-copy in-place transform via DataChunk's lazy SelectionVector.
+  // When `*handled` is set to true, `*chunk` was updated in place without
+  // materializing columns.
+  [[nodiscard]] virtual Status ProcessInPlaceSelection(PipelineContext* ctx,
+                                                       DataChunk* chunk,
+                                                       bool* exhausted,
+                                                       bool* handled) {
+    (void)ctx;
+    (void)chunk;
+    (void)exhausted;
+    *handled = false;
+    return Status::kSuccess;
   }
   [[nodiscard]] virtual std::string Describe() const = 0;
   // True when this operator emits exactly one output row per input row
@@ -243,6 +286,16 @@ class PipelineSink {
   // to spill buffered state and return unused grant headroom.
   [[nodiscard]] virtual Status OnSpillRequested(PipelineContext* ctx) {
     (void)ctx;
+    return Status::kSuccess;
+  }
+  // Worker-aware cooperative spill hook called inside parallel worker loops so
+  // each worker can flush its own thread-local state without cross-worker
+  // locking.
+  [[nodiscard]] virtual Status OnSpillRequested(PipelineContext* ctx,
+                                                size_t worker_id) {
+    if (worker_id == 0) {
+      return OnSpillRequested(ctx);
+    }
     return Status::kSuccess;
   }
   [[nodiscard]] virtual StatusOr<std::shared_ptr<PipelineSource>> Finalize(
@@ -318,6 +371,37 @@ class DeferredPipelineSource final : public PipelineSource {
     return bound_->NextBatch(ctx, out, max_rows);
   }
 
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return bound_ != nullptr && bound_->SupportsParallelPull();
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
+    if (!bound_) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "DeferredPipelineSource opened before Finalize");
+    }
+    return bound_->OpenParallel(ctx, worker_count);
+  }
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override {
+    if (!bound_) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "DeferredPipelineSource read before Finalize");
+    }
+    return bound_->NextBatchParallel(ctx, worker_id, out, max_rows);
+  }
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return bound_ ? bound_->EstimatedRowCount() : std::nullopt;
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override {
+    return bound_ ? bound_->MaxParallelWorkers(ctx) : std::nullopt;
+  }
+  [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
+      PipelineContext* ctx) const override {
+    return bound_ ? bound_->TryExactUnfilteredRowCount(ctx) : std::nullopt;
+  }
+
   [[nodiscard]] std::string Describe() const override {
     return bound_ ? bound_->Describe() : label_;
   }
@@ -337,10 +421,12 @@ class StreamingExecutorSource final : public PipelineSource {
   using ResetFactory = std::function<Executor(PipelineContext*)>;
 
   StreamingExecutorSource(Executor exec, std::string label,
-                          ResetFactory reset_factory = {})
+                          ResetFactory reset_factory = {},
+                          std::optional<uint64_t> estimated_rows = std::nullopt)
       : exec_(std::move(exec)),
         label_(std::move(label)),
-        reset_factory_(std::move(reset_factory)) {}
+        reset_factory_(std::move(reset_factory)),
+        estimated_rows_(estimated_rows) {}
 
   [[nodiscard]] bool CanReset() const noexcept override {
     return static_cast<bool>(reset_factory_);
@@ -362,6 +448,10 @@ class StreamingExecutorSource final : public PipelineSource {
       const std::vector<bool>& case_insensitive) override;
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return estimated_rows_;
+  }
   [[nodiscard]] std::string Describe() const override { return label_; }
   void DumpExplain(std::ostream& out, int indent) const override;
   void Explain(std::ostream& out, int indent) const override;
@@ -382,6 +472,7 @@ class StreamingExecutorSource final : public PipelineSource {
   Executor exec_;
   std::string label_;
   ResetFactory reset_factory_;
+  std::optional<uint64_t> estimated_rows_;
   std::vector<AttachedRuntimeFilter> attached_runtime_filters_;
   std::vector<AttachedCompositeRuntimeFilter> attached_composite_filters_;
 };
@@ -415,6 +506,7 @@ struct PipelineStage {
   std::vector<std::shared_ptr<PipelineOperator>> operators;
   std::shared_ptr<PipelineSink> sink;
   std::shared_ptr<DeferredPipelineSource> output_binding;
+  std::optional<uint64_t> estimated_input_rows{std::nullopt};
 };
 
 struct PipelineGraph {

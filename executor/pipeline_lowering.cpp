@@ -1641,6 +1641,38 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
   // 1. Streaming leaf sources (`FullScan`, `IndexScan`, `IndexOnlyScan`,
   //    `Values`, `Empty`, `DummyScan`, `SkipScanDistinct`).
+  if (const auto* fsp = dynamic_cast<const FullScanPlan*>(base);
+      fsp != nullptr && fsp->ScanSource() != nullptr && !fsp->LockRows() &&
+      fsp->MaxRows() == std::numeric_limits<size_t>::max() &&
+      !fsp->ReportsClusteredOrder() &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_SCAN") ==
+          nullptr) {
+    const bool explain_as_parallel =
+        fsp->GetStats().Rows() >= kParallelScanMinRows;
+    auto src = std::make_shared<ParallelTableScanSource>(
+        fsp->ScanSource(), fsp->GetSchema(), fsp->Projection(),
+        fsp->PeekCompares(), /*pages_per_morsel=*/8, explain_as_parallel,
+        /*estimated_rows=*/std::nullopt, fsp->ToString());
+    out->source = src;
+    out->operators.clear();
+    out->schema = plan->GetSchema();
+    out->scan_origin.reset();
+    if (SupportsScanFilterOrigin(base)) {
+      if (g_rpt_tracker != nullptr) {
+        g_rpt_tracker->RecordLeafSource(base, src, graph->stages.size());
+      }
+      LoweredStream::ScanOrigin origin;
+      origin.leaves.push_back(LoweredStream::LeafRef{
+          .leaf_source = std::move(src), .leaf_schema = out->schema});
+      origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
+      origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
+      for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
+        origin.output_to_leaf_col.push_back(out->schema.GetColumn(i).Name());
+      }
+      out->scan_origin = std::move(origin);
+    }
+    return Status::kSuccess;
+  }
   if (IsStreamingLeafPlan(base)) {
     Executor leaf_exec = plan->EmitExecutor(ctx);
     StreamingExecutorSource::ResetFactory reset_factory =
@@ -1650,8 +1682,17 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       }
       return plan->EmitExecutor(*pctx->txn);
     };
+    std::optional<uint64_t> exact_leaf_rows;
+    if (dynamic_cast<const EmptyPlan*>(base) != nullptr) {
+      exact_leaf_rows = 0;
+    } else if (dynamic_cast<const DummyScanPlan*>(base) != nullptr) {
+      exact_leaf_rows = 1;
+    } else if (const auto* vp = dynamic_cast<const ValuesPlan*>(base)) {
+      exact_leaf_rows = vp->EmitRowCount();
+    }
     auto src = std::make_shared<StreamingExecutorSource>(
-        std::move(leaf_exec), plan->ToString(), std::move(reset_factory));
+        std::move(leaf_exec), plan->ToString(), std::move(reset_factory),
+        exact_leaf_rows);
     out->source = src;
     out->operators.clear();
     out->schema = plan->GetSchema();
@@ -1806,6 +1847,27 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               ses->DisableReset();
               enforced = true;
             }
+          }
+        }
+      } else if (auto* ptss = dynamic_cast<ParallelTableScanSource*>(
+                     out->source.get())) {
+        if (ptss->ExplainAsParallel() && !ptss->HasRowFilter() &&
+            ::tinylamb::platform::GetEnv(
+                "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") == nullptr &&
+            !relational_detail::ContainsQuery(sel->Predicate()) &&
+            BytecodeEnabled()) {
+          std::vector<Expression> conjuncts = SplitConjuncts(sel->Predicate());
+          auto filter = std::make_unique<relational_detail::CompiledScanFilter>(
+              relational_detail::CompileScanFilter(conjuncts,
+                                                   sel->Src()->GetSchema()));
+          auto programs =
+              std::make_unique<relational_detail::WorkerScanFilterPrograms>(
+                  relational_detail::CompileWorkerFilter(
+                      *filter, sel->Src()->GetSchema()));
+          if (programs->complete) {
+            ptss->SetRowFilter(std::move(conjuncts), std::move(*filter),
+                               std::move(*programs));
+            enforced = true;
           }
         }
       }

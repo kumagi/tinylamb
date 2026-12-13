@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
+#include "common/scope_exit.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -42,6 +44,33 @@ void FlushBatchedPeakMemory(size_t current_bytes,
     *last_reported = current_bytes;
     ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
   }
+}
+
+Status MergeAccumulatorDirect(
+    relational_detail::AggregateAccumulator* dst,
+    const relational_detail::AggregateAccumulator& src,
+    const relational_detail::AggregateAccumulator::Shape& shape,
+    std::string* fallback_blob) {
+  if (dst->CanMerge() && src.CanMerge()) {
+    return dst->Merge(src);
+  }
+  fallback_blob->clear();
+  RETURN_IF_FAIL(src.SerializePartialState(fallback_blob));
+  std::string_view sv(*fallback_blob);
+  return dst->MergeSerializedPartialState(&sv, shape);
+}
+
+uint64_t HashGroupKeyForPartition(const Row& key) noexcept {
+  uint64_t h = 0x9e3779b97f4a7c15ULL;
+  for (size_t i = 0; i < key.Count(); ++i) {
+    h = (h << 7) | (h >> 57);
+    h ^= std::hash<Value>{}(key[i]);
+    h *= 0x100000001b3ULL;
+  }
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return h;
 }
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
@@ -2396,6 +2425,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
 
 Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   workers_.clear();
+  combined_worker_leaves_.clear();
+  combined_ = false;
   worker_count_ = std::max<size_t>(1, worker_count);
   // Register consumer_guard_ BEFORE reading OperatorBudgetBytes() so the
   // per-operator budget reflects this consumer in ActiveConsumerCount.
@@ -2407,19 +2438,164 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
       worker_count_ = 1;
       return Status::kSuccess;
     }
-    const size_t per_worker_budget =
+    // Lazy worker initialization (`OOC-10`): keep per-worker slots null until
+    // a worker actually receives a non-empty chunk, so idle workers allocate
+    // 0 bytes of hash tables or grant cache.
+    per_worker_budget_ =
         std::max<size_t>(size_t{16} << 10, budget_bytes_ / worker_count_);
-    workers_.reserve(worker_count_);
-    for (size_t w = 0; w < worker_count_; ++w) {
-      auto child = std::make_unique<OocGroupAggSink>(
-          input_schema_, group_keys_, aggregates_, output_schema_, label_);
-      if (input_filter_) {
-        child->SetInputFilter(input_filter_);
-      }
-      RETURN_IF_FAIL(child->InitSingleWorker(
-          ctx, per_worker_budget, /*register_consumer_guard=*/false));
-      workers_.push_back(std::move(child));
+    workers_.resize(worker_count_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
     }
+  }
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
+                                                size_t worker_id) {
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "group agg worker_id out of range");
+  }
+  if (workers_[worker_id] != nullptr) {
+    return Status::kSuccess;
+  }
+  auto child = std::make_unique<OocGroupAggSink>(
+      input_schema_, group_keys_, aggregates_, output_schema_, label_);
+  if (input_filter_) {
+    child->SetInputFilter(input_filter_);
+  }
+  RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
+                                         /*register_consumer_guard=*/false));
+  workers_[worker_id] = std::move(child);
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::EnsurePartitioner(PipelineContext* ctx) {
+  if (partitioner_ != nullptr) {
+    return Status::kSuccess;
+  }
+  if (ctx == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "group agg spill requires pipeline context");
+  }
+  RecursivePartitioner::Options opts;
+  opts.spill_store = &ctx->spill_store;
+  opts.memory_budget_bytes = budget_bytes_;
+  opts.grant = &ctx->grant;
+  const size_t gcnt = group_keys_.size();
+  partitioner_ = std::make_unique<RecursivePartitioner>(
+      opts, [gcnt](const Row& packed) -> uint64_t {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
+          h = (h << 7) | (h >> 57);
+          h ^= std::hash<Value>{}(packed[i]);
+          h *= 0x100000001b3ULL;
+        }
+        return h;
+      });
+  spilled_ = true;
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
+  if (!workers_.empty()) {
+    for (size_t wi = 0; wi < workers_.size(); ++wi) {
+      if (workers_[wi] != nullptr) {
+        RETURN_IF_FAIL(workers_[wi]->OnSpillRequested(ctx));
+      }
+    }
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
+    return Status::kSuccess;
+  }
+  if (all_combinable_) {
+    if (!group_keys_.empty() && agg_table_ != nullptr && !agg_table_->empty()) {
+      RETURN_IF_FAIL(EnsurePartitioner(ctx));
+      RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+    }
+  } else if (!spilled_ && !raw_rows_.empty()) {
+    RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
+  }
+  if (grant_cache_.has_value()) {
+    grant_cache_->FlushUnusedCache();
+  }
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx,
+                                         size_t worker_id) {
+  if (!workers_.empty()) {
+    if (worker_id < workers_.size() && workers_[worker_id] != nullptr) {
+      return workers_[worker_id]->OnSpillRequested(ctx);
+    }
+    return Status::kSuccess;
+  }
+  return OnSpillRequested(ctx);
+}
+
+Status OocGroupAggSink::Combine(PipelineContext* ctx) {
+  if (combined_ || workers_.empty()) {
+    combined_ = true;
+    return Status::kSuccess;
+  }
+  combined_ = true;
+  bool any_spilled = false;
+  std::vector<size_t> spilled_workers;
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    if (workers_[wi] == nullptr) {
+      continue;
+    }
+    if (workers_[wi]->spilled_) {
+      any_spilled = true;
+      spilled_workers.push_back(wi);
+    }
+  }
+  if (!any_spilled) {
+    return Status::kSuccess;
+  }
+  // Parallel flush + finalize of per-worker partitioners (`PIPE-03`).
+  combined_worker_leaves_.resize(workers_.size());
+  std::vector<size_t> active_workers;
+  active_workers.reserve(workers_.size());
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    if (workers_[wi] != nullptr &&
+        (workers_[wi]->spilled_ || (workers_[wi]->agg_table_ != nullptr &&
+                                    !workers_[wi]->agg_table_->empty()))) {
+      active_workers.push_back(wi);
+    }
+  }
+  if (active_workers.size() <= 1) {
+    return Status::kSuccess;
+  }
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::vector<Status> statuses(active_workers.size(), Status::kSuccess);
+  const Status par_st =
+      RunParallelTasks(active_workers.size(), [&](size_t idx) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+        OocQueryScope ooc_scope(&ctx->ooc_metrics);
+        const size_t wi = active_workers[idx];
+        OocGroupAggSink* w = workers_[wi].get();
+        if (w->spilled_) {
+          Status st = w->FlushPartialTableToPartitioner();
+          if (st.ok() && w->partitioner_ != nullptr) {
+            PartitionLeafSet leaves;
+            st = w->partitioner_->Finalize(&leaves);
+            if (st.ok()) {
+              w->partitioner_.reset();
+              combined_worker_leaves_[wi].emplace(std::move(leaves));
+            }
+          }
+          if (w->grant_cache_.has_value()) {
+            w->grant_cache_->ReleaseAll();
+          }
+          statuses[idx] = st;
+        }
+      });
+  RETURN_IF_FAIL(par_st);
+  for (const Status& st : statuses) {
+    RETURN_IF_FAIL(st);
   }
   return Status::kSuccess;
 }
@@ -2536,9 +2712,15 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
 Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                                 const DataChunk& input) {
   if (!workers_.empty()) {
+    if (input.Empty()) {
+      return Status::kSuccess;
+    }
     if (worker_id >= workers_.size()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "group agg worker_id out of range");
+    }
+    if (workers_[worker_id] == nullptr) {
+      RETURN_IF_FAIL(EnsureWorkerInitialized(ctx, worker_id));
     }
     return workers_[worker_id]->Consume(ctx, 0, input);
   }
@@ -2961,102 +3143,430 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
   FlushBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+  // Keeps an adopted worker alive (its `input_schema_` / `aggregates_` vectors
+  // are referenced by `agg_table_`) until `agg_table_` is explicitly destroyed.
+  std::unique_ptr<OocGroupAggSink> adopted_base_worker;
+  const ScopeExit destroy_adopted_table([&]() noexcept {
+    if (adopted_base_worker != nullptr) {
+      agg_table_.reset();
+      adopted_base_worker.reset();
+    }
+  });
   if (!workers_.empty()) {
+    if (!combined_) {
+      RETURN_IF_FAIL(Combine(ctx));
+    }
     bool any_spilled = false;
-    for (const auto& w : workers_) {
+    std::vector<size_t> active_indices;
+    active_indices.reserve(workers_.size());
+    size_t total_partial_groups = 0;
+    size_t total_partial_bytes = 0;
+    size_t largest_pos = 0;
+    size_t largest_groups = 0;
+    for (size_t wi = 0; wi < workers_.size(); ++wi) {
+      auto& w = workers_[wi];
+      if (w == nullptr) {
+        continue;
+      }
       FlushBatchedPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
       total_input_rows_ += w->total_input_rows_;
       filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
       any_spilled |= w->spilled_;
-    }
-    auto ensure_parent_partitioner = [&]() {
-      if (partitioner_ != nullptr) {
-        return;
-      }
-      RecursivePartitioner::Options opts;
-      opts.spill_store = &ctx->spill_store;
-      opts.memory_budget_bytes = budget_bytes_;
-      opts.grant = &ctx->grant;
-      const size_t gcnt = group_keys_.size();
-      partitioner_ = std::make_unique<RecursivePartitioner>(
-          opts, [gcnt](const Row& packed) -> uint64_t {
-            uint64_t h = 0x9e3779b97f4a7c15ULL;
-            for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
-              h = (h << 7) | (h >> 57);
-              h ^= std::hash<Value>{}(packed[i]);
-              h *= 0x100000001b3ULL;
-            }
-            return h;
-          });
-      spilled_ = true;
-    };
-
-    if (!any_spilled) {
-      std::string blob;
-      for (auto& w : workers_) {
+      const size_t w_groups =
+          w->agg_table_ != nullptr ? w->agg_table_->size() : 0;
+      const bool has_leaves = wi < combined_worker_leaves_.size() &&
+                              combined_worker_leaves_[wi].has_value();
+      if (w->spilled_ || w_groups > 0 || has_leaves) {
+        if (w_groups > largest_groups) {
+          largest_groups = w_groups;
+          largest_pos = active_indices.size();
+        }
+        active_indices.push_back(wi);
+        total_partial_groups += w_groups;
+        total_partial_bytes += w->mem_bytes_;
+      } else {
         if (w->grant_cache_.has_value()) {
           w->grant_cache_->ReleaseAll();
         }
-        if (w->agg_table_ == nullptr || w->agg_table_->empty()) {
-          w.reset();
-          continue;
-        }
-        if (spilled_) {
-          RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
-          w.reset();
-          continue;
-        }
-        for (size_t g = 0; g < w->agg_table_->size(); ++g) {
-          if (spilled_) {
-            w->flushed_groups_ = g;
-            RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
-            break;
-          }
-          const Row& key = w->agg_table_->Key(g);
-          const size_t old_groups = agg_table_->size();
-          ASSIGN_OR_RETURN(size_t, dst_gid, agg_table_->FindOrCreate(key));
-          const bool inserted = (agg_table_->size() > old_groups);
-          for (size_t a = 0; a < aggregates_.size(); ++a) {
-            if (aggregates_[a] == nullptr) {
-              continue;
-            }
-            blob.clear();
-            ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, src_st,
-                             w->agg_table_->StateFor(g, a));
-            RETURN_IF_FAIL(src_st->SerializePartialState(&blob));
-            ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, dst_st,
-                             agg_table_->StateFor(dst_gid, a));
-            std::string_view sv(blob);
-            RETURN_IF_FAIL(
-                dst_st->MergeSerializedPartialState(&sv, shapes_[a]));
-          }
-          if (inserted) {
-            const size_t group_cost =
-                EstimateRowMemoryBytes(key) +
-                (aggregates_.size() *
-                 (sizeof(relational_detail::AggregateAccumulator) + 16)) +
-                64;
-            mem_bytes_ += group_cost;
-            ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
-            const bool grant_exhausted =
-                grant_cache_.has_value() && !grant_cache_->Reserve(group_cost);
-            if ((budget_bytes_ > 0 && mem_bytes_ > budget_bytes_ &&
-                 agg_table_->size() >= 2) ||
-                grant_exhausted) {
-              ensure_parent_partitioner();
-              RETURN_IF_FAIL(FlushPartialTableToPartitioner());
-            }
-          }
-        }
         w.reset();
       }
-      workers_.clear();
+    }
+
+    auto ensure_parent_partitioner = [&]() -> Status {
+      return EnsurePartitioner(ctx);
+    };
+
+    if (!any_spilled) {
+      if (active_indices.empty()) {
+        workers_.clear();
+      } else if (active_indices.size() == 1) {
+        // Zero-copy single-worker adopt (keep `only` alive in
+        // `adopted_base_worker` until `agg_table_` is destroyed).
+        auto& only = workers_[active_indices[0]];
+        agg_table_ = std::move(only->agg_table_);
+        mem_bytes_ = only->mem_bytes_;
+        last_reported_peak_bytes_ = std::max(last_reported_peak_bytes_,
+                                             only->last_reported_peak_bytes_);
+        if (grant_cache_.has_value()) {
+          grant_cache_->ReleaseAll();
+        }
+        grant_cache_ = std::move(only->grant_cache_);
+        only->mem_bytes_ = 0;
+        adopted_base_worker = std::move(only);
+        workers_.clear();
+      } else {
+        const bool can_parallel_radix =
+            !group_keys_.empty() && total_partial_groups > 4096 &&
+            !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+            (budget_bytes_ == 0 || total_partial_bytes <= budget_bytes_) &&
+            (!having_predicate_ ||
+             !relational_detail::ContainsQuery(having_predicate_));
+        if (can_parallel_radix) {
+          // Parallel radix-partitioned merge + finish (`PIPE-03`, `OOC-10`).
+          size_t num_parts = 4;
+          const size_t max_parts = std::min<size_t>(active_indices.size(), 32);
+          while (num_parts * 2 <= max_parts &&
+                 total_partial_groups / (num_parts * 2) >= 256) {
+            num_parts *= 2;
+          }
+          const size_t num_active = active_indices.size();
+          const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+
+          // Phase A: each active worker radix-buckets its own partial group
+          // IDs.
+          std::vector<std::vector<std::vector<uint32_t>>> buckets(
+              num_active, std::vector<std::vector<uint32_t>>(num_parts));
+          const Status scatter_st =
+              RunParallelTasks(num_active, [&](size_t ai) {
+                Transaction::ScopedThreadStatementDeadline deadline_guard(
+                    deadline_ns);
+                OocGroupAggSink* w = workers_[active_indices[ai]].get();
+                const size_t ng = w->agg_table_->size();
+                auto& wb = buckets[ai];
+                const size_t est_per_part = (ng / num_parts) + 8;
+                for (size_t p = 0; p < num_parts; ++p) {
+                  wb[p].reserve(est_per_part);
+                }
+                for (size_t g = 0; g < ng; ++g) {
+                  const size_t p = static_cast<size_t>(
+                      HashGroupKeyForPartition(w->agg_table_->Key(g)) &
+                      (num_parts - 1));
+                  wb[p].push_back(static_cast<uint32_t>(g));
+                }
+              });
+          RETURN_IF_FAIL(scatter_st);
+
+          // Check whether all active workers share a homogeneous single-INT64
+          // or single-DATE key layout for O(1) int64 merge lookup.
+          bool single_int64_homog = (group_keys_.size() == 1);
+          ValueType homog_type = ValueType::kNull;
+          bool homog_unsigned = false;
+          for (const size_t wi : active_indices) {
+            const OocGroupAggSink* w = workers_[wi].get();
+            if (!w->int64_key_index_active_ ||
+                (w->int64_key_type_ != ValueType::kInt64 &&
+                 w->int64_key_type_ != ValueType::kDate)) {
+              single_int64_homog = false;
+              break;
+            }
+            if (homog_type == ValueType::kNull) {
+              homog_type = w->int64_key_type_;
+              homog_unsigned = w->int64_key_is_unsigned_;
+            } else if (homog_type != w->int64_key_type_ ||
+                       homog_unsigned != w->int64_key_is_unsigned_) {
+              single_int64_homog = false;
+              break;
+            }
+          }
+
+          // Phase B: each partition merges its disjoint slice directly in C++
+          // (no serialization!) and finishes output rows in parallel.
+          std::vector<std::vector<Row>> part_out_rows(num_parts);
+          std::vector<Status> part_statuses(num_parts, Status::kSuccess);
+          const Status merge_st = RunParallelTasks(num_parts, [&](size_t p) {
+            Transaction::ScopedThreadStatementDeadline deadline_guard(
+                deadline_ns);
+            OocQueryScope ooc_scope(&ctx->ooc_metrics);
+            try {
+              AggregateGroupTable local_table(&input_schema_, &aggregates_);
+              std::unordered_map<int64_t, size_t> local_int_idx;
+              std::optional<size_t> local_null_gid;
+              if (single_int64_homog) {
+                size_t est_groups = 0;
+                for (size_t ai = 0; ai < num_active; ++ai) {
+                  est_groups = std::max(est_groups, buckets[ai][p].size());
+                }
+                local_int_idx.reserve(est_groups);
+              }
+              std::string fallback_blob;
+              size_t step_iter = 0;
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                OocGroupAggSink* w = workers_[active_indices[ai]].get();
+                const auto& gids = buckets[ai][p];
+                for (const uint32_t g : gids) {
+                  if (ctx != nullptr && (step_iter++ & 4095U) == 0) {
+                    if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                      part_statuses[p] = cst;
+                      return;
+                    }
+                  }
+                  const Row& key = w->agg_table_->Key(g);
+                  size_t dst_gid = 0;
+                  if (single_int64_homog && key.Count() == 1) {
+                    const Value& kv_val = key[0];
+                    if (kv_val.IsNull()) {
+                      if (local_null_gid.has_value()) {
+                        dst_gid = *local_null_gid;
+                      } else {
+                        auto gid_or = local_table.FindOrCreate(key);
+                        if (!gid_or.HasValue()) {
+                          part_statuses[p] = gid_or.GetStatus();
+                          return;
+                        }
+                        dst_gid = gid_or.Value();
+                        local_null_gid = dst_gid;
+                      }
+                    } else if (kv_val.type == homog_type &&
+                               kv_val.IsUnsigned() == homog_unsigned) {
+                      const int64_t kv = kv_val.value.int_value;
+                      auto it = local_int_idx.find(kv);
+                      if (it != local_int_idx.end()) {
+                        dst_gid = it->second;
+                      } else {
+                        auto gid_or = local_table.FindOrCreate(key);
+                        if (!gid_or.HasValue()) {
+                          part_statuses[p] = gid_or.GetStatus();
+                          return;
+                        }
+                        dst_gid = gid_or.Value();
+                        local_int_idx.emplace(kv, dst_gid);
+                      }
+                    } else {
+                      auto gid_or = local_table.FindOrCreate(key);
+                      if (!gid_or.HasValue()) {
+                        part_statuses[p] = gid_or.GetStatus();
+                        return;
+                      }
+                      dst_gid = gid_or.Value();
+                    }
+                  } else {
+                    auto gid_or = local_table.FindOrCreate(key);
+                    if (!gid_or.HasValue()) {
+                      part_statuses[p] = gid_or.GetStatus();
+                      return;
+                    }
+                    dst_gid = gid_or.Value();
+                  }
+                  for (size_t a = 0; a < aggregates_.size(); ++a) {
+                    if (aggregates_[a] == nullptr) {
+                      continue;
+                    }
+                    auto src_or = w->agg_table_->StateFor(g, a);
+                    if (!src_or.HasValue()) {
+                      part_statuses[p] = src_or.GetStatus();
+                      return;
+                    }
+                    auto dst_or = local_table.StateFor(dst_gid, a);
+                    if (!dst_or.HasValue()) {
+                      part_statuses[p] = dst_or.GetStatus();
+                      return;
+                    }
+                    const Status mst =
+                        MergeAccumulatorDirect(dst_or.Value(), *src_or.Value(),
+                                               shapes_[a], &fallback_blob);
+                    if (!mst.ok()) {
+                      part_statuses[p] = mst;
+                      return;
+                    }
+                  }
+                }
+              }
+              const size_t lg = local_table.size();
+              auto& out_vec = part_out_rows[p];
+              out_vec.reserve(lg);
+              for (size_t g = 0; g < lg; ++g) {
+                if (ctx != nullptr && (g & 4095U) == 0) {
+                  if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                    part_statuses[p] = cst;
+                    return;
+                  }
+                }
+                auto fin_or = local_table.Finish(g);
+                if (!fin_or.HasValue()) {
+                  part_statuses[p] = fin_or.GetStatus();
+                  return;
+                }
+                Row finished = fin_or.MoveValue();
+                if (having_predicate_) {
+                  auto keep_or = KeepsGroupRow(finished);
+                  if (!keep_or.HasValue()) {
+                    part_statuses[p] = keep_or.GetStatus();
+                    return;
+                  }
+                  if (!keep_or.Value()) {
+                    continue;
+                  }
+                }
+                out_vec.push_back(std::move(finished));
+              }
+            } catch (const std::bad_alloc&) {
+              part_statuses[p] = Status::kMemoryLimitExceeded;
+            } catch (const std::exception& e) {
+              part_statuses[p] =
+                  StatusError(StatusCode::kRuntimeError, e.what());
+            }
+          });
+          for (auto& w : workers_) {
+            if (w != nullptr) {
+              if (w->grant_cache_.has_value()) {
+                w->grant_cache_->ReleaseAll();
+              }
+              w.reset();
+            }
+          }
+          workers_.clear();
+          RETURN_IF_FAIL(merge_st);
+          for (const Status& st : part_statuses) {
+            RETURN_IF_FAIL(st);
+          }
+          size_t total_out = 0;
+          for (const auto& pv : part_out_rows) {
+            total_out += pv.size();
+          }
+          if (output_limit_.has_value()) {
+            total_out = std::min(total_out, *output_limit_);
+          }
+          std::vector<Row> out_rows;
+          out_rows.reserve(total_out);
+          for (auto& pv : part_out_rows) {
+            for (Row& r : pv) {
+              if (output_limit_.has_value() &&
+                  out_rows.size() >= *output_limit_) {
+                break;
+              }
+              out_rows.push_back(std::move(r));
+            }
+            if (output_limit_.has_value() &&
+                out_rows.size() >= *output_limit_) {
+              break;
+            }
+          }
+          output_groups_ =
+              std::make_shared<std::atomic<size_t>>(out_rows.size());
+          finalized_ = true;
+          agg_table_.reset();
+          ResetInt64KeyIndex();
+          mem_bytes_ = 0;
+          auto out_guard = std::move(consumer_guard_);
+          consumer_guard_.reset();
+          auto out_cache = std::move(grant_cache_);
+          grant_cache_.reset();
+          return std::make_shared<RowVectorSource>(
+              std::move(out_rows), label_ + "Output", std::move(out_guard),
+              std::move(out_cache));
+        }
+
+        // Low-cardinality / tight-budget direct C++ merge (adopt largest
+        // worker zero-copy, merge remaining workers directly without
+        // serialization).
+        const size_t base_wi = active_indices[largest_pos];
+        {
+          auto& base = workers_[base_wi];
+          agg_table_ = std::move(base->agg_table_);
+          mem_bytes_ = base->mem_bytes_;
+          last_reported_peak_bytes_ = std::max(last_reported_peak_bytes_,
+                                               base->last_reported_peak_bytes_);
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
+          }
+          grant_cache_ = std::move(base->grant_cache_);
+          base->mem_bytes_ = 0;
+          adopted_base_worker = std::move(base);
+        }
+        std::string blob;
+        for (size_t ai = 0; ai < active_indices.size(); ++ai) {
+          if (ai == largest_pos) {
+            continue;
+          }
+          auto& w = workers_[active_indices[ai]];
+          if (w->grant_cache_.has_value()) {
+            w->grant_cache_->ReleaseAll();
+          }
+          if (w->agg_table_ == nullptr || w->agg_table_->empty()) {
+            w.reset();
+            continue;
+          }
+          if (spilled_) {
+            RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+            w.reset();
+            continue;
+          }
+          for (size_t g = 0; g < w->agg_table_->size(); ++g) {
+            if (spilled_) {
+              w->flushed_groups_ = g;
+              RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+              break;
+            }
+            const Row& key = w->agg_table_->Key(g);
+            const size_t old_groups = agg_table_->size();
+            ASSIGN_OR_RETURN(size_t, dst_gid, agg_table_->FindOrCreate(key));
+            const bool inserted = (agg_table_->size() > old_groups);
+            for (size_t a = 0; a < aggregates_.size(); ++a) {
+              if (aggregates_[a] == nullptr) {
+                continue;
+              }
+              ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, src_st,
+                               w->agg_table_->StateFor(g, a));
+              ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, dst_st,
+                               agg_table_->StateFor(dst_gid, a));
+              RETURN_IF_FAIL(
+                  MergeAccumulatorDirect(dst_st, *src_st, shapes_[a], &blob));
+            }
+            if (inserted) {
+              const size_t group_cost =
+                  EstimateRowMemoryBytes(key) +
+                  (aggregates_.size() *
+                   (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+                  64;
+              mem_bytes_ += group_cost;
+              ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+              const bool grant_exhausted = grant_cache_.has_value() &&
+                                           !grant_cache_->Reserve(group_cost);
+              if ((budget_bytes_ > 0 && mem_bytes_ > budget_bytes_ &&
+                   agg_table_->size() >= 2) ||
+                  grant_exhausted) {
+                RETURN_IF_FAIL(ensure_parent_partitioner());
+                RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+              }
+            }
+          }
+          w.reset();
+        }
+        workers_.clear();
+      }
     } else {
-      ensure_parent_partitioner();
-      for (auto& w : workers_) {
-        RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
-        if (w->partitioner_ != nullptr) {
+      RETURN_IF_FAIL(ensure_parent_partitioner());
+      for (size_t wi = 0; wi < workers_.size(); ++wi) {
+        auto& w = workers_[wi];
+        if (w == nullptr) {
+          continue;
+        }
+        if (w->agg_table_ != nullptr && !w->agg_table_->empty()) {
+          RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+        }
+        if (wi < combined_worker_leaves_.size() &&
+            combined_worker_leaves_[wi].has_value()) {
+          PartitionLeafSet& w_leaves = *combined_worker_leaves_[wi];
+          for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
+            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
+                  return partitioner_->AddRow(std::move(r));
+                }));
+            w_leaves.DropLeaf(li);
+          }
+          combined_worker_leaves_[wi].reset();
+        } else if (w->partitioner_ != nullptr) {
           PartitionLeafSet w_leaves;
           RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
           w->partitioner_.reset();
@@ -3068,9 +3578,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             w_leaves.DropLeaf(li);
           }
         }
+        if (w->grant_cache_.has_value()) {
+          w->grant_cache_->ReleaseAll();
+        }
         w.reset();
       }
       workers_.clear();
+      combined_worker_leaves_.clear();
     }
   }
   if (!spilled_) {

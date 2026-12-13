@@ -2,6 +2,7 @@
 #include "executor/data_chunk.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cmath>
@@ -489,6 +490,28 @@ void ColumnVector::ObserveCollation(const Value& value) {
   }
 }
 
+void ColumnVector::PushRecycledString(std::string_view sv) {
+  if (!string_spare_.empty()) {
+    std::string s = std::move(string_spare_.back());
+    string_spare_.pop_back();
+    s.assign(sv.data(), sv.size());
+    strings_.push_back(std::move(s));
+  } else {
+    strings_.emplace_back(sv);
+  }
+}
+
+void ColumnVector::PushRecycledEmptyString() {
+  if (!string_spare_.empty()) {
+    std::string s = std::move(string_spare_.back());
+    string_spare_.pop_back();
+    s.clear();
+    strings_.push_back(std::move(s));
+  } else {
+    strings_.emplace_back();
+  }
+}
+
 void ColumnVector::PromoteToHeterogeneous() {
   if (heterogeneous_) {
     return;
@@ -501,6 +524,7 @@ void ColumnVector::PromoteToHeterogeneous() {
   integers_.clear();
   doubles_.clear();
   strings_.clear();
+  std::vector<std::string>().swap(string_spare_);
   nested_ = std::move(boxed);
   heterogeneous_ = true;
   type_ = ValueType::kNull;
@@ -561,7 +585,7 @@ void ColumnVector::Append(const Value& value) {
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        strings_.emplace_back(value.value.varchar_value);
+        PushRecycledString(value.value.varchar_value);
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
@@ -630,7 +654,7 @@ void ColumnVector::Append(Value&& value) {
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        strings_.emplace_back(value.value.varchar_value);
+        PushRecycledString(value.value.varchar_value);
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
@@ -723,7 +747,7 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        strings_.emplace_back(source.strings_[index]);
+        PushRecycledString(source.strings_[index]);
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
@@ -801,8 +825,15 @@ void ColumnVector::AppendRange(const ColumnVector& source) {
       break;
     case ValueType::kVarChar:
     case ValueType::kBytes:
-      strings_.insert(strings_.end(), source.strings_.begin(),
-                      source.strings_.begin() + static_cast<ptrdiff_t>(n));
+      if (!string_spare_.empty()) {
+        ReserveGeometric(strings_, n);
+        for (size_t i = 0; i < n; ++i) {
+          PushRecycledString(source.strings_[i]);
+        }
+      } else {
+        strings_.insert(strings_.end(), source.strings_.begin(),
+                        source.strings_.begin() + static_cast<ptrdiff_t>(n));
+      }
       ObserveSourceCollation(source);
       break;
     case ValueType::kArray:
@@ -905,8 +936,15 @@ void ColumnVector::AppendSlice(const ColumnVector& source, size_t offset,
       break;
     case ValueType::kVarChar:
     case ValueType::kBytes:
-      strings_.insert(strings_.end(), source.strings_.begin() + begin_off,
-                      source.strings_.begin() + end_off);
+      if (!string_spare_.empty()) {
+        ReserveGeometric(strings_, count);
+        for (size_t i = 0; i < count; ++i) {
+          PushRecycledString(source.strings_[offset + i]);
+        }
+      } else {
+        strings_.insert(strings_.end(), source.strings_.begin() + begin_off,
+                        source.strings_.begin() + end_off);
+      }
       ObserveSourceCollation(source);
       break;
     case ValueType::kArray:
@@ -996,7 +1034,7 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
     case ValueType::kBytes: {
       ReserveGeometric(strings_, count);
       for (size_t i = 0; i < count; ++i) {
-        strings_.push_back(source.strings_[selection[i]]);
+        PushRecycledString(source.strings_[selection[i]]);
       }
       ObserveSourceCollation(source);
       break;
@@ -1068,7 +1106,14 @@ void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        strings_.resize(size_);
+        if (!string_spare_.empty()) {
+          ReserveGeometric(strings_, count);
+          for (size_t i = 0; i < count; ++i) {
+            PushRecycledEmptyString();
+          }
+        } else {
+          strings_.resize(size_);
+        }
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
@@ -1290,7 +1335,7 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
   std::string_view mx;
   if (nulls == nullptr) {
     for (size_t i = 0; i < count; ++i) {
-      strings_.emplace_back(values[i]);
+      PushRecycledString(values[i]);
       if (zone_map != nullptr) {
         if (i == 0) {
           mn = mx = values[0];
@@ -1310,10 +1355,10 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
       if (nulls[i] != 0) {
         null_bitmap_[(old_size + i) / 64] |= uint64_t{1}
                                              << ((old_size + i) % 64);
-        strings_.emplace_back();
+        PushRecycledEmptyString();
         ++null_cnt;
       } else {
-        strings_.emplace_back(values[i]);
+        PushRecycledString(values[i]);
         if (zone_map != nullptr) {
           if (non_null == 0) {
             mn = mx = values[i];
@@ -1354,6 +1399,21 @@ void ColumnVector::Reset() {
   null_bitmap_.clear();
   integers_.clear();
   doubles_.clear();
+  if (!strings_.empty()) {
+    constexpr size_t kMaxRecycledStrings = kDefaultVectorSize;
+    constexpr size_t kMaxRecycledStringCapacity = 512;
+    const size_t sso_cap = std::string().capacity();
+    for (std::string& s : strings_) {
+      if (string_spare_.size() >= kMaxRecycledStrings) {
+        break;
+      }
+      const size_t cap = s.capacity();
+      if (cap > sso_cap && cap <= kMaxRecycledStringCapacity) {
+        s.clear();
+        string_spare_.push_back(std::move(s));
+      }
+    }
+  }
   strings_.clear();
   nested_.clear();
 }
@@ -1458,7 +1518,7 @@ void ColumnVector::AppendDefault() {
       break;
     case ValueType::kVarChar:
     case ValueType::kBytes:
-      strings_.emplace_back();
+      PushRecycledEmptyString();
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
@@ -1571,6 +1631,8 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
     if (positions_.capacity() < capacity) {
       positions_.reserve(capacity);
     }
+    selection_.clear();
+    has_selection_ = false;
     size_ = 0;
     schema_fixed_ = true;
     rebind_on_first_row_ = false;
@@ -1593,6 +1655,8 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
   zone_maps_.resize(n);
   positions_.clear();
   positions_.reserve(capacity);
+  selection_.clear();
+  has_selection_ = false;
   size_ = 0;
   schema_fixed_ = true;
   rebind_on_first_row_ = false;
@@ -1629,6 +1693,8 @@ void DataChunk::Initialize(const std::vector<ValueType>& types,
     if (positions_.capacity() < capacity) {
       positions_.reserve(capacity);
     }
+    selection_.clear();
+    has_selection_ = false;
     size_ = 0;
     schema_fixed_ = !types.empty();
     rebind_on_first_row_ = types.empty();
@@ -1646,6 +1712,8 @@ void DataChunk::Initialize(const std::vector<ValueType>& types,
   zone_maps_.resize(n);
   positions_.clear();
   positions_.reserve(capacity);
+  selection_.clear();
+  has_selection_ = false;
   size_ = 0;
   schema_fixed_ = !types.empty();
   rebind_on_first_row_ = types.empty();
@@ -1659,6 +1727,8 @@ void DataChunk::Reset() {
     zone_map.Reset();
   }
   positions_.clear();
+  selection_.clear();
+  has_selection_ = false;
   size_ = 0;
   schema_fixed_ = false;
   rebind_on_first_row_ = true;
@@ -1716,7 +1786,175 @@ void DataChunk::Reserve(size_t capacity) {
   positions_.reserve(capacity);
 }
 
+void DataChunk::SetSelection(std::span<const uint32_t> physical_indices) {
+  for (uint32_t idx : physical_indices) {
+    CHECK_MSG(idx < size_, "DataChunk::SetSelection out of range");
+  }
+  selection_.assign(physical_indices.begin(), physical_indices.end());
+  has_selection_ = true;
+}
+
+void DataChunk::ApplySelectionInPlace(
+    std::span<const uint32_t> logical_indices) {
+  if (!has_selection_) {
+    SetSelection(logical_indices);
+    return;
+  }
+  const size_t cur = selection_.size();
+  bool strictly_increasing = true;
+  for (size_t i = 0; i < logical_indices.size(); ++i) {
+    CHECK_MSG(logical_indices[i] < cur,
+              "DataChunk::ApplySelectionInPlace out of range");
+    if (i > 0 && logical_indices[i] <= logical_indices[i - 1]) {
+      strictly_increasing = false;
+    }
+  }
+  if (strictly_increasing) {
+    for (size_t i = 0; i < logical_indices.size(); ++i) {
+      selection_[i] = selection_[logical_indices[i]];
+    }
+    selection_.resize(logical_indices.size());
+  } else {
+    std::vector<uint32_t> composed;
+    composed.reserve(logical_indices.size());
+    for (uint32_t idx : logical_indices) {
+      composed.push_back(selection_[idx]);
+    }
+    selection_.swap(composed);
+  }
+}
+
+void DataChunk::SliceInPlace(size_t offset, size_t count) {
+  const size_t cur = Size();
+  CHECK_MSG(offset <= cur && count <= cur - offset,
+            "DataChunk::SliceInPlace out of range");
+  if (offset == 0 && count == cur) {
+    return;
+  }
+  if (count == 0) {
+    selection_.clear();
+    has_selection_ = true;
+    return;
+  }
+  if (!has_selection_) {
+    selection_.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      selection_[i] = static_cast<uint32_t>(offset + i);
+    }
+    has_selection_ = true;
+    return;
+  }
+  if (offset > 0) {
+    std::memmove(selection_.data(), selection_.data() + offset,
+                 count * sizeof(uint32_t));
+  }
+  selection_.resize(count);
+}
+
+void DataChunk::MaterializeSelection(DataChunk* scratch) {
+  if (!has_selection_) {
+    return;
+  }
+  const size_t sel_count = selection_.size();
+  if (sel_count == size_) {
+    bool is_identity = true;
+    for (size_t i = 0; i < sel_count; ++i) {
+      if (selection_[i] != i) {
+        is_identity = false;
+        break;
+      }
+    }
+    if (is_identity) {
+      has_selection_ = false;
+      selection_.clear();
+      return;
+    }
+  }
+  if (columns_.empty()) {
+    if (!positions_.empty()) {
+      std::vector<RowPosition> remapped;
+      remapped.reserve(sel_count);
+      for (uint32_t idx : selection_) {
+        remapped.push_back(PositionAtPhysical(idx));
+      }
+      positions_.swap(remapped);
+    }
+    size_ = sel_count;
+    has_selection_ = false;
+    selection_.clear();
+    return;
+  }
+  if (sel_count == 0) {
+    for (size_t c = 0; c < columns_.size(); ++c) {
+      const bool was_unsigned = columns_[c].IsUnsigned();
+      columns_[c].Reset();
+      if (was_unsigned) {
+        columns_[c].SetUnsigned(true);
+      }
+      zone_maps_[c].Reset();
+    }
+    positions_.clear();
+    size_ = 0;
+    has_selection_ = false;
+    selection_.clear();
+    return;
+  }
+  DataChunk local_scratch;
+  DataChunk* dst =
+      (scratch != nullptr && scratch != this) ? scratch : &local_scratch;
+  const size_t n_cols = columns_.size();
+  bool can_reuse = (dst->columns_.size() == n_cols);
+  for (size_t c = 0; can_reuse && c < n_cols; ++c) {
+    if (columns_[c].IsHeterogeneous() || dst->columns_[c].IsHeterogeneous() ||
+        dst->columns_[c].Type() != columns_[c].Type()) {
+      can_reuse = false;
+    }
+  }
+  if (!can_reuse) {
+    dst->columns_.clear();
+    dst->columns_.reserve(n_cols);
+    for (size_t c = 0; c < n_cols; ++c) {
+      dst->columns_.emplace_back(
+          columns_[c].IsHeterogeneous() ? ValueType::kNull : columns_[c].Type(),
+          sel_count);
+    }
+    dst->zone_maps_.clear();
+    dst->zone_maps_.resize(n_cols);
+  } else {
+    if (dst->zone_maps_.size() != n_cols) {
+      dst->zone_maps_.resize(n_cols);
+    }
+    for (size_t c = 0; c < n_cols; ++c) {
+      dst->columns_[c].Reset();
+      dst->zone_maps_[c].Reset();
+    }
+  }
+  for (size_t c = 0; c < n_cols; ++c) {
+    dst->columns_[c].SetUnsigned(columns_[c].IsUnsigned());
+    dst->columns_[c].SetAllowHeterogeneous(columns_[c].AllowHeterogeneous() ||
+                                           columns_[c].IsHeterogeneous());
+  }
+  dst->column_names_ = column_names_;
+  dst->positions_.clear();
+  dst->selection_.clear();
+  dst->has_selection_ = false;
+  dst->size_ = 0;
+  dst->schema_fixed_ = schema_fixed_;
+  dst->rebind_on_first_row_ = false;
+
+  dst->AppendGatherPhysical(*this, selection_.data(), sel_count);
+  dst->schema_fixed_ = schema_fixed_;
+  dst->rebind_on_first_row_ = rebind_on_first_row_;
+  std::swap(*this, *dst);
+  if (scratch != nullptr && scratch != this) {
+    dst->Reset();
+  }
+}
+
 void DataChunk::CommitBatchAppend(size_t appended_rows) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   if (appended_rows == 0) {
     return;
   }
@@ -1788,6 +2026,9 @@ void DataChunk::EnsureLayout(const Row& row) {
 }
 
 void DataChunk::Append(const Row& row, RowPosition position) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   EnsureLayout(row);
   for (size_t i = 0; i < columns_.size(); ++i) {
     columns_[i].Append(row[i]);
@@ -1798,6 +2039,9 @@ void DataChunk::Append(const Row& row, RowPosition position) {
 }
 
 void DataChunk::Append(Row&& row, RowPosition position) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   EnsureLayout(row);
   // Match the lvalue overload: append into columns first so a type mismatch
   // cannot leave zone maps holding a value of the wrong type.
@@ -1811,9 +2055,13 @@ void DataChunk::Append(Row&& row, RowPosition position) {
 }
 
 void DataChunk::AppendFrom(const DataChunk& source, size_t row_index) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   if (row_index >= source.Size()) {
     CHECK_MSG(false, "data chunk append row out of range");
   }
+  const size_t src_phys = source.MapRowIndex(row_index);
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
     const size_t n = source.ColumnCount();
     bool same_types = columns_.size() == n;
@@ -1859,16 +2107,19 @@ void DataChunk::AppendFrom(const DataChunk& source, size_t row_index) {
   }
   for (size_t i = 0; i < columns_.size(); ++i) {
     const ColumnVector& column = source.ColumnAt(i);
-    columns_[i].AppendFrom(column, row_index);
-    UpdateZoneMapFrom(column, row_index, &zone_maps_[i]);
+    columns_[i].AppendFrom(column, src_phys);
+    UpdateZoneMapFrom(column, src_phys, &zone_maps_[i]);
   }
-  positions_.push_back(source.PositionAt(row_index));
+  positions_.push_back(source.PositionAtPhysical(src_phys));
   ++size_;
 }
 
 void DataChunk::AppendRowFromColumns(
     const std::vector<const ColumnVector*>& sources, size_t row_index,
     RowPosition position) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   for (const ColumnVector* source : sources) {
     if (row_index >= source->Size()) {
       CHECK_MSG(false, "data chunk append row out of range");
@@ -1928,8 +2179,37 @@ void DataChunk::AppendRowFromColumns(
 
 void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
                              size_t count) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   for (size_t i = 0; i < count; ++i) {
     if (selection[i] >= source.Size()) {
+      CHECK_MSG(false, "data chunk append row out of range");
+    }
+  }
+  if (!source.has_selection_) {
+    AppendGatherPhysical(source, selection, count);
+    return;
+  }
+  if (count <= kDefaultVectorSize) {
+    std::array<uint32_t, kDefaultVectorSize> phys{};
+    for (size_t i = 0; i < count; ++i) {
+      phys[i] = source.selection_[selection[i]];
+    }
+    AppendGatherPhysical(source, phys.data(), count);
+    return;
+  }
+  std::vector<uint32_t> phys(count);
+  for (size_t i = 0; i < count; ++i) {
+    phys[i] = source.selection_[selection[i]];
+  }
+  AppendGatherPhysical(source, phys.data(), count);
+}
+
+void DataChunk::AppendGatherPhysical(const DataChunk& source,
+                                     const uint32_t* selection, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    if (selection[i] >= source.PhysicalSize()) {
       CHECK_MSG(false, "data chunk append row out of range");
     }
   }
@@ -1992,7 +2272,7 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
   }
   if (single_contiguous) {
     const size_t start = selection[0];
-    const bool full_chunk = (start == 0 && count == source.Size());
+    const bool full_chunk = (start == 0 && count == source.PhysicalSize());
     for (size_t c = 0; c < columns_.size(); ++c) {
       const ColumnVector& column = source.ColumnAt(c);
       columns_[c].AppendSlice(column, start, count);
@@ -2010,7 +2290,7 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
     } else {
       ReserveGeometric(positions_, count);
       for (size_t i = 0; i < count; ++i) {
-        positions_.push_back(source.PositionAt(start + i));
+        positions_.push_back(source.PositionAtPhysical(start + i));
       }
     }
     size_ += count;
@@ -2052,14 +2332,26 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
   }
   ReserveGeometric(positions_, count);
   for (size_t i = 0; i < count; ++i) {
-    positions_.push_back(source.PositionAt(selection[i]));
+    positions_.push_back(source.PositionAtPhysical(selection[i]));
   }
   size_ += count;
 }
 
 void DataChunk::AppendChunk(const DataChunk& source) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   const size_t count = source.Size();
   if (count == 0) {
+    return;
+  }
+  if (source.has_selection_) {
+    const bool will_rebind =
+        (size_ == 0 && (columns_.empty() || rebind_on_first_row_));
+    AppendGatherPhysical(source, source.selection_.data(), count);
+    if (will_rebind && column_names_ != source.column_names_) {
+      column_names_ = source.column_names_;
+    }
     return;
   }
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
@@ -2118,7 +2410,7 @@ void DataChunk::AppendChunk(const DataChunk& source) {
   } else {
     ReserveGeometric(positions_, count);
     for (size_t i = 0; i < count; ++i) {
-      positions_.push_back(source.PositionAt(i));
+      positions_.push_back(source.PositionAtPhysical(i));
     }
   }
   size_ += count;
@@ -2127,8 +2419,38 @@ void DataChunk::AppendChunk(const DataChunk& source) {
 void DataChunk::AppendGatherProjected(const DataChunk& source,
                                       const uint32_t* selection, size_t count,
                                       std::span<const size_t> projected_cols) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
   for (size_t i = 0; i < count; ++i) {
     if (selection[i] >= source.Size()) {
+      CHECK_MSG(false, "data chunk append row out of range");
+    }
+  }
+  if (!source.has_selection_) {
+    AppendGatherProjectedPhysical(source, selection, count, projected_cols);
+    return;
+  }
+  if (count <= kDefaultVectorSize) {
+    std::array<uint32_t, kDefaultVectorSize> phys{};
+    for (size_t i = 0; i < count; ++i) {
+      phys[i] = source.selection_[selection[i]];
+    }
+    AppendGatherProjectedPhysical(source, phys.data(), count, projected_cols);
+    return;
+  }
+  std::vector<uint32_t> phys(count);
+  for (size_t i = 0; i < count; ++i) {
+    phys[i] = source.selection_[selection[i]];
+  }
+  AppendGatherProjectedPhysical(source, phys.data(), count, projected_cols);
+}
+
+void DataChunk::AppendGatherProjectedPhysical(
+    const DataChunk& source, const uint32_t* selection, size_t count,
+    std::span<const size_t> projected_cols) {
+  for (size_t i = 0; i < count; ++i) {
+    if (selection[i] >= source.PhysicalSize()) {
       CHECK_MSG(false, "data chunk append row out of range");
     }
   }
@@ -2198,7 +2520,7 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
   }
   if (single_contiguous) {
     const size_t start = selection[0];
-    const bool full_chunk = (start == 0 && count == source.Size());
+    const bool full_chunk = (start == 0 && count == source.PhysicalSize());
     for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
       const size_t src_c = projected_cols[dst_c];
       const ColumnVector& column = source.ColumnAt(src_c);
@@ -2217,7 +2539,7 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
     } else {
       ReserveGeometric(positions_, count);
       for (size_t i = 0; i < count; ++i) {
-        positions_.push_back(source.PositionAt(start + i));
+        positions_.push_back(source.PositionAtPhysical(start + i));
       }
     }
     size_ += count;
@@ -2259,17 +2581,18 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
   }
   ReserveGeometric(positions_, count);
   for (size_t i = 0; i < count; ++i) {
-    positions_.push_back(source.PositionAt(selection[i]));
+    positions_.push_back(source.PositionAtPhysical(selection[i]));
   }
   size_ += count;
 }
 
 Row DataChunk::RowAt(size_t row_index) const {
-  assert(row_index < size_ && "DataChunk::RowAt out of range");
+  assert(row_index < Size() && "DataChunk::RowAt out of range");
+  const size_t phys = MapRowIndex(row_index);
   std::vector<Value> values;
   values.reserve(columns_.size());
   for (const ColumnVector& column : columns_) {
-    values.push_back(column.ValueAt(row_index));
+    values.push_back(column.ValueAt(phys));
   }
   return Row(std::move(values));
 }
@@ -2540,10 +2863,36 @@ Value ColumnVector::AggregateBitXor(const SelectionVector* sel) const {
   return unsigned_ ? res_xor.WithUnsigned() : res_xor;
 }
 
+namespace {
+
+SelectionVector ComposeSelectionForAgg(const std::vector<uint32_t>& chunk_sel,
+                                       const SelectionVector* sel) {
+  SelectionVector out(sel == nullptr ? chunk_sel.size() : sel->Size());
+  if (sel == nullptr) {
+    for (uint32_t idx : chunk_sel) {
+      out.PushBack(idx);
+    }
+    return out;
+  }
+  for (size_t i = 0; i < sel->Size(); ++i) {
+    const uint32_t logical = (*sel)[i];
+    if (logical < chunk_sel.size()) {
+      out.PushBack(chunk_sel[logical]);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 Value DataChunk::AggregateLogicalAnd(size_t col_idx,
                                      const SelectionVector* sel) const {
   if (col_idx >= columns_.size()) {
     CHECK_MSG(false, "DataChunk::AggregateLogicalAnd col_idx out of range");
+  }
+  if (has_selection_) {
+    const SelectionVector eff = ComposeSelectionForAgg(selection_, sel);
+    return columns_[col_idx].AggregateLogicalAnd(&eff);
   }
   return columns_[col_idx].AggregateLogicalAnd(sel);
 }
@@ -2553,6 +2902,10 @@ Value DataChunk::AggregateLogicalOr(size_t col_idx,
   if (col_idx >= columns_.size()) {
     CHECK_MSG(false, "DataChunk::AggregateLogicalOr col_idx out of range");
   }
+  if (has_selection_) {
+    const SelectionVector eff = ComposeSelectionForAgg(selection_, sel);
+    return columns_[col_idx].AggregateLogicalOr(&eff);
+  }
   return columns_[col_idx].AggregateLogicalOr(sel);
 }
 
@@ -2560,6 +2913,10 @@ Value DataChunk::AggregateBitAnd(size_t col_idx,
                                  const SelectionVector* sel) const {
   if (col_idx >= columns_.size()) {
     CHECK_MSG(false, "DataChunk::AggregateBitAnd col_idx out of range");
+  }
+  if (has_selection_) {
+    const SelectionVector eff = ComposeSelectionForAgg(selection_, sel);
+    return columns_[col_idx].AggregateBitAnd(&eff);
   }
   return columns_[col_idx].AggregateBitAnd(sel);
 }
@@ -2569,6 +2926,10 @@ Value DataChunk::AggregateBitOr(size_t col_idx,
   if (col_idx >= columns_.size()) {
     CHECK_MSG(false, "DataChunk::AggregateBitOr col_idx out of range");
   }
+  if (has_selection_) {
+    const SelectionVector eff = ComposeSelectionForAgg(selection_, sel);
+    return columns_[col_idx].AggregateBitOr(&eff);
+  }
   return columns_[col_idx].AggregateBitOr(sel);
 }
 
@@ -2576,6 +2937,10 @@ Value DataChunk::AggregateBitXor(size_t col_idx,
                                  const SelectionVector* sel) const {
   if (col_idx >= columns_.size()) {
     CHECK_MSG(false, "DataChunk::AggregateBitXor col_idx out of range");
+  }
+  if (has_selection_) {
+    const SelectionVector eff = ComposeSelectionForAgg(selection_, sel);
+    return columns_[col_idx].AggregateBitXor(&eff);
   }
   return columns_[col_idx].AggregateBitXor(sel);
 }

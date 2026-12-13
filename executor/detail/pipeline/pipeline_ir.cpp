@@ -331,6 +331,17 @@ Status PipelineExecutor::ApplyOperators(
     if (op->IsPassThrough()) {
       continue;
     }
+    if (op->SupportsSelectionInput()) {
+      bool handled = false;
+      RETURN_IF_FAIL(
+          op->ProcessInPlaceSelection(ctx_.get(), chunk, exhausted, &handled));
+      if (handled) {
+        continue;
+      }
+    }
+    if (chunk->HasSelection()) {
+      chunk->MaterializeSelection(&scratch_chunk_);
+    }
     bool passed_through = false;
     scratch_chunk_.Reset();
     RETURN_IF_FAIL(op->ProcessPassThrough(ctx_.get(), *chunk, &scratch_chunk_,
@@ -341,6 +352,13 @@ Status PipelineExecutor::ApplyOperators(
       // (a move would leave it a capacity-0 husk and re-allocate every column).
       std::swap(*chunk, scratch_chunk_);
       scratch_chunk_.Reset();
+    }
+  }
+  if (chunk->HasSelection()) {
+    if (chunk->Empty()) {
+      chunk->Reset();
+    } else {
+      chunk->MaterializeSelection(&scratch_chunk_);
     }
   }
   return Status::kSuccess;
@@ -413,12 +431,38 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     }
     stage_dop = QueryMemoryGrant::ComputeEffectiveDop(
         ctx_->permitted_dop, stage_budget, min_dop_bytes);
+    if (stage_dop > 1) {
+      const std::optional<uint64_t> est_rows =
+          stage->source->EstimatedRowCount().has_value()
+              ? stage->source->EstimatedRowCount()
+              : (stage->estimated_input_rows.has_value()
+                     ? stage->estimated_input_rows
+                     : stage->source->TryExactUnfilteredRowCount(ctx_.get()));
+      if (est_rows.has_value()) {
+        constexpr uint64_t kRowsPerParallelWorker = 1024;
+        if (*est_rows <
+            static_cast<uint64_t>(stage_dop) * kRowsPerParallelWorker) {
+          stage_dop = std::max<size_t>(
+              1, static_cast<size_t>((*est_rows + kRowsPerParallelWorker - 1) /
+                                     kRowsPerParallelWorker));
+        }
+      }
+      if (stage_dop > 1) {
+        if (const std::optional<size_t> max_w =
+                stage->source->MaxParallelWorkers(ctx_.get());
+            max_w.has_value()) {
+          stage_dop = std::min(stage_dop, std::max<size_t>(1, *max_w));
+        }
+      }
+    }
   }
   const size_t dop = stage_dop;
   ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
 
   RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
-  RETURN_IF_FAIL(stage->source->Open(ctx_.get()));
+  const bool parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
+  RETURN_IF_FAIL(parallel_pull ? stage->source->OpenParallel(ctx_.get(), dop)
+                               : stage->source->Open(ctx_.get()));
   // Compaction is opt-in (PAPER-06 / PIPE-08) and only applies when at least
   // one stage operator can actually reduce batch cardinality.
   const bool has_selective_operator = std::ranges::any_of(
@@ -466,9 +510,28 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     while (!exhausted) {
       RETURN_IF_FAIL(ctx_->CheckCancelled());
       batch.Reset();
-      ASSIGN_OR_RETURN(bool, has_batch,
-                       stage->source->NextBatch(ctx_.get(), &batch));
-      if (!has_batch) {
+      StatusOr<bool> next_or = stage->source->NextBatch(ctx_.get(), &batch);
+      if (!next_or.HasValue() &&
+          next_or.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded) {
+        // Cooperative intra-stage reclaim: spill buffered downstream sink state
+        // back into the shared grant so a memory-bearing upstream source (e.g.
+        // a spilled Grace hash join probe) can allocate its next slice.
+        if (!compact_buf.Empty()) {
+          RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
+                                           pending_copy_ns));
+          compact_buf.Reset();
+          compact_sources = 0;
+          pending_copy_ns = 0;
+        }
+        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
+        (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+        batch.Reset();
+        next_or = stage->source->NextBatch(ctx_.get(), &batch);
+      }
+      if (!next_or.HasValue()) {
+        return next_or.GetStatus();
+      }
+      if (!next_or.Value()) {
         break;
       }
       RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
@@ -585,6 +648,10 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
             g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
           }
         }
+        if (st.ok() && ctx_->grant.SpillRequested()) {
+          RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get(), worker_id));
+          (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+        }
         return st;
       };
       auto apply_local_ops = [&](DataChunk* chunk, bool* exhausted) -> Status {
@@ -595,6 +662,17 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           if (op->IsPassThrough()) {
             continue;
           }
+          if (op->SupportsSelectionInput()) {
+            bool handled = false;
+            RETURN_IF_FAIL(op->ProcessInPlaceSelection(ctx_.get(), chunk,
+                                                       exhausted, &handled));
+            if (handled) {
+              continue;
+            }
+          }
+          if (chunk->HasSelection()) {
+            chunk->MaterializeSelection(&scratch);
+          }
           bool passed_through = false;
           scratch.Reset();
           RETURN_IF_FAIL(op->ProcessPassThrough(ctx_.get(), *chunk, &scratch,
@@ -602,6 +680,13 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           if (!passed_through) {
             std::swap(*chunk, scratch);
             scratch.Reset();
+          }
+        }
+        if (chunk->HasSelection()) {
+          if (chunk->Empty()) {
+            chunk->Reset();
+          } else {
+            chunk->MaterializeSelection(&scratch);
           }
         }
         return Status::kSuccess;
@@ -615,7 +700,20 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
             break;
           }
           bool has_batch = false;
-          {
+          if (parallel_pull) {
+            batch.Reset();
+            StatusOr<bool> next_or =
+                stage->source->NextBatchParallel(ctx_.get(), worker_id, &batch);
+            if (!next_or.HasValue()) {
+              worker_statuses[worker_id] = next_or.GetStatus();
+              stop.store(true, std::memory_order_release);
+              break;
+            }
+            has_batch = next_or.Value();
+            if (!has_batch) {
+              break;
+            }
+          } else {
             std::scoped_lock lock(source_mu);
             if (stop.load(std::memory_order_acquire)) {
               break;

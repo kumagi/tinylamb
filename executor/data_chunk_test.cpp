@@ -1796,4 +1796,82 @@ TEST(DataChunkTest, AppendGatherRunsAccumulatesAcrossCalls) {
   EXPECT_EQ(dst.RowAt(dst.Size() - 1)[0], Value(int64_t{23}));
 }
 
+TEST(DataChunkTest, LazySelectionVectorComposeSliceAndMaterialize) {
+  const Schema schema("t", {Column("id", ValueType::kInt64),
+                            Column("tag", ValueType::kVarChar)});
+  DataChunk chunk(schema, 32);
+  for (int64_t i = 0; i < 32; ++i) {
+    chunk.Append(Row({Value(i), Value("row_" + std::to_string(i))}),
+                 RowPosition(1, static_cast<uint16_t>(i)));
+  }
+
+  std::vector<uint32_t> evens;
+  for (uint32_t i = 0; i < 32; i += 2) {
+    evens.push_back(i);
+  }
+  chunk.SetSelection(evens);
+  ASSERT_TRUE(chunk.HasSelection());
+  EXPECT_EQ(chunk.PhysicalSize(), 32U);
+  EXPECT_EQ(chunk.Size(), 16U);
+  EXPECT_EQ(chunk.RowAt(3)[0], Value(int64_t{6}));
+  EXPECT_EQ(chunk.PositionAt(3).slot, 6U);
+
+  const std::vector<uint32_t> subset = {2, 4, 6, 8, 10};
+  chunk.ApplySelectionInPlace(subset);
+  EXPECT_EQ(chunk.Size(), 5U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{4}));
+  EXPECT_EQ(chunk.RowAt(4)[0], Value(int64_t{20}));
+
+  chunk.SliceInPlace(1, 3);
+  EXPECT_TRUE(chunk.HasSelection());
+  EXPECT_EQ(chunk.Size(), 3U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{8}));
+  EXPECT_EQ(chunk.RowAt(2)[0], Value(int64_t{16}));
+
+  DataChunk copied;
+  copied.AppendChunk(chunk);
+  EXPECT_FALSE(copied.HasSelection());
+  ASSERT_EQ(copied.Size(), 3U);
+  EXPECT_EQ(copied.RowAt(0)[0], Value(int64_t{8}));
+  EXPECT_EQ(copied.RowAt(1)[0], Value(int64_t{12}));
+  EXPECT_EQ(copied.RowAt(2)[0], Value(int64_t{16}));
+
+  DataChunk scratch;
+  chunk.MaterializeSelection(&scratch);
+
+  EXPECT_FALSE(chunk.HasSelection());
+  EXPECT_EQ(chunk.Size(), 3U);
+  EXPECT_EQ(chunk.PhysicalSize(), 3U);
+  EXPECT_TRUE(chunk.HasNamedLayout(schema));
+  EXPECT_EQ(chunk.ColumnAt(0).Size(), 3U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{8}));
+  EXPECT_EQ(chunk.RowAt(1)[1], Value("row_12"));
+  EXPECT_EQ(chunk.PositionAt(2).slot, 16U);
+}
+
+TEST(DataChunkTest, ColumnVectorRecyclesBoundedHeapStringsAcrossReset) {
+  ColumnVector col(ValueType::kVarChar, 32);
+  for (int i = 0; i < 32; ++i) {
+    col.Append(Value(std::string(96, static_cast<char>('a' + (i % 26)))));
+  }
+  col.Append(Value(std::string(2048, 'Z')));
+
+  col.Reset();
+  const size_t recycled_after_reset = col.RecycledStringCountForTest();
+  for (int i = 0; i < 16; ++i) {
+    col.Append(Value(std::string(80, static_cast<char>('A' + (i % 26)))));
+  }
+  const size_t recycled_after_reuse = col.RecycledStringCountForTest();
+
+  EXPECT_EQ(recycled_after_reset, 32U);
+  EXPECT_EQ(recycled_after_reuse, 16U);
+  EXPECT_EQ(col.Size(), 16U);
+  EXPECT_EQ(col.ValueAt(0), Value(std::string(80, 'A')));
+
+  col.Reset();
+  ASSERT_TRUE(col.RebindEmptyType(ValueType::kInt64, false));
+
+  EXPECT_EQ(col.RecycledStringCountForTest(), 0U);
+}
+
 }  // namespace tinylamb
