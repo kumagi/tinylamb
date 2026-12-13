@@ -2,7 +2,9 @@
 
 `tinylamb` keeps table rows in variable-capacity in-memory `RowPage` blocks
 (`page/row_page.hpp`) and secondary/catalog indexes in `LsmIndex` trees
-(`index/lsm_index.hpp`) managed by `PageManager` (`page/page_manager.hpp`).
+(`index/lsm_index.hpp`) managed by `PageManager` (`page/page_manager.hpp`,
+partitioned across 64 cache-line-aligned block-table shards indexed by
+`pid & 63` under ascending shard lock order; see [lock order](lock_order.md)).
 
 ## `PageType` (`page/page_type.hpp`)
 
@@ -28,7 +30,7 @@ temporary file + `fsync` + `rename` with the following layout:
 |---------|--------|---------|
 | Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 5), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appends the out-of-line blob store directory string before the trailing CRC32C; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
 | Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
-| Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees |
+| Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees (incremental checkpointing tracks per-tree dirty state since the previous checkpoint and skips re-merging unmodified disk runs) |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older

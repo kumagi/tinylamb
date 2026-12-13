@@ -29,11 +29,18 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `TINYLAMB_*` runtime env vars missing from `docs/environment_variables.md`;
   `python3 scripts/check_perf_antipatterns.py` must exit 0 (`--strict-stale` /
   `--print-allowlist` assist debt paydown).
+- `check_docs_links.py` — Markdown relative-link, loopback-URL, and `docs/`
+  path-reference lint across tracked non-`lean/` `.md` files (with
+  `--include-lean` opt-in); `python3 scripts/check_docs_links.py` must exit 0.
+- `check_tlaplus.py` — static integrity lint + optional `--sany`/`--tlc`
+  (`--fast`) runner for `tlaplus/` specs, `cfg/*.cfg`, and `tlaplus/run.sh`;
+  `python3 scripts/check_tlaplus.py` must exit 0.
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory
   (`cmake -S ... -B ... -G Ninja`, `cmake --build`), then runs `ctest`,
-  `check_layering.py`, and `check_ooc_invariants.py`.
+  `check_layering.py`, `check_ooc_invariants.py`, `check_perf_antipatterns.py`,
+  and `check_docs_links.py`.
 - `clean_root_artifacts.py` — sweeps leftover `.db`/`.log`/benchmark
   artifacts (`--dry-run` supported); fuzzer crash/timeout inputs and
   `*-repro-*.test` files are removed only with `--fuzz-artifacts`; stale
@@ -49,9 +56,11 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `tinylamb_expression_jit_benchmark`) for warm in-process SQL sessions
   (`sql_session`, 500k rows default, pure execution latency without per-query
   parser startup), 1T–32T multicore scaling, OOC memory budgets
-  (`512M`/`1G`/`always-spill`), high-cardinality GROUP BY, multi-table JOIN,
-  and OLTP; emits JSON and Markdown tables with geomean, median, p90, win
-  rate, and drop-best-1 metrics.
+  (`ooc_sql`: `512M`/`1G`/`always-spill`; `ooc_spill`: tight `32M/8M` &
+  `64M/8M` budgets on 500k rows verifying real `spill_bytes > 0`, latency, and
+  Peak RSS), high-cardinality GROUP BY, multi-table JOIN, and OLTP; emits JSON
+  and Markdown tables with geomean, median, p90, win rate, and drop-best-1
+  metrics.
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).

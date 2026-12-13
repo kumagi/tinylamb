@@ -48,6 +48,10 @@ sql                   query/           (GoogleSQL frontend, SqlEngine,
                        statement IR 本体は query/statement.hpp)
   ↓
 server                server/          (postgres wire protocol)
+  ↓
+cloud                 cloud/           (distributed Flock gRPC / S3 / import)
+  ↓
+tools                 tools/           (distcomp / regression utilities)
 
 [任意上位] main.cpp / benchmark/ / *_test* / *_fuzzer* / *_benchmark*
 ```
@@ -65,7 +69,7 @@ server                server/          (postgres wire protocol)
 | common | `common/` | `status_or.hpp`, `log_message.hpp`, `memory_budget.hpp`, `query_grant.hpp`, `spill/spill_store.hpp` | エラー型, ログ, 符号化, メモリ予算・スピル基盤, 共通ユーティリティ |
 | type | `type/` | `value.hpp`, `row.hpp`, `schema.hpp`, `date.hpp`, `row_block_codec.hpp` | 値・行・スキーマの表現, 行ブロック符号化 |
 | storage | `page/` `recovery/` `transaction/` | `page_manager.hpp`, `page_lsm_store.hpp`, `logger.hpp`(WAL), `transaction_manager.hpp` | RowPageブロックと退避/LSM管理, 先書きログ, MVCC分離レベルと大規模Txスピル |
-| index | `index/` | `lsm_index.hpp`, `index.hpp`, `index_schema.hpp`, `index_scan_iterator.hpp` | LSM-Tree インデックス (`BPlusTree` は `LsmIndex` の互換エイリアス) |
+| index | `index/` | `lsm_index.hpp`, `hnsw_index.hpp`, `index.hpp`, `index_schema.hpp`, `index_scan_iterator.hpp` | LSM-Tree インデックス (`BPlusTree` は `LsmIndex` の互換エイリアス), HNSW ベクトル索引 |
 | table | `table/` | `table.hpp`, `full_scan_iterator.hpp`, `table_statistics.hpp`, `lstable_bridge.hpp`, `tlcs_file.hpp`, `pax_chunk/pax_chunk.hpp` | 行データアクセス, PAX カラムナ・永続 TLCS (`memtable/`, `sorted_run/`, `pax_chunk/`, `fragment/`, `workload/`), 統計 |
 | database | `database/` | `database.hpp`, `catalog_reader.hpp`, `transaction_context.hpp` | カタログ, DDL, トランザクション文脈 |
 | expression | `expression/` | `expression.hpp`, `bytecode.hpp`, `jit.hpp` | 式評価 (AST 正本・bytecode はバッチ実行用 IR・JIT はその compiler, docs/expression_evaluation.md) |
@@ -74,6 +78,8 @@ server                server/          (postgres wire protocol)
 | executor | `executor/` | `pipeline_lowering.hpp`, `columnar_tlcs_scan_executor.hpp`, `hash_join.hpp`, `sort.hpp`, `data_chunk.hpp` | パイプライン低下・morsel 実行・物理演算子 |
 | sql | `query/` | `statement.hpp`, `sql_engine.hpp`, `googlesql_frontend.hpp` | SQL frontend と statement IR |
 | server | `server/` | `postgres_server.hpp`, `postgres_protocol.hpp` | wire protocol |
+| cloud | `cloud/` | `flock/flock_coordinator.hpp`, `flock/flock_node.hpp`, `import.cpp`, `checkpoint.cpp` | 分散 Flock gRPC・クラウド取り込み・チェックポイント補助 |
+| tools | `tools/` | `distcomp/distcomp_coord.cpp`, `distcomp/distcomp_worker.cpp`, `sql_session_regression_refresh.cpp` | 分散コンパイル・開発/回帰ツール |
 
 ## 3. 「この変更はどの層か?」判定表
 
@@ -109,7 +115,7 @@ $ python3 scripts/check_layering.py --allowlist my_edges.txt
 - `--root DIR`: リポジトリルート指定 (既定: スクリプト位置から自動判定)
 - `--allowlist FILE`: 追加許容エッジ (`src -> include` 行, `#` コメント, fnmatch)
 - 判定ルール: 上位→下位のみ OK。同一バンド (page/recovery/transaction) 内は自由。ただし `FORBIDDEN_PATTERNS`（現行は `expression/* -> database/*`）は層の順位にかかわらず無条件禁止であり、`DEFAULT_ALLOWLIST` や `--allowlist` でも抑止できない。また、実コードに一致しなくなった陳腐化 allowlist エントリが残っているだけでも `STALE ALLOWLIST` として exit 1 で失敗する
-- 対象外: `build*`（`build`, `build-*`, `build_*`, `build.*`, `cmake-build-*`）, `benchmark/` ツリー全体（ファイル名によらず）, `scripts/`, `docs/`, `.git/`, テスト/ファズ/ベンチ（ファイル名に `_test.`, `_test_`, `_fuzzer`, `_benchmark.` を含むもの — ただし `tinylamb_sql` に組み込まれる 9 本の `query/*_fuzzer.cpp` は `scripts/check_layering.py` の `PRODUCTION_FUZZERS` に登録されており例外として通常ソース同様に検査される）, `main.cpp`
+- 対象外: `build*`（`build`, `build-*`, `build_*`, `build.*`, `cmake-build-*`）, `benchmark/` ツリー全体（ファイル名によらず）, `scripts/`, `docs/`, `lean/`, `tlaplus/`, `.git/`, テスト/ファズ/ベンチ（ファイル名に `_test.`, `_test_`, `_fuzzer`, `_benchmark.` を含むもの — ただし `tinylamb_sql` に組み込まれる 9 本の `query/*_fuzzer.cpp` は `scripts/check_layering.py` の `PRODUCTION_FUZZERS` に登録されており例外として通常ソース同様に検査される）, `main.cpp`
 - **運用**: 既知の負債エッジはスクリプト内 `DEFAULT_ALLOWLIST` にコメント付きで
   許容している。修正が完了したらその行を削る (潰すごとにリストが減る)。
   新規に赤くなったら、allowlist 追加ではなく層の配置を見直すのが原則。

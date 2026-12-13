@@ -12,12 +12,14 @@ jobs:
       # AGENTS.md mandatory gates: include-lint and OOC invariant lint must
       # exit 0 (the same checks scripts/verify_all.sh runs). Pure static
       # checks -- run them before the expensive build so violations fail fast.
-      - name: layering, OOC invariant, and perf antipattern lint
+      - name: layering, OOC invariant, perf antipattern, docs link, and TLA+ lint
         run: |
           python3 scripts/check_layering.py
           python3 scripts/check_ooc_invariants.py
           python3 scripts/check_perf_antipatterns.py
-          python3 -m unittest -q scripts.bench_gate_test scripts.check_layering_test scripts.check_ooc_invariants_test scripts.check_perf_antipatterns_test scripts.roadmap_bench_test
+          python3 scripts/check_docs_links.py
+          python3 scripts/check_tlaplus.py
+          python3 -m unittest -q scripts.bench_gate_test scripts.check_docs_links_test scripts.check_layering_test scripts.check_ooc_invariants_test scripts.check_perf_antipatterns_test scripts.check_tlaplus_test scripts.roadmap_bench_test
 
       - uses: actions/setup-python@v5
         with:

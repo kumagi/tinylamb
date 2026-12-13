@@ -25,7 +25,7 @@ off — do not add new allowlist entries without rethinking placement.
 ```
 common -> type -> storage(page/ + recovery/ + transaction/) -> index
        -> table -> database -> expression -> relational(executor/detail/)
-       -> plan -> executor -> sql(query/) -> server
+       -> plan -> executor -> sql(query/) -> server -> cloud -> tools
 [above all] main.cpp, benchmark/, *_test*, *_fuzzer*, *_benchmark*
 ```
 
@@ -89,6 +89,7 @@ ctest --test-dir build --output-on-failure -LE scale -j$(nproc)
 python3 scripts/check_layering.py          # must exit 0
 python3 scripts/check_ooc_invariants.py    # must exit 0
 python3 scripts/check_perf_antipatterns.py # must exit 0
+python3 scripts/check_docs_links.py        # must exit 0
 ```
 
 - **Unit-test concurrency & duration contract**:
@@ -181,7 +182,7 @@ python3 scripts/check_perf_antipatterns.py # must exit 0
 
 1. Read the target layer's `AGENTS.md`, then place new code in the lowest
    fitting layer and re-run `check_layering.py`, `check_ooc_invariants.py`,
-   and `check_perf_antipatterns.py`
+   `check_perf_antipatterns.py`, and `check_docs_links.py`
    (and `python3 scripts/run_clang_tidy.py` when checking static analysis).
 2. Preserve semantic equivalence (`expression/differential_test.cpp`).
 3. Check ADRs and design/plan records: [`docs/design.md`](docs/design.md),

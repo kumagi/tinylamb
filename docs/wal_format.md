@@ -1,8 +1,8 @@
 # WAL format
 
 Current implementation, verified against `recovery/log_record.hpp`,
-`recovery/log_record.cpp`, `logger.cpp`, and `recovery_manager.cpp` on
-2026-12-07.
+`recovery/log_record.cpp`, `recovery/logger.cpp`, and
+`recovery/recovery_manager.cpp` on 2026-12-13.
 
 ## Segments and checkpoints
 
@@ -30,7 +30,7 @@ snapshot and recycling no WAL) when the WAL is empty (`snap_lsn == 0`).
 Otherwise it chooses `min(buffered_end_at_capture, oldest_active_first_lsn)`,
 waits for WAL durability, and persists committed row/LSM state with that replay
 anchor in `<db>.db`.
-The snapshot magic is `TLSMCKP1`, version 5 (includes the out-of-line blob store directory). It has no DPT/ATT and no checkpoint
+The snapshot magic is `TLSMCKP1`, version 5 (includes the out-of-line blob store directory). Incremental LSM checkpointing tracks per-tree dirty state since the last checkpoint so unmodified LSM trees reuse their existing disk runs without rewriting unchanged SSTables while preserving the same `TLSMCKP1` v5 format and replay-anchor invariant. It has no DPT/ATT and no checkpoint
 WAL records or `.last_checkpoint` sidecar are emitted. Successful publication
 allows whole WAL segments below the anchor to be recycled. There is no
 full-page-image geometry requirement or full-page-image retention term.

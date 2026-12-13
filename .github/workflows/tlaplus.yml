@@ -1,0 +1,66 @@
+name: tlaplus
+on:
+  push:
+    paths:
+      - 'tlaplus/**'
+      - 'scripts/check_tlaplus.py'
+      - '.github/workflows/tlaplus.yml'
+  pull_request:
+    paths:
+      - 'tlaplus/**'
+      - 'scripts/check_tlaplus.py'
+      - '.github/workflows/tlaplus.yml'
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: static TLA+ spec & config integrity lint
+        run: |
+          python3 scripts/check_tlaplus.py
+          python3 -m unittest -q scripts.check_tlaplus_test
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: cache tla2tools.jar
+        id: tla-cache
+        uses: actions/cache@v4
+        with:
+          path: tlaplus/tools/tla2tools.jar
+          key: tla2tools-v1.8.0
+
+      - name: download tla2tools.jar
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p tlaplus/tools
+          curl -fsSL -o tlaplus/tools/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+
+      - name: run SANY syntax & semantic check on all TLA+ modules
+        run: python3 scripts/check_tlaplus.py --sany --jar tlaplus/tools/tla2tools.jar
+
+      - name: run TLC model checker (fast on PR/push, full 63 configs on schedule/dispatch)
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            python3 scripts/check_tlaplus.py --tlc --jar tlaplus/tools/tla2tools.jar
+          else
+            python3 scripts/check_tlaplus.py --tlc --fast --jar tlaplus/tools/tla2tools.jar
+          fi
+
+      - name: upload TLC logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlaplus-tlc-logs
+          path: tlaplus/out/
+          if-no-files-found: ignore

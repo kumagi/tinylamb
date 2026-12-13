@@ -84,7 +84,7 @@ SPSCの転送バッファが入力行数によらず有界なのは明確な利�
 
 Q67入力はSF 1の結合・フィルタ後の540,754行、最細粒度342,282群を使った。元の複合キーをdense INT64へ置換し、factのrowid順へ戻した。値は整数セントへ変換している。**結合、文字列ハッシュ、NULLキー表現、浮動小数点SUM、ROLLUP、windowは測っていない。Q67全体の高速化率には換算できない。** 抽出SQLと元データのパス・ハッシュは成果物に保存した。
 
-実際のEXPLAIN／プロファイルでは、DuckDBのQ67が細粒度の集約状態から上位集約を作り、集約入力の累計が1,045,790件だったのに対し、Tinylambは4,866,786件を処理していた。まず状態を再利用して仕事量を減らすことが有望。一方ClickHouseの8コア計画には`AggregatingTransform ×8 → Resize 8→1 → RollupTransform`があり、統合の直列段が大きかった。詳しくは[実行計画調査レポート](../../build/benchmarks/tpcds-plan-audit-20261111/REPORT.md)。
+実際のEXPLAIN／プロファイルでは、DuckDBのQ67が細粒度の集約状態から上位集約を作り、集約入力の累計が1,045,790件だったのに対し、Tinylambは4,866,786件を処理していた。まず状態を再利用して仕事量を減らすことが有望。一方ClickHouseの8コア計画には`AggregatingTransform ×8 → Resize 8→1 → RollupTransform`があり、統合の直列段が大きかった。詳しくは実行計画調査レポート（`build/benchmarks/tpcds-plan-audit-20261111/REPORT.md`、gitignored ローカル成果物）。
 
 今回の結果から、N:1を一律の並列集約戦略にはしない。少数コアでのオーバーラップや、中間データの全件蓄積を避ける経路として検討する余地はある。多数コア向けには、**有界な転送＋複数のパーティション所有者による統合**を優先したい。パーティション数をワーカー数より多くして仕事を配り、観測した縮約率・バッファ量・キュー滞留から調整する方が、CPUモデルや固定行数の閾値に依存しにくい。このN:M・動的分担・spillは今回未実装で、速度は未測定。
 
@@ -107,4 +107,4 @@ python3 benchmark/comparison/run_spsc_aggregation.py \
 
 行列スクリプトはmatplotlibを必要とする。CPU 0..15が使える今回のホスト用測定設定なので、別マシンでは`cases()`のCPU割り当てを物理コアに合わせる。Q67入力は`--q67-input FILE`で追加できる。結果を上書きしないよう新しい出力ディレクトリを使う。
 
-保存先：[全43条件の表](../../build/benchmarks/spsc-aggregation-20261111/matrix/results.md)、[図](../../build/benchmarks/spsc-aggregation-20261111/matrix/comparison.png)、[集計JSON](../../build/benchmarks/spsc-aggregation-20261111/matrix/summary.json)、[実行条件・バイナリハッシュ](../../build/benchmarks/spsc-aggregation-20261111/matrix/manifest.json)、[検証記録](../../build/benchmarks/spsc-aggregation-20261111/validation/summary.json)。生JSONL、抽出SQL、追加の小入力再測定も同じ成果物ディレクトリ内にある。`build/`以下はGit管理外なので、共有・長期保存には別途保持する。
+保存先（`build/` 配下の gitignored ローカル成果物）：全43条件の表（`build/benchmarks/spsc-aggregation-20261111/matrix/results.md`）、図（`build/benchmarks/spsc-aggregation-20261111/matrix/comparison.png`）、集計JSON（`build/benchmarks/spsc-aggregation-20261111/matrix/summary.json`）、実行条件・バイナリハッシュ（`build/benchmarks/spsc-aggregation-20261111/matrix/manifest.json`）、検証記録（`build/benchmarks/spsc-aggregation-20261111/validation/summary.json`）。生JSONL、抽出SQL、追加の小入力再測定も同じ成果物ディレクトリ内にある。`build/`以下はGit管理外なので、共有・長期保存には別途保持する。

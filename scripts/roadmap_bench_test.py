@@ -39,6 +39,11 @@ class ByteSizeAndEnvTest(unittest.TestCase):
         env_always = rb.build_ooc_env("always-spill", tmp)
         self.assertEqual(env_always["TINYLAMB_ALWAYS_SPILL"], "1")
 
+        env_pair = rb.build_ooc_env("32M/8M", tmp)
+        self.assertEqual(env_pair["TINYLAMB_MEMORY_LIMIT_BYTES"], str(1 << 30))
+        self.assertEqual(env_pair["TINYLAMB_QUERY_MEMORY_BYTES"], str(32 << 20))
+        self.assertEqual(env_pair["TINYLAMB_OP_MEMORY_BYTES"], str(8 << 20))
+
     def test_resolve_thread_schedule_clamps_and_deduplicates(self):
         self.assertEqual(rb.resolve_thread_schedule([1, 4, 8, 16, 32], 12), [1, 4, 8, 12])
         self.assertEqual(rb.resolve_thread_schedule([1, 4, 8, 16, 32], 32), [1, 4, 8, 16, 32])
@@ -409,6 +414,163 @@ class SqlSessionLaneTest(unittest.TestCase):
             rep_bad = json.loads(out_bad.read_text())
             self.assertEqual(rep_bad["lanes"]["sql_session"]["status"], "validation_error")
             self.assertTrue(rep_bad["lanes"]["sql_session"]["validation_errors"])
+
+
+class OocSpillLaneTest(unittest.TestCase):
+    def test_parse_explain_analyze_ooc_does_not_double_count_pipeline_and_summary(self):
+        sample = (
+            "[Pipeline: Stage 0 -> Output dop=8 granted=33554432B op_budget=8388608B "
+            "spill_bytes=16777216B grant_wait_ms=0.5 legacy_source_ms=0]\n"
+            "[Memory: tracked=40000000B peak_tracked=50000000B rss=120000000B unaccounted_rss=70000000B]\n"
+            "[OOC: op_peak=8388608B spill_bytes=16777216B spill_ops=12 max_depth=2 skew_fallbacks=0 reclaim_calls=3]\n"
+        )
+
+        parsed = rb.parse_explain_analyze_ooc(sample)
+
+        self.assertEqual(parsed["spill_bytes"], 16777216)
+        self.assertEqual(parsed["op_peak_bytes"], 8388608)
+        self.assertEqual(parsed["spill_ops"], 12)
+        self.assertEqual(parsed["max_depth"], 2)
+        self.assertEqual(parsed["reclaim_calls"], 3)
+        self.assertEqual(parsed["dop"], 8)
+        self.assertEqual(parsed["explain_rss_bytes"], 120000000)
+
+    def test_ooc_spill_run_compare_and_require_spill_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+
+            fake_cli = build_dir / "tinylamb"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import os, re, sys\n"
+                "sql = sys.stdin.read()\n"
+                "if 'CREATE TABLE' in sql:\n"
+                "    sys.exit(0)\n"
+                "op_cap = int(os.environ.get('TINYLAMB_OP_MEMORY_BYTES', '0'))\n"
+                "speed = float(os.environ.get('MOCK_SPILL_SPEED', '1.0'))\n"
+                "force_zero = os.environ.get('MOCK_ZERO_SPILL') == '1'\n"
+                "bad_answer = os.environ.get('MOCK_BAD_SPILL_ANS') == '1' and op_cap > 0\n"
+                "for stmt in sql.split(';'):\n"
+                "    s = stmt.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    m = re.search(r\"'(__RM_[^']+)'\", s)\n"
+                "    if m:\n"
+                "        print(f'[{m.group(1)}]')\n"
+                "    elif s.startswith('EXPLAIN ANALYZE'):\n"
+                "        spill = 0 if (op_cap == 0 or force_zero) else int(16 * 1024 * 1024 * speed)\n"
+                "        ms = 120.0 * speed\n"
+                "        print(f'[Pipeline: Stage 0 dop=4 spill_bytes={spill}B]')\n"
+                "        print('[Planning Time: 0.50 ms]')\n"
+                "        print('[Actual Rows: 1]')\n"
+                "        print(f'[Execution Time: {ms:.2f} ms]')\n"
+                "        print(f'[OOC: op_peak={op_cap or 33554432}B spill_bytes={spill}B spill_ops=4 max_depth=1 skew_fallbacks=0 reclaim_calls=2]')\n"
+                "    elif s.startswith('SELECT'):\n"
+                "        print('[corrupted]' if bad_answer else '[100, 200, 300]')\n"
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            out_a = root / "p1.json"
+            out_b = root / "p2.json"
+            diff_json = root / "diff.json"
+            diff_md = root / "diff.md"
+
+            rc_a = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "phase1",
+                "--lanes", "ooc_spill",
+                "--ooc-spill-budgets", "32M/8M,64M/8M",
+                "--ooc-spill-rows", "5000",
+                "--ooc-spill-threads", "4",
+                "--require-spill",
+                "--quick",
+                "--out", str(out_a),
+            ])
+            self.assertEqual(rc_a, 0)
+            rep_a = json.loads(out_a.read_text())
+            lane_a = rep_a["lanes"]["ooc_spill"]
+            self.assertEqual(lane_a["status"], "ok")
+            b32 = lane_a["by_budget"]["32M/8M"]
+            self.assertTrue(b32["spill_verified"])
+            self.assertEqual(b32["spilled_queries"], len(rb.OOC_SPILL_QUERIES))
+            self.assertEqual(b32["total_spill_bytes"], len(rb.OOC_SPILL_QUERIES) * 16 * 1024 * 1024)
+            self.assertEqual(b32["max_op_peak_bytes"], 8 * 1024 * 1024)
+            self.assertAlmostEqual(b32["geomean_ms"], 120.0, places=3)
+
+            rb.os.environ["MOCK_SPILL_SPEED"] = "0.5"
+            try:
+                rc_b = rb.main([
+                    "run",
+                    "--build-dir", str(build_dir),
+                    "--label", "phase2",
+                    "--lanes", "ooc_spill",
+                    "--ooc-spill-budgets", "32M/8M,64M/8M",
+                    "--ooc-spill-rows", "5000",
+                    "--ooc-spill-threads", "4",
+                    "--require-spill",
+                    "--quick",
+                    "--out", str(out_b),
+                ])
+            finally:
+                rb.os.environ.pop("MOCK_SPILL_SPEED", None)
+            self.assertEqual(rc_b, 0)
+
+            rc_cmp = rb.main([
+                "compare",
+                str(out_a),
+                str(out_b),
+                "--json", str(diff_json),
+                "--markdown", str(diff_md),
+            ])
+            self.assertEqual(rc_cmp, 0)
+            diff = json.loads(diff_json.read_text())
+            self.assertAlmostEqual(diff["lanes"]["ooc_spill"]["32M/8M"]["geomean_ratio"], 0.5, places=3)
+            self.assertAlmostEqual(diff["lanes"]["ooc_spill"]["32M/8M"]["spill_bytes_ratio"], 0.5, places=3)
+            md_text = diff_md.read_text()
+            self.assertIn("True OOC Spill Lane", md_text)
+            self.assertIn("OOC Spill Bytes & Peak RSS Delta", md_text)
+
+            # --require-spill rejects budgets that never spilled.
+            out_zero = root / "zero.json"
+            rb.os.environ["MOCK_ZERO_SPILL"] = "1"
+            try:
+                rc_zero = rb.main([
+                    "run",
+                    "--build-dir", str(build_dir),
+                    "--label", "no-spill",
+                    "--lanes", "ooc_spill",
+                    "--ooc-spill-budgets", "32M/8M",
+                    "--ooc-spill-rows", "5000",
+                    "--require-spill",
+                    "--quick",
+                    "--out", str(out_zero),
+                ])
+            finally:
+                rb.os.environ.pop("MOCK_ZERO_SPILL", None)
+            self.assertEqual(rc_zero, 1)
+            self.assertEqual(json.loads(out_zero.read_text())["lanes"]["ooc_spill"]["status"], "validation_error")
+
+            # Mismatched spilled answer vs unconstrained ground truth fails validation.
+            out_bad = root / "bad.json"
+            rb.os.environ["MOCK_BAD_SPILL_ANS"] = "1"
+            try:
+                rc_bad = rb.main([
+                    "run",
+                    "--build-dir", str(build_dir),
+                    "--label", "bad-spill",
+                    "--lanes", "ooc_spill",
+                    "--ooc-spill-budgets", "32M/8M",
+                    "--ooc-spill-rows", "5000",
+                    "--quick",
+                    "--out", str(out_bad),
+                ])
+            finally:
+                rb.os.environ.pop("MOCK_BAD_SPILL_ANS", None)
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(json.loads(out_bad.read_text())["lanes"]["ooc_spill"]["status"], "validation_error")
 
 
 if __name__ == "__main__":

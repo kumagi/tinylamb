@@ -17,10 +17,12 @@ waiting on an outer one.
    `tlcs_attach_mu_` before `catalog_mu_`.
 2. `PageManager::stub_install_mu_` (shared during fuzzy-checkpoint block
    emission, exclusive during atomic table-chain stub installation) → `Page`
-   content latch (`PageRef`) → PageManager `blocks_mu_` (short map
-   lookup/update; never acquire `Page::Latch()` while holding `blocks_mu_`, and
-   never acquire `stub_install_mu_` while holding `Page::Latch()` or
-   `blocks_mu_`)
+   content latch (`PageRef`) → PageManager block-table mutex (`blocks_mu_` or
+   64-shard `BlockShard::mu` indexed by `pid & 63`; short map lookup/update;
+   when locking multiple block shards, always acquire in strictly ascending
+   shard index `0..63`; never acquire `Page::Latch()` while holding
+   `blocks_mu_` / any `BlockShard::mu`, and never acquire `stub_install_mu_`
+   while holding `Page::Latch()` or any block-table mutex)
 2a. Layout-commit gate (`TransactionManager::layout_commit_mu_`): acquired at
    the top of `PreCommit` (unique lock for DDL layout-generation checks such
    as `CREATE INDEX`, shared lock for DML commits that mutate table
@@ -64,6 +66,35 @@ waiting on an outer one.
    `PreCommit` optionally holding outer `layout_commit_mu_` per 2a) — never the
    table lock or `checkpoint_mu_` while holding `chain_mu_` (registry cleanup
    happens after the mutex is released).
+9. Expression & JIT compilation caches (`expression/jit.cpp`,
+   `expression/pax_jit.cpp`, `expression/sql_udf.cpp`):
+   - Per-key compile singleflight / striped `compile_mutexes[16]` and
+     `stage_compile_mutexes[16]` → `jit_cache_mutex` (short lookup/publish).
+     LLVM ORC compilation always runs **outside** `jit_cache_mutex` (and, under
+     singleflight, outside any global cache mutex) and never acquires storage,
+     page, transaction, or catalog locks.
+   - `pax_jit.cpp` (`g_pax_jit_mu` and per-kernel process-lifetime caches) and
+     `sql_udf.cpp` (`RegistryMutex()` `std::shared_mutex`) are leaf locks; they
+     never call into storage/page/transaction layers or `TryReserveWithReclaim`
+     while held.
+10. Executor, pipeline, and shared work-stealing pool (`common/parallel_work.cpp`,
+    `executor/detail/pipeline/`, `executor/detail/relation.*`):
+    - `ParallelPool::mutex_` → per-batch `TaskBatch::mutex` (completion
+      publication / waiter signaling); task bodies execute strictly **outside**
+      both mutexes so nested dispatch and caller work-stealing cannot deadlock.
+    - `PipelineExecutor` stage-local `source_mu` (used only when
+      `!source->SupportsParallelPull()`; bypassed on lock-free parallel-pull
+      sources) sits outside per-worker sink state and is never held across
+      `QueryMemoryCoordinator` waits. `OocHashBuildSink::ci_index_mu_`
+      (`std::shared_mutex`) is a leaf lock protecting lazy CI index creation.
+    - `TableIncarnation::columnar_cache_->mu` is a leaf lock (never held across
+      `TryReserveWithReclaim` or page latches); `Relation` instances are
+      single-owner during materialization and immutable during parallel scans
+      and probes.
+    - `QueryMemoryCoordinator::mu_` (`common/query_grant.cpp`) and
+      `ProcessMemoryBudget::hooks_mu_` / `release_mu_` (`common/memory_budget.cpp`)
+      are acquired without holding `PageRef`, block-table locks, `VersionShard::mutex`,
+      or pipeline `source_mu`.
 ```
 
 Timeout diagnostics (`RecordIntentWaitTimeout`) and reservation diagnostics
@@ -108,21 +139,24 @@ shard mutex).
   `PageManager` avoid holding page latches or `blocks_mu_` across
   `WaitForDurable` and large sequential companion-file I/O (`<db>.blocks.*`,
   `<db>.lsm.*`).
-- **`blocks_mu_` vs companion-file / spill mutexes**:
+- **`blocks_mu_` / 64-shard `BlockShard::mu` vs companion-file / spill mutexes**:
   `PageManager::checkpoint_io_mu_` is the outermost checkpoint I/O serializer
-  held above `eviction_mu_` → `blocks_mu_` → `trees_mu_` → `blocks_file_mu_` →
-  `lsm_file_mu_` (`LoadFuzzyCheckpoint` and `WriteFuzzyCheckpoint` keep this
-  strict order so companion-file leaf mutexes remain innermost; never acquire
-  `checkpoint_io_mu_` or `eviction_mu_` while holding any of those inner locks).
+  held above `eviction_mu_` → `Page::Latch()` (when snapshotting a live page) →
+  block-table lock (`blocks_mu_` / ascending `BlockShard[0..63]::mu`) →
+  `trees_mu_` → `blocks_file_mu_` → `lsm_file_mu_` (`LoadFuzzyCheckpoint` and
+  `WriteFuzzyCheckpoint` keep this strict order so companion-file leaf mutexes
+  remain innermost; never acquire `checkpoint_io_mu_` or `eviction_mu_` while
+  holding any of those inner locks).
   `PageManager::lsm_append_mu_` sits above per-tree `LsmTreeState::mutex`
   (shared during flush) and `PageManager::lsm_file_mu_`; never acquire
   `lsm_append_mu_` while holding a tree mutex or `lsm_file_mu_`.
   `PageManager::blocks_file_mu_`, `PageManager::lsm_file_mu_`,
-  `PageManager::uncommitted_spill_store_mu_`, `SpillStore::mu_`,
-  `LsmBlockCache::mu_`, `TransactionManager::write_set_spill_mu_`, and
-  `TransactionManager::version_spill_mu_` are leaf mutexes; never acquire
-  `blocks_mu_` or any `PageRef` latch while holding them, and never acquire
-  `Page` latches while holding `blocks_mu_`.
+  `PageManager::uncommitted_spill_store_mu_`, `SpillStore` per-stripe leaf
+  mutexes (`mu_` / `stripes_[segment_id % kStripes].mu`, never nested across
+  stripes), `LsmBlockCache::mu_`, `TransactionManager::write_set_spill_mu_`,
+  and `TransactionManager::version_spill_mu_` are leaf mutexes; never acquire
+  any block-table lock or `PageRef` latch while holding them, and never acquire
+  `Page` latches while holding a block-table lock.
 - **Uncommitted page overlay spill (`ADR 0007`)**: `EvictBatch` acquires
   `Page::Latch()` via `try_to_lock` **before** `blocks_mu_` (matching rule 2)
   to snapshot live page state, releases both before writing to
@@ -152,35 +186,46 @@ shard mutex).
 
 ## TSAN / deadlock tests
 
-`transaction_test`, `transaction_extra_test`, and `page_manager_test` exercise
-cross-thread concurrency; extend them when adding a new latch.
+`transaction_test`, `transaction_extra_test`, `page_manager_test`, and the
+expanded concurrency suite in `.github/workflows/tsan.yml` exercise
+cross-thread concurrency across storage, MVCC, WAL, index, memory budget,
+parallel execution, pipeline, and PGWire server paths; extend them when adding
+a new latch.
 
-The default TSAN build runs with `detect_deadlocks=0`, so it finds data races
-only and does **not** verify the acquisition order above.  Lock-order (ABBA)
-inversions are checked only by configuring with
-`-DTINYLAMB_ENABLE_TSAN=ON -DTINYLAMB_TSAN_DETECT_DEADLOCKS=ON`; the `tsan`
-workflow's `lock-order` job does this (advisory until its baseline is clean).
+Configure with `-DTINYLAMB_ENABLE_TSAN=ON -DTINYLAMB_TSAN_DETECT_DEADLOCKS=ON`
+(or `cmake --preset debug-tsan`) to verify both data-race freedom and lock-order
+(ABBA) compliance. `.github/workflows/tsan.yml` enables
+`TINYLAMB_TSAN_DETECT_DEADLOCKS=ON` as a gating check in both its `concurrency`
+and `lock-order` jobs.
 
 ## Memory Reservation & Non-Blocking Reclaim Rules (ADR 0003)
 
 - Callers invoke `ProcessMemoryBudget::TryReserveWithReclaim` only while holding
-  no lower-layer latches (`PageRef`, `PageManager::blocks_mu_`,
-  `TableIncarnation::columnar_cache_->mu`, `TlcsFile::cache_mu_`,
-  `TlcsFile::dir_cache_mu_`, `TlcsFile::resident_mu_`). Inside
-  `blocks_mu_` or a `PageRef` latch, use non-reclaiming `TryReserve` (or
-  `ReserveEmergency` for unavoidable small metadata).
+  no lower-layer latches (`PageRef`, `PageManager` `blocks_mu_` /
+  `BlockShard::mu`, `TableIncarnation::columnar_cache_->mu`,
+  `TlcsFile::cache_mu_`, `TlcsFile::dir_cache_mu_`, `TlcsFile::resident_mu_`,
+  `jit_cache_mutex` / `g_pax_jit_mu`). Inside a block-table lock or a `PageRef`
+  latch, use non-reclaiming `TryReserve` (or `ReserveEmergency` for unavoidable
+  small metadata).
 - Reclaim callbacks registered on `ProcessMemoryBudget` (`ReclaimStage::kColumnar`
-  on the `TlcsFile` decoded-block cache and `TableIncarnation`'s columnar cache,
-  `ReclaimStage::kCleanStorage` on `PageManager`'s resident clean row pages and
-  `LsmBlockCache`; `ReclaimStage::kSpillableQuery` exists in the enum but
-  currently registers no hook -- query-side release goes through the
-  `QueryMemoryCoordinator` grant path) **must never block**:
-  `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
-  outside the lock, and `QueryMemoryCoordinator::mu_` coordinates grant waits
-  without holding page or version locks. Every mutex/latch acquisition inside a
-  reclaim hook must be non-blocking (`std::try_to_lock` / `try_lock`) and skip
-  the target if contended (most hooks skip immediately on the first failed
-  `try_lock`; `TlcsFile`'s reclaim hook performs a bounded non-blocking retry of
-  up to 64 `try_lock` + `std::this_thread::yield()` attempts on its bridge and
-  cache mutexes before skipping). Reclaim hooks must not re-enter
-  `TryReserveWithReclaim`.
+  on the `TlcsFile` decoded-block cache, `TableIncarnation`'s columnar cache,
+  and bounded JIT/parse/plan caches; `ReclaimStage::kCleanStorage` on
+  `PageManager`'s resident clean row pages and `LsmBlockCache`; and
+  `ReclaimStage::kSpillableQuery` registered by `QueryMemoryGrant` in
+  `common/query_grant.cpp`) **must never block**:
+  - `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
+    outside the lock, and `QueryMemoryCoordinator::mu_` coordinates grant waits
+    without holding page, version, or pipeline source locks.
+  - `ReclaimStage::kSpillableQuery` (`QueryMemoryGrant` constructor) holds a
+    `std::weak_ptr<ReclaimState>` and is **lock-free**: it sets
+    `spill_requested` (`memory_order_release`) and saturating-adds
+    `target_bytes` to `reclaim_target_bytes` (`compare_exchange_weak`), then
+    returns `0` immediately. Blocking pipeline sinks observe
+    `grant.SpillRequested()` cooperatively outside storage latches and flush
+    resident buffers via `OnSpillRequested()`.
+  - Every mutex/latch acquisition inside a reclaim hook must be non-blocking
+    (`std::try_to_lock` / `try_lock`) and skip the target if contended (most
+    hooks skip immediately on the first failed `try_lock`; `TlcsFile`'s reclaim
+    hook performs a bounded non-blocking retry of up to 64 `try_lock` +
+    `std::this_thread::yield()` attempts on its bridge and cache mutexes before
+    skipping). Reclaim hooks must never re-enter `TryReserveWithReclaim`.

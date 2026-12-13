@@ -7,7 +7,9 @@ tinylamb_ooc_baseline_measure, tinylamb_expression_jit_benchmark) across:
   - Warm in-process SQL sessions (`sql_session`: 500k rows default, 1T->32T
     pure execution latency & scaling without per-query CLI/parser startup cost)
   - 1T / 4T / 8T / 16T / 32T multicore scaling sweeps (`sql_micro`, `tpcds`)
-  - Large-data OOC budgets (e.g. 512M / 1G / always-spill)
+  - Large-data OOC budgets (`ooc_sql`: 512M / 1G) and tight-budget forced-spill
+    OOC benchmarks (`ooc_spill`: 32M/8M, 64M/8M on 500k rows verifying real
+    `spill_bytes > 0`, execution time, and Peak RSS)
   - High-cardinality GROUP BY & Top-K aggregation
   - Multi-table star JOINs & Window/ORDER BY sorts
   - TPC-DS subset & OLTP TPC-C throughput/wait profiles
@@ -43,8 +45,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_THREADS = (1, 4, 8, 16, 32)
 DEFAULT_OOC_BUDGETS = ("512M", "1G")
-ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_measure", "tpcds", "tpcc", "jit")
-DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_measure", "tpcds", "tpcc")
+DEFAULT_OOC_SPILL_BUDGETS = ("32M/8M", "64M/8M")
+ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc", "jit")
+DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc")
 
 _SIZE_UNITS = {
     "": 1,
@@ -87,9 +90,10 @@ def build_ooc_env(budget_spec: str, temp_dir: Path) -> dict[str, str]:
 
     ProcessMemoryBudget parses TINYLAMB_MEMORY_LIMIT_BYTES as a pure decimal
     integer and clamps values < 1 GiB up to 1 GiB. For sub-GiB budgets (such as
-    '512M' or '64M'), we set TINYLAMB_MEMORY_LIMIT_BYTES to 1 GiB and cap
-    TINYLAMB_QUERY_MEMORY_BYTES and TINYLAMB_OP_MEMORY_BYTES so operators still
-    exercise OOC spilling under the requested budget.
+    '512M', '64M', or explicit '<query>/<op>' pairs like '32M/8M'), we set
+    TINYLAMB_MEMORY_LIMIT_BYTES to 1 GiB and cap TINYLAMB_QUERY_MEMORY_BYTES
+    and TINYLAMB_OP_MEMORY_BYTES so operators exercise OOC spilling under the
+    requested budget.
     """
     env = {
         "TINYLAMB_TEMP": str(temp_dir),
@@ -101,6 +105,18 @@ def build_ooc_env(budget_spec: str, temp_dir: Path) -> dict[str, str]:
         env["TINYLAMB_ALWAYS_SPILL"] = "1"
         return env
     if lower == "default":
+        return env
+
+    if "/" in budget_spec:
+        parts = [p.strip() for p in budget_spec.split("/", 1)]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"invalid query/op budget specification: {budget_spec!r}")
+        query_bytes = parse_byte_size(parts[0])
+        op_bytes = parse_byte_size(parts[1])
+        mem_limit = max(query_bytes, _MIN_MEMORY_LIMIT_BYTES)
+        env["TINYLAMB_MEMORY_LIMIT_BYTES"] = str(mem_limit)
+        env["TINYLAMB_QUERY_MEMORY_BYTES"] = str(query_bytes)
+        env["TINYLAMB_OP_MEMORY_BYTES"] = str(op_bytes)
         return env
 
     requested = parse_byte_size(budget_spec)
@@ -430,6 +446,46 @@ SQL_MICRO_QUERIES: tuple[tuple[str, str, str], ...] = (
 
 OOC_QUERY_NAMES = ("groupby_high_card_full", "join_star_4way", "sort_window_topk")
 
+# Wide-payload queries specifically shaped to exceed tight operator budgets
+# (e.g. 32M query / 8M op on 500k rows) and exercise genuine disk spilling
+# across GroupBy, Hybrid Hash Join, External Sort/Window, and Distinct.
+OOC_SPILL_QUERIES: tuple[tuple[str, str, str], ...] = (
+    (
+        "spill_groupby_high_card",
+        "groupby",
+        "SELECT COUNT(*) AS n_groups, SUM(s1) AS total_s1, MAX(c) AS max_c "
+        "FROM ("
+        "  SELECT hi_key, payload, COUNT(*) AS c, SUM(val1) AS s1, SUM(val2) AS s2 "
+        "  FROM fact GROUP BY hi_key, payload"
+        ") g;",
+    ),
+    (
+        "spill_hash_join_large",
+        "join",
+        "SELECT COUNT(*) AS matched, SUM(a.val1 + b.val1) AS sum_v1, "
+        "SUM(LENGTH(a.payload) + LENGTH(b.payload)) AS sum_plen "
+        "FROM (SELECT id, hi_key, val1, payload FROM fact WHERE val1 < 5000) a "
+        "JOIN (SELECT id, hi_key, val1, payload FROM fact WHERE val1 < 7500) b "
+        "  ON a.id = b.id AND a.hi_key = b.hi_key;",
+    ),
+    (
+        "spill_sort_window_full",
+        "sort_window",
+        "SELECT COUNT(*) AS n_rows, SUM(val1) AS sum_v1, SUM(LENGTH(payload)) AS sum_plen "
+        "FROM ("
+        "  SELECT id, val1, payload, "
+        "    ROW_NUMBER() OVER (PARTITION BY lo_key ORDER BY payload DESC, hi_key ASC, id ASC) AS rn "
+        "  FROM fact"
+        ") w WHERE MOD(rn, 1000) = 1;",
+    ),
+    (
+        "spill_distinct_wide",
+        "distinct",
+        "SELECT COUNT(*) AS n_distinct, SUM(val1) AS sum_v1, SUM(LENGTH(payload)) AS sum_plen "
+        "FROM (SELECT DISTINCT hi_key, val1, payload FROM fact) d;",
+    ),
+)
+
 
 def _output_digest(stdout: str) -> str:
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
@@ -441,13 +497,39 @@ def _output_digest(stdout: str) -> str:
 
 
 def parse_explain_analyze_ooc(text: str) -> dict[str, Any]:
-    """Extract OOC spill/peak counters from EXPLAIN ANALYZE output if present."""
+    """Extract OOC spill/peak/DOP telemetry from EXPLAIN ANALYZE output.
+
+    Prefers the query-wide `OOC:` summary line (emitted by SqlEngine) so
+    counters echoed on both `Pipeline:` and `OOC:` lines are never double-counted.
+    """
     metrics: dict[str, Any] = {}
-    for key in ("spill_bytes", "op_peak_bytes", "spill_ops", "reclaim_bytes", "dop"):
-        matches = re.findall(rf"\b{key}=(\d+)", text)
+    ooc_line = ""
+    for line in text.splitlines():
+        if "OOC:" in line:
+            ooc_line = line
+    scope = ooc_line if ooc_line else text
+
+    m_op_peak = re.findall(r"\bop_peak(?:_bytes)?=(\d+)", scope)
+    if m_op_peak:
+        metrics["op_peak_bytes"] = max(int(m) for m in m_op_peak)
+
+    for key in ("spill_bytes", "spill_ops", "max_depth", "skew_fallbacks", "reclaim_calls", "reclaim_bytes"):
+        matches = re.findall(rf"\b{key}=(\d+)", scope)
+        if not matches and ooc_line:
+            matches = re.findall(rf"\b{key}=(\d+)", text)
         if matches:
-            values = [int(m) for m in matches]
-            metrics[key] = max(values) if key in ("op_peak_bytes", "dop") else sum(values)
+            metrics[key] = max(int(m) for m in matches)
+
+    dop_matches = re.findall(r"\bdop=(\d+)", text)
+    if dop_matches:
+        metrics["dop"] = max(int(m) for m in dop_matches)
+
+    m_rss = re.search(r"Memory:[^\n]*\brss=(\d+)B", text)
+    if m_rss:
+        metrics["explain_rss_bytes"] = int(m_rss.group(1))
+    m_unacc = re.search(r"Memory:[^\n]*\bunaccounted_rss=(\d+)B", text)
+    if m_unacc:
+        metrics["explain_unaccounted_rss_bytes"] = int(m_unacc.group(1))
     return metrics
 
 
@@ -1555,6 +1637,201 @@ def run_sql_micro_and_ooc_lanes(
     return micro_result, ooc_result
 
 
+def run_ooc_spill_lane(
+    tinylamb_bin: Path,
+    work_dir: Path,
+    *,
+    num_rows: int,
+    threads: int,
+    budgets: Sequence[str],
+    repeats: int,
+    warmup: int,
+    timeout_s: float,
+    require_spill: bool = False,
+) -> dict[str, Any]:
+    """Run tight-budget warm-session OOC spill benchmark verifying real spill_bytes > 0."""
+    cpus = available_cpus()
+    eff_threads = min(max(1, threads), len(cpus))
+    pin = cpus[:eff_threads]
+
+    db_prefix = work_dir / "ooc_spill_fixture"
+    fixture_sql = build_sql_fixture_script(num_rows)
+    load_run = run_process_measured(
+        [str(tinylamb_bin), str(db_prefix)],
+        stdin_text=fixture_sql,
+        cpus=cpus,
+        timeout_s=max(timeout_s, 600.0),
+    )
+    if load_run["returncode"] != 0 or load_run["timed_out"]:
+        return {
+            "status": "error",
+            "rows": num_rows,
+            "threads": eff_threads,
+            "error": (
+                f"ooc_spill fixture load failed (rc={load_run['returncode']}, "
+                f"timeout={load_run['timed_out']}): {load_run['stderr'][-400:]}"
+            ),
+            "load_wall_ms": load_run["wall_ms"],
+        }
+
+    # Unconstrained ground-truth reference pass to validate spilled query answers.
+    ref_script = _build_cli_session_script(OOC_SPILL_QUERIES, warmup=0, repeats=1)
+    ref_run = run_process_measured(
+        [str(tinylamb_bin), str(db_prefix)],
+        stdin_text=ref_script,
+        env_overrides={"TINYLAMB_MAX_THREADS": str(eff_threads)},
+        cpus=pin,
+        timeout_s=max(timeout_s, 600.0),
+    )
+    ref_digests: dict[str, str] = {}
+    if ref_run["returncode"] == 0 and not ref_run["timed_out"]:
+        ref_parsed = parse_cli_session_output(
+            ref_run["stdout"], OOC_SPILL_QUERIES, warmup=0, repeats=1
+        )
+        for q_name, _, _ in OOC_SPILL_QUERIES:
+            if ref_parsed[q_name]["digest"] is not None:
+                ref_digests[q_name] = ref_parsed[q_name]["digest"]
+
+    session_script = _build_cli_session_script(
+        OOC_SPILL_QUERIES, warmup=warmup, repeats=repeats
+    )
+    by_budget: dict[str, Any] = {}
+    validation_errors: list[str] = []
+    any_session_error = False
+
+    for budget in budgets:
+        spill_dir = work_dir / f"ooc_spill_{re.sub(r'[^A-Za-z0-9_]+', '_', budget)}"
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        env_vars = build_ooc_env(budget, spill_dir)
+        env_vars["TINYLAMB_MAX_THREADS"] = str(eff_threads)
+
+        r = run_process_measured(
+            [str(tinylamb_bin), str(db_prefix)],
+            stdin_text=session_script,
+            env_overrides=env_vars,
+            cpus=pin,
+            timeout_s=max(timeout_s, timeout_s * max(1, len(OOC_SPILL_QUERIES))),
+        )
+        per_q_ms: dict[str, float | None] = {}
+        per_q_detail: dict[str, Any] = {}
+        session_error: str | None = None
+
+        if r["returncode"] != 0 or r["timed_out"]:
+            session_error = (
+                f"rc={r['returncode']} timeout={r['timed_out']}: {r['stderr'][-300:]}"
+            )
+            any_session_error = True
+            for q_name, category, _ in OOC_SPILL_QUERIES:
+                per_q_ms[q_name] = None
+                per_q_detail[q_name] = {"category": category, "error": session_error}
+        else:
+            parsed = parse_cli_session_output(
+                r["stdout"], OOC_SPILL_QUERIES, warmup=warmup, repeats=repeats
+            )
+            for q_name, category, _ in OOC_SPILL_QUERIES:
+                item = parsed[q_name]
+                q_err = item["error"]
+                digest = item["digest"]
+                if q_err is None and digest is not None and q_name in ref_digests:
+                    if ref_digests[q_name] != digest:
+                        q_err = (
+                            f"spilled result mismatch vs unconstrained: "
+                            f"{digest[:12]} != {ref_digests[q_name][:12]}"
+                        )
+                        validation_errors.append(f"{q_name}@{budget}: {q_err}")
+                samples = item["exec_samples_ms"]
+                telemetry = item["telemetry"]
+                if q_err is not None or not samples:
+                    per_q_ms[q_name] = None
+                    per_q_detail[q_name] = {
+                        "category": category,
+                        "error": q_err or "no samples",
+                        "telemetry": telemetry,
+                    }
+                else:
+                    med_exec = statistics.median(samples)
+                    per_q_ms[q_name] = med_exec
+                    plan_samples = item["plan_samples_ms"]
+                    per_q_detail[q_name] = {
+                        "category": category,
+                        "median_ms": med_exec,
+                        "samples_ms": samples,
+                        "planning_median_ms": (
+                            statistics.median(plan_samples) if plan_samples else None
+                        ),
+                        "actual_rows": item["actual_rows"],
+                        "spill_bytes": int(telemetry.get("spill_bytes", 0)),
+                        "op_peak_bytes": int(telemetry.get("op_peak_bytes", 0)),
+                        "spill_ops": int(telemetry.get("spill_ops", 0)),
+                        "reclaim_calls": int(telemetry.get("reclaim_calls", 0)),
+                        "telemetry": telemetry,
+                        "digest": digest[:16] if digest else None,
+                    }
+
+        shutil.rmtree(spill_dir, ignore_errors=True)
+
+        valid = [v for v in per_q_ms.values() if _is_pos(v)]
+        complete = len(valid) == len(OOC_SPILL_QUERIES)
+        total_spill_bytes = sum(
+            int(d.get("spill_bytes", 0)) for d in per_q_detail.values()
+        )
+        spilled_queries = sum(
+            1 for d in per_q_detail.values() if int(d.get("spill_bytes", 0)) > 0
+        )
+        max_op_peak_bytes = max(
+            (int(d.get("op_peak_bytes", 0)) for d in per_q_detail.values()),
+            default=0,
+        )
+        spill_verified = total_spill_bytes > 0
+        if require_spill and not spill_verified and session_error is None:
+            validation_errors.append(
+                f"{budget}: expected spill_bytes > 0 under --require-spill, observed 0"
+            )
+
+        by_budget[budget] = {
+            "budget": budget,
+            "threads": eff_threads,
+            "env": {
+                k: v
+                for k, v in env_vars.items()
+                if not k.startswith("TINYLAMB_TEMP")
+            },
+            "ok": len(valid),
+            "total_q": len(OOC_SPILL_QUERIES),
+            "complete": complete,
+            "spilled_queries": spilled_queries,
+            "spill_verified": spill_verified,
+            "total_spill_bytes": total_spill_bytes,
+            "max_op_peak_bytes": max_op_peak_bytes,
+            "total_ms": math.fsum(valid) if complete else None,
+            "partial_total_ms": math.fsum(valid),
+            "geomean_ms": math.exp(statistics.fmean(math.log(v) for v in valid)) if valid else None,
+            "median_ms": statistics.median(valid) if valid else None,
+            "peak_rss_mib": r["peak_rss_mib"],
+            "session_wall_ms": r["wall_ms"],
+            "per_q_ms": per_q_ms,
+            "queries": per_q_detail,
+        }
+        if session_error is not None:
+            by_budget[budget]["session_error"] = session_error
+
+    status = "ok"
+    if validation_errors:
+        status = "validation_error"
+    elif any_session_error:
+        status = "error"
+
+    return {
+        "status": status,
+        "rows": num_rows,
+        "threads": eff_threads,
+        "load_wall_ms": load_run["wall_ms"],
+        "budgets": list(budgets),
+        "by_budget": by_budget,
+        "validation_errors": validation_errors,
+    }
+
+
 def run_tpcds_lane(
     tpcds_bin: Path,
     work_dir: Path,
@@ -1859,6 +2136,43 @@ def format_run_markdown(report: Mapping[str, Any]) -> str:
             )
         lines.append("")
 
+    ooc_spill = lanes.get("ooc_spill")
+    if ooc_spill and ooc_spill.get("status") in ("ok", "validation_error"):
+        lines.append(
+            f"## True OOC Spill Lane ({ooc_spill.get('rows', '?')} rows, "
+            f"{ooc_spill.get('threads', '?')}T)"
+        )
+        lines.append("")
+        lines.append(
+            "| Budget | OK/Total | Spilled Qs | Geomean (ms) | Total (ms) | "
+            "Peak RSS (MiB) | Spill (MiB) | Max Op Peak (MiB) |"
+        )
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for budget in ooc_spill.get("budgets", []):
+            b = ooc_spill["by_budget"][budget]
+            spill_mib = b.get("total_spill_bytes", 0) / (1024.0 * 1024.0)
+            op_peak_mib = b.get("max_op_peak_bytes", 0) / (1024.0 * 1024.0)
+            lines.append(
+                f"| {budget} | {b['ok']}/{b['total_q']} | "
+                f"{b.get('spilled_queries', 0)}/{b['total_q']} | "
+                f"{_fmt(b.get('geomean_ms'), '.2f')} | {_fmt(b.get('total_ms'), '.2f')} | "
+                f"{_fmt(b.get('peak_rss_mib'), '.1f')} | {spill_mib:.2f} | {op_peak_mib:.2f} |"
+            )
+        lines.append("")
+        lines.append("| Query | Category | " + " | ".join(
+            f"{b} (ms / spill MiB)" for b in ooc_spill.get("budgets", [])
+        ) + " |")
+        lines.append("| --- | --- | " + " | ".join(["---:"] * len(ooc_spill.get("budgets", []))) + " |")
+        for q_name, cat, _ in OOC_SPILL_QUERIES:
+            cells = []
+            for budget in ooc_spill.get("budgets", []):
+                qd = ooc_spill["by_budget"][budget].get("queries", {}).get(q_name, {})
+                q_ms = ooc_spill["by_budget"][budget]["per_q_ms"].get(q_name)
+                q_spill_mib = int(qd.get("spill_bytes", 0)) / (1024.0 * 1024.0)
+                cells.append(f"{_fmt(q_ms, '.2f')} / {q_spill_mib:.2f}")
+            lines.append(f"| {q_name} | {cat} | " + " | ".join(cells) + " |")
+        lines.append("")
+
     ooc_m = lanes.get("ooc_measure")
     if ooc_m and ooc_m.get("status") == "ok":
         lines.append("## OOC Memory Footprint Audit (`tinylamb_ooc_baseline_measure`)")
@@ -1972,6 +2286,30 @@ def compare_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -
                 )
                 ooc_cmp[budget] = cmp
             diff["lanes"]["ooc_sql"] = ooc_cmp
+
+    # 2b. ooc_spill: compare latency, spill bytes, and peak RSS per shared tight budget.
+    if "ooc_spill" in base_lanes and "ooc_spill" in cand_lanes:
+        b_lane, c_lane = base_lanes["ooc_spill"], cand_lanes["ooc_spill"]
+        if b_lane.get("by_budget") and c_lane.get("by_budget"):
+            shared_b = sorted(set(b_lane["by_budget"]) & set(c_lane["by_budget"]))
+            spill_cmp: dict[str, Any] = {}
+            for budget in shared_b:
+                be, ce = b_lane["by_budget"][budget], c_lane["by_budget"][budget]
+                cmp = compare_timing_maps(be["per_q_ms"], ce["per_q_ms"])
+                b_rss, c_rss = be.get("peak_rss_mib"), ce.get("peak_rss_mib")
+                b_sp, c_sp = be.get("total_spill_bytes"), ce.get("total_spill_bytes")
+                cmp["baseline_peak_rss_mib"] = b_rss
+                cmp["candidate_peak_rss_mib"] = c_rss
+                cmp["peak_rss_ratio"] = (
+                    (c_rss / b_rss) if _is_pos(b_rss) and _is_pos(c_rss) else None
+                )
+                cmp["baseline_spill_bytes"] = b_sp
+                cmp["candidate_spill_bytes"] = c_sp
+                cmp["spill_bytes_ratio"] = (
+                    (c_sp / b_sp) if _is_pos(b_sp) and _is_pos(c_sp) else None
+                )
+                spill_cmp[budget] = cmp
+            diff["lanes"]["ooc_spill"] = spill_cmp
 
     # 3. tpcds: compare per shared thread count.
     if "tpcds" in base_lanes and "tpcds" in cand_lanes:
@@ -2091,6 +2429,31 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
         )
     if "ooc_sql" in lanes:
         _emit_latency_table("OOC SQL Lane", lanes["ooc_sql"], "Budget")
+    if "ooc_spill" in lanes:
+        _emit_latency_table(
+            "True OOC Spill Lane (HashJoin / High-Card GroupBy / Sort / Distinct)",
+            lanes["ooc_spill"],
+            "Budget",
+        )
+        lines.append("### OOC Spill Bytes & Peak RSS Delta")
+        lines.append("")
+        lines.append(
+            "| Budget | Base Spill (MiB) | Cand Spill (MiB) | Spill Ratio | Base RSS (MiB) | Cand RSS (MiB) | RSS Ratio |"
+        )
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for budget, s in lanes["ooc_spill"].items():
+            b_sp = s.get("baseline_spill_bytes")
+            c_sp = s.get("candidate_spill_bytes")
+            b_sp_mib = (b_sp / (1024.0 * 1024.0)) if b_sp is not None else None
+            c_sp_mib = (c_sp / (1024.0 * 1024.0)) if c_sp is not None else None
+            lines.append(
+                f"| {budget} | {_fmt(b_sp_mib, '.2f')} | {_fmt(c_sp_mib, '.2f')} | "
+                f"{_fmt(s.get('spill_bytes_ratio'), '.2f', 'x')} | "
+                f"{_fmt(s.get('baseline_peak_rss_mib'), '.1f')} | "
+                f"{_fmt(s.get('candidate_peak_rss_mib'), '.1f')} | "
+                f"{_fmt(s.get('peak_rss_ratio'), '.2f', 'x')} |"
+            )
+        lines.append("")
     if "tpcds" in lanes:
         _emit_latency_table(
             "TPC-DS Subset",
@@ -2150,6 +2513,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         default_threads = [1, min(4, avail)]
         sql_rows = args.sql_rows if args.sql_rows is not None else 20000
         session_rows = args.session_rows if args.session_rows is not None else 50000
+        ooc_spill_rows = args.ooc_spill_rows if args.ooc_spill_rows is not None else 50000
         repeats = args.repeats if args.repeats is not None else 2
         warmup = args.warmup if args.warmup is not None else 1
         tpcds_scale = args.tpcds_scale if args.tpcds_scale is not None else 1
@@ -2161,6 +2525,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         default_threads = list(DEFAULT_THREADS)
         sql_rows = args.sql_rows if args.sql_rows is not None else 100000
         session_rows = args.session_rows if args.session_rows is not None else 500000
+        ooc_spill_rows = args.ooc_spill_rows if args.ooc_spill_rows is not None else 500000
         repeats = args.repeats if args.repeats is not None else 3
         warmup = args.warmup if args.warmup is not None else 1
         tpcds_scale = args.tpcds_scale if args.tpcds_scale is not None else 1
@@ -2177,6 +2542,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         avail,
     )
     ooc_budgets = _parse_str_csv(args.ooc_budgets)
+    ooc_spill_budgets = _parse_str_csv(args.ooc_spill_budgets)
     tpcds_queries = _parse_str_csv(args.tpcds_queries) if args.tpcds_queries else []
 
     bins = {
@@ -2198,6 +2564,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "host": _host_info(),
             "threads": threads_list,
             "ooc_budgets": ooc_budgets,
+            "ooc_spill_budgets": ooc_spill_budgets,
             "quick": bool(args.quick),
         },
         "lanes": {},
@@ -2257,6 +2624,30 @@ def cmd_run(args: argparse.Namespace) -> int:
                     report["lanes"]["sql_micro"] = micro_res
                 if ooc_res is not None:
                     report["lanes"]["ooc_sql"] = ooc_res
+
+        if "ooc_spill" in lanes_requested:
+            if not bins["tinylamb"].is_file():
+                msg = f"binary not found: {bins['tinylamb']}"
+                if args.require_all:
+                    raise FileNotFoundError(msg)
+                report["lanes"]["ooc_spill"] = {"status": "skipped", "reason": msg}
+            else:
+                spill_threads = (
+                    args.ooc_spill_threads
+                    if args.ooc_spill_threads is not None
+                    else min(max(threads_list), avail)
+                )
+                report["lanes"]["ooc_spill"] = run_ooc_spill_lane(
+                    bins["tinylamb"],
+                    work,
+                    num_rows=ooc_spill_rows,
+                    threads=spill_threads,
+                    budgets=ooc_spill_budgets,
+                    repeats=repeats,
+                    warmup=warmup,
+                    timeout_s=args.timeout,
+                    require_spill=bool(args.require_spill),
+                )
 
         if "ooc_measure" in lanes_requested:
             if not bins["ooc_measure"].is_file():
@@ -2355,7 +2746,29 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--lanes", default=",".join(DEFAULT_LANES))
     run_p.add_argument("--threads", default=None, help="Comma-separated thread schedule (default: 1,4,8,16,32)")
     run_p.add_argument("--ooc-budgets", default=",".join(DEFAULT_OOC_BUDGETS),
-                       help="Comma-separated memory budgets (e.g. 512M,1G,always-spill)")
+                       help="Comma-separated memory budgets for ooc_sql/ooc_measure (e.g. 512M,1G,always-spill)")
+    run_p.add_argument(
+        "--ooc-spill-budgets",
+        default=",".join(DEFAULT_OOC_SPILL_BUDGETS),
+        help="Comma-separated tight query/op budgets for ooc_spill (e.g. 32M/8M,64M/8M,always-spill)",
+    )
+    run_p.add_argument(
+        "--ooc-spill-rows",
+        type=int,
+        default=None,
+        help="Fact table rows for ooc_spill lane (default: 500000, --quick: 50000)",
+    )
+    run_p.add_argument(
+        "--ooc-spill-threads",
+        type=int,
+        default=None,
+        help="Thread count for ooc_spill lane (default: max of --threads)",
+    )
+    run_p.add_argument(
+        "--require-spill",
+        action="store_true",
+        help="Mark ooc_spill lane as validation_error if a budget observes spill_bytes == 0",
+    )
     run_p.add_argument("--sql-rows", type=int, default=None, help="Fact table rows for sql_micro/ooc_sql")
     run_p.add_argument(
         "--session-rows",
@@ -2404,6 +2817,7 @@ def build_parser() -> argparse.ArgumentParser:
             print("Lanes:", ", ".join(ALL_LANES)),
             print("SQL micro queries:", ", ".join(q[0] for q in SQL_MICRO_QUERIES)),
             print("OOC SQL queries:", ", ".join(OOC_QUERY_NAMES)),
+            print("OOC spill queries:", ", ".join(q[0] for q in OOC_SPILL_QUERIES)),
             0,
         )[-1]
     )

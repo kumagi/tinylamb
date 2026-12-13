@@ -116,6 +116,36 @@ class LayeringRootTest(unittest.TestCase):
             self.assertIn("<computed-include:H>", result.stdout)
             self.assertIn("query/sql_oracle_fuzzer.hpp [sql] -> server/x.hpp", result.stdout)
 
+    def test_cloud_and_tools_registered_above_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for d in ("common", "server", "cloud", "tools", "lean", "tlaplus"):
+                (root / d).mkdir()
+            (root / "common" / "ok.hpp").write_text("")
+            (root / "server" / "srv.hpp").write_text("")
+            (root / "cloud" / "node.hpp").write_text('#include "server/srv.hpp"\n')
+            (root / "tools" / "util.hpp").write_text('#include "cloud/node.hpp"\n')
+            # Ignored formal-verification trees do not pollute layering checks.
+            (root / "lean" / "ignored.cpp").write_text('#include "tools/util.hpp"\n')
+            (root / "tlaplus" / "ignored.cpp").write_text('#include "tools/util.hpp"\n')
+
+            ok = subprocess.run(
+                [sys.executable, str(SCRIPT), "--root", directory],
+                capture_output=True, text=True, check=False)
+
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            (root / "server" / "bad.cpp").write_text('#include "cloud/node.hpp"\n')
+            (root / "cloud" / "bad.cpp").write_text('#include "tools/util.hpp"\n')
+
+            bad = subprocess.run(
+                [sys.executable, str(SCRIPT), "--root", directory],
+                capture_output=True, text=True, check=False)
+
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("server/bad.cpp [server] -> cloud/node.hpp [cloud]", bad.stdout)
+            self.assertIn("cloud/bad.cpp [cloud] -> tools/util.hpp [tools]", bad.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

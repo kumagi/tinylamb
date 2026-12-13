@@ -24,7 +24,7 @@ a layer may only include equal or lower layers):
     common -> type -> storage(page + recovery/wal + transaction) -> index
            -> table -> database -> expression
            -> relational(executor/detail) -> plan -> executor
-           -> sql(query/) -> server
+           -> sql(query/) -> server -> cloud -> tools
 
 benchmark/, main.cpp and test targets (*_test*, *_fuzzer*, *_benchmark.*) sit
 above everything and may include freely -- except the fuzzer harnesses listed
@@ -65,6 +65,8 @@ LAYERS = (
     ("executor", ("executor/",)),
     ("sql", ("query/",)),
     ("server", ("server/",)),
+    ("cloud", ("cloud/",)),
+    ("tools", ("tools/",)),
 )
 RANK = {name: rank for rank, (name, _) in enumerate(LAYERS)}
 
@@ -95,7 +97,7 @@ PRODUCTION_FUZZERS = frozenset({
 })
 # These top-level trees are not production sources. Generated build*/
 # directories are filtered by path component in scan_tree below.
-IGNORED_PREFIXES = ("scripts/", "docs/", ".git/")
+IGNORED_PREFIXES = ("scripts/", "docs/", "lean/", "tlaplus/", ".git/")
 # Match build artifact directories (build, build-*, build_*, build.*,
 # cmake-build-*) without excluding source dirs like builder/ or buildtools/.
 BUILD_DIR_RE = re.compile(r"^(?:cmake-)?build(?:$|[-_.])")
@@ -166,7 +168,7 @@ DEFAULT_ALLOWLIST = (
     "plan/implementation_rules.cpp -> executor/hash_join_mode.hpp",
     # V3': statement IR が executor 層より上位にある問題。
     #      移行期間中の直参照を許容する。
-    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (29 edges).
+    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (27 edges).
     # Exact edges only: a wildcard silently allows future regressions.
     "executor/detail/aggregate_accumulator.cpp -> query/statement.hpp",
     "executor/detail/build_input.cpp -> query/statement.hpp",

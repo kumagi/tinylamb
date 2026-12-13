@@ -56,21 +56,21 @@ of answers and every median within the 2× limit:
 | gate04 | 1.777× (Q9) | 9.14 / 5.94 ms (1.539×) | 220.03 / 311.37 ms |
 | gate05 | 1.709× (Q8) | 9.01 / 5.88 ms (1.533×) | 220.05 / 309.67 ms |
 
-[gate04](../../build/quality/tpch-performance-20261117/gate04/summary.json)
-and [gate05](../../build/quality/tpch-performance-20261117/gate05/summary.json)
+`build/quality/tpch-performance-20261117/gate04/summary.json`
+and `build/quality/tpch-performance-20261117/gate05/summary.json`
 retain all samples, answers, input hashes, the binary, and source snapshots
-(note: all `build/` links in this document point to gitignored local measurement
+(note: all `build/` paths in this document refer to gitignored local measurement
 artifacts that are not present in a fresh clone).
 The related 306 C++ tests, 10 Python tests, layering check, and OOC invariant
 check passed.
 
 The same binary also passed the TPC-DS SF 1 Q1–Q99 gate with all answers
 matching and a maximum ratio of 1.891× (Q54), under the same measurement
-conditions. See the [TPC-DS regression run](../../build/quality/tpch-performance-20261117/tpcds-regression/summary.json).
+conditions. See the TPC-DS regression run (`build/quality/tpch-performance-20261117/tpcds-regression/summary.json`).
 
 The final 10-minute OOC campaign completed 1,293 sessions and
 160,876 checks with no findings and no ignored findings.
-[Verification record](../../build/quality/tpch-performance-20261117/verification.json).
+Verification record: `build/quality/tpch-performance-20261117/verification.json`.
 
 ## SF 2 / 5 / 10 completion check (2026-11-17)
 
@@ -108,7 +108,7 @@ and 67,534 checks with zero findings and zero ignored findings. The final
 binary retained the SF 1 gates: all 22 TPC-H queries within 1.709× and all
 99 TPC-DS queries within 1.891×, with matching answers.
 
-[Scaling verification](../../build/quality/tpch-scaling-20261117/verification.json)
+Scaling verification (`build/quality/tpch-scaling-20261117/verification.json`)
 contains per-scale measurements, outstanding performance ratios, artifact
 locations, and source/binary hashes. The directory also retains `prepare.py`,
 DBGEN data and provenance, native load logs, resource measurements, and
