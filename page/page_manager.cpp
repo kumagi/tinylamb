@@ -2276,7 +2276,6 @@ StatusOr<std::shared_ptr<Page>> PageManager::EnsureEvictedPageResident(
             committed_max_page_id_ = std::max(committed_max_page_id_, pid);
           }
           blocks_[pid] = fresh;
-          InvalidatePredictedFrameLocked(pid);
           NotePageTouchedLocked(*fresh);
           AccountPageMemoryLocked(*fresh);
         }
@@ -2474,56 +2473,80 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
           retry_later.push_back(std::move(page_sp));
           continue;
         }
-        if (clean_match && !rp.disk_dirty_ &&
-            rp.disk_offset_ != RowPage::kInvalidDiskOffset) {
-          const bool gen_alive =
-              (GetBlockFileHandle(rp.disk_file_gen_) != nullptr);
-          if (gen_alive) {
-            std::unique_lock<std::mutex> lk(blocks_mu_, std::defer_lock);
-            if (try_locks_only) {
-              if (!lk.try_lock()) {
-                retry_later.push_back(std::move(page_sp));
-                ++batch_idx;
-                break;
-              }
-            } else {
-              lk.lock();
+        bool disk_dirty = false;
+        uint64_t disk_offset = RowPage::kInvalidDiskOffset;
+        uint32_t disk_length = 0;
+        uint32_t disk_file_gen = 0;
+        {
+          // Snapshot RowPage::disk_* under Page::Latch() -> blocks_mu_
+          // (docs/lock_order.md) to synchronize with WriteFuzzyCheckpoint,
+          // which updates rp.disk_* under blocks_mu_.
+          std::unique_lock<std::mutex> lk(blocks_mu_, std::defer_lock);
+          if (try_locks_only) {
+            if (!lk.try_lock()) {
+              retry_later.push_back(std::move(page_sp));
+              ++batch_idx;
+              break;
             }
-            auto cur_it = blocks_.find(pid);
-            if (cur_it != blocks_.end() && cur_it->second == page_sp &&
-                page_sp->Type() == PageType::kRowPage && !rp.evicted_ &&
-                !rp.IsColumnarStub()) {
-              const size_t before_b = page_sp->accounted_bytes_;
-              const EvictedPageDesc desc{
-                  .disk_offset = rp.disk_offset_,
-                  .disk_length = rp.disk_length_,
-                  .file_gen = rp.disk_file_gen_,
-              };
-              rp.EvictPayloadsLocked();
-              page_sp->SetEvicted(true);
-              ReleasePageMemoryOnEraseLocked(*page_sp);
-              AccountEvictedDirDeltaLocked(evicted_pages_.Set(pid, desc));
-              evicted_page_count_.fetch_add(1, std::memory_order_relaxed);
-              InvalidatePredictedFrameLocked(pid);
-              blocks_.erase(cur_it);
-              clean_evicted_bytes += before_b;
-            }
-            continue;
+          } else {
+            lk.lock();
           }
-          {
-            std::unique_lock<std::mutex> lk(blocks_mu_, std::defer_lock);
+          disk_dirty = rp.disk_dirty_;
+          disk_offset = rp.disk_offset_;
+          disk_length = rp.disk_length_;
+          disk_file_gen = rp.disk_file_gen_;
+          if (clean_match && !disk_dirty &&
+              disk_offset != RowPage::kInvalidDiskOffset) {
+            // Check generation liveness in strict lock order
+            // Page::Latch() -> blocks_mu_ -> blocks_file_mu_.
+            bool gen_check_contended = false;
+            bool gen_alive = false;
             if (try_locks_only) {
-              if (!lk.try_lock()) {
-                retry_later.push_back(std::move(page_sp));
-                ++batch_idx;
-                break;
+              std::unique_lock<std::mutex> blk_lk(blocks_file_mu_,
+                                                  std::try_to_lock);
+              if (!blk_lk.owns_lock()) {
+                gen_check_contended = true;
+              } else {
+                gen_alive = (active_block_file_ != nullptr &&
+                             active_block_file_->generation == disk_file_gen) ||
+                            retained_block_files_.contains(disk_file_gen);
               }
             } else {
-              lk.lock();
+              gen_alive = (GetBlockFileHandle(disk_file_gen) != nullptr);
+            }
+            if (gen_check_contended) {
+              retry_later.push_back(std::move(page_sp));
+              continue;
+            }
+            if (gen_alive) {
+              auto cur_it = blocks_.find(pid);
+              if (cur_it != blocks_.end() && cur_it->second == page_sp &&
+                  page_sp->Type() == PageType::kRowPage && !rp.evicted_ &&
+                  !rp.IsColumnarStub()) {
+                const size_t before_b = page_sp->accounted_bytes_;
+                const EvictedPageDesc desc{
+                    .disk_offset = disk_offset,
+                    .disk_length = disk_length,
+                    .file_gen = disk_file_gen,
+                };
+                rp.EvictPayloadsLocked();
+                page_sp->SetEvicted(true);
+                ReleasePageMemoryOnEraseLocked(*page_sp);
+                AccountEvictedDirDeltaLocked(evicted_pages_.Set(pid, desc));
+                evicted_page_count_.fetch_add(1, std::memory_order_relaxed);
+                blocks_.erase(cur_it);
+                clean_evicted_bytes += before_b;
+              }
+              continue;
             }
             rp.disk_dirty_ = true;
             rp.disk_offset_ = RowPage::kInvalidDiskOffset;
+            rp.disk_length_ = 0;
             rp.disk_file_gen_ = 0;
+            disk_dirty = true;
+            disk_offset = RowPage::kInvalidDiskOffset;
+            disk_length = 0;
+            disk_file_gen = 0;
           }
         }
         if (try_locks_only) {
@@ -2536,13 +2559,12 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
         cand.live_seq = rp.live_seq_;
         cand.committed_allocated = rp.committed_allocated_;
         cand.existing_desc = EvictedPageDesc{
-            .disk_offset = rp.disk_offset_,
-            .disk_length = rp.disk_length_,
-            .file_gen = rp.disk_file_gen_,
+            .disk_offset = disk_offset,
+            .disk_length = disk_length,
+            .file_gen = disk_file_gen,
         };
         if (rp.committed_allocated_ &&
-            (rp.disk_dirty_ ||
-             rp.disk_offset_ == RowPage::kInvalidDiskOffset)) {
+            (disk_dirty || disk_offset == RowPage::kInvalidDiskOffset)) {
           const size_t rec_start = io_buf.size();
           uint32_t rec_len = 0;
           lsn_t rec_max_lsn = 0;
@@ -2725,7 +2747,16 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
                     rp.disk_file_gen_ = desc.file_gen;
                     rp.disk_dirty_ = false;
                   } else if (item.committed_allocated) {
-                    desc = item.existing_desc;
+                    if (!rp.disk_dirty_ &&
+                        rp.disk_offset_ != RowPage::kInvalidDiskOffset) {
+                      desc = EvictedPageDesc{
+                          .disk_offset = rp.disk_offset_,
+                          .disk_length = rp.disk_length_,
+                          .file_gen = rp.disk_file_gen_,
+                      };
+                    } else {
+                      desc = item.existing_desc;
+                    }
                   } else {
                     desc = EvictedPageDesc{
                         .disk_offset =
@@ -2764,7 +2795,6 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
                     AccountEvictedDirDeltaLocked(
                         evicted_pages_.Set(item.pid, desc));
                     evicted_page_count_.fetch_add(1, std::memory_order_relaxed);
-                    InvalidatePredictedFrameLocked(item.pid);
                     blocks_.erase(cur_it);
                   }
                 }
@@ -2922,7 +2952,6 @@ void PageManager::DropAllState() {
     ReleaseAllAccountedMemory();
     eviction_fifo_.clear();
     evicted_page_count_.store(0, std::memory_order_relaxed);
-    ClearPredictedFramesLocked();
     blocks_.clear();
     uncommitted_spills_.clear();
     free_ids_.Clear();
@@ -2951,74 +2980,30 @@ void PageManager::DropAllState() {
   }
 }
 
-namespace {
-std::atomic<bool> g_disable_predictive_translation_for_test{false};
-
-bool EnvDisablesPredictiveTranslation() {
-  static const bool kDisabled = []() {
-    const char* env =
-        platform::GetEnv("TINYLAMB_DISABLE_PREDICTIVE_TRANSLATION");
-    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return kDisabled;
-}
-}  // namespace
-
-void PageManager::SetPredictiveTranslationDisabledForTest(bool disabled) {
-  g_disable_predictive_translation_for_test.store(disabled,
-                                                  std::memory_order_relaxed);
-}
-
-bool PageManager::IsPredictiveTranslationDisabled() {
-  return g_disable_predictive_translation_for_test.load(
-             std::memory_order_relaxed) ||
-         EnvDisablesPredictiveTranslation();
-}
-
 StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
   if (page_id == 0) {
     return Status::kNotExists;
   }
-  const bool use_predicted = !IsPredictiveTranslationDisabled();
-  const size_t pred_idx = PredictFrameIndex(page_id);
   while (true) {
     std::shared_ptr<Page> page_sp;
     std::optional<EvictedPageDesc> ev_desc;
     {
       std::scoped_lock lk(blocks_mu_);
-      if (use_predicted && predicted_frames_ != nullptr) {
-        const auto& slot = (*predicted_frames_)[pred_idx];
-        if (slot.pid == page_id && slot.page != nullptr) {
-          if (slot.page->Type() != PageType::kRowPage) {
-            cache_misses_.fetch_add(1, std::memory_order_relaxed);
-            return Status::kNotExists;
-          }
-          predictive_translation_hits_.fetch_add(1, std::memory_order_relaxed);
-          cache_hits_.fetch_add(1, std::memory_order_relaxed);
-          page_sp = slot.page;
-        }
-      }
-      if (page_sp == nullptr) {
-        auto it = blocks_.find(page_id);
-        if (it != blocks_.end() && it->second != nullptr) {
-          if (it->second->Type() != PageType::kRowPage) {
-            cache_misses_.fetch_add(1, std::memory_order_relaxed);
-            return Status::kNotExists;
-          }
-          cache_hits_.fetch_add(1, std::memory_order_relaxed);
-          page_sp = it->second;
-          if (use_predicted) {
-            UpdatePredictedFrameLocked(page_id, page_sp);
-          }
-        } else if (const EvictedPageDesc* found =
-                       evicted_pages_.Find(page_id)) {
-          cache_misses_.fetch_add(1, std::memory_order_relaxed);
-          evicted_faultins_.fetch_add(1, std::memory_order_relaxed);
-          ev_desc = *found;
-        } else {
+      auto it = blocks_.find(page_id);
+      if (it != blocks_.end() && it->second != nullptr) {
+        if (it->second->Type() != PageType::kRowPage) {
           cache_misses_.fetch_add(1, std::memory_order_relaxed);
           return Status::kNotExists;
         }
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        page_sp = it->second;
+      } else if (const EvictedPageDesc* found = evicted_pages_.Find(page_id)) {
+        cache_misses_.fetch_add(1, std::memory_order_relaxed);
+        evicted_faultins_.fetch_add(1, std::memory_order_relaxed);
+        ev_desc = *found;
+      } else {
+        cache_misses_.fetch_add(1, std::memory_order_relaxed);
+        return Status::kNotExists;
       }
     }
     if (ev_desc.has_value()) {
@@ -3037,25 +3022,9 @@ StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
       // blocks_mu_ (docs/lock_order.md); skip non-blockingly if contended.
       std::unique_lock<std::mutex> lk(blocks_mu_, std::try_to_lock);
       if (lk.owns_lock()) {
-        bool confirmed = false;
-        if (use_predicted && predicted_frames_ != nullptr) {
-          const auto& slot = (*predicted_frames_)[pred_idx];
-          if (slot.pid == page_id && slot.page == page_sp &&
-              !page_sp->IsEvicted()) {
-            confirmed = true;
-          }
-        }
-        if (!confirmed) {
-          if (auto it = blocks_.find(page_id); it != blocks_.end() &&
-                                               it->second == page_sp &&
-                                               !page_sp->IsEvicted()) {
-            confirmed = true;
-            if (use_predicted) {
-              UpdatePredictedFrameLocked(page_id, page_sp);
-            }
-          }
-        }
-        if (confirmed) {
+        if (auto it = blocks_.find(page_id); it != blocks_.end() &&
+                                             it->second == page_sp &&
+                                             !page_sp->IsEvicted()) {
           AccountPageMemoryLocked(*page_sp);
           NotePageTouchedLocked(*page_sp);
         }
@@ -3117,7 +3086,6 @@ StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
         // with a lingering referrer) so the recycled id gets a fresh Page
         // object and failure cleanup never leaves pid both resident and free.
         ReleasePageMemoryOnEraseLocked(*bit->second);
-        InvalidatePredictedFrameLocked(pid);
         blocks_.erase(bit);
       }
       recycled = true;
@@ -3176,7 +3144,6 @@ StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
     } else if (it->second == page_sp &&
                (created_slot || it->second->Type() == PageType::kUnknown)) {
       ReleasePageMemoryOnEraseLocked(*it->second);
-      InvalidatePredictedFrameLocked(pid);
       blocks_.erase(it);
       can_reinsert_free = true;
     }
@@ -3444,7 +3411,6 @@ PageManager::ReplaceTableChainWithColumnarStubs(
         }
         auto& entry = blocks_[pid];
         entry = std::make_shared<Page>(pid, PageType::kRowPage);
-        InvalidatePredictedFrameLocked(pid);
         slot = entry.get();
       }
       RowPage& rp = slot->body.row_page;
@@ -3479,7 +3445,6 @@ PageManager::ReplaceTableChainWithColumnarStubs(
         if (held_locks[j].owns_lock()) {
           held_locks[j].unlock();
         }
-        InvalidatePredictedFrameLocked(old_pids[j]);
         blocks_.erase(old_pids[j]);
         old_pages[j].reset();
       } else if (const auto [erased, dir_delta] =
@@ -4947,7 +4912,6 @@ void PageManager::FinishTransactionCommit(txn_id_t txn_id,
         if (gone_from_blocks || stale_shell) {
           if (stale_shell) {
             ReleasePageMemoryOnEraseLocked(*bit->second);
-            InvalidatePredictedFrameLocked(pid);
             blocks_.erase(bit);
           }
           free_ids_.Insert(pid);
@@ -5131,7 +5095,6 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
                 evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
               }
               ReleasePageMemoryOnEraseLocked(*bit->second);
-              InvalidatePredictedFrameLocked(r.pid);
               blocks_.erase(bit);
             } else if (const EvictedPageDesc* found =
                            evicted_pages_.Find(r.pid);
@@ -7128,7 +7091,6 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   ReleaseAllAccountedMemory();
   eviction_fifo_.clear();
   evicted_page_count_.store(0, std::memory_order_relaxed);
-  ClearPredictedFramesLocked();
   blocks_.clear();
   lsm_trees_.clear();
   ReleaseAllTreeMemoryLocked();
@@ -7141,7 +7103,6 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
       ReleaseAllAccountedMemory();
       eviction_fifo_.clear();
       evicted_page_count_.store(0, std::memory_order_relaxed);
-      ClearPredictedFramesLocked();
       blocks_.clear();
       lsm_trees_.clear();
       ReleaseAllTreeMemoryLocked();
@@ -7221,7 +7182,6 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
         committed_max_page_id_ = max_page_id_;
         AccountPageMemoryLocked(*page);
         blocks_[pid] = std::move(page);
-        InvalidatePredictedFrameLocked(pid);
         continue;
       }
       if (tag == kDiskBackedSlotTag) {
@@ -7298,7 +7258,6 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
       AccountPageMemoryLocked(*page);
       NotePageTouchedLocked(*page);
       blocks_[pid] = std::move(page);
-      InvalidatePredictedFrameLocked(pid);
     }
   }
 
@@ -7521,7 +7480,6 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
             evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
           }
           ReleasePageMemoryOnEraseLocked(*it->second);
-          InvalidatePredictedFrameLocked(r.pid);
           blocks_.erase(it);
         }
         free_ids_.Insert(r.pid);

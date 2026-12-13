@@ -521,17 +521,19 @@ void TransactionManager::GcWorkerLoop() {
     // pending writers), skip scanning all 256 shards if neither the oldest
     // active snapshot nor the WAL durability frontier crossed the wakeup fence.
     if (new_commits == 0 && has_fence) {
-      uint64_t current_snap = std::numeric_limits<uint64_t>::max();
+      uint64_t current_snap = 0;
+      lsn_t current_durable = std::numeric_limits<lsn_t>::max();
       {
         std::scoped_lock lock(transaction_table_lock);
+        current_snap = stable_timestamp_.load(std::memory_order_acquire);
         for (const auto& [id, snapshot] : active_snapshots_) {
           (void)id;
           current_snap = std::min(current_snap, snapshot);
         }
+        if (logger_ != nullptr) {
+          current_durable = logger_->DurableLSN();
+        }
       }
-      const lsn_t current_durable = logger_ == nullptr
-                                        ? std::numeric_limits<lsn_t>::max()
-                                        : logger_->DurableLSN();
       if (!last_fence.MayReleaseAt(current_snap, current_durable)) {
         continue;
       }
@@ -2273,15 +2275,14 @@ TransactionRuntimeStats TransactionManager::RuntimeStats() const {
       .version_chains = chains,
       .oldest_snapshot_ts = oldest_snapshot,
       .current_commit_ts = commit_timestamp_.load(std::memory_order_relaxed),
-      .index_undo_reserved_pages =
-          [&] {
-            size_t pages = 0;
-            for (const IndexReservationShard& shard : index_reservations_) {
-              std::scoped_lock lock(shard.mutex);
-              pages += shard.bytes.size();
-            }
-            return pages;
-          }(),
+      .index_undo_reserved_pages = [&] {
+        size_t pages = 0;
+        for (const IndexReservationShard& shard : index_reservations_) {
+          std::scoped_lock lock(shard.mutex);
+          pages += shard.bytes.size();
+        }
+        return pages;
+      }(),
       .index_gate_contended_acquires =
           index_gate_contended_acquires_.load(std::memory_order_relaxed),
       .index_gate_wait_ns = index_gate_wait_ns_.load(std::memory_order_relaxed),
@@ -4635,21 +4636,30 @@ void TransactionManager::GarbageCollectVersions(
   }
   std::optional<uint64_t> oldest_snapshot;
   txn_id_t oldest_snapshot_txn = 0;
-  // The table lock is released before any shard mutex is taken below: the two
-  // are sequential, never nested in the reverse (shard -> table) direction.
-  // This keeps GC out of the ABBA cycle documented in docs/lock_order.md 6.
+  uint64_t gc_horizon = 0;
+  lsn_t durable_lsn = std::numeric_limits<lsn_t>::max();
+  // Snapshot the active-snapshot floor, the stable commit frontier, and the
+  // WAL durability frontier atomically under transaction_table_lock before
+  // acquiring any shard mutex (keeping docs/lock_order.md rule 6). Any reader
+  // calling Begin() after this lock is released observes
+  // snapshot_ts >= stable_ts >= gc_horizon, so versions committed after
+  // gc_horizon cannot be reclaimed out from under a newly started reader.
   {
     std::scoped_lock lock(transaction_table_lock);
+    const uint64_t stable_ts =
+        stable_timestamp_.load(std::memory_order_acquire);
     for (const auto& [id, snapshot] : active_snapshots_) {
       if (!oldest_snapshot || snapshot < *oldest_snapshot) {
         oldest_snapshot = snapshot;
         oldest_snapshot_txn = id;
       }
     }
+    gc_horizon =
+        oldest_snapshot ? std::min(*oldest_snapshot, stable_ts) : stable_ts;
+    if (logger_ != nullptr) {
+      durable_lsn = logger_->DurableLSN();
+    }
   }
-  const lsn_t durable_lsn = logger_ == nullptr
-                                ? std::numeric_limits<lsn_t>::max()
-                                : logger_->DurableLSN();
 
   bool saw_pending_chain = false;
   auto collect_shard = [&](VersionShard& shard, bool record_fence) {
@@ -4660,26 +4670,33 @@ void TransactionManager::GarbageCollectVersions(
       const bool latest_commit_durable =
           chain.committed.empty() || chain.committed.back().commit_lsn == 0 ||
           chain.committed.back().commit_lsn <= durable_lsn;
-      // The heap page is the authoritative latest image. Once no active
-      // snapshot can need an older image, retaining the latest committed
-      // value here is both redundant and disastrous for OLTP: GC would scan
-      // every row ever loaded on every pass. A deleted row needs no tombstone
-      // for future snapshots either -- its physical slot/index entry is gone.
+      // The heap page is the authoritative latest image. Once no active or
+      // future snapshot can need an older image (every snapshot is >=
+      // gc_horizon), retaining the latest committed value here is both
+      // redundant and disastrous for OLTP: GC would scan every row ever loaded
+      // on every pass. A deleted row needs no tombstone for future snapshots
+      // either -- its physical slot/index entry is gone.
       if (!chain.pending && latest_commit_durable &&
-          (!oldest_snapshot || chain.committed.empty() ||
-           chain.committed.back().begin_ts <= *oldest_snapshot)) {
+          (chain.committed.empty() ||
+           chain.committed.back().begin_ts <= gc_horizon)) {
         ReleaseChainPayloadBytes(chain);
         const RowPosition erased_rp = chain_iter->first;
         chain_iter = shard.versions.erase(chain_iter);
         ForgetVersionChain(erased_rp);
         continue;
       }
-      if (oldest_snapshot) {
-        while (chain.committed.size() > 1 &&
-               chain.committed[1].begin_ts <= *oldest_snapshot) {
+      {
+        size_t drop_count = 0;
+        while (chain.committed.size() - drop_count > 1 &&
+               chain.committed[drop_count + 1].begin_ts <= gc_horizon) {
           ReleaseVersionPayloadBytes(
-              chain.committed.front().payload.InlineBytes());
-          chain.committed.erase(chain.committed.begin());
+              chain.committed[drop_count].payload.InlineBytes());
+          ++drop_count;
+        }
+        if (drop_count > 0) {
+          chain.committed.erase(chain.committed.begin(),
+                                chain.committed.begin() +
+                                    static_cast<std::ptrdiff_t>(drop_count));
         }
       }
       if (!chain.pending && chain.committed.empty()) {

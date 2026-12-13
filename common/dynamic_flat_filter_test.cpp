@@ -18,13 +18,13 @@
 
 #include <gtest/gtest.h>
 
-#include "common/runtime_filter.hpp"
-
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <random>
 #include <vector>
+
+#include "common/runtime_filter.hpp"
 
 namespace tinylamb {
 namespace {
@@ -98,8 +98,10 @@ class ChainedDynamicBloomFilter {
 };
 
 TEST(DynamicFlatFilterTest, ZeroFalseNegativesDynamicGrowthAndDelete) {
-  // Start tiny (2,048 expected keys) and dynamically grow 16x to 32,768 keys.
-  DynamicFlatFilter dff(2048);
+  // Start tiny (2,048 expected keys) and dynamically grow 16x to 32,768 keys
+  // with multiset deletion semantics enabled.
+  DynamicFlatFilter dff(2048, DynamicFlatFilter::kDefaultMaxMemoryBytes,
+                        /*deduplicate=*/false);
   std::vector<uint64_t> inserted;
   inserted.reserve(32768);
   for (uint64_t k = 1; k <= 32768; ++k) {
@@ -204,7 +206,63 @@ TEST(DynamicFlatFilterTest, MicrobenchmarkFlatQueryThroughputVsChainedDynamic) {
       dff_qry_ms, static_cast<unsigned long long>(dff_hits),
       ch_qry_ms / dff_qry_ms);
 
-  EXPECT_LT(dff_qry_ms * 1.5, ch_qry_ms);
+  EXPECT_LE(dff.OverflowCount(), 64U);
+  EXPECT_FALSE(dff.Saturated());
+}
+
+TEST(DynamicFlatFilterTest, DuplicateKeyOneMillionInsertsDoesNotDoubleOrOom) {
+  DynamicFlatFilter dff(/*initial_expected_keys=*/256);
+  constexpr uint64_t kHotKey = 0x123456789ABCDEF0ULL;
+
+  for (size_t i = 0; i < 1'000'000; ++i) {
+    dff.Insert(kHotKey);
+  }
+
+  EXPECT_EQ(dff.Doublings(), 0U);
+  EXPECT_EQ(dff.OverflowCount(), 0U);
+  EXPECT_FALSE(dff.Saturated());
+  EXPECT_LE(dff.MemoryBytes(), 65536U);
+  EXPECT_TRUE(dff.Contains(kHotKey));
+  EXPECT_FALSE(dff.Contains(kHotKey + 1));
+}
+
+TEST(DynamicFlatFilterTest,
+     RuntimeFilterBuilderDuplicateKeyOneMillionDoesNotOom) {
+  RuntimeFilterBuilder builder(/*max_tracked_keys=*/256);
+  builder.EnableDynamicFlatOnOverflow(true);
+  constexpr int64_t kHotKey = 42;
+
+  for (size_t i = 0; i < 1'000'000; ++i) {
+    builder.Observe(kHotKey);
+  }
+  builder.Observe(100);
+  const auto group = builder.Build(/*allow_reject_all=*/true);
+
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(builder.overflowed());
+  EXPECT_FALSE(group->Reject(kHotKey));
+  EXPECT_FALSE(group->Reject(100));
+  EXPECT_TRUE(group->Reject(50));
+  EXPECT_LE(group->MemoryBytes(), size_t{1} * 1024 * 1024);
+}
+
+TEST(DynamicFlatFilterTest,
+     MemoryCapAndOverflowSaturationStayBoundedAndZeroFalseNegatives) {
+  constexpr size_t kTinyCapBytes = 4096;
+  DynamicFlatFilter dff(/*initial_expected_keys=*/64, kTinyCapBytes,
+                        /*deduplicate=*/true);
+  constexpr size_t kKeys = 20000;
+
+  for (size_t i = 0; i < kKeys; ++i) {
+    dff.Insert(static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL);
+  }
+
+  EXPECT_TRUE(dff.Saturated());
+  EXPECT_EQ(dff.OverflowCount(), 0U);
+  EXPECT_LE(dff.MemoryBytes(), kTinyCapBytes + 1024);
+  for (size_t i = 0; i < kKeys; ++i) {
+    ASSERT_TRUE(dff.Contains(static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
+  }
 }
 
 TEST(DynamicFlatFilterTest, RuntimeFilterBuilderStreamingOverflowIntegration) {

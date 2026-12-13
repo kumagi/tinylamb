@@ -41,28 +41,46 @@ class DynamicFlatFilter {
  public:
   static constexpr size_t kSlotsPerBucket = 8;
   static constexpr uint8_t kMaxDoublings = 7;
+  // Hard default upper bound on flat directory memory (16 MiB) so pathological
+  // or unbounded streaming builds cannot OOM the process.
+  static constexpr size_t kDefaultMaxMemoryBytes = size_t{16} * 1024 * 1024;
+  // Upper bound on entries in the O(1) open-addressed overflow table before
+  // transitioning to `saturated_` (sound pass-through, 0% false negatives).
+  static constexpr size_t kMaxOverflowEntries = 4096;
+  static constexpr size_t kMaxOverflowTableSlots = 8192;
 
-  explicit DynamicFlatFilter(size_t initial_expected_keys = 8192);
+  explicit DynamicFlatFilter(size_t initial_expected_keys = 8192,
+                             size_t max_memory_bytes = kDefaultMaxMemoryBytes,
+                             bool deduplicate = true);
 
   // Inserts `key`, dynamically doubling the flat bucket directory in place if
   // load exceeds target utilization (without needing previously inserted keys).
+  // In deduplicate mode (default, sound for insert-only filters), duplicate
+  // fingerprints in the same bucket are skipped so repeated keys never trigger
+  // spurious doublings or overflow.
   void Insert(uint64_t key);
 
   // Returns true if `key` may be present (0% false negatives).
   [[nodiscard]] bool Contains(uint64_t key) const noexcept;
 
   // Deletes one matching fingerprint for `key`. Returns true if removed.
+  // Callers that rely on multiset deletion semantics must construct with
+  // `deduplicate = false`.
   bool Delete(uint64_t key) noexcept;
 
   [[nodiscard]] size_t Size() const noexcept { return count_; }
   [[nodiscard]] size_t BucketCount() const noexcept { return buckets_.size(); }
   [[nodiscard]] size_t OverflowCount() const noexcept {
-    return overflow_.size();
+    return overflow_count_;
   }
   [[nodiscard]] uint8_t Doublings() const noexcept { return doublings_; }
+  [[nodiscard]] bool Saturated() const noexcept { return saturated_; }
+  [[nodiscard]] size_t MaxMemoryBytes() const noexcept {
+    return max_memory_bytes_;
+  }
   [[nodiscard]] size_t MemoryBytes() const noexcept {
     return sizeof(*this) + (buckets_.capacity() * sizeof(Bucket)) +
-           (overflow_.capacity() * sizeof(std::pair<uint32_t, uint16_t>));
+           (overflow_table_.capacity() * sizeof(uint64_t));
   }
 
  private:
@@ -77,6 +95,12 @@ class DynamicFlatFilter {
     return x ^ (x >> 31);
   }
 
+  [[nodiscard]] static uint64_t PackOverflowTag(uint32_t b,
+                                                uint16_t fp) noexcept {
+    // Bit 0 of `fp` is always 1, so a packed tag is never 0 (empty sentinel).
+    return (static_cast<uint64_t>(b) << 16U) | static_cast<uint64_t>(fp);
+  }
+
   [[nodiscard]] size_t BucketIndex(uint64_t h) const noexcept {
     return static_cast<size_t>(h >> (64U - depth_));
   }
@@ -88,16 +112,30 @@ class DynamicFlatFilter {
     return static_cast<uint16_t>((raw & valid_fp_mask_) | 1U);
   }
 
+  [[nodiscard]] bool CanDouble() const noexcept {
+    return !saturated_ && doublings_ < kMaxDoublings && depth_ < 28 &&
+           buckets_.size() <= (max_memory_bytes_ / (2 * sizeof(Bucket)));
+  }
+
+  void MarkSaturated() noexcept;
+  [[nodiscard]] bool OverflowContains(uint32_t b, uint16_t fp) const noexcept;
+  bool OverflowInsert(uint32_t b, uint16_t fp);
+  bool OverflowDelete(uint32_t b, uint16_t fp) noexcept;
   void DoubleDirectory();
 
   uint8_t depth_{10};
   uint8_t doublings_{0};
   uint16_t valid_fp_mask_{0xFFFFU};
+  bool deduplicate_{true};
+  bool saturated_{false};
+  size_t max_memory_bytes_{kDefaultMaxMemoryBytes};
   size_t count_{0};
   std::vector<Bucket> buckets_;
-  // Rare overflow stash for buckets that fill up after max doublings.
-  // Stores (bucket_idx, fp) pairs.
-  std::vector<std::pair<uint32_t, uint16_t>> overflow_;
+  // Bounded O(1) open-addressed overflow hash table storing PackOverflowTag(b,
+  // fp) entries (0 = empty). Capped at kMaxOverflowEntries to prevent O(N^2)
+  // probe degradation or unbounded memory growth.
+  std::vector<uint64_t> overflow_table_;
+  size_t overflow_count_{0};
 };
 
 }  // namespace tinylamb

@@ -816,5 +816,76 @@ TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
   EXPECT_FALSE(bad_non_pow2.Reject(42));
 }
 
+TEST(RuntimeFilterTest, PushdownRegistryDoesNotRetainFilterGroups) {
+  DisableRuntimeFilterPushdownTelemetry();
+  {
+    std::weak_ptr<const RuntimeFilterGroup> weak_group;
+    {
+      auto group = ExactOf({1, 2, 3, 4});
+      ASSERT_NE(group, nullptr);
+      weak_group = group;
+      RecordRuntimeFilterPushdown("t_default", {0}, false, false, group);
+    }
+    EXPECT_TRUE(weak_group.expired());
+    EXPECT_TRUE(GetRuntimeFilterPushdownTelemetry().empty());
+  }
+
+  ResetRuntimeFilterPushdownTelemetry();
+  std::weak_ptr<const RuntimeFilterGroup> weak_group;
+  {
+    auto group = ExactOf({10, 20, 30});
+    ASSERT_NE(group, nullptr);
+    weak_group = group;
+    RecordRuntimeFilterPushdown("t_enabled", {1}, false, false, group);
+    group->RecordRejected(17);
+    group->RecordRejected(25);
+  }
+  const auto telemetry = GetRuntimeFilterPushdownTelemetry();
+  DisableRuntimeFilterPushdownTelemetry();
+
+  EXPECT_TRUE(weak_group.expired());
+  ASSERT_EQ(telemetry.size(), 1U);
+  EXPECT_EQ(telemetry[0].table_name, "t_enabled");
+  EXPECT_EQ(telemetry[0].distinct_keys, 3U);
+  EXPECT_EQ(telemetry[0].rejected_rows, 42U);
+}
+
+TEST(RuntimeFilterTest, DynamicBypassTracksSavedProbesAcrossThreadsSoundly) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 950; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/2048,
+                             /*max_useful_pass_rate=*/0.80);
+
+  for (int64_t i = 0; i < 10000; ++i) {
+    const int64_t key = i % 1000;
+    const bool rej = group->Reject(key);
+    if (key < 950) {
+      ASSERT_FALSE(rej);
+    }
+  }
+
+  EXPECT_TRUE(group->IsDynamicallyBypassed());
+  EXPECT_GT(group->DynamicBypassSavedProbes(), 7000U);
+
+  std::vector<std::thread> workers;
+  workers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&] {
+      for (int64_t i = 0; i < 16384; ++i) {
+        ASSERT_FALSE(group->Reject(i % 1000));
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+  EXPECT_GE(group->DynamicBypassSavedProbes(), 7000U + (4U * 16384U));
+}
+
 }  // namespace
 }  // namespace tinylamb

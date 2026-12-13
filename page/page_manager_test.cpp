@@ -3075,5 +3075,139 @@ TEST_F(PageManagerTest,
   ASSERT_SUCCESS(tm_->Abort(t));
 }
 
+TEST_F(PageManagerTest, LoadFuzzyCheckpointSucceedsAfterGetPageQuiescence) {
+  std::vector<page_id_t> pids;
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 8; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(ref->PageID());
+      ASSERT_TRUE(
+          ref->Insert(txn, "row_payload_" + std::to_string(i)).HasValue());
+      ref.PageUnlock();
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  for (const page_id_t pid : pids) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid, /*shared=*/true));
+    EXPECT_EQ(ref->RowCount(), 1U);
+  }
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+  for (const page_id_t pid : pids) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid, /*shared=*/true));
+    EXPECT_EQ(ref->RowCount(), 1U);
+  }
+
+  lsn_t replay_lsn = 0;
+  bool loaded = false;
+  const Status load_st = pm_->LoadFuzzyCheckpoint(&replay_lsn, &loaded);
+
+  ASSERT_SUCCESS(load_st);
+  EXPECT_TRUE(loaded);
+  Transaction reader = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pids[i], /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, ref->Read(reader, 0));
+    EXPECT_EQ(got, "row_payload_" + std::to_string(i));
+  }
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(PageManagerTest, AbortAllocatedPageAfterGetPageReleasesResidentMemory) {
+  Transaction txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                        pm_->AllocateNewPage(txn, PageType::kRowPage));
+  const page_id_t pid = ref->PageID();
+  ASSERT_TRUE(ref->Insert(txn, "aborted_row").HasValue());
+  ref.PageUnlock();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, probe, pm_->GetPage(pid, /*shared=*/true));
+    EXPECT_EQ(probe->RowCount(), 1U);
+  }
+
+  ASSERT_SUCCESS(tm_->Abort(txn));
+
+  EXPECT_EQ(pm_->GetPage(pid, /*shared=*/true).GetStatus(), Status::kNotExists);
+  EXPECT_EQ(pm_->ResidentBytes(), 0U);
+}
+
+TEST_F(PageManagerTest, ConcurrentWriteFuzzyCheckpointAndEvictBatch) {
+  std::vector<page_id_t> pids;
+  std::vector<slot_t> slots;
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 16; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(ref->PageID());
+      ASSIGN_OR_ASSERT_FAIL(slot_t, slot,
+                            ref->Insert(txn, "init_" + std::to_string(i) + "_" +
+                                                 std::string(200, 'a')));
+      slots.push_back(slot);
+      ref.PageUnlock();
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  // Force an initial eviction so disk-backed block files are active.
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> failed{false};
+  std::thread ckpt_thread([&] {
+    for (int iter = 0; iter < 20 && !failed.load(std::memory_order_relaxed);
+         ++iter) {
+      if (pm_->WriteFuzzyCheckpoint(0) != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+    stop.store(true, std::memory_order_release);
+  });
+
+  std::vector<std::string> expected(pids.size());
+  for (size_t i = 0; i < pids.size(); ++i) {
+    expected[i] = "init_" + std::to_string(i) + "_" + std::string(200, 'a');
+  }
+  int round = 0;
+  while (!stop.load(std::memory_order_acquire) &&
+         !failed.load(std::memory_order_relaxed)) {
+    const size_t idx = static_cast<size_t>(round) % pids.size();
+    const std::string val = "v" + std::to_string(round) + "_" +
+                            std::to_string(idx) + "_" + std::string(200, 'b');
+    {
+      Transaction txn = tm_->Begin();
+      auto ref_or = pm_->GetPage(pids[idx]);
+      if (!ref_or.HasValue() ||
+          ref_or.Value()->Update(txn, slots[idx], val) != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+      ref_or.Value().PageUnlock();
+      if (txn.PreCommit() != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+    expected[idx] = val;
+    if (pm_->EvictColdPagesForTest(0) != Status::kSuccess) {
+      failed.store(true, std::memory_order_relaxed);
+      break;
+    }
+    ++round;
+  }
+  ckpt_thread.join();
+
+  ASSERT_FALSE(failed.load());
+  Transaction reader = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pids[i], /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, ref->Read(reader, slots[i]));
+    EXPECT_EQ(got, expected[i]);
+  }
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
 }  // namespace
 }  // namespace tinylamb

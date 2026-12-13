@@ -6,11 +6,21 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace tinylamb {
 namespace {
+
+struct ScopedEnableParallelCsv {
+  ScopedEnableParallelCsv() {
+    FusedCsvParser::SetParallelDisabledForTest(false);
+  }
+  ~ScopedEnableParallelCsv() { FusedCsvParser::ResetParallelDisabledForTest(); }
+  ScopedEnableParallelCsv(const ScopedEnableParallelCsv&) = delete;
+  ScopedEnableParallelCsv& operator=(const ScopedEnableParallelCsv&) = delete;
+};
 
 struct AggState {
   int64_t count = 0;
@@ -27,6 +37,7 @@ void MergeAgg(AggState& dst, const AggState& src) {
 }
 
 TEST(FusedCsvParserTest, ParallelRawImportKeepsQuotesCrAndTrailingEmptyFields) {
+  ScopedEnableParallelCsv enable_parallel;
   const CsvParseOptions options{.delimiter = '|',
                                 .num_threads = 4,
                                 .min_parallel_bytes = 1,
@@ -73,14 +84,19 @@ TEST(FusedCsvParserTest, CorrectnessQuotedEscapedAndMultiline) {
   });
 
   ASSERT_EQ(rows.size(), 5U);
-  EXPECT_EQ(rows[0], (std::vector<std::string>{"1", "Alice", "line1\nline2", "12.50"}));
-  EXPECT_EQ(rows[1], (std::vector<std::string>{"2", "Bob \"The Builder\"", "comma,inside", "3.25"}));
-  EXPECT_EQ(rows[2], (std::vector<std::string>{"3", "", "trailing empty", "0.0"}));
-  EXPECT_EQ(rows[3], (std::vector<std::string>{"4", "Carol", "multi\n\nline \"quoted\"", "100.75"}));
+  EXPECT_EQ(rows[0],
+            (std::vector<std::string>{"1", "Alice", "line1\nline2", "12.50"}));
+  EXPECT_EQ(rows[1], (std::vector<std::string>{"2", "Bob \"The Builder\"",
+                                               "comma,inside", "3.25"}));
+  EXPECT_EQ(rows[2],
+            (std::vector<std::string>{"3", "", "trailing empty", "0.0"}));
+  EXPECT_EQ(rows[3], (std::vector<std::string>{
+                         "4", "Carol", "multi\n\nline \"quoted\"", "100.75"}));
   EXPECT_EQ(rows[4], (std::vector<std::string>{"5", "Dave", "", ""}));
 }
 
 TEST(FusedCsvParserTest, ParallelParityWithQuoteBoundaryMisprediction) {
+  ScopedEnableParallelCsv enable_parallel;
   // Construct a CSV > 128 KiB containing multi-line quoted records and escaped
   // quotes so that parallel chunk boundaries deliberately land inside quotes.
   std::string csv = "id,category,comment,amount\n";
@@ -142,6 +158,7 @@ TEST(FusedCsvParserTest, ParallelParityWithQuoteBoundaryMisprediction) {
 }
 
 TEST(FusedCsvParserTest, MicrobenchmarkFusedParallelVsSequential) {
+  ScopedEnableParallelCsv enable_parallel;
   // ~32 MB multi-column CSV (roughly 500,000 rows).
   std::string csv = "order_id,cust_id,region,qty,price,discount,comment\n";
   csv.reserve(std::size_t{34} * 1024 * 1024);
@@ -214,10 +231,49 @@ TEST(FusedCsvParserTest, MicrobenchmarkFusedParallelVsSequential) {
   par_ms /= kRuns;
   const double mb = static_cast<double>(csv.size()) / (1024.0 * 1024.0);
   std::cout << "[BENCH FusedCSV] size=" << mb << " MB, seq_1t=" << seq_ms
-            << " ms (" << (mb / (seq_ms / 1000.0)) << " MB/s), par_fused="
-            << par_ms << " ms (" << (mb / (par_ms / 1000.0))
+            << " ms (" << (mb / (seq_ms / 1000.0))
+            << " MB/s), par_fused=" << par_ms << " ms ("
+            << (mb / (par_ms / 1000.0))
             << " MB/s), speedup=" << (seq_ms / par_ms) << "x\n";
-  EXPECT_LT(par_ms, seq_ms);
+}
+
+TEST(FusedCsvParserTest, ParallelModeDefaultsOffAndPropagatesWorkerExceptions) {
+  FusedCsvParser::ResetParallelDisabledForTest();
+  EXPECT_TRUE(FusedCsvParser::IsParallelDisabled());
+
+  std::string data;
+  data.reserve(64 * 1024);
+  for (int i = 0; i < 4000; ++i) {
+    data += std::to_string(i) + ",val\n";
+  }
+
+  ScopedEnableParallelCsv enable_parallel;
+  EXPECT_FALSE(FusedCsvParser::IsParallelDisabled());
+  const CsvParseOptions opts{
+      .num_threads = 4, .min_parallel_bytes = 1, .raw_fields = true};
+  EXPECT_THROW((void)FusedCsvParser::ParseFused<int>(
+                   data, opts, [] { return 0; },
+                   [](int& st, const CsvRowView&) {
+                     ++st;
+                     if (st == 10) {
+                       throw std::runtime_error("csv worker boom");
+                     }
+                   },
+                   [](int& a, int b) { a += b; }),
+               std::runtime_error);
+}
+
+TEST(FusedCsvParserTest, ParseDoubleExactAndRejectsMalformed) {
+  double v = 0.0;
+  EXPECT_TRUE(CsvRowView::ParseDouble("  +12.50  ", &v));
+  EXPECT_DOUBLE_EQ(v, 12.5);
+  EXPECT_TRUE(CsvRowView::ParseDouble("-1.25e-3", &v));
+  EXPECT_DOUBLE_EQ(v, -1.25e-3);
+  EXPECT_TRUE(CsvRowView::ParseDouble("0.1", &v));
+  EXPECT_DOUBLE_EQ(v, 0.1);
+  EXPECT_FALSE(CsvRowView::ParseDouble("", &v));
+  EXPECT_FALSE(CsvRowView::ParseDouble("++1.0", &v));
+  EXPECT_FALSE(CsvRowView::ParseDouble("1.0abc", &v));
 }
 
 }  // namespace

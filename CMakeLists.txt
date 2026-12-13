@@ -435,7 +435,6 @@ tinylamb_add_layer(tinylamb_common
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
         common/dynamic_flat_filter.cpp
-        common/memento_filter.cpp
         common/sublime_sketch.cpp
         common/platform/cpu_affinity.cpp
         common/platform/range_selection.cpp
@@ -1423,7 +1422,6 @@ add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
 add_simple_test(common/string_util_test.cpp)
 add_simple_test(common/dynamic_flat_filter_test.cpp)
-add_simple_test(common/memento_filter_test.cpp)
 add_simple_test(common/sublime_sketch_test.cpp)
 add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(recovery/log_record_batch_test.cpp)
@@ -1438,7 +1436,6 @@ add_simple_test(type/constraint_test.cpp)
 add_simple_test(type/column_test.cpp)
 add_simple_test(type/schema_test.cpp)
 add_simple_test(page/page_manager_test.cpp)
-add_simple_test(page/predictive_translation_test.cpp)
 add_simple_test(page/page_lsm_store_test.cpp)
 # These tests supply global allocation operators to count or fail allocations.
 # Keep TSan instrumentation and its C runtime, which intercepts malloc/free.
