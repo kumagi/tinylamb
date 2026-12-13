@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cloud/flock/proto/flock.pb.h"
+#include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "query/statement.hpp"
 
@@ -31,28 +32,29 @@ class FlockPlanner {
 
   static TableMap BuildTableMap(const std::vector<proto::TableMeta>& metas);
 
-  static std::shared_ptr<SelectStatement> ParseSelect(const std::string& sql);
+  static StatusOr<std::shared_ptr<SelectStatement>> ParseSelect(
+      const std::string& sql);
 
   // Compile a general SELECT query into a distributed QueryPlan.
-  static proto::QueryPlan CompileCatalogPlan(const std::string& sql,
-                                             const TableMap& tables,
-                                             const PlannerOptions& options = {});
+  static StatusOr<proto::QueryPlan> CompileCatalogPlan(
+      const std::string& sql, const TableMap& tables,
+      const PlannerOptions& options = {});
 
   // Compile a 2-table equijoin query into a shards-join QueryPlan
   // (automatically selecting "broadcast" or "shuffle").
-  static proto::QueryPlan CompileJoinPlan(const std::string& sql,
-                                          const TableMap& tables,
-                                          const PlannerOptions& options = {});
+  static StatusOr<proto::QueryPlan> CompileJoinPlan(
+      const std::string& sql, const TableMap& tables,
+      const PlannerOptions& options = {});
 
   // Compile an INT64 equijoin tree query with COUNT/SUM aggregates into a
   // sharded-transfer QueryPlan (predicate transfer with Bloom/Exact filters).
-  static proto::QueryPlan CompileTransferPlan(
+  static StatusOr<proto::QueryPlan> CompileTransferPlan(
       const std::string& sql, const TableMap& tables,
       const PlannerOptions& options = {});
 
   // Create a private per-rank sharded database from a quiescent source DB
   // completely in-process (zero subprocess spawning).
-  static void BuildShardedDatabase(
+  static Status BuildShardedDatabase(
       const std::filesystem::path& source_prefix,
       const std::filesystem::path& target_prefix, uint32_t rank,
       uint32_t world_size, const std::vector<std::string>& shard_tables,

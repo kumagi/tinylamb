@@ -75,12 +75,16 @@ int main(int argc, char** argv) {
         const std::string val = argv[++i];
         try {
           if (val.empty() || val[0] == '-') {
-            throw std::invalid_argument("negative value");
+            std::cerr << "invalid --broadcast-budget: " << val
+                      << " (expected non-negative integer bytes)\n";
+            return 2;
           }
           size_t pos = 0;
           options.broadcast_budget_bytes = std::stoull(val, &pos);
           if (pos != val.size()) {
-            throw std::invalid_argument("trailing characters");
+            std::cerr << "invalid --broadcast-budget: " << val
+                      << " (expected non-negative integer bytes)\n";
+            return 2;
           }
         } catch (const std::exception&) {
           std::cerr << "invalid --broadcast-budget: " << val
@@ -104,28 +108,34 @@ int main(int argc, char** argv) {
 
     if (endpoints.empty() || (source_db.empty() && attach_dbs.empty()) ||
         sqls.empty()) {
-      std::cerr << "missing required --endpoints, --source-db/--attach-dbs, or --sql\n";
+      std::cerr << "missing required --endpoints, --source-db/--attach-dbs, or "
+                   "--sql\n";
       return 2;
     }
 
     tinylamb::flock::FlockCoordinator coord(endpoints);
-    if (!attach_dbs.empty()) {
-      coord.AttachDatabases(attach_dbs);
-    } else {
-      coord.PrepareCluster(source_db, work_dir, shard_tables);
+    tinylamb::Status init_status =
+        !attach_dbs.empty()
+            ? coord.AttachDatabases(attach_dbs)
+            : coord.PrepareCluster(source_db, work_dir, shard_tables);
+    if (!init_status.ok()) {
+      std::cerr << "tinylamb_flock_coord error: "
+                << tinylamb::ToString(init_status) << "\n";
+      return 1;
     }
 
     for (const auto& sql : sqls) {
-      tinylamb::flock::QueryResult res;
-      if (mode == "join") {
-        res = coord.ExecuteJoinSql(sql, options);
-      } else if (mode == "transfer") {
-        res = coord.ExecuteTransferSql(sql, options);
-      } else {
-        res = coord.ExecuteSql(sql, options);
+      tinylamb::StatusOr<tinylamb::flock::QueryResult> res_or =
+          (mode == "join")       ? coord.ExecuteJoinSql(sql, options)
+          : (mode == "transfer") ? coord.ExecuteTransferSql(sql, options)
+                                 : coord.ExecuteSql(sql, options);
+      if (!res_or.HasValue()) {
+        std::cerr << "tinylamb_flock_coord error: "
+                  << tinylamb::ToString(res_or.GetStatus()) << "\n";
+        return 1;
       }
-      std::cout << "strategy=" << res.strategy
-                << " rows=" << res.rows.size()
+      const tinylamb::flock::QueryResult res = res_or.MoveValue();
+      std::cout << "strategy=" << res.strategy << " rows=" << res.rows.size()
                 << " wall_ms=" << (static_cast<double>(res.wall_us) / 1000.0)
                 << "\n";
       for (const auto& r : res.rows) {

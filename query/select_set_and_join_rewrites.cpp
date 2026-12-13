@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -4839,7 +4840,7 @@ void PushDomainIntoUnionDerivedIfSafe(SelectStatement* outer_with,
   }
   std::vector<Expression> all_conjs =
       SplitConjuncts(grouped_stmt->WhereClause());
-  all_conjs.reserve(all_conjs.size() + grouped_stmt->Sources().size());
+  ReserveGeometric(all_conjs, grouped_stmt->Sources().size());
   for (const SelectSource& gs : grouped_stmt->Sources()) {
     if (gs.join_condition) {
       for (Expression& jc : SplitConjuncts(gs.join_condition)) {
@@ -5245,8 +5246,7 @@ bool PushSharedGroupedCteKeyRestrictions(SelectStatement* outer,
               std::vector<Expression> dim_local_preds;
               std::vector<Expression> site_conjs =
                   SplitConjuncts(site.consumer->WhereClause());
-              site_conjs.reserve(site_conjs.size() +
-                                 site.consumer->Sources().size());
+              ReserveGeometric(site_conjs, site.consumer->Sources().size());
               for (const SelectSource& cs : site.consumer->Sources()) {
                 if (cs.join_condition) {
                   for (Expression& jc : SplitConjuncts(cs.join_condition)) {

@@ -406,15 +406,6 @@ bool CollapseConstantGroupBy(SelectStatement* select, TransactionContext& ctx);
 // (FileKeyAntiJoin_sound).
 bool FactorDeleteAntiJoinSubquery(SelectStatement* select);
 
-// Pre-aggregates a shared-scan ROLLUP / GROUPING SETS UNION ALL query by the
-// surrogate foreign key before joining a runtime-verified unique non-null
-// dimension table when all ROLLUP keys come from that dimension (TPC-DS Q22).
-// Lean:
-// lean/TinylambOpt/ResearchProofs/QueryRewrites/SurrogateKeyRollupsAndSetCounts.lean
-// (SurrogateKeyPreAggRollup_sound).
-bool PreAggregateSurrogateKeyBeforeRollup(SelectStatement* outer,
-                                          TransactionContext& ctx);
-
 // Flattens nested `SELECT SUM(col) FROM (... UNION ALL ...)` trees and folds
 // structurally identical leaf `SELECT SUM(expr)` branches with multiplicity
 // `m >= 2` into a single branch `SUM(expr) * m` (Snowflake BI / PBench).

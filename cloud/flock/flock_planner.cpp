@@ -6,9 +6,12 @@
 #include <filesystem>
 #include <set>
 #include <sstream>
-#include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include "cloud/flock/catalog_worker.hpp"
+#include "common/constants.hpp"
+#include "common/status_or.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -30,19 +33,32 @@ constexpr const char* kExchangeTable = "tlflock_exchange";
 
 std::string ToLower(std::string_view s) {
   std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
   return out;
 }
 
-std::string QuoteIdent(const std::string& id) { return "`" + id + "`"; }
+std::string QuoteIdent(std::string_view id) {
+  std::string out;
+  out.reserve(id.size() + 2);
+  out.push_back('`');
+  for (char c : id) {
+    if (c == '\\' || c == '`') {
+      out.push_back('\\');
+    }
+    out.push_back(c);
+  }
+  out.push_back('`');
+  return out;
+}
 
 // Find and replace the first SQL table identifier occurrence in a FROM / JOIN
 // clause (including comma-separated table lists and subqueries).
-std::string ReplaceTableInSql(const std::string& sql,
-                              const std::string& target_table,
-                              const std::string& alias,
-                              const std::string& replacement_table) {
+StatusOr<std::string> ReplaceTableInSql(const std::string& sql,
+                                        const std::string& target_table,
+                                        const std::string& alias,
+                                        const std::string& replacement_table) {
   const std::string lower_sql = ToLower(sql);
   const std::string lower_target = ToLower(target_table);
   auto is_ident_char = [](char c) {
@@ -155,8 +171,9 @@ std::string ReplaceTableInSql(const std::string& sql,
     }
     ++i;
   }
-  throw std::runtime_error("could not locate physical table '" + target_table +
-                           "' in SQL");
+  return StatusError(
+      StatusCode::kNotExists,
+      "could not locate physical table '" + target_table + "' in SQL");
 }
 
 void CollectSelectColumns(const SelectStatement& stmt,
@@ -503,8 +520,8 @@ bool TryCompilePartialAggregate(const std::string& sql,
         group_keys.contains(ToLower(expr->ToString()))) {
       seen_group_keys.insert(ToLower(expr->ToString()));
       reduce_group_labels.push_back(label);
-      outputs.push_back({label, expr->ToString() + " AS " + label, label, t, c,
-                         true, false});
+      outputs.push_back(
+          {label, expr->ToString() + " AS " + label, label, t, c, true, false});
       continue;
     }
     if (expr->Type() == TypeTag::kAggregateExp) {
@@ -525,8 +542,8 @@ bool TryCompilePartialAggregate(const std::string& sql,
         map_e += is_star ? "*" : agg.Child()->ToString();
         map_e += ") AS ";
         map_e += label;
-        outputs.push_back({label, map_e, "SUM(" + label + ")", "-", "-", false,
-                           is_star});
+        outputs.push_back(
+            {label, map_e, "SUM(" + label + ")", "-", "-", false, is_star});
         ++n_aggs;
         continue;
       }
@@ -575,9 +592,8 @@ bool TryCompilePartialAggregate(const std::string& sql,
     if (i > 0) {
       map_sql << (src.join_type == JoinType::kInner ? " INNER JOIN " : ", ");
     }
-    const bool is_drive =
-        (ToLower(src.table) == ToLower(drive_src.table) &&
-         ToLower(src.alias) == ToLower(drive_src.alias));
+    const bool is_drive = (ToLower(src.table) == ToLower(drive_src.table) &&
+                           ToLower(src.alias) == ToLower(drive_src.alias));
     map_sql << QuoteIdent(is_drive ? shard_table : src.table);
     std::string alias = src.alias.empty() ? src.table : src.alias;
     map_sql << " AS " << QuoteIdent(alias);
@@ -629,7 +645,8 @@ bool TryCompilePartialAggregate(const std::string& sql,
         const std::string tstr = ToLower(term.expression->ToString());
         for (size_t j = 0; j < stmt.SelectList().size(); ++j) {
           const auto& item = stmt.SelectList()[j];
-          if ((item.expression && ToLower(item.expression->ToString()) == tstr) ||
+          if ((item.expression &&
+               ToLower(item.expression->ToString()) == tstr) ||
               (!item.name.empty() && ToLower(item.name) == tstr)) {
             ordinal = j + 1;
             break;
@@ -662,7 +679,8 @@ bool TryCompilePartialAggregate(const std::string& sql,
     f->set_label(o.label);
   }
 
-  // Detect grouped COUNT(*) Top-K for hash-shuffle-top-k / count-threshold-top-k.
+  // Detect grouped COUNT(*) Top-K for hash-shuffle-top-k /
+  // count-threshold-top-k.
   if ((options.group_shuffle || options.count_threshold) &&
       stmt.Sources().size() == 1 && outputs.size() == 2 &&
       outputs[0].is_group_key && outputs[1].is_count_star &&
@@ -705,26 +723,31 @@ FlockPlanner::TableMap FlockPlanner::BuildTableMap(
   return out;
 }
 
-std::shared_ptr<SelectStatement> FlockPlanner::ParseSelect(
+StatusOr<std::shared_ptr<SelectStatement>> FlockPlanner::ParseSelect(
     const std::string& sql) {
   auto parsed = GoogleSqlFrontend::Parse(sql);
   if (!parsed.ok) {
-    throw std::runtime_error("SQL parse error: " + parsed.error);
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SQL parse error: " + parsed.error);
   }
-  auto ast = Take(GoogleSqlAstParser::Parse(parsed.ast));
-  std::shared_ptr<Statement> stmt = Take(GoogleSqlAstVisitor::Visit(
-      *ast, parsed.source_sql.empty() ? sql : parsed.source_sql));
+  ASSIGN_OR_RETURN(std::unique_ptr<AstNode>, ast,
+                   GoogleSqlAstParser::Parse(parsed.ast));
+  ASSIGN_OR_RETURN(
+      std::shared_ptr<Statement>, stmt,
+      GoogleSqlAstVisitor::Visit(
+          *ast, parsed.source_sql.empty() ? sql : parsed.source_sql));
   auto select = std::dynamic_pointer_cast<SelectStatement>(stmt);
   if (!select) {
-    throw std::runtime_error("expected SELECT statement");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "expected SELECT statement");
   }
   return select;
 }
 
-proto::QueryPlan FlockPlanner::CompileCatalogPlan(
+StatusOr<proto::QueryPlan> FlockPlanner::CompileCatalogPlan(
     const std::string& sql, const TableMap& tables,
     const PlannerOptions& options) {
-  auto stmt = ParseSelect(sql);
+  ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, stmt, ParseSelect(sql));
 
   // Pick largest physical table in the query as the drive table.
   const SelectSource* drive_src = nullptr;
@@ -785,7 +808,8 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
   };
   find_drive(*stmt);
   if ((drive_meta == nullptr) || (drive_src == nullptr)) {
-    throw std::runtime_error("no physical relation to partition in SQL");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "no physical relation to partition in SQL");
   }
 
   proto::QueryPlan plan;
@@ -830,8 +854,10 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
     f->set_column(c);
     f->set_label(c);
   }
-  plan.set_reduce_sql(
+  ASSIGN_OR_RETURN(
+      std::string, reduce_sql,
       ReplaceTableInSql(sql, drive_meta->name(), drive_alias, kExchangeTable));
+  plan.set_reduce_sql(std::move(reduce_sql));
 
   // 3. Single-table filtered-scan / local-top-k pushdown.
   const bool single_table_top =
@@ -850,10 +876,10 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
     bool all_pushed = (pushed.size() == conjuncts.size());
 
     // Check if local Top-K pushdown is legal.
-    bool can_local_top_k =
-        all_pushed && stmt->HasLimit() && !stmt->OrderBy().empty() &&
-        stmt->GroupBy().empty() && !stmt->Having() && !stmt->Distinct() &&
-        !stmt->Qualify();
+    bool can_local_top_k = all_pushed && stmt->HasLimit() &&
+                           !stmt->OrderBy().empty() &&
+                           stmt->GroupBy().empty() && !stmt->Having() &&
+                           !stmt->Distinct() && !stmt->Qualify();
     if (can_local_top_k) {
       for (const auto& term : stmt->OrderBy()) {
         if (!term.expression ||
@@ -914,20 +940,21 @@ proto::QueryPlan FlockPlanner::CompileCatalogPlan(
   return plan;
 }
 
-proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
-                                               const TableMap& tables,
-                                               const PlannerOptions& options) {
-  auto stmt = ParseSelect(sql);
+StatusOr<proto::QueryPlan> FlockPlanner::CompileJoinPlan(
+    const std::string& sql, const TableMap& tables,
+    const PlannerOptions& options) {
+  ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, stmt, ParseSelect(sql));
   if (stmt->Sources().size() != 2 || stmt->Sources()[0].query ||
       stmt->Sources()[1].query) {
-    throw std::runtime_error("CompileJoinPlan expects a 2-table join");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "CompileJoinPlan expects a 2-table join");
   }
   const auto& s0 = stmt->Sources()[0];
   const auto& s1 = stmt->Sources()[1];
   auto it0 = tables.find(ToLower(s0.table));
   auto it1 = tables.find(ToLower(s1.table));
   if (it0 == tables.end() || it1 == tables.end()) {
-    throw std::runtime_error("unknown join table");
+    return StatusError(StatusCode::kNotExists, "unknown join table");
   }
   const auto& m0 = it0->second;
   const auto& m1 = it1->second;
@@ -938,36 +965,43 @@ proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
   Expression cond = s1.join_condition ? s1.join_condition : stmt->WhereClause();
   if (!cond || cond->Type() != TypeTag::kBinaryExp ||
       cond->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
-    throw std::runtime_error("CompileJoinPlan requires equijoin predicate");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "CompileJoinPlan requires equijoin predicate");
   }
   const auto& lhs = cond->AsBinaryExpression().Left();
   const auto& rhs = cond->AsBinaryExpression().Right();
   if (lhs->Type() != TypeTag::kColumnValue ||
       rhs->Type() != TypeTag::kColumnValue) {
-    throw std::runtime_error("CompileJoinPlan requires column = column ON");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "CompileJoinPlan requires column = column ON");
   }
 
-  auto bind_side = [&](const ColumnName& cn) -> std::pair<int, std::string> {
+  auto bind_side =
+      [&](const ColumnName& cn) -> StatusOr<std::pair<int, std::string>> {
     std::string c0, c1;
-    bool in0 =
-        (cn.schema.empty() || ToLower(cn.schema) == a0) &&
-        HasColumn(m0, cn.name, &c0);
-    bool in1 =
-        (cn.schema.empty() || ToLower(cn.schema) == a1) &&
-        HasColumn(m1, cn.name, &c1);
+    bool in0 = (cn.schema.empty() || ToLower(cn.schema) == a0) &&
+               HasColumn(m0, cn.name, &c0);
+    bool in1 = (cn.schema.empty() || ToLower(cn.schema) == a1) &&
+               HasColumn(m1, cn.name, &c1);
     if (in0 && !in1) {
-      return {0, c0};
+      return std::pair<int, std::string>{0, c0};
     }
     if (in1 && !in0) {
-      return {1, c1};
+      return std::pair<int, std::string>{1, c1};
     }
-    throw std::runtime_error("ambiguous or unknown join key column: " +
-                             cn.name);
+    return StatusError(StatusCode::kInvalidArgument,
+                       "ambiguous or unknown join key column: " + cn.name);
   };
-  auto [side_l, col_l] = bind_side(lhs->AsColumnValue().GetColumnName());
-  auto [side_r, col_r] = bind_side(rhs->AsColumnValue().GetColumnName());
+  using SideCol = std::pair<int, std::string>;
+  ASSIGN_OR_RETURN(SideCol, l_bound,
+                   bind_side(lhs->AsColumnValue().GetColumnName()));
+  ASSIGN_OR_RETURN(SideCol, r_bound,
+                   bind_side(rhs->AsColumnValue().GetColumnName()));
+  auto [side_l, col_l] = l_bound;
+  auto [side_r, col_r] = r_bound;
   if (side_l == side_r) {
-    throw std::runtime_error("join key columns must belong to distinct tables");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "join key columns must belong to distinct tables");
   }
   std::string key0 = (side_l == 0) ? col_l : col_r;
   std::string key1 = (side_l == 1) ? col_l : col_r;
@@ -984,9 +1018,13 @@ proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
     for (const auto& item : stmt->SelectList()) {
       if (!item.expression ||
           item.expression->Type() != TypeTag::kColumnValue) {
-        throw std::runtime_error("unsupported join projection expression");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported join projection expression");
       }
-      proj_refs.push_back(bind_side(item.expression->AsColumnValue().GetColumnName()));
+      ASSIGN_OR_RETURN(
+          SideCol, bound,
+          bind_side(item.expression->AsColumnValue().GetColumnName()));
+      proj_refs.push_back(std::move(bound));
     }
   }
 
@@ -1086,30 +1124,33 @@ proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
   return plan;
 }
 
-proto::QueryPlan FlockPlanner::CompileTransferPlan(
+StatusOr<proto::QueryPlan> FlockPlanner::CompileTransferPlan(
     const std::string& sql, const TableMap& tables,
     const PlannerOptions& options) {
-  auto stmt = ParseSelect(sql);
+  ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, stmt, ParseSelect(sql));
   if (stmt->Sources().size() < 2) {
-    throw std::runtime_error("CompileTransferPlan requires at least 2 tables");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "CompileTransferPlan requires at least 2 tables");
   }
   std::unordered_map<std::string, const proto::TableMeta*> alias_meta;
   std::vector<std::string> alias_order;
   for (const auto& src : stmt->Sources()) {
     if (src.query || src.table.empty()) {
-      throw std::runtime_error("CompileTransferPlan requires base tables");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CompileTransferPlan requires base tables");
     }
     auto it = tables.find(ToLower(src.table));
     if (it == tables.end()) {
-      throw std::runtime_error("unknown transfer table: " + src.table);
+      return StatusError(StatusCode::kNotExists,
+                         "unknown transfer table: " + src.table);
     }
     std::string alias = src.alias.empty() ? src.table : src.alias;
     alias_meta[ToLower(alias)] = &it->second;
     alias_order.push_back(alias);
   }
 
-  auto resolve_alias_col =
-      [&](const ColumnName& cn) -> std::pair<std::string, std::string> {
+  using AliasCol = std::pair<std::string, std::string>;
+  auto resolve_alias_col = [&](const ColumnName& cn) -> StatusOr<AliasCol> {
     std::string matched_alias, matched_col;
     int matches = 0;
     for (const auto& alias : alias_order) {
@@ -1125,10 +1166,10 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
       }
     }
     if (matches != 1) {
-      throw std::runtime_error("cannot uniquely bind transfer column: " +
-                               cn.name);
+      return StatusError(StatusCode::kInvalidArgument,
+                         "cannot uniquely bind transfer column: " + cn.name);
     }
-    return {matched_alias, matched_col};
+    return AliasCol{matched_alias, matched_col};
   };
 
   proto::QueryPlan plan;
@@ -1154,16 +1195,22 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
         src.join_condition->Type() != TypeTag::kBinaryExp ||
         src.join_condition->AsBinaryExpression().Op() !=
             BinaryOperation::kEquals) {
-      throw std::runtime_error("CompileTransferPlan expects equijoin ON");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CompileTransferPlan expects equijoin ON");
     }
     const auto& l = src.join_condition->AsBinaryExpression().Left();
     const auto& r = src.join_condition->AsBinaryExpression().Right();
     if (l->Type() != TypeTag::kColumnValue ||
         r->Type() != TypeTag::kColumnValue) {
-      throw std::runtime_error("CompileTransferPlan expects column = column");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CompileTransferPlan expects column = column");
     }
-    auto [al, cl] = resolve_alias_col(l->AsColumnValue().GetColumnName());
-    auto [ar, cr] = resolve_alias_col(r->AsColumnValue().GetColumnName());
+    ASSIGN_OR_RETURN(AliasCol, l_resolved,
+                     resolve_alias_col(l->AsColumnValue().GetColumnName()));
+    ASSIGN_OR_RETURN(AliasCol, r_resolved,
+                     resolve_alias_col(r->AsColumnValue().GetColumnName()));
+    const auto& [al, cl] = l_resolved;
+    const auto& [ar, cr] = r_resolved;
     const std::string& child_alias = alias_order[i];
     if (ToLower(ar) == ToLower(child_alias)) {
       auto* edge = tp->add_edges();
@@ -1178,7 +1225,8 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
       edge->set_child_alias(al);
       edge->set_child_col(cl);
     } else {
-      throw std::runtime_error("join ON does not reference child alias");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "join ON does not reference child alias");
     }
     add_col(al, cl);
     add_col(ar, cr);
@@ -1186,9 +1234,9 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
 
   // Extract aggregates (COUNT(*) or SUM(col)).
   for (const auto& item : stmt->SelectList()) {
-    if (!item.expression ||
-        item.expression->Type() != TypeTag::kAggregateExp) {
-      throw std::runtime_error(
+    if (!item.expression || item.expression->Type() != TypeTag::kAggregateExp) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
           "CompileTransferPlan expects COUNT/SUM aggregate outputs");
     }
     const auto& agg = item.expression->AsAggregateExpression();
@@ -1197,16 +1245,20 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
       ta->set_kind("count");
     } else if (agg.GetType() == AggregationType::kSum) {
       if (!agg.Child() || agg.Child()->Type() != TypeTag::kColumnValue) {
-        throw std::runtime_error("SUM argument must be a column");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "SUM argument must be a column");
       }
-      auto [a, c] =
-          resolve_alias_col(agg.Child()->AsColumnValue().GetColumnName());
+      ASSIGN_OR_RETURN(
+          AliasCol, sum_col,
+          resolve_alias_col(agg.Child()->AsColumnValue().GetColumnName()));
+      const auto& [a, c] = sum_col;
       ta->set_kind("sum");
       ta->set_alias(a);
       ta->set_column(c);
       add_col(a, c);
     } else {
-      throw std::runtime_error("unsupported transfer aggregate");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported transfer aggregate");
     }
   }
 
@@ -1217,8 +1269,8 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
   for (const auto& c : conjuncts) {
     std::set<std::string> touched_aliases;
     for (const auto& cn : c->TouchedColumns()) {
-      auto [a, _] = resolve_alias_col(cn);
-      touched_aliases.insert(a);
+      ASSIGN_OR_RETURN(AliasCol, resolved, resolve_alias_col(cn));
+      touched_aliases.insert(resolved.first);
     }
     if (touched_aliases.size() == 1) {
       table_preds[*touched_aliases.begin()].push_back(FormatSqlExpr(c));
@@ -1258,16 +1310,26 @@ proto::QueryPlan FlockPlanner::CompileTransferPlan(
   return plan;
 }
 
-void FlockPlanner::BuildShardedDatabase(
+Status FlockPlanner::BuildShardedDatabase(
     const std::filesystem::path& source_prefix,
     const std::filesystem::path& target_prefix, uint32_t rank,
     uint32_t world_size, const std::vector<std::string>& shard_tables,
     const std::vector<std::pair<std::string, std::string>>& key_shards) {
   namespace fs = std::filesystem;
-  fs::create_directories(target_prefix.parent_path());
+  std::error_code ec;
+  fs::create_directories(target_prefix.parent_path(), ec);
+  if (ec) {
+    return StatusError(StatusCode::kIOError,
+                       "create_directories failed: " + ec.message());
+  }
   const std::string src_stem = source_prefix.filename().string();
   const std::string dst_stem = target_prefix.filename().string();
-  for (const auto& entry : fs::directory_iterator(source_prefix.parent_path())) {
+  for (const auto& entry :
+       fs::directory_iterator(source_prefix.parent_path(), ec)) {
+    if (ec) {
+      return StatusError(StatusCode::kIOError,
+                         "directory_iterator failed: " + ec.message());
+    }
     if (!entry.is_regular_file()) {
       continue;
     }
@@ -1276,18 +1338,24 @@ void FlockPlanner::BuildShardedDatabase(
       std::string suffix = fname.substr(src_stem.size());
       fs::copy_file(entry.path(),
                     target_prefix.parent_path() / (dst_stem + suffix),
-                    fs::copy_options::overwrite_existing);
+                    fs::copy_options::overwrite_existing, ec);
+      if (ec) {
+        return StatusError(StatusCode::kIOError,
+                           "copy_file failed: " + ec.message());
+      }
     }
   }
-  auto source = Take(Database::Create(source_prefix.string()));
-  auto target = Take(Database::Create(target_prefix.string()));
+  ASSIGN_OR_RETURN(std::unique_ptr<Database>, source,
+                   Database::Create(source_prefix.string()));
+  ASSIGN_OR_RETURN(std::unique_ptr<Database>, target,
+                   Database::Create(target_prefix.string()));
   for (const auto& t : shard_tables) {
-    AddShard(*target, *source, t, rank, world_size);
+    RETURN_IF_FAIL(AddShard(*target, *source, t, rank, world_size));
   }
   for (const auto& [t, key] : key_shards) {
-    AddShard(*target, *source, t, rank, world_size, key);
+    RETURN_IF_FAIL(AddShard(*target, *source, t, rank, world_size, key));
   }
-  Check(target->WriteCheckpoint(false).GetStatus());
+  return target->WriteCheckpoint(false).GetStatus();
 }
 
 }  // namespace tinylamb::flock

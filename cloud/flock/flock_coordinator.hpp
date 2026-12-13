@@ -1,13 +1,15 @@
 // Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "cloud/flock/proto/flock.grpc.pb.h"
 #include "cloud/flock/flock_planner.hpp"
+#include "cloud/flock/proto/flock.grpc.pb.h"
+#include "common/status_or.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb::flock {
@@ -28,13 +30,13 @@ class FlockCoordinator {
   explicit FlockCoordinator(std::vector<std::string> endpoints);
 
   // Load or build sharded databases on all ranks and establish the peer mesh.
-  void PrepareCluster(
+  Status PrepareCluster(
       const std::string& source_db_prefix, const std::string& work_dir,
       const std::vector<std::string>& shard_tables,
       const std::vector<std::pair<std::string, std::string>>& key_shards = {});
 
   // Load pre-built per-rank DB prefixes and establish the peer mesh.
-  void AttachDatabases(const std::vector<std::string>& rank_db_prefixes);
+  Status AttachDatabases(const std::vector<std::string>& rank_db_prefixes);
 
   [[nodiscard]] const FlockPlanner::TableMap& Tables() const { return tables_; }
   [[nodiscard]] uint32_t WorldSize() const {
@@ -42,31 +44,33 @@ class FlockCoordinator {
   }
 
   // Execute a precompiled QueryPlan across all ranks.
-  QueryResult ExecutePlan(const proto::QueryPlan& plan,
-                          const std::string& transfer_mode_override = {});
+  StatusOr<QueryResult> ExecutePlan(
+      const proto::QueryPlan& plan,
+      const std::string& transfer_mode_override = {});
 
   // Compile and execute a catalog SELECT query.
-  QueryResult ExecuteSql(const std::string& sql,
-                         const PlannerOptions& options = {});
+  StatusOr<QueryResult> ExecuteSql(const std::string& sql,
+                                   const PlannerOptions& options = {});
 
   // Compile and execute a 2-table sharded JOIN query.
-  QueryResult ExecuteJoinSql(const std::string& sql,
-                             const PlannerOptions& options = {});
+  StatusOr<QueryResult> ExecuteJoinSql(const std::string& sql,
+                                       const PlannerOptions& options = {});
 
   // Compile and execute a predicate-transfer INT64 join tree query.
-  QueryResult ExecuteTransferSql(const std::string& sql,
-                                 const PlannerOptions& options = {});
+  StatusOr<QueryResult> ExecuteTransferSql(const std::string& sql,
+                                           const PlannerOptions& options = {});
 
   // Gracefully shut down all connected nodes.
   void ShutdownAll();
 
  private:
-  void ConnectTopology();
+  Status ValidateCluster() const;
+  Status ConnectTopology();
 
   std::vector<std::string> endpoints_;
   std::vector<std::unique_ptr<proto::FlockNode::Stub>> stubs_;
   FlockPlanner::TableMap tables_;
-  uint64_t next_attempt_{1};
+  std::atomic<uint64_t> next_attempt_{1};
 };
 
 }  // namespace tinylamb::flock

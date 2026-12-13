@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/container_util.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -1447,7 +1448,7 @@ bool AbsorbSelfSemijoinOneSelect(SelectStatement* stmt,
   }
 
   std::vector<Expression> all_conjs = SplitAndConjuncts(stmt->WhereClause());
-  all_conjs.reserve(all_conjs.size() + stmt->Sources().size());
+  ReserveGeometric(all_conjs, stmt->Sources().size());
   for (const SelectSource& s : stmt->Sources()) {
     if (s.join_condition) {
       for (Expression& jc : SplitAndConjuncts(s.join_condition)) {
@@ -2305,7 +2306,7 @@ bool DeferUniqueDimAfterTopNOneSelect(
   // UNIQUE + NOT NULL on `r2` (e.g. `customer.c_nationkey = nation.n_nationkey`
   // in TPC-H Q10!).
   std::vector<Expression> all_conjs = SplitAndConjuncts(stmt->WhereClause());
-  all_conjs.reserve(all_conjs.size() + stmt->Sources().size());
+  ReserveGeometric(all_conjs, stmt->Sources().size());
   for (const SelectSource& s : stmt->Sources()) {
     for (Expression& jc : SplitAndConjuncts(s.join_condition)) {
       all_conjs.push_back(std::move(jc));
