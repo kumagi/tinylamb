@@ -55,6 +55,7 @@
 
 #include "common/constants.hpp"
 #include "common/dynamic_flat_filter.hpp"
+#include "common/hash.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
@@ -219,11 +220,7 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   [[nodiscard]] bool disabled() const noexcept { return disabled_; }
 
   static uint64_t MixKey(int64_t key) noexcept {
-    auto z = static_cast<uint64_t>(key);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    z ^= z >> 31;
-    return z;
+    return SplitMix64Finalizer(static_cast<uint64_t>(key));
   }
   static uint64_t WordMask(uint64_t z) noexcept {
     return (uint64_t{1} << (z & 63U)) | (uint64_t{1} << ((z >> 6U) & 63U)) |

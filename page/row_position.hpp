@@ -23,6 +23,7 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/hash.hpp"
 #include "common/serdes.hpp"
 
 namespace tinylamb {
@@ -86,12 +87,7 @@ class hash<tinylamb::RowPosition> {
     uint64_t h = target.page_id * 0x9e3779b97f4a7c15ULL;
     h ^= static_cast<uint64_t>(target.slot) + 0x517cc1b727220a95ULL + (h << 6) +
          (h >> 2);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebULL;
-    h ^= h >> 31;
-    return h;
+    return tinylamb::SplitMix64Finalizer(h);
   }
 };
 

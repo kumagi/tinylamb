@@ -34,7 +34,6 @@
 #include "index/lsm_index.hpp"
 #include "index_schema.hpp"
 #include "page/page_manager.hpp"
-#include "table/iterator_base.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"

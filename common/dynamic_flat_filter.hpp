@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/hash.hpp"
+
 namespace tinylamb {
 
 // Dynamic Flat Filter (DFF): A Unified Framework for Scalable and Stable
@@ -89,10 +91,7 @@ class DynamicFlatFilter {
   };
 
   static uint64_t Mix64(uint64_t x) noexcept {
-    x ^= 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+    return SplitMix64Finalizer(x ^ 0x9e3779b97f4a7c15ULL);
   }
 
   [[nodiscard]] static uint64_t PackOverflowTag(uint32_t b,

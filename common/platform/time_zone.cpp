@@ -30,6 +30,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "common/container_util.hpp"
+
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -106,7 +108,7 @@ struct CfRelease {
 bool ZoneFileExistsExactCase(std::string_view name) {
   if (name.empty() || name.front() == '/' || name.back() == '/') return false;
   std::string dir = "/usr/share/zoneinfo";
-  dir.reserve(dir.size() + name.size() + 1);
+  ReserveGeometric(dir, name.size() + 1);
   size_t begin = 0;
   while (begin <= name.size()) {
     const size_t slash = name.find('/', begin);
@@ -882,7 +884,7 @@ std::shared_ptr<const TzifZone> LoadTzifZone(std::string_view name) {
     return nullptr;
   }
   std::string path = "/usr/share/zoneinfo/";
-  path.reserve(path.size() + name.size());
+  ReserveGeometric(path, name.size());
   path.append(name);
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec) || ec) {

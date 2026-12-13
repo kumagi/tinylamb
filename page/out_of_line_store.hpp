@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
 #include "type/out_of_line_ref.hpp"
@@ -351,7 +352,7 @@ class OutOfLineStore {
   // across file open/close/read/write/fsync syscalls or alongside `dir_mu_`.
   mutable std::mutex fd_cache_mu_;
   mutable std::list<uint64_t> fd_lru_;
-  mutable std::unordered_map<uint64_t, FdCacheEntry> fd_cache_;
+  mutable FlatHashMap<uint64_t, FdCacheEntry> fd_cache_;
   std::atomic<size_t> max_cached_fds_{kDefaultMaxCachedSegmentFds};
   mutable std::atomic<uint64_t> fd_cache_hits_{0};
   mutable std::atomic<uint64_t> fd_cache_misses_{0};

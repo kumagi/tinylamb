@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/log_message.hpp"
 #include "common/status_or.hpp"
 #include "page/page_type.hpp"
@@ -683,7 +684,7 @@ class TransactionManager {
   friend class CheckpointManager;
   friend class Transaction;
 
-  std::unordered_map<txn_id_t, Transaction*> active_transactions_;
+  FlatHashMap<txn_id_t, Transaction*> active_transactions_;
   alignas(64) std::atomic<txn_id_t> next_txn_id_{1};
   struct SpilledVersionSegment {
     std::shared_ptr<SpillStore> store;
@@ -964,10 +965,10 @@ class TransactionManager {
   // docs/lock_order.md).
   struct alignas(64) PageChainShard {
     mutable std::mutex mutex;
-    std::unordered_map<page_id_t, uint32_t> counts;
+    FlatHashMap<page_id_t, uint32_t> counts;
   };
   mutable std::array<PageChainShard, kPageChainShardCount> page_chain_shards_{};
-  std::unordered_map<txn_id_t, uint64_t> active_snapshots_;
+  FlatHashMap<txn_id_t, uint64_t> active_snapshots_;
   PageManager* const page_manager_;
   Logger* const logger_;
   RecoveryManager* const recovery_;
@@ -1182,7 +1183,7 @@ class TransactionManager {
     txn_id_t holder{};
     uint64_t since_gen{0};
   };
-  std::unordered_map<txn_id_t, WaitForEdge> wait_for_edges_;
+  FlatHashMap<txn_id_t, WaitForEdge> wait_for_edges_;
   // Cheap sleep predicate for the detector: updated under wait_for_mu_
   // together with the map, read relaxed by the detector. count == 0 implies
   // the map is empty, so the detector can block indefinitely instead of

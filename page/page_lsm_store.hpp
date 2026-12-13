@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
 #include "page/row_page.hpp"
 
@@ -196,10 +197,9 @@ class LsmBlockCache {
   };
   struct CacheKeyHash {
     size_t operator()(const CacheKey& k) const noexcept {
-      uint64_t h = k.run_id * 0x9E3779B97F4A7C15ULL;
-      h ^= static_cast<uint64_t>(k.block_idx) + 0x9E3779B97F4A7C15ULL +
-           (h << 6) + (h >> 2);
-      return static_cast<size_t>(h);
+      return static_cast<size_t>(
+          HashCombine64(k.run_id * 0x9E3779B97F4A7C15ULL,
+                        static_cast<uint64_t>(k.block_idx)));
     }
   };
   struct Entry {
