@@ -25,6 +25,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
@@ -2994,6 +2995,38 @@ TEST(FunctionCallTest, RegexCacheEvictionUtf8SubstrOverflowAndLargeSplit) {
   EXPECT_EQ(split_sub_res.Value().AsStringView().size(), 131072U);
   ASSERT_EQ(split_empty_delim.Value().ArrayElements().size(), 4U);
   EXPECT_EQ(split_empty_delim.Value().ArrayElements()[1], Value("\xC3\xA9"));
+}
+
+TEST(FunctionCallTest, FunctionRegistryO1LookupAndAliasDispatch) {
+  static_assert(LookupScalarFunctionId("round") == ScalarFunctionId::kRound);
+  static_assert(LookupScalarFunctionId("ROUND") == ScalarFunctionId::kRound);
+  static_assert(LookupScalarFunctionId("extract_year") ==
+                ScalarFunctionId::kExtractYear);
+  static_assert(LookupScalarFunctionId("extract_week(monday)") ==
+                ScalarFunctionId::kExtractWeekWithParam);
+  static_assert(LookupScalarFunctionId("extract_custom_part") ==
+                ScalarFunctionId::kExtractOther);
+  static_assert(LookupScalarFunctionId("definitely_not_a_builtin") ==
+                ScalarFunctionId::kUnknown);
+  static_assert(ScalarFunctionName(ScalarFunctionId::kRound) == "round");
+
+  EXPECT_EQ(LookupScalarFunctionId("pow"), ScalarFunctionId::kPow);
+  EXPECT_EQ(LookupScalarFunctionId("power"), ScalarFunctionId::kPower);
+  EXPECT_EQ(LookupScalarFunctionId("safe_divide"),
+            ScalarFunctionId::kSafeDivide);
+
+  const auto p =
+      ExecuteFunction("POWER", {Value(int64_t{2}), Value(int64_t{5})});
+  ASSERT_TRUE(p.HasValue());
+  EXPECT_EQ(p.Value(), Value(32.0));
+
+  const auto ew =
+      ExecuteFunction("extract_week(monday)", {Value::DateFromDays(19723)});
+  ASSERT_TRUE(ew.HasValue());
+  EXPECT_EQ(ew.Value(), Value(int64_t{1}));
+
+  const auto unk = ExecuteFunction("definitely_not_a_builtin", {});
+  EXPECT_FALSE(unk.HasValue());
 }
 
 }  // namespace

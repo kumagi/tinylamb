@@ -1396,9 +1396,11 @@ std::string FormatDoubleShortest(double value) {
       return value.numeric_value.ToString();
 
     case ValueType::kArray: {
-      std::string out = "ARRAY<" + ArrayElementSqlType() + ">[";
+      const std::string prefix = "ARRAY<" + ArrayElementSqlType() + ">[";
       const auto& elements = ArrayElements();
-      out.reserve(out.size() + (elements.size() * 8) + 2);
+      std::string out;
+      out.reserve(prefix.size() + (elements.size() * 8) + 2);
+      out.append(prefix);
       for (size_t i = 0; i < elements.size(); ++i) {
         if (i != 0) {
           out += ", ";

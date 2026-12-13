@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "column_name.hpp"
+#include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/fulltext_analyzer.hpp"
 #include "common/log_message.hpp"

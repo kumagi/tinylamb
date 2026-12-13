@@ -559,7 +559,7 @@ Status MemTable::Sync(std::vector<char>* blob_out,
   if (deleted_out != nullptr) {
     deleted_out->clear();
   }
-  blob_out->reserve(blob_out->size() + (pending * 64));
+  blob_out->reserve(pending * 64);
   key_run_out->reserve(pending);
   row_run_out->reserve(pending);
   // Heap ordering by key. Memcomparable keys sort byte-lexicographically, so

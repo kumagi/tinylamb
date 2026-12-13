@@ -791,9 +791,11 @@ std::string EncodeStructMemberText(const Value& value) {
   if (value.type == ValueType::kArray || value.type == ValueType::kStruct) {
     return json_text::ToJsonText(value);
   }
-  std::string out = value.AsString();
-  out.reserve(out.size() + 2);
-  out.insert(out.begin(), '"');
+  const auto& raw = value.AsString();
+  std::string out;
+  out.reserve(raw.size() + 2);
+  out.push_back('"');
+  out.append(raw);
   out.push_back('"');
   return out;
 }
