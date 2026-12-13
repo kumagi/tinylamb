@@ -67,6 +67,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_AGG_COLUMN_PEEK` | Integer peek compares inside aggregation input. |
 | `TINYLAMB_ENABLE_ZIPPY_TOPK` / `TINYLAMB_DISABLE_ZIPPY_TOPK` | Opt-in (default OFF) A/B hatch (`executor/detail/zippy_topk_agg.cpp`, `executor/detail/partitioned_aggregate_topk.cpp`, `executor/detail/typed_stream_aggregate_dict.cpp`): `TINYLAMB_ENABLE_ZIPPY_TOPK` enables Zippy L1-resident Top-K aggregation unless overridden by `TINYLAMB_DISABLE_ZIPPY_TOPK`. |
 | `TINYLAMB_DISABLE_TLCS_DIRECT_COL_READ` | Presence-based A/B hatch (`executor/detail/partitioned_aggregate_topk.cpp`): when set to any value (including `0` or empty string), disables direct TLCS column decoding in `TryRunZippyTopKAggregate`. |
+| `TINYLAMB_STRICT_SERIAL_DOUBLE_AGG` | Opt-in (default OFF) A/B hatch (`executor/detail/typed_stream_aggregate.cpp`): when set to a truthy value (`1`/`true`/`on`), forces single-threaded sequential `SUM(DOUBLE)` / `AVG(DOUBLE)` aggregation instead of deterministic worker-level Neumaier compensated parallel summation. |
 
 ## Executor / planner A-B hatches (scan / filter / join)
 

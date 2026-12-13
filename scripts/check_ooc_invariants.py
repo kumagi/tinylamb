@@ -118,7 +118,6 @@ DEFAULT_ALLOWLIST = {
     ("executor/hash_join.cpp", "read_all_rows"): 17,
     ("executor/window.cpp", "read_all_rows"): 1,
     ("executor/detail/ooc/chunk_codec.cpp", "grant_blind_rows"): 1,  # local DataChunk sub in codec splitter
-    ("executor/detail/pipeline/pipeline_ops.cpp", "grant_blind_rows"): 1,  # BLD-08: previously masked by Reserve()/reserve()
 }
 
 
