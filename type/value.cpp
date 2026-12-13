@@ -1709,6 +1709,26 @@ bool Value::EqualsSlow(const Value& rhs) const {
       }
       return rhs.value.numeric_value.CompareWithDouble(value.double_value) == 0;
     }
+    if (type == ValueType::kInt64 && rhs.type == ValueType::kDouble) {
+      if (std::isnan(rhs.value.double_value)) {
+        return false;
+      }
+      const Numeric128 iv_num =
+          IsUnsigned() ? Numeric128::FromUint64(
+                             static_cast<uint64_t>(value.int_value), 0)
+                       : Numeric128::FromInt64(value.int_value, 0);
+      return iv_num.CompareWithDouble(rhs.value.double_value) == 0;
+    }
+    if (type == ValueType::kDouble && rhs.type == ValueType::kInt64) {
+      if (std::isnan(value.double_value)) {
+        return false;
+      }
+      const Numeric128 iv_num =
+          rhs.IsUnsigned() ? Numeric128::FromUint64(
+                                 static_cast<uint64_t>(rhs.value.int_value), 0)
+                           : Numeric128::FromInt64(rhs.value.int_value, 0);
+      return iv_num.CompareWithDouble(value.double_value) == 0;
+    }
     return false;
   }
   switch (type) {

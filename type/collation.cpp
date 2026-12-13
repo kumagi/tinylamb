@@ -90,7 +90,8 @@ std::string FoldCaseForCollation(std::string_view s) { return AsciiToLower(s); }
 
 Value ApplyCollation(const Value& value, Collation collation) {
   if (collation != Collation::kCaseInsensitive ||
-      value.type != ValueType::kVarChar || value.IsInterval()) {
+      value.type != ValueType::kVarChar || value.IsInterval() ||
+      value.IsJson()) {
     return value;
   }
   // The tag rides along so a folded value still reports its collator to
@@ -181,7 +182,7 @@ int CompareWithCollation(const Value& left, const Value& right) {
 int CompareUnderCollation(const Value& left, const Value& right,
                           Collation collation) {
   if (collation != Collation::kCaseInsensitive || left.IsInterval() ||
-      right.IsInterval()) {
+      right.IsInterval() || left.IsJson() || right.IsJson()) {
     return CompareForOrderBy(left, right);
   }
   // Only a VARCHAR pair can be folded; every other shape (including the
@@ -206,7 +207,8 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
   }
   if (ResolveCollation(left, right) == Collation::kCaseInsensitive &&
       left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
-      !left.IsInterval() && !right.IsInterval()) {
+      !left.IsInterval() && !right.IsInterval() && !left.IsJson() &&
+      !right.IsJson()) {
     const std::string_view lhs = left.value.varchar_value;
     const std::string_view rhs = right.value.varchar_value;
     if (lhs.size() != rhs.size()) {
@@ -236,7 +238,8 @@ Collation EffectiveSortCollation(Collation key, const Value& value) {
 }  // namespace
 
 Status SortKeyOrder::Observe(const Value& value) {
-  if (value.type != ValueType::kVarChar || value.IsInterval()) {
+  if (value.type != ValueType::kVarChar || value.IsInterval() ||
+      value.IsJson()) {
     return Status::kSuccess;
   }
   const Collation effective = EffectiveSortCollation(collation_, value);

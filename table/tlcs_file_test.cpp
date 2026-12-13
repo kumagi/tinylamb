@@ -4912,9 +4912,12 @@ TEST(TlcsFileTest,
   StatusOr<std::unique_ptr<Database>> reopened = Database::Create(prefix);
   ASSERT_FALSE(reopened.HasValue());
   EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
-  EXPECT_FALSE(std::filesystem::exists(tlcs_path));
+  // DB-02: Once row pages are columnar stubs, `.tlcs` is the sole primary copy
+  // of the table data and must be preserved on disk on version mismatch.
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
 
   std::error_code ec;
+  std::filesystem::remove(tlcs_path, ec);
   for (const auto& suffix : {".db", ".log", ".log.meta", ".last_checkpoint"}) {
     std::filesystem::remove(prefix + suffix, ec);
   }
@@ -5398,6 +5401,7 @@ TEST(TlcsFileTest, BlockMatchesZoneMapsPrunesByExtraRuntimeFilters) {
 }
 
 TEST(TlcsFileTest, AlpDoubleEncodingCompactsScansAndPointReadsBitExact) {
+  ScopedEnvVar enable_alp("TINYLAMB_ENABLE_ALP_DOUBLE", "1");
   for (const bool disable_pax : {false, true}) {
     ScopedEnvVar pax_guard("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING",
                            disable_pax ? "1" : "0");
@@ -5639,6 +5643,97 @@ TEST(TlcsFileTest, OnPair16EncodingCompactsScansSelectedRowsAndPointReads) {
   }
 
   reopened->DeleteAll();
+}
+
+TEST(TlcsFileTest, DefaultCompactionPrefersPaxNativeOverOptInCodecs) {
+  const std::string prefix = "tlcs_default_pax_" + RandomString();
+  constexpr int64_t kRows = 4096;
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  Schema sc("default_pax_t", {Column("id", ValueType::kInt64),
+                              Column("price", ValueType::kDouble),
+                              Column("payload", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "default_pax_t"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const double price = (static_cast<double>(i % 10000) * 0.01) + 1.0;
+      std::string payload = "tenant_" + std::to_string(i % 17) + "/item_" +
+                            std::to_string(100000 + i) + "/seg_" +
+                            std::to_string((i * 31) % 997);
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i * 3), Value(price),
+                                               Value(std::move(payload))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "default_pax_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "default_pax_t"));
+  std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_GT(tlcs->BlockCount(), 0U);
+
+  size_t int_pax_blocks = 0;
+  size_t dbl_pax_blocks = 0;
+  for (uint32_t g = 0; g < tlcs->DirGroupCount(); ++g) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                          tlcs->GetDirGroup(g));
+    for (const auto& blk : dg->blocks) {
+      EXPECT_NE(blk.columns[0].encoding, TlcsColumnEncoding::kFastLanesFor);
+      EXPECT_NE(blk.columns[1].encoding, TlcsColumnEncoding::kAlpDouble);
+      EXPECT_NE(blk.columns[2].encoding, TlcsColumnEncoding::kOnPair16);
+      if (blk.columns[0].encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
+        ++int_pax_blocks;
+      }
+      if (blk.columns[1].encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
+        ++dbl_pax_blocks;
+      }
+    }
+  }
+  EXPECT_GT(int_pax_blocks, 0U);
+  EXPECT_GT(dbl_pax_blocks, 0U);
+
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest, StructColumnTableCompactionReturnsNotImplemented) {
+  const std::string prefix = "tlcs_struct_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  Schema sc("struct_tbl", {Column("id", ValueType::kInt64),
+                           Column("payload", ValueType::kStruct)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "struct_tbl"));
+    const Value s = Value::Struct({{"k", Value(int64_t{7})}});
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), s})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    EXPECT_EQ(db->CompactTableToTlcs(ctx, "struct_tbl"),
+              Status::kNotImplemented);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "struct_tbl"));
+  EXPECT_EQ(tbl.GetBackingTlcsStore(), nullptr);
+  Iterator it = tbl.BeginFullScan(rctx.txn_);
+  ASSERT_TRUE(it.IsValid());
+  EXPECT_EQ((*it)[0], Value(int64_t{1}));
+  EXPECT_EQ((*it)[1], Value::Struct({{"k", Value(int64_t{7})}}));
+
+  db->DeleteAll();
 }
 
 }  // namespace

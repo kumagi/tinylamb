@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -3830,24 +3831,41 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
     return StatusError(StatusCode::kInvalidArgument,
                        "database storage is closed");
   }
+  // Sweep already-obsolete MVCC versions BEFORE capturing the commit-epoch
+  // watermark and opening the GC mark snapshot so dead pre-images from prior
+  // updates can be reclaimed while concurrent writers during marking stay
+  // pinned until marking completes.
+  if (storage_->tm_ != nullptr) {
+    storage_->tm_->SweepCommittedVersionChains();
+  }
   // Capture the commit-epoch watermark BEFORE starting the mark scan so any
   // out-of-line values committed concurrently during the scan are treated as
   // implicitly live by CompactForGc.
   const uint64_t gc_cutoff_epoch =
       storage_->pm_->GetOutOfLineStore().CurrentCommitEpoch();
 
-  // 1. Mark all OutOfLineValueIds reachable from retained MVCC version chains
-  //    and from committed rows of every catalog table (including evicted blocks
-  //    faulted in via GetPage).
+  // 1. Mark all OutOfLineValueIds reachable from committed rows of every
+  //    catalog table (including evicted blocks faulted in via GetPage) and from
+  //    retained MVCC version chains.
+  //
+  //    Keep `ctx` (a read-only snapshot) alive across BOTH the CommittedPacked
+  //    table scan and the post-scan VisitLiveVersionImages pass: if a
+  //    concurrent writer updates/deletes a row after marking starts and before
+  //    GC reaches its page, its pre-image moves into the MVCC version chain and
+  //    cannot be swept while `ctx` holds a snapshot predating that commit.
+  //    Visiting live version images AFTER the table scan therefore closes the
+  //    VisitLiveVersionImages -> CommittedPacked TOCTOU window (DB-01).
   std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live_ids;
-  if (storage_->tm_ != nullptr) {
-    storage_->tm_->SweepCommittedVersionChains();
-    storage_->tm_->VisitLiveVersionImages([&](std::string_view raw_image) {
-      ScanOutOfLineRefsFromRowImage(raw_image, &live_ids);
-    });
-  }
   {
     TransactionContext ctx = BeginReadOnlyContext();
+    if (storage_->tm_ != nullptr) {
+      storage_->tm_->VisitLiveVersionImages([&](std::string_view raw_image) {
+        ScanOutOfLineRefsFromRowImage(raw_image, &live_ids);
+      });
+    }
+    if (before_ool_gc_table_scan_hook_for_test_) {
+      before_ool_gc_table_scan_hook_for_test_();
+    }
     // Enumerate the catalog directly (not TryListTables, which skips TEMP
     // tables for SQL listing semantics) so committed temp-table rows' OOL
     // values are marked live and never reclaimed by CompactForGc.
@@ -3868,11 +3886,21 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
         return tbl_or.GetStatus();
       }
       const std::shared_ptr<Table>& tbl = tbl_or.Value();
+      StatusOr<TableLease> lease = tbl->AcquireLease(ctx.txn_.ID());
+      if (!lease.HasValue()) {
+        if (lease.GetStatus() == Status::kNotExists) {
+          continue;
+        }
+        // Fail safely instead of skipping a quiescing table whose drop or
+        // compaction might abort and still depend on its OOL blobs.
+        return lease.GetStatus();
+      }
+      std::unordered_set<page_id_t> visited;
       page_id_t pid = tbl->FirstPageId();
-      while (pid != 0) {
+      while (pid != 0 && visited.insert(pid).second) {
         ASSIGN_OR_RETURN(PageRef, ref,
                          storage_->pm_->GetPage(pid, /*shared=*/true));
-        if (ref.IsNull()) {
+        if (ref.IsNull() || ref->Type() != PageType::kRowPage) {
           break;
         }
         const RowPage& rp = ref->body.row_page;
@@ -3896,6 +3924,11 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
         pid = rp.committed_next_page_id_ != 0 ? rp.committed_next_page_id_
                                               : rp.next_page_id_;
       }
+    }
+    if (storage_->tm_ != nullptr) {
+      storage_->tm_->VisitLiveVersionImages([&](std::string_view raw_image) {
+        ScanOutOfLineRefsFromRowImage(raw_image, &live_ids);
+      });
     }
   }
 
@@ -4283,14 +4316,17 @@ Status Database::ReconcileVersionMismatchedTlcsOnOpen() {
       }
     }
     if (!restored_backup) {
-      std::error_code rm_ec;
-      std::filesystem::remove(path, rm_ec);
+      // Once row pages have been replaced by columnar stubs, `.tlcs` is the
+      // sole primary copy of the table data (not rebuildable derived cache).
+      // Never delete it on format version mismatch: preserve the file on disk
+      // and return an explicit error so the database can still be opened with a
+      // matching binary version or migrated cleanly (DB-02).
       return StatusError(
           StatusCode::kCorrupt,
           "TLCS file " + path +
               " has incompatible format version and table pages are columnar "
-              "stubs (cannot rebuild from row pages); reload database per "
-              "ADR-0011");
+              "stubs (cannot rebuild from row pages); file preserved on disk "
+              "— reopen with matching binary version or reload database");
     }
   }
   return Status::kSuccess;
@@ -4430,14 +4466,14 @@ Status Database::MaybeAttachBackingTlcs(Table& table) {
     }
     if (tlcs == nullptr && open_failed) {
       if (version_mismatch) {
-        std::error_code rm_ec;
-        std::filesystem::remove(path, rm_ec);
+        // Stub pages carry no inline row data, so `.tlcs` is the sole primary
+        // copy of this table. Never unlink it on version mismatch (DB-02).
         return StatusError(
             StatusCode::kCorrupt,
             "TLCS file " + path +
                 " has incompatible format version and table pages are columnar "
-                "stubs (cannot rebuild from row pages); reload database per "
-                "ADR-0011");
+                "stubs (cannot rebuild from row pages); file preserved on disk "
+                "— reopen with matching binary version or reload database");
       }
       return open_status;
     }
@@ -4573,10 +4609,10 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   static std::atomic<uint64_t> compaction_temp_seq{0};
   const uint64_t attempt_seq =
       compaction_temp_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::string temp_path =
-      final_path + ".tmp." + std::to_string(attempt_seq);
-  const std::string backup_path =
-      final_path + ".bak." + std::to_string(attempt_seq);
+  const std::string attempt_tag =
+      std::to_string(platform::GetPid()) + "." + std::to_string(attempt_seq);
+  const std::string temp_path = final_path + ".tmp." + attempt_tag;
+  const std::string backup_path = final_path + ".bak." + attempt_tag;
 
   if (ctx.txn_.IsReadOnly() && tbl.IndexCount() > 0) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -4923,9 +4959,13 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
       std::filesystem::remove(backup_path, link_ec);
       link_ec.clear();
       std::filesystem::create_hard_link(final_path, backup_path, link_ec);
-      if (!link_ec) {
-        backup_guard.has_backup = true;
+      if (link_ec) {
+        return StatusError(StatusCode::kIOError,
+                           "failed to create pre-compaction backup link " +
+                               backup_path + " for " + final_path + ": " +
+                               link_ec.message());
       }
+      backup_guard.has_backup = true;
     }
   }
 
@@ -4939,6 +4979,23 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     return rename_st;
   }
 
+  // Open and validate the published `.tlcs` file BEFORE mutating the in-memory
+  // page chain into columnar stubs (DB-02). If opening fails here, the old
+  // row-page chain is still intact and `backup_guard` reverts `final_path`
+  // cleanly (or we remove the newly created file when none existed before).
+  temp_tlcs.reset();
+  {
+    auto opened_or = TlcsFile::Open(final_path, tbl.GetSchema());
+    if (!opened_or.HasValue()) {
+      if (!backup_guard.has_backup) {
+        std::error_code rm_ec;
+        std::filesystem::remove(final_path, rm_ec);
+      }
+      return opened_or.GetStatus();
+    }
+    opened = opened_or.MoveValue();
+  }
+
   compaction_lsn = std::max(compaction_lsn, storage_->logger_->BufferedLSN());
   ASSIGN_OR_RETURN(
       std::vector<page_id_t>, stub_pids,
@@ -4950,22 +5007,25 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   if (compact_ctx.has_value() && compact_ctx->txn_.HasLogRecord()) {
     Status commit_st = compact_ctx->txn_.PreCommit();
     for (int retry = 0;
-         commit_st == Status::kConflicts && retry < 8 && temp_tlcs != nullptr;
+         commit_st == Status::kConflicts && retry < 16 && opened != nullptr;
          ++retry) {
       // Stubs are already installed in memory; abort the conflicted rebuild
       // transaction and retry index reconstruction under a fresh internal txn.
+      std::this_thread::yield();
       compact_ctx.reset();
       compact_ctx.emplace(BeginContext());
-      commit_st = rebuild_indexes(compact_ctx->txn_, *temp_tlcs);
+      commit_st = rebuild_indexes(compact_ctx->txn_, *opened);
       if (commit_st.ok() && compact_ctx->txn_.HasLogRecord()) {
         commit_st = compact_ctx->txn_.PreCommit();
       }
     }
     if (!commit_st.ok()) {
-      // Stubs are already installed globally in memory and cannot be rolled
-      // back; returning with uncommitted index rebuilds would leave secondary
-      // indexes pointing at pre-compaction (pid, slot) positions and silently
-      // corrupt index scans. Fail-stop instead of exposing diverged state.
+      // Invariant (DB-02): PageManager::ReplaceTableChainWithColumnarStubs is
+      // currently irreversible in memory without a rollback API; returning with
+      // uncommitted index rebuilds would leave secondary indexes pointing at
+      // pre-compaction (pid, slot) positions and silently corrupt index scans.
+      // Preserve the published `.tlcs` + `.bak.*` files on disk and fail-stop
+      // so WAL/checkpoint recovery restores consistent pre-compaction state.
       pending.KeepTempFileOnDisk();
       LOG(FATAL) << "TLCS compaction failed to commit secondary index rebuild "
                     "after installing columnar stubs: "
@@ -4975,28 +5035,10 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   }
   incarnation->BumpLayoutGeneration();
 
-  // Release any old mmap/store reservation before mapping the new `.tlcs`
-  // file.
+  // Release any old mmap/store reservation now that the new file is validated
+  // and stubs + secondary indexes are committed.
   tbl.SetBackingTLCSStore(nullptr);
   existing_tlcs.reset();
-
-  // The finalized file was renamed before the stubs were installed; a reopen
-  // failure must keep it on disk for recovery instead of deleting it through
-  // the destructor. When temp_tlcs is already open for final_path, reuse it
-  // instead of failing after stubs and rebuilt indexes are committed.
-  auto opened_or = TlcsFile::Open(final_path, tbl.GetSchema());
-  if (!opened_or.HasValue()) {
-    pending.KeepTempFileOnDisk();
-    if (temp_tlcs != nullptr) {
-      opened = std::move(temp_tlcs);
-    } else {
-      std::scoped_lock attach_lock(tlcs_attach_mu_);
-      tlcs_probed_pids_.erase(tbl.FirstPageId());
-      return opened_or.GetStatus();
-    }
-  } else {
-    opened = opened_or.MoveValue();
-  }
 
   tbl.SetBackingTLCSStore(opened);
   {

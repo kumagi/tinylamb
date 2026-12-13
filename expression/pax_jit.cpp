@@ -642,6 +642,19 @@ ParsedVarcharDict ParseVarcharDict(const RegionSlice& reg) {
   return out;
 }
 
+std::atomic<uint8_t> g_inject_parallel_failure_code{
+    static_cast<uint8_t>(StatusCode::kSuccess)};
+
+Status RunPaxParallelTasks(size_t nworkers,
+                           const std::function<void(size_t)>& fn) {
+  const auto injected = static_cast<StatusCode>(
+      g_inject_parallel_failure_code.load(std::memory_order_relaxed));
+  if (injected != StatusCode::kSuccess) [[unlikely]] {
+    return StatusError(injected, "injected PAX JIT parallel task failure");
+  }
+  return RunParallelTasks(nworkers, fn);
+}
+
 #ifdef TINYLAMB_HAS_LLVM
 
 llvm::Function* IntrinsicDecl(llvm::Module* module, llvm::Intrinsic::ID id,
@@ -707,7 +720,11 @@ std::unique_ptr<llvm::orc::LLJIT> CompileModuleO3(
     return nullptr;
   }
   module->setDataLayout((*machine)->createDataLayout());
+#if LLVM_VERSION_MAJOR >= 21
   module->setTargetTriple(target->getTargetTriple());
+#else
+  module->setTargetTriple(target->getTargetTriple().str());
+#endif
   for (auto& fn : *module) {
     if (!fn.isDeclaration()) {
       fn.addFnAttr("target-cpu", target->getCPU());
@@ -7762,10 +7779,10 @@ FusedQ6BitWeaveFn GetFusedQ6BitWeaveKernel(uint8_t w_sd, uint8_t w_d0,
 // Accumulates exact integer mantissas per group (64B = 1 cache line per slot,
 // zero sitofp / fdiv inside the row loop) and scales once per group per RG.
 struct alignas(16) Q1IntSlot {
-  int64_t sum_qty{0};   // offset 0
-  int64_t sum_ext{0};   // offset 8
-  int64_t sum_disc{0};  // offset 16
-  int64_t count{0};     // offset 24
+  int64_t sum_qty{0};     // offset 0
+  int64_t sum_ext{0};     // offset 8
+  int64_t sum_disc{0};    // offset 16
+  int64_t count{0};       // offset 24
   __int128_t sum_dp{0};   // offset 32
   __int128_t sum_chg{0};  // offset 48
 };
@@ -8526,12 +8543,10 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregate(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
+  if (const Status st = RunPaxParallelTasks(nworkers, std::ref(run_worker));
+      !st.ok()) {
+    res.status = st;
+    return res;
   }
 
   for (const auto& a : accs) {
@@ -8705,12 +8720,11 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
+  if (const Status st = RunPaxParallelTasks(nworkers, std::ref(run_worker));
+      !st.ok()) {
+    res.status = st;
+    res.stats.rgs_fallback = rg_count;
+    return res;
   }
 
   std::map<std::pair<std::string, std::string>, PaxJitQ1DoubleGroup> merged;
@@ -8887,12 +8901,10 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndices(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
+  if (const Status st = RunPaxParallelTasks(nworkers, std::ref(run_worker));
+      !st.ok()) {
+    res.status = st;
+    return res;
   }
 
   size_t total_out = 0;
@@ -11072,12 +11084,10 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
+  if (const Status st = RunPaxParallelTasks(nworkers, std::ref(run_worker));
+      !st.ok()) {
+    res.status = st;
+    return res;
   }
   for (const auto& w : workers) {
     res.count += w.count;
@@ -11085,6 +11095,12 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
     res.stats.Merge(w.stats);
   }
   return res;
+}
+
+void PaxCompressedJit::SetInjectParallelFailureForTest(
+    StatusCode code) noexcept {
+  g_inject_parallel_failure_code.store(static_cast<uint8_t>(code),
+                                       std::memory_order_relaxed);
 }
 
 PaxJitDecompressionTelemetry
@@ -11361,12 +11377,10 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
+  if (const Status st = RunPaxParallelTasks(nworkers, std::ref(run_worker));
+      !st.ok()) {
+    res.status = st;
+    return res;
   }
   size_t total_out = 0;
   for (const auto& w : workers) {
@@ -13050,15 +13064,25 @@ using StarJoinKernelFn = void (*)(uint32_t n, const StarJoinRuntimeArgs* args,
                                   uint64_t* matched_out,
                                   uint8_t* non_finite_out);
 
+#ifdef TINYLAMB_HAS_LLVM
 struct StarJoinKernelEntry {
   std::unique_ptr<llvm::orc::LLJIT> jit;
   StarJoinKernelFn fn{nullptr};
 };
+#endif
 
 StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
-  static std::mutex mu;
-  static std::map<StarJoinKernelKey, std::shared_ptr<StarJoinKernelEntry>>
-      cache;
+#ifndef TINYLAMB_HAS_LLVM
+  (void)key;
+  return nullptr;
+#else
+  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
+  // static-destruction ordering SIGSEGV (JIT-03).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& mu = *new std::mutex;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& cache =
+      *new std::map<StarJoinKernelKey, std::shared_ptr<StarJoinKernelEntry>>;
   std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
@@ -13797,6 +13821,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
   }
   cache.emplace(key, entry_ptr);
   return entry_ptr->fn;
+#endif
 }
 
 struct StarJitColSlot {
@@ -17320,9 +17345,13 @@ struct DictDisjKernelEntry {
 };
 
 DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
-  static std::mutex mu;
-  static std::map<DictDisjKernelKey, std::shared_ptr<DictDisjKernelEntry>>
-      cache;
+  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
+  // static-destruction ordering SIGSEGV (JIT-03).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& mu = *new std::mutex;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& cache =
+      *new std::map<DictDisjKernelKey, std::shared_ptr<DictDisjKernelEntry>>;
   std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second ? it->second->fn : nullptr;
@@ -18258,11 +18287,15 @@ llvm::Value* EmitClampCode64(llvm::IRBuilder<>& b, llvm::Value* code64,
 }
 
 DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
-  static std::mutex mu;
-  static std::unordered_map<DictGroupAggKernelKey,
-                            std::shared_ptr<DictGroupAggKernelEntry>,
-                            DictGroupAggKernelKeyHash>
-      cache;
+  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
+  // static-destruction ordering SIGSEGV (JIT-03).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& mu = *new std::mutex;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& cache =
+      *new std::unordered_map<DictGroupAggKernelKey,
+                              std::shared_ptr<DictGroupAggKernelEntry>,
+                              DictGroupAggKernelKeyHash>;
 
   std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
@@ -18468,11 +18501,15 @@ struct DictRadixCountEntry {
 };
 
 DictRadixCountFn GetDictRadixCountKernel(const DictRadixCountKey& key) {
-  static std::mutex mu;
-  static std::unordered_map<DictRadixCountKey,
-                            std::shared_ptr<DictRadixCountEntry>,
-                            DictRadixCountKeyHash>
-      cache;
+  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
+  // static-destruction ordering SIGSEGV (JIT-03).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& mu = *new std::mutex;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& cache =
+      *new std::unordered_map<DictRadixCountKey,
+                              std::shared_ptr<DictRadixCountEntry>,
+                              DictRadixCountKeyHash>;
 
   std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
@@ -18602,11 +18639,15 @@ struct DictRadixScatterEntry {
 };
 
 DictRadixScatterFn GetDictRadixScatterKernel(const DictRadixScatterKey& key) {
-  static std::mutex mu;
-  static std::unordered_map<DictRadixScatterKey,
-                            std::shared_ptr<DictRadixScatterEntry>,
-                            DictRadixScatterKeyHash>
-      cache;
+  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
+  // static-destruction ordering SIGSEGV (JIT-03).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& mu = *new std::mutex;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& cache =
+      *new std::unordered_map<DictRadixScatterKey,
+                              std::shared_ptr<DictRadixScatterEntry>,
+                              DictRadixScatterKeyHash>;
 
   std::scoped_lock lock(mu);
   if (auto it = cache.find(key); it != cache.end()) {
@@ -18980,11 +19021,15 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
   using ValEnc = PaxCompressedJit::CollapsedProbeAggSpec::ValEncoding;
   using Args = PaxCompressedJit::CollapsedProbeAggArgs;
 
-  static std::mutex mu;
-  static std::unordered_map<PaxCompressedJit::CollapsedProbeAggSpec,
-                            std::shared_ptr<CollapsedProbeAggEntry>,
-                            CollapsedProbeAggSpecHash>
-      cache;
+  // Intentionally leaked process-lifetime mutex & cache to avoid LLVM ORC
+  // static-destruction ordering SIGSEGV (JIT-03).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& mu = *new std::mutex;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto& cache =
+      *new std::unordered_map<PaxCompressedJit::CollapsedProbeAggSpec,
+                              std::shared_ptr<CollapsedProbeAggEntry>,
+                              CollapsedProbeAggSpecHash>;
 
   std::scoped_lock lock(mu);
   if (auto it = cache.find(spec); it != cache.end()) {

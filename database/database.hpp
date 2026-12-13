@@ -267,6 +267,9 @@ class Database final : public CatalogReader {
   StatusOr<OutOfLineGcResult> CollectOutOfLineGarbage(
       size_t move_budget_bytes = OutOfLineStore::kDefaultGcMoveBudget,
       const std::unordered_set<uint64_t>& extra_pinned_segments = {});
+  void SetBeforeOolGcTableScanHookForTest(std::function<void()> hook) {
+    before_ool_gc_table_scan_hook_for_test_ = std::move(hook);
+  }
 
   // Compacts `schema_name`'s committed RowPage chain into an immutable `.tlcs`
   // columnar file alongside `<db>.db` and replaces the in-memory pages with
@@ -407,6 +410,7 @@ class Database final : public CatalogReader {
   std::atomic<uint64_t> schema_epoch_{0};
   std::atomic<uint64_t> last_catalog_commit_ts_{0};
   std::atomic<bool> auto_tlcs_in_progress_{false};
+  std::function<void()> before_ool_gc_table_scan_hook_for_test_;
 
   bool TryAutoCompactTable(TransactionContext& ctx,
                            std::string_view schema_name);

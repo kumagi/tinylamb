@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/status_or.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 
 namespace tinylamb {
@@ -170,6 +171,7 @@ struct PaxJitDoubleAggResult {
   uint64_t count{0};
   double sum{0.0};
   PaxJitStats stats;
+  Status status{Status::kSuccess};
 };
 
 struct PaxJitQ1DoubleGroup {
@@ -186,11 +188,13 @@ struct PaxJitQ1DoubleGroup {
 struct PaxJitQ1DoubleResult {
   std::vector<PaxJitQ1DoubleGroup> groups;
   PaxJitStats stats;
+  Status status{Status::kSuccess};
 };
 
 struct PaxJitFilterRowsResult {
   std::vector<uint32_t> row_indices;
   PaxJitStats stats;
+  Status status{Status::kSuccess};
 };
 
 // Zero-copy view of one compressed column block from `.tlcs` mmap
@@ -654,11 +658,13 @@ class PaxCompressedJit {
     std::array<DictDisjBranchRef, kMaxBranches> branches{};
     ValEncoding val_encoding{ValEncoding::kNone};
     int64_t val_base{0};
-    const uint8_t* val_ptr{nullptr};    // flat i64, FoR u8/u16/u32, or narrow dict codes
-    const uint8_t* val_nulls{nullptr};  // optional byte-per-row (non-zero = NULL)
-    const int64_t* val_dict{nullptr};   // for kNarrowDictI64
-    uint32_t val_dict_size{0};          // for kNarrowDictI64
-    bool sum_needs_i128{false};         // true if sum may overflow signed int64
+    const uint8_t* val_ptr{
+        nullptr};  // flat i64, FoR u8/u16/u32, or narrow dict codes
+    const uint8_t* val_nulls{
+        nullptr};  // optional byte-per-row (non-zero = NULL)
+    const int64_t* val_dict{nullptr};  // for kNarrowDictI64
+    uint32_t val_dict_size{0};         // for kNarrowDictI64
+    bool sum_needs_i128{false};        // true if sum may overflow signed int64
   };
 
   struct DictDisjScalarAggResult {
@@ -674,11 +680,12 @@ class PaxCompressedJit {
       uint32_t row_count, const DictDisjScalarAggSpec& spec,
       DictDisjScalarAggResult* out);
 
-  // Evaluates a VARCHAR predicate directly over a serialized `kPaxNativeVarChar`
-  // block (`kConst`, `kDict`, `kOpDict`, `kPlain`, `kDStream`) without
-  // materializing full-block row strings, writing 0/1 per row into `mask_out`
-  // (sized to `row_count`). If `contains_dfa != nullptr`, `kDStream` sub-regions
-  // use the lifted compressed-domain Shift-And DFA without expanding strings.
+  // Evaluates a VARCHAR predicate directly over a serialized
+  // `kPaxNativeVarChar` block (`kConst`, `kDict`, `kOpDict`, `kPlain`,
+  // `kDStream`) without materializing full-block row strings, writing 0/1 per
+  // row into `mask_out` (sized to `row_count`). If `contains_dfa != nullptr`,
+  // `kDStream` sub-regions use the lifted compressed-domain Shift-And DFA
+  // without expanding strings.
   using VarCharMatchFn = bool (*)(const void* ctx, std::string_view sv);
   [[nodiscard]] static bool MatchPaxNativeVarCharBlock(
       std::span<const uint8_t> raw_bytes, uint32_t row_count,
@@ -696,14 +703,17 @@ class PaxCompressedJit {
   static_assert(sizeof(DictGroupAggSlot) == 16);
 
   struct DictGroupAggSpec {
-    uint8_t code_bytes{4};        // 1, 2, or 4 bytes per input dictionary code
-    bool has_val{true};           // true = COUNT(*) + SUM(int64), false = COUNT(*) only
-    bool has_allowed{false};      // true = check `allowed[code] != 0`
-    bool emit_prefetch{true};     // true = emit llvm.prefetch 16 rows ahead
-    uint32_t null_code{0};        // codes >= null_code clamp to null_code
-    uint32_t partition_bits{0};   // 0 for direct agg; 1..8 (P = 1 << bits) for radix
-    uint32_t partition_shift{0};  // part = code >> shift; local = code & ((1<<shift)-1)
-    uint8_t local_code_bytes{2};  // 2 (uint16_t) or 4 (uint32_t) for radix scatter/part
+    uint8_t code_bytes{4};  // 1, 2, or 4 bytes per input dictionary code
+    bool has_val{true};  // true = COUNT(*) + SUM(int64), false = COUNT(*) only
+    bool has_allowed{false};   // true = check `allowed[code] != 0`
+    bool emit_prefetch{true};  // true = emit llvm.prefetch 16 rows ahead
+    uint32_t null_code{0};     // codes >= null_code clamp to null_code
+    uint32_t partition_bits{
+        0};  // 0 for direct agg; 1..8 (P = 1 << bits) for radix
+    uint32_t partition_shift{
+        0};  // part = code >> shift; local = code & ((1<<shift)-1)
+    uint8_t local_code_bytes{
+        2};  // 2 (uint16_t) or 4 (uint32_t) for radix scatter/part
   };
 
   // Non-atomic AoS LLVM-JIT dictionary GROUP BY aggregation over `row_count`
@@ -714,9 +724,11 @@ class PaxCompressedJit {
 
   // Radix Partitioning Pass 1a (Count): counts rows per partition
   // `p = min(code, null_code) >> spec.partition_shift` into `counts[P]`.
-  [[nodiscard]] static bool DictRadixCountChunk(
-      uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
-      const uint8_t* allowed, uint32_t* counts);
+  [[nodiscard]] static bool DictRadixCountChunk(uint32_t row_count,
+                                                const DictGroupAggSpec& spec,
+                                                const uint8_t* codes,
+                                                const uint8_t* allowed,
+                                                uint32_t* counts);
 
   // Radix Partitioning Pass 1b (Scatter): scatters `(local_code, val)` into
   // partition buffers using `offsets[P]` (incremented in place).
@@ -851,6 +863,10 @@ class PaxCompressedJit {
   [[nodiscard]] static PaxJitDecompressionTelemetry
   GetDecompressionTelemetry() noexcept;
   static void ResetDecompressionTelemetry() noexcept;
+
+  // Test-only failure injection for parallel PAX JIT workers (Status::kSuccess
+  // clears injection).
+  static void SetInjectParallelFailureForTest(StatusCode code) noexcept;
 };
 
 }  // namespace tinylamb

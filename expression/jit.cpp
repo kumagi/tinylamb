@@ -4170,7 +4170,12 @@ class TpdeArm64Arena {
     const size_t aligned = (bytes + 15U) & ~size_t{15};  // 16B aligned
     std::scoped_lock lock(mu_);
     if (slab_ == nullptr || offset_ + aligned > slab_size_) {
+      constexpr size_t kMaxTotalBytes = size_t{16} << 20;  // 16 MiB RWX cap
       const size_t alloc_size = std::max<size_t>(size_t{4} << 20, aligned);
+      if (alloc_size > kMaxTotalBytes ||
+          total_allocated_bytes_ > kMaxTotalBytes - alloc_size) {
+        return nullptr;
+      }
       void* p = ::mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
       if (p == MAP_FAILED) {
@@ -4179,6 +4184,7 @@ class TpdeArm64Arena {
       slab_ = static_cast<uint8_t*>(p);
       slab_size_ = alloc_size;
       offset_ = 0;
+      total_allocated_bytes_ += alloc_size;
     }
     uint8_t* dst = slab_ + offset_;
     offset_ += aligned;
@@ -4194,6 +4200,7 @@ class TpdeArm64Arena {
   uint8_t* slab_{nullptr};
   size_t slab_size_{0};
   size_t offset_{0};
+  size_t total_allocated_bytes_{0};
 };
 
 struct Arm64Emitter {
@@ -4304,9 +4311,8 @@ struct Arm64Emitter {
     Emit(0x9A9F07E0U | ((cond ^ 1U) << 12U) | rd);
   }
   void CbzPatch(size_t idx, uint32_t rt, int32_t rel_insns) {
-    code[idx] =
-        0xB4000000U | ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) |
-        rt;
+    code[idx] = 0xB4000000U |
+                ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) | rt;
   }
   void BCond(uint32_t cond, int32_t rel_insns) {
     Emit(0x54000000U | ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) |
@@ -4314,8 +4320,21 @@ struct Arm64Emitter {
   }
 };
 
+bool TpdeEnvTruthy(const char* name) noexcept {
+  const char* env = ::tinylamb::platform::GetEnv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return false;
+  }
+  return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+         std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0 &&
+         std::strcmp(env, "OFF") != 0;
+}
+
 bool CanUseTpdeArm64(const ValidatedProgram& spec) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TPDE_JIT") != nullptr) {
+  // PAPER-23: TPDE Tier-1 ARM64 JIT is opt-in (default OFF) to avoid
+  // unbounded RWX slab leaks and replacing LLVM auto-vectorized SIMD kernels.
+  if (!TpdeEnvTruthy("TINYLAMB_ENABLE_TPDE_JIT") ||
+      TpdeEnvTruthy("TINYLAMB_DISABLE_TPDE_JIT")) {
     return false;
   }
   if (spec.referenced_columns.size() > 16) {
@@ -4550,7 +4569,8 @@ void* EmitTpdeArm64Kernel(const ValidatedProgram& spec, bool nullable_cols,
             e.Cset(14, Arm64Emitter::kCondHI);
             e.BicReg(14, 14, r_nr);
             e.OrrReg(28, 28, 14);
-            // 3VL AND: garbage-immune truth bits lt = l_nz & ~l_nr, rt = r_nz & ~r_nr.
+            // 3VL AND: garbage-immune truth bits lt = l_nz & ~l_nr, rt = r_nz &
+            // ~r_nr.
             e.CmpImm(l_vr, 0);
             e.Cset(l_vr, Arm64Emitter::kCondNE);
             e.BicReg(l_vr, l_vr, l_nr);
@@ -4820,13 +4840,17 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
       if (used_const_pool) {
         g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
       }
+      BranchlessImplPtr evicted;
       {
         std::scoped_lock lock(jit_cache_mutex);
         if (branchless_program_cache.size() >= kMaxBranchlessCacheEntries) {
-          branchless_program_cache.clear();
+          auto victim = branchless_program_cache.begin();
+          evicted = std::move(victim->second);
+          branchless_program_cache.erase(victim);
         }
         branchless_program_cache.emplace(std::move(cache_key), tpde_impl);
       }
+      compile_lock.unlock();
       return JitBranchlessProgram(std::move(tpde_impl), std::move(refs),
                                   std::move(bound_consts));
     }

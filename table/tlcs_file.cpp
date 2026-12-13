@@ -89,6 +89,22 @@ constexpr bool IsByteStringType(ValueType type) noexcept {
   return type == ValueType::kVarChar || type == ValueType::kBytes;
 }
 
+constexpr bool IsTlcsSupportedColumnType(ValueType type) noexcept {
+  return type == ValueType::kInt64 || type == ValueType::kVarChar ||
+         type == ValueType::kDouble || type == ValueType::kDate ||
+         type == ValueType::kBytes;
+}
+
+bool EnvFlagTruthy(const char* name) noexcept {
+  const char* env = platform::GetEnv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return false;
+  }
+  return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+         std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0 &&
+         std::strcmp(env, "OFF") != 0;
+}
+
 std::optional<uint64_t> ReadResidentMmapLimitBytes() noexcept {
   const char* env =
       ::tinylamb::platform::GetEnv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES");
@@ -1180,20 +1196,24 @@ Status FlushStagedBlock(const BlockStaging& stage,
       return env == nullptr || std::strcmp(env, "0") == 0;
     }();
     const char* force_scheme_env = platform::GetEnv("TINYLAMB_FORCE_SCHEME");
-    const bool force_onpair16 =
-        force_scheme_env != nullptr &&
-        std::strcmp(force_scheme_env, "ONPAIR16") == 0;
+    const bool force_onpair16 = force_scheme_env != nullptr &&
+                                std::strcmp(force_scheme_env, "ONPAIR16") == 0;
     const bool force_fastlanes =
         force_scheme_env != nullptr &&
         std::strcmp(force_scheme_env, "FASTLANES_FOR") == 0;
-    const bool force_pax_scheme = use_pax_native &&
-                                  force_scheme_env != nullptr &&
-                                  !force_onpair16 && !force_fastlanes;
+    const bool force_alp_double =
+        force_scheme_env != nullptr &&
+        std::strcmp(force_scheme_env, "ALP_DOUBLE") == 0;
+    const bool force_pax_scheme =
+        use_pax_native && force_scheme_env != nullptr && !force_onpair16 &&
+        !force_fastlanes && !force_alp_double;
     bool encoded_dict = false;
     const bool is_int_col =
         (sc.type == ValueType::kInt64 || sc.type == ValueType::kDate);
     if (!force_pax_scheme && !(force_onpair16 && IsByteStringType(sc.type)) &&
-        !(force_fastlanes && is_int_col) && !online_dicts[c].Overflowed()) {
+        !(force_fastlanes && is_int_col) &&
+        !(force_alp_double && sc.type == ValueType::kDouble) &&
+        !online_dicts[c].Overflowed()) {
       if (sc.type == ValueType::kInt64 || sc.type == ValueType::kDate) {
         encoded_dict = online_dicts[c].TryEncodeBlockInts(
             sc.ints.data(), nulls_ptr, n, sc.has_null, &scratch_codes);
@@ -1255,11 +1275,14 @@ Status FlushStagedBlock(const BlockStaging& stage,
         meta.for_base = 0;
         continue;
       }
+      // PAPER-04: kFastLanesFor=16 is opt-in only because it steals INT64/DATE
+      // blocks from kPaxNativeNumeric (disabling PaxCompressedJit and
+      // JitBranchlessProgram compressed evaluation).
       const bool allow_fastlanes =
           force_fastlanes ||
           (enable_compression &&
-           platform::GetEnv("TINYLAMB_DISABLE_FASTLANES_FOR") == nullptr &&
-           n >= 256);
+           EnvFlagTruthy("TINYLAMB_ENABLE_FASTLANES_FOR") &&
+           !EnvFlagTruthy("TINYLAMB_DISABLE_FASTLANES_FOR") && n >= 256);
       if (force_fastlanes && !sc.is_unsigned && sc.has_min_max && n > 0) {
         std::vector<uint8_t> fls_buf;
         if (TryEncodeFastLanesForInt64(sc.ints.data(), nulls_ptr, n,
@@ -1442,16 +1465,22 @@ Status FlushStagedBlock(const BlockStaging& stage,
       }
     } else if (sc.type == ValueType::kDouble) {
       if (enable_compression && n > 0) {
+        // PAPER-12: kAlpDouble=14 is opt-in only because it steals DOUBLE
+        // blocks from kPaxNativeNumeric (whose PaxChunk::Scheme::kAlp supports
+        // PaxCompressedJit and mmap sparse gather).
+        const bool allow_alp_double =
+            force_alp_double || (EnvFlagTruthy("TINYLAMB_ENABLE_ALP_DOUBLE") &&
+                                 !EnvFlagTruthy("TINYLAMB_DISABLE_ALP_DOUBLE"));
         std::vector<uint8_t> alp_buf;
         bool alp_compressed = false;
-        if (!force_pax_scheme) {
+        if (allow_alp_double && !force_pax_scheme) {
           const alp::EncodeStats alp_stats = alp::EncodeDoubleBits(
               std::span<const int64_t>(sc.ints.data(), n), &alp_buf);
           alp_compressed = alp_stats.alp_tiles > 0 &&
                            alp_buf.size() < static_cast<size_t>(n) * 8ULL;
         }
         bool wrote_pax = false;
-        if (use_pax_native) {
+        if (use_pax_native && !force_alp_double) {
           const PaxNativeBlock pax_blk = EncodePaxNativeNumericBlock(
               ValueType::kDouble, false,
               std::span<const int64_t>(sc.ints.data(), n),
@@ -1635,8 +1664,11 @@ Status FlushStagedBlock(const BlockStaging& stage,
               consider(TlcsColumnEncoding::kPaxNativeVarChar, scratch_for);
             }
           }
-          // 5. OnPair16 dictionary string compression (O(1) random access).
-          if (platform::GetEnv("TINYLAMB_DISABLE_ONPAIR16") == nullptr &&
+          // 5. OnPair16 dictionary string compression (opt-in only; PAPER-07:
+          //    defaulting ON steals VARCHAR blocks from kPaxNativeVarChar/kFsst
+          //    and disables FSST LIKE matching).
+          if (EnvFlagTruthy("TINYLAMB_ENABLE_ONPAIR16") &&
+              !EnvFlagTruthy("TINYLAMB_DISABLE_ONPAIR16") &&
               (!tlcs_compression::HasZstdSupport() ||
                best_enc == TlcsColumnEncoding::kVarChar ||
                best_size > raw_total / 2) &&
@@ -1804,7 +1836,9 @@ Status EncodeImportColumn(const ImportColumn& col, ValueType type,
     if (!SerializePaxNativeBlock(packed, &bytes)) {
       return Status::kCorrupt;
     }
-    if (type == ValueType::kDouble && !col.words.empty()) {
+    if (type == ValueType::kDouble && !col.words.empty() &&
+        EnvFlagTruthy("TINYLAMB_ENABLE_ALP_DOUBLE") &&
+        !EnvFlagTruthy("TINYLAMB_DISABLE_ALP_DOUBLE")) {
       std::vector<uint8_t> alp_buf;
       const alp::EncodeStats alp_stats =
           alp::EncodeDoubleBits(col.words, &alp_buf);
@@ -4148,8 +4182,7 @@ bool TlcsFile::BlockMatchesZoneMaps(
     uint32_t block_idx, const std::vector<IntegerPeekCompare>* peek_compares,
     const RuntimeFilterGroup* runtime_filter,
     std::optional<slot_t> runtime_filter_column,
-    const std::vector<VarcharPeekCompare>* varchar_peeks,
-    const Schema* schema,
+    const std::vector<VarcharPeekCompare>* varchar_peeks, const Schema* schema,
     std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
         extra_runtime_filters) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0) {
@@ -8511,10 +8544,14 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       return StatusError(StatusCode::kCorrupt,
                          "tlcs directory schema truncated");
     }
-    if (vt > static_cast<uint8_t>(ValueType::kBytes) || u > 1) {
+    if (vt > static_cast<uint8_t>(ValueType::kNumeric) || u > 1) {
       return StatusError(StatusCode::kCorrupt, "tlcs invalid column type byte");
     }
     const auto ftype = static_cast<ValueType>(vt);
+    if (!IsTlcsSupportedColumnType(ftype)) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "tlcs unsupported column type");
+    }
     if (expected_schema != nullptr &&
         (ftype != expected_schema->GetColumn(c).Type() ||
          (u != 0) != expected_schema->GetColumn(c).IsUnsigned())) {
@@ -8549,7 +8586,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     if (kind > static_cast<uint8_t>(TlcsDictKind::kPartialFrozen)) {
       return StatusError(StatusCode::kCorrupt, "tlcs unknown dict kind");
     }
-    if (vt > static_cast<uint8_t>(ValueType::kBytes) || bw > 1 || ord > 1 ||
+    if (vt > static_cast<uint8_t>(ValueType::kNumeric) || bw > 1 || ord > 1 ||
         sb > 1) {
       return StatusError(StatusCode::kCorrupt, "tlcs invalid dictionary flags");
     }

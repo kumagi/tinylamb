@@ -2648,4 +2648,87 @@ TEST(ValueTest, DoubleTryArithmeticChecksFiniteOverflow) {
   EXPECT_TRUE(std::isinf(inf_mul.Value().value.double_value));
 }
 
+TEST(ValueTest, NumericCrossTypeEqualityIsTransitiveAndHashConsistent) {
+  const Value i5(int64_t{5});
+  const Value u5 = Value(int64_t{5}).WithUnsigned();
+  const Value n5 = Value::Numeric(Numeric128::FromInt64(5, 0));
+  const Value d5(5.0);
+  const std::array<Value, 4> group{i5, u5, n5, d5};
+  const std::hash<Value> hasher;
+
+  for (const Value& a : group) {
+    for (const Value& b : group) {
+      EXPECT_TRUE(a == b);
+      EXPECT_FALSE(a != b);
+      EXPECT_EQ(hasher(a), hasher(b));
+      EXPECT_EQ(CompareForOrderBy(a, b), 0);
+    }
+  }
+
+  // Insertion order into std::unordered_set must always collapse to 1 element.
+  std::array<size_t, 4> perm{0, 1, 2, 3};
+  do {
+    std::unordered_set<Value> set;
+    for (const size_t idx : perm) {
+      set.insert(group[idx]);
+    }
+    EXPECT_EQ(set.size(), 1U);
+    for (const Value& probe : group) {
+      EXPECT_EQ(set.count(probe), 1U);
+    }
+  } while (std::next_permutation(perm.begin(), perm.end()));
+
+  // Exact precision boundaries: non-representable 64-bit integer must NOT equal
+  // its rounded double, while exact power-of-two boundaries must match.
+  const int64_t exact_53 = int64_t{1} << 53;
+  const Value i_inexact(exact_53 + 1);
+  const Value d_rounded(static_cast<double>(exact_53));
+  EXPECT_FALSE(i_inexact == d_rounded);
+  EXPECT_FALSE(d_rounded == i_inexact);
+
+  const Value i_min(std::numeric_limits<int64_t>::min());
+  const Value d_min(-9223372036854775808.0);
+  EXPECT_TRUE(i_min == d_min);
+  EXPECT_EQ(hasher(i_min), hasher(d_min));
+
+  const Value u_hi =
+      Value(static_cast<int64_t>(uint64_t{1} << 63)).WithUnsigned();
+  const Value d_hi(9223372036854775808.0);
+  EXPECT_TRUE(u_hi == d_hi);
+  EXPECT_EQ(hasher(u_hi), hasher(d_hi));
+
+  EXPECT_TRUE(Value(int64_t{0}) == Value(-0.0));
+  EXPECT_EQ(hasher(Value(int64_t{0})), hasher(Value(-0.0)));
+  EXPECT_FALSE(Value(int64_t{0}) ==
+               Value(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(Value(std::numeric_limits<double>::quiet_NaN()) ==
+               Value(int64_t{0}));
+  EXPECT_FALSE(Value(std::numeric_limits<int64_t>::max()) ==
+               Value(std::numeric_limits<double>::infinity()));
+}
+
+TEST(ValueTest, SetIntervalIgnoresNonVarCharTypes) {
+  Value u_val = Value(int64_t{42}).WithUnsigned();
+  u_val.SetInterval();
+  EXPECT_TRUE(u_val.IsUnsigned());
+  EXPECT_FALSE(u_val.IsInterval());
+
+  Value null_val;
+  null_val.SetInterval();
+  EXPECT_EQ(null_val.Collation(), 0U);
+  EXPECT_FALSE(null_val.IsInterval());
+
+  std::string vec_payload;
+  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0F, 2.0F}, &vec_payload),
+            Status::kSuccess);
+  Value vec_val = Value::VectorFromPayload(vec_payload);
+  vec_val.SetInterval();
+  EXPECT_TRUE(vec_val.IsVector());
+  EXPECT_FALSE(vec_val.IsInterval());
+
+  Value text_val("1-0 0 0:0:0");
+  text_val.SetInterval();
+  EXPECT_TRUE(text_val.IsInterval());
+}
+
 }  // namespace tinylamb
