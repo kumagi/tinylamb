@@ -24,9 +24,10 @@ struct PostgresServerOptions {
   uint16_t port{54321};
   int backlog{128};
   size_t max_message_bytes{static_cast<size_t>(16U * 1024U * 1024U)};
-  // Shared pool for snapshot reads and ordinary DML/transaction messages.
-  // One message per session is in flight. TEMP/UDF sessions and DDL retain
-  // the frontend's thread-local affinity on the event loop.
+  // Shared pool for snapshot reads, ordinary DML/transaction messages,
+  // Extended Query batches, and multi-chunk result streaming. One task per
+  // session is in flight. TEMP/UDF sessions and DDL retain the frontend's
+  // thread-local affinity on the event loop.
   // Unset selects available CPU concurrency (clamped to 1..kMaxReadWorkers); an
   // explicit 0 starts no worker threads (reads, DML/transactions, and cleanup
   // tasks all run inline on the event loop; SQLSTATE 53000 is only returned if

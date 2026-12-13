@@ -5,6 +5,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/hash_join_mode.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "plan/cascades_rules_internal.hpp"
@@ -12,6 +13,8 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "table/table_statistics.hpp"
 
 namespace tinylamb::cascades {
@@ -2973,6 +2976,260 @@ TEST(CascadesTest, SignedUnsignedEquiJoinProducesValidPhysicalPlan) {
     ASSERT_TRUE(best.has_value()) << "op=" << static_cast<int>(op);
     ASSERT_NE(best->plan, nullptr) << "op=" << static_cast<int>(op);
   }
+}
+
+TEST(CascadesTest, OperatorMemoryBudgetAndSchemaWidthSteerSortWindowAndJoin) {
+  const std::string db_name = "opt04_budget_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext setup = db->BeginContext();
+  Column vec_col("emb", ValueType::kBytes);
+  vec_col.SetVectorDimension(1536);  // 6160 B/row (> 90x the 64B default)
+  const Schema narrow_schema("narrow_t", {Column("id", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)});
+  const Schema wide_schema("wide_t",
+                           {Column("id", ValueType::kInt64), vec_col});
+  ASSERT_SUCCESS(db->CreateTable(setup, narrow_schema).GetStatus());
+  ASSERT_SUCCESS(db->CreateTable(setup, wide_schema).GetStatus());
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext ctx_tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, narrow_tbl,
+                        ctx_tx.GetTable("narrow_t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wide_tbl,
+                        ctx_tx.GetTable("wide_t"));
+  auto narrow_stats = std::make_shared<TableStatistics>(narrow_schema);
+  narrow_stats->Assign(
+      50000, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)});
+  auto wide_stats = std::make_shared<TableStatistics>(wide_schema);
+  wide_stats->Assign(
+      50000, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kBytes)});
+
+  EXPECT_EQ(EstimateSchemaRowBytes(narrow_schema, 64), 64U);
+  EXPECT_GT(EstimateSchemaRowBytes(wide_schema, 64), 6000U);
+
+  auto optimize_sort =
+      [&](const std::string& table_name, std::shared_ptr<Table> tbl,
+          std::shared_ptr<TableStatistics> st, size_t budget_bytes) -> Plan {
+    Memo memo;
+    const GroupId scan = memo.Build({table_name});
+    const GroupId sort_grp = memo.EnsureDerivedGroup({table_name}, "sort_opt4");
+    memo.AddExpression(
+        sort_grp, LogicalExpression{
+                      .operation = LogicalOperator::kSort,
+                      .children = {scan},
+                      .target_list = {NamedExpression(
+                          "id", ColumnValueExp(ColumnName(table_name, "id")))},
+                      .sort_ascending = {true}});
+    RuleContext rc;
+    rc.tables = {{table_name, std::move(tbl)}};
+    rc.statistics = {{table_name, std::move(st)}};
+    rc.operator_memory_budget_bytes = budget_bytes;
+    RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    const auto best =
+        search.Optimize(sort_grp, PhysicalProperties{},
+                        tinylamb::DefaultImplementationRules(), rc);
+    return best ? best->plan : nullptr;
+  };
+
+  // 50,000 narrow rows (~3.2 MiB): external merge under 1 MiB, buffered under
+  // 16 MiB.
+  const Plan narrow_small_budget =
+      optimize_sort("narrow_t", narrow_tbl, narrow_stats, size_t{1} << 20);
+  const Plan narrow_large_budget =
+      optimize_sort("narrow_t", narrow_tbl, narrow_stats, size_t{16} << 20);
+  // 50,000 wide VECTOR(1536) rows (~308 MiB): external merge even under 16 MiB,
+  // buffered under 1 GiB.
+  const Plan wide_mid_budget =
+      optimize_sort("wide_t", wide_tbl, wide_stats, size_t{16} << 20);
+  const Plan wide_huge_budget =
+      optimize_sort("wide_t", wide_tbl, wide_stats, size_t{1} << 30);
+
+  EXPECT_NE(
+      std::dynamic_pointer_cast<ExternalMergeSortPlan>(narrow_small_budget),
+      nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<BufferedSortPlan>(narrow_large_budget),
+            nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<ExternalMergeSortPlan>(wide_mid_budget),
+            nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<BufferedSortPlan>(wide_huge_budget),
+            nullptr);
+
+  // HashJoin deterministically switches kInMemory vs kHybrid from B_op.
+  auto optimize_join_mode = [&](size_t budget_bytes) -> HashJoinMode {
+    Memo memo;
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("narrow_t", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("wide_t", "id")));
+    const GroupId root =
+        memo.Build({"narrow_t", "wide_t"}, {{eq, {"narrow_t", "wide_t"}}});
+    RuleContext rc;
+    rc.tables = {{"narrow_t", narrow_tbl}, {"wide_t", wide_tbl}};
+    rc.statistics = {{"narrow_t", narrow_stats}, {"wide_t", wide_stats}};
+    rc.operator_memory_budget_bytes = budget_bytes;
+    ImplementationRuleSet rules = tinylamb::DefaultImplementationRules();
+    rules.Remove("merge_join");
+    rules.Remove("index_join");
+    rules.Remove("nested_loop_join");
+    rules.Remove("batch_nested_loop");
+    RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    const auto best = search.Optimize(root, PhysicalProperties{}, rules, rc);
+    EXPECT_TRUE(best.has_value());
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(best->plan);
+    EXPECT_NE(prod, nullptr);
+    return prod->GetHashJoinMode();
+  };
+
+  EXPECT_EQ(optimize_join_mode(size_t{1} << 20), HashJoinMode::kHybrid);
+  EXPECT_EQ(optimize_join_mode(size_t{1} << 30), HashJoinMode::kInMemory);
+  ASSERT_SUCCESS(ctx_tx.Abort());
+}
+
+TEST(CascadesTest, DphypEnumeratesTwentyTableChainAndStarWithoutCrossProducts) {
+  auto run_topology = [](bool is_star) {
+    constexpr size_t kTables = 20;
+    std::vector<std::string> relations;
+    relations.reserve(kTables);
+    std::vector<ConjunctInfo> conjuncts;
+    conjuncts.reserve(kTables - 1);
+    for (size_t i = 0; i < kTables; ++i) {
+      relations.push_back("r" + std::to_string(i));
+    }
+    for (size_t i = 1; i < kTables; ++i) {
+      const std::string& lhs = is_star ? relations[0] : relations[i - 1];
+      const std::string& rhs = relations[i];
+      conjuncts.push_back(ConjunctInfo{
+          .conjunct = BinaryExpressionExp(
+              ColumnValueExp(ColumnName(lhs, "id")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName(rhs, "id"))),
+          .relations = {lhs, rhs}});
+    }
+    Memo memo;
+    const GroupId root = memo.Build(relations, conjuncts);
+    RuleSet rules;
+    rules.Add(RuleSet::Default().Rules().front());  // join_enumeration only
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "join_commutativity" ||
+          r.Name() == "join_associativity_left" ||
+          r.Name() == "join_associativity_right") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine search(std::move(memo), rules);
+    search.Explore(root);
+
+    const Memo& explored = search.GetMemo();
+    EXPECT_TRUE(explored.JoinEnumerationClaimed(root));
+    EXPECT_EQ(explored.ExpressionCount(root), (kTables - 1) * 2U);
+    for (const LogicalExpression& expr : explored.Get(root).expressions) {
+      ASSERT_EQ(expr.operation, LogicalOperator::kJoin);
+      ASSERT_EQ(expr.children.size(), 2U);
+      const uint64_t left_mask = explored.Get(expr.children[0]).relation_mask;
+      const uint64_t right_mask = explored.Get(expr.children[1]).relation_mask;
+      EXPECT_TRUE(explored.InducedSubgraphConnected(left_mask));
+      EXPECT_TRUE(explored.InducedSubgraphConnected(right_mask));
+      EXPECT_TRUE(explored.CutConnected(left_mask, left_mask | right_mask));
+    }
+  };
+
+  run_topology(/*is_star=*/false);
+  run_topology(/*is_star=*/true);
+}
+
+TEST(CascadesTest, BranchAndBoundMatchesExhaustiveCostAndPrunesBranches) {
+  const std::string db_name = "opt15_bnb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  constexpr size_t kTables = 6;
+  const std::array<size_t, kTables> row_counts{50000, 100,   20000,
+                                               50,    80000, 25};
+  std::vector<std::string> relations;
+  std::vector<ConjunctInfo> conjuncts;
+  TransactionContext setup = db->BeginContext();
+  for (size_t i = 0; i < kTables; ++i) {
+    const std::string name = "t" + std::to_string(i);
+    relations.push_back(name);
+    ASSERT_SUCCESS(
+        db->CreateTable(setup, Schema(name, {Column("id", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)}))
+            .GetStatus());
+    if (i > 0) {
+      const std::string prev = "t" + std::to_string(i - 1);
+      conjuncts.push_back(ConjunctInfo{
+          .conjunct = BinaryExpressionExp(
+              ColumnValueExp(ColumnName(prev, "id")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName(name, "id"))),
+          .relations = {prev, name}});
+    }
+  }
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext ctx_tx = db->BeginContext();
+  RuleContext rc;
+  rc.operator_memory_budget_bytes = size_t{64} << 20;
+  for (size_t i = 0; i < kTables; ++i) {
+    const std::string& name = relations[i];
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx_tx.GetTable(name));
+    auto st = std::make_shared<TableStatistics>(tbl->GetSchema());
+    st->Assign(row_counts[i], {ColumnStats(ValueType::kInt64),
+                               ColumnStats(ValueType::kInt64)});
+    rc.tables.emplace(name, std::move(tbl));
+    rc.statistics.emplace(name, std::move(st));
+  }
+
+  auto run_search = [&](bool enable_bnb, size_t* pruned_out,
+                        size_t* steps_out) -> double {
+    Memo memo;
+    const GroupId root = memo.Build(relations, conjuncts);
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.SetBranchAndBoundForTest(enable_bnb);
+    const auto best = search.Optimize(
+        root, PhysicalProperties{}, tinylamb::DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    *pruned_out = search.PrunedBranches();
+    *steps_out = search.OptimizeSteps();
+    return best ? best->cost : -1.0;
+  };
+
+  size_t bnb_pruned = 0;
+  size_t bnb_steps = 0;
+  size_t full_pruned = 0;
+  size_t full_steps = 0;
+  const double bnb_cost = run_search(true, &bnb_pruned, &bnb_steps);
+  const double full_cost = run_search(false, &full_pruned, &full_steps);
+
+  EXPECT_DOUBLE_EQ(bnb_cost, full_cost);
+  EXPECT_GT(bnb_pruned, 0U);
+  EXPECT_EQ(full_pruned, 0U);
+  EXPECT_LE(bnb_steps, full_steps);
+  ASSERT_SUCCESS(ctx_tx.Abort());
+}
+
+TEST(CascadesTest, PrefixHashDedupRejectsDuplicatesAndHonorsCap) {
+  Memo memo(/*expression_cap=*/16);
+  (void)memo.Build({"a", "b"});
+  const GroupId a = memo.EnsureGroup({"a"});
+  const GroupId b = memo.EnsureGroup({"b"});
+  const GroupId g = memo.EnsureDerivedGroup({"a", "b"}, "dedup_bucket_test");
+
+  size_t inserted = 0;
+  for (int i = 0; i < 32; ++i) {
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{i % 8})));
+    if (memo.AddExpression(
+            g, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                 .children = {a, b},
+                                 .predicate = pred})) {
+      ++inserted;
+    }
+  }
+
+  EXPECT_EQ(inserted, 8U);
+  EXPECT_EQ(memo.ExpressionCount(g), 8U);
+  EXPECT_FALSE(memo.Degraded());
 }
 
 }  // namespace tinylamb::cascades

@@ -6706,4 +6706,471 @@ TEST(PostgresServerExtraTest,
   cleanup_path(path);
 }
 
+TEST(PostgresServerExtraTest,
+     ExtendedQueryOffloadsToReadWorkersPreservingOrderPortalsAndErrorSkip) {
+  const std::string path = "postgres_ext_offload_" + RandomString();
+  const auto make_frame = [](char tag, const std::string& body) {
+    std::string out;
+    out.push_back(tag);
+    pgwire::AppendUint32(&out, static_cast<uint32_t>(4 + body.size()));
+    out += body;
+    return out;
+  };
+  const auto parse_frame = [&](const std::string& stmt,
+                               const std::string& sql) {
+    std::string body;
+    body.append(stmt.c_str(), stmt.size() + 1);
+    body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&body, 0);
+    return make_frame('P', body);
+  };
+  const auto bind_frame = [&](const std::string& portal,
+                              const std::string& stmt) {
+    std::string body;
+    body.append(portal.c_str(), portal.size() + 1);
+    body.append(stmt.c_str(), stmt.size() + 1);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    return make_frame('B', body);
+  };
+  const auto describe_frame = [&](char target, const std::string& name) {
+    std::string body(1, target);
+    body.append(name.c_str(), name.size() + 1);
+    return make_frame('D', body);
+  };
+  const auto execute_frame = [&](const std::string& portal, uint32_t max_rows) {
+    std::string body;
+    body.append(portal.c_str(), portal.size() + 1);
+    pgwire::AppendUint32(&body, max_rows);
+    return make_frame('E', body);
+  };
+  const auto read_until_tag = [](int fd, char tag) {
+    std::string result;
+    size_t scan = 0;
+    while (true) {
+      pollfd descriptor{.fd = fd, .events = POLLIN, .revents = 0};
+      if (poll(&descriptor, 1, 5000) <= 0) {
+        return result;
+      }
+      std::array<char, 4096> buffer{};
+      const ssize_t received = recv(fd, buffer.data(), buffer.size(), 0);
+      if (received <= 0) {
+        return std::string{};
+      }
+      result.append(buffer.data(), static_cast<size_t>(received));
+      while (scan + 5 <= result.size()) {
+        const uint32_t length = pgwire::ReadUint32(result, scan + 1).Value();
+        if (length < 4 || scan + 1 + length > result.size()) {
+          break;
+        }
+        const char frame_tag = result[scan];
+        scan += 1 + length;
+        if (frame_tag == tag) {
+          return result;
+        }
+      }
+    }
+  };
+
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 4;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread server_thread([&] {
+      std::string run_err;
+      EXPECT_EQ(server.Run(&run_err), 0) << run_err;
+    });
+    StopGuard stop{&server};
+
+    {
+      FdGuard setup{ConnectClient(server.BoundPort())};
+      ASSERT_GE(setup.get(), 0);
+      ASSERT_TRUE(SendAll(setup.get(),
+                          QueryMessage("CREATE TABLE ext_rows (id INT64);")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup.get())), 'I');
+      std::string ins = "INSERT INTO ext_rows VALUES ";
+      for (int i = 1; i <= 200; ++i) {
+        if (i > 1) {
+          ins += ", ";
+        }
+        ins += "(" + std::to_string(i) + ")";
+      }
+      ins += ";";
+      ASSERT_TRUE(SendAll(setup.get(), QueryMessage(ins)));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup.get())), 'I');
+    }
+
+    std::vector<std::unique_ptr<FdGuard>> clients;
+    clients.reserve(8);
+    for (int c = 0; c < 8; ++c) {
+      const int fd = ConnectClient(server.BoundPort());
+      ASSERT_GE(fd, 0);
+      clients.push_back(std::make_unique<FdGuard>(fd));
+    }
+
+    const std::string ext_sum_batch =
+        parse_frame("s_sum", "SELECT SUM(id) FROM ext_rows") +
+        bind_frame("", "s_sum") + describe_frame('P', "") +
+        execute_frame("", 0) + make_frame('S', {});
+    const std::string ext_sum_repeat =
+        bind_frame("", "s_sum") + describe_frame('P', "") +
+        execute_frame("", 0) + make_frame('S', {});
+    for (int wave = 0; wave < 4; ++wave) {
+      const std::string& payload = wave == 0 ? ext_sum_batch : ext_sum_repeat;
+      for (const auto& client : clients) {
+        ASSERT_TRUE(SendAll(client->get(), payload));
+      }
+      for (const auto& client : clients) {
+        const std::string reply = ReadUntilReady(client->get());
+        ASSERT_EQ(ReadyForQueryStatus(reply), 'I');
+        EXPECT_NE(reply.find(pgwire::DataRow(Row({Value(int64_t{20100})}))),
+                  std::string::npos)
+            << reply;
+      }
+      if (server.PeakConcurrentReadQueries() >= 2U) {
+        break;
+      }
+    }
+
+    EXPECT_GE(server.PeakConcurrentReadQueries(), 2U);
+
+    const int ordered_fd = clients[0]->get();
+    const std::string pipelined =
+        parse_frame("s_a", "SELECT 11") + bind_frame("p_a", "s_a") +
+        describe_frame('P', "p_a") + execute_frame("p_a", 0) +
+        parse_frame("s_b", "SELECT 22") + bind_frame("p_b", "s_b") +
+        describe_frame('P', "p_b") + execute_frame("p_b", 0) +
+        make_frame('S', {});
+    ASSERT_TRUE(SendAll(ordered_fd, pipelined));
+    const std::string ordered_reply = ReadUntilReady(ordered_fd);
+
+    ASSERT_EQ(ReadyForQueryStatus(ordered_reply), 'I');
+    const size_t pos_11 =
+        ordered_reply.find(pgwire::DataRow(Row({Value(int64_t{11})})));
+    const size_t pos_22 =
+        ordered_reply.find(pgwire::DataRow(Row({Value(int64_t{22})})));
+    ASSERT_NE(pos_11, std::string::npos);
+    ASSERT_NE(pos_22, std::string::npos);
+    EXPECT_LT(pos_11, pos_22);
+
+    ASSERT_TRUE(SendAll(ordered_fd, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(ordered_fd)), 'T');
+    const std::string suspend_1 =
+        parse_frame("s_port",
+                    "SELECT id FROM ext_rows WHERE id <= 5 ORDER BY id") +
+        bind_frame("p_port", "s_port") + execute_frame("p_port", 2) +
+        make_frame('H', {});
+    ASSERT_TRUE(SendAll(ordered_fd, suspend_1));
+    const std::string page1 = read_until_tag(ordered_fd, 's');
+    ASSERT_TRUE(
+        SendAll(ordered_fd, execute_frame("p_port", 2) + make_frame('H', {})));
+    const std::string page2 = read_until_tag(ordered_fd, 's');
+    ASSERT_TRUE(
+        SendAll(ordered_fd, execute_frame("p_port", 10) + make_frame('S', {})));
+    const std::string page3 = ReadUntilReady(ordered_fd);
+    ASSERT_TRUE(SendAll(ordered_fd, QueryMessage("COMMIT;")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(ordered_fd)), 'I');
+
+    EXPECT_NE(page1.find(pgwire::DataRow(Row({Value(int64_t{1})}))),
+              std::string::npos);
+    EXPECT_NE(page1.find(pgwire::DataRow(Row({Value(int64_t{2})}))),
+              std::string::npos);
+    EXPECT_NE(page1.find(pgwire::PortalSuspended()), std::string::npos);
+    EXPECT_NE(page2.find(pgwire::DataRow(Row({Value(int64_t{3})}))),
+              std::string::npos);
+    EXPECT_NE(page2.find(pgwire::DataRow(Row({Value(int64_t{4})}))),
+              std::string::npos);
+    EXPECT_NE(page2.find(pgwire::PortalSuspended()), std::string::npos);
+    EXPECT_NE(page3.find(pgwire::DataRow(Row({Value(int64_t{5})}))),
+              std::string::npos);
+    EXPECT_NE(page3.find("SELECT 1"), std::string::npos);
+    EXPECT_EQ(ReadyForQueryStatus(page3), 'T');
+
+    const std::string skip_batch =
+        parse_frame("s_err", "SELECT 1 / 0") + bind_frame("p_err", "s_err") +
+        execute_frame("p_err", 0) + parse_frame("s_skip", "SELECT 77") +
+        bind_frame("p_skip", "s_skip") + execute_frame("p_skip", 0) +
+        make_frame('S', {});
+    ASSERT_TRUE(SendAll(ordered_fd, skip_batch));
+    const std::string skip_reply = ReadUntilReady(ordered_fd);
+    const std::string recover_batch =
+        parse_frame("s_ok", "SELECT 99") + bind_frame("p_ok", "s_ok") +
+        execute_frame("p_ok", 0) + make_frame('S', {});
+    ASSERT_TRUE(SendAll(ordered_fd, recover_batch));
+    const std::string recover_reply = ReadUntilReady(ordered_fd);
+
+    EXPECT_NE(skip_reply.find("22012"), std::string::npos) << skip_reply;
+    EXPECT_EQ(skip_reply.find(pgwire::DataRow(Row({Value(int64_t{77})}))),
+              std::string::npos)
+        << skip_reply;
+    EXPECT_EQ(ReadyForQueryStatus(skip_reply), 'I');
+    EXPECT_EQ(ReadyForQueryStatus(recover_reply), 'I');
+    EXPECT_NE(recover_reply.find(pgwire::DataRow(Row({Value(int64_t{99})}))),
+              std::string::npos)
+        << recover_reply;
+  }
+
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
+TEST(PostgresServerExtraTest,
+     MultiChunkStreamOffloadAndNonBlockingCommitDoNotStallConcurrentClients) {
+  const std::string path = "postgres_stream_commit_offload_" + RandomString();
+  const auto make_frame = [](char tag, const std::string& body) {
+    std::string out;
+    out.push_back(tag);
+    pgwire::AppendUint32(&out, static_cast<uint32_t>(4 + body.size()));
+    out += body;
+    return out;
+  };
+  const auto parse_frame = [&](const std::string& stmt,
+                               const std::string& sql) {
+    std::string body;
+    body.append(stmt.c_str(), stmt.size() + 1);
+    body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&body, 0);
+    return make_frame('P', body);
+  };
+  const auto bind_frame = [&](const std::string& portal,
+                              const std::string& stmt) {
+    std::string body;
+    body.append(portal.c_str(), portal.size() + 1);
+    body.append(stmt.c_str(), stmt.size() + 1);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    return make_frame('B', body);
+  };
+  const auto execute_frame = [&](const std::string& portal, uint32_t max_rows) {
+    std::string body;
+    body.append(portal.c_str(), portal.size() + 1);
+    pgwire::AppendUint32(&body, max_rows);
+    return make_frame('E', body);
+  };
+  const auto read_until_tag = [](int fd, char tag, size_t* data_rows_out) {
+    std::string result;
+    size_t scan = 0;
+    size_t rows = 0;
+    while (true) {
+      pollfd descriptor{.fd = fd, .events = POLLIN, .revents = 0};
+      if (poll(&descriptor, 1, 5000) <= 0) {
+        if (data_rows_out != nullptr) {
+          *data_rows_out = rows;
+        }
+        return result;
+      }
+      std::array<char, 16384> buffer{};
+      const ssize_t received = recv(fd, buffer.data(), buffer.size(), 0);
+      if (received <= 0) {
+        if (data_rows_out != nullptr) {
+          *data_rows_out = rows;
+        }
+        return std::string{};
+      }
+      result.append(buffer.data(), static_cast<size_t>(received));
+      while (scan + 5 <= result.size()) {
+        const uint32_t length = pgwire::ReadUint32(result, scan + 1).Value();
+        if (length < 4 || scan + 1 + length > result.size()) {
+          break;
+        }
+        const char frame_tag = result[scan];
+        if (frame_tag == 'D') {
+          ++rows;
+        }
+        scan += 1 + length;
+        if (frame_tag == tag) {
+          if (data_rows_out != nullptr) {
+            *data_rows_out = rows;
+          }
+          return result;
+        }
+      }
+    }
+  };
+
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 4;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread server_thread([&] {
+      std::string run_err;
+      EXPECT_EQ(server.Run(&run_err), 0) << run_err;
+    });
+    StopGuard stop{&server};
+
+    {
+      FdGuard setup{ConnectClient(server.BoundPort())};
+      ASSERT_GE(setup.get(), 0);
+      ASSERT_TRUE(SendAll(
+          setup.get(),
+          QueryMessage("CREATE TABLE stream_big (id INT64, pad STRING);")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup.get())), 'I');
+      const std::string pad(8192, 'a');
+      for (int batch = 0; batch < 4; ++batch) {
+        std::string ins = "INSERT INTO stream_big VALUES ";
+        for (int j = 0; j < 30; ++j) {
+          if (j > 0) {
+            ins += ", ";
+          }
+          ins += "(" + std::to_string(batch * 30 + j) + ", '" + pad + "')";
+        }
+        ins += ";";
+        ASSERT_TRUE(SendAll(setup.get(), QueryMessage(ins)));
+        ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup.get())), 'I');
+      }
+    }
+
+    FdGuard streamer{ConnectClient(server.BoundPort())};
+    FdGuard peer{ConnectClient(server.BoundPort())};
+    ASSERT_GE(streamer.get(), 0);
+    ASSERT_GE(peer.get(), 0);
+
+    size_t streamed_rows = 0;
+    std::string stream_reply;
+    std::jthread stream_thread([&] {
+      const std::string ext_stream =
+          parse_frame("s_big", "SELECT id, pad FROM stream_big ORDER BY id") +
+          bind_frame("", "s_big") + execute_frame("", 0) + make_frame('S', {});
+      if (SendAll(streamer.get(), ext_stream)) {
+        stream_reply = read_until_tag(streamer.get(), 'Z', &streamed_rows);
+      }
+    });
+
+    int peer_ok = 0;
+    for (int i = 0; i < 6; ++i) {
+      const std::string probe =
+          (i == 0 ? parse_frame("s_p", "SELECT COUNT(*) FROM stream_big")
+                  : std::string()) +
+          bind_frame("", "s_p") + execute_frame("", 0) + make_frame('S', {});
+      ASSERT_TRUE(SendAll(peer.get(), probe));
+      const std::string reply = ReadUntilReady(peer.get());
+      if (ReadyForQueryStatus(reply) == 'I' &&
+          reply.find(pgwire::DataRow(Row({Value(int64_t{120})}))) !=
+              std::string::npos) {
+        ++peer_ok;
+      }
+    }
+    stream_thread.join();
+
+    EXPECT_EQ(peer_ok, 6);
+    EXPECT_EQ(streamed_rows, 120U);
+    EXPECT_EQ(ReadyForQueryStatus(stream_reply), 'I');
+    EXPECT_NE(stream_reply.find("SELECT 120"), std::string::npos);
+
+    FdGuard pinned_writer{ConnectClient(server.BoundPort())};
+    ASSERT_GE(pinned_writer.get(), 0);
+    ASSERT_TRUE(SendAll(pinned_writer.get(),
+                        QueryMessage("CREATE TEMP TABLE tmp_pin (x INT64);")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(pinned_writer.get())), 'I');
+    ASSERT_TRUE(SendAll(pinned_writer.get(), QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(pinned_writer.get())), 'T');
+    ASSERT_TRUE(
+        SendAll(pinned_writer.get(),
+                QueryMessage("INSERT INTO stream_big VALUES (1001, 'pin');")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(pinned_writer.get())), 'T');
+
+    {
+      SyncGate gate;
+      ASSERT_TRUE(SendAll(pinned_writer.get(), QueryMessage("COMMIT;")));
+      ASSERT_TRUE(gate.Wait());
+      pollfd writer_pfd{
+          .fd = pinned_writer.get(), .events = POLLIN, .revents = 0};
+      EXPECT_EQ(poll(&writer_pfd, 1, 50), 0);
+      ASSERT_TRUE(SendAll(peer.get(), QueryMessage("SELECT 123;")));
+      pollfd peer_pfd{.fd = peer.get(), .events = POLLIN, .revents = 0};
+      const int peer_ready = poll(&peer_pfd, 1, 3000);
+      gate.Release();
+
+      EXPECT_GT(peer_ready, 0);
+      const std::string peer_reply = ReadUntilReady(peer.get());
+      EXPECT_EQ(ReadyForQueryStatus(peer_reply), 'I');
+      EXPECT_NE(peer_reply.find(pgwire::DataRow(Row({Value(int64_t{123})}))),
+                std::string::npos);
+      const std::string commit_reply = ReadUntilReady(pinned_writer.get());
+      EXPECT_EQ(ReadyForQueryStatus(commit_reply), 'I');
+      EXPECT_NE(commit_reply.find("COMMIT"), std::string::npos);
+    }
+
+    FdGuard sync_writer{ConnectClient(server.BoundPort())};
+    ASSERT_GE(sync_writer.get(), 0);
+    const std::string flush_insert =
+        parse_frame("s_ins", "INSERT INTO stream_big VALUES (1002, 'sync');") +
+        bind_frame("", "s_ins") + execute_frame("", 0) + make_frame('H', {});
+    ASSERT_TRUE(SendAll(sync_writer.get(), flush_insert));
+    const std::string ins_ack = read_until_tag(sync_writer.get(), 'C', nullptr);
+    ASSERT_NE(ins_ack.find("INSERT 0 1"), std::string::npos);
+
+    {
+      SyncGate gate;
+      ASSERT_TRUE(SendAll(sync_writer.get(), make_frame('S', {})));
+      ASSERT_TRUE(gate.Wait());
+      pollfd sync_pfd{.fd = sync_writer.get(), .events = POLLIN, .revents = 0};
+      EXPECT_EQ(poll(&sync_pfd, 1, 50), 0);
+      ASSERT_TRUE(SendAll(peer.get(), QueryMessage("SELECT 456;")));
+      pollfd peer_pfd{.fd = peer.get(), .events = POLLIN, .revents = 0};
+      const int peer_ready = poll(&peer_pfd, 1, 3000);
+      gate.Release();
+
+      EXPECT_GT(peer_ready, 0);
+      const std::string peer_reply = ReadUntilReady(peer.get());
+      EXPECT_EQ(ReadyForQueryStatus(peer_reply), 'I');
+      EXPECT_NE(peer_reply.find(pgwire::DataRow(Row({Value(int64_t{456})}))),
+                std::string::npos);
+      const std::string sync_reply = ReadUntilReady(sync_writer.get());
+      EXPECT_EQ(ReadyForQueryStatus(sync_reply), 'I');
+    }
+
+    std::vector<std::jthread> writers;
+    std::atomic<int> committed_writers{0};
+    writers.reserve(4);
+    for (int w = 0; w < 4; ++w) {
+      writers.emplace_back([&, w] {
+        FdGuard fd{ConnectClient(server.BoundPort())};
+        if (fd.get() < 0) {
+          return;
+        }
+        const std::string batch =
+            parse_frame("s_w", "INSERT INTO stream_big VALUES (" +
+                                   std::to_string(2000 + w) + ", 'ext')") +
+            bind_frame("", "s_w") + execute_frame("", 0) + make_frame('S', {});
+        if (!SendAll(fd.get(), batch)) {
+          return;
+        }
+        const std::string reply = ReadUntilReady(fd.get());
+        if (ReadyForQueryStatus(reply) == 'I' &&
+            reply.find("INSERT 0 1") != std::string::npos) {
+          committed_writers.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    writers.clear();
+
+    EXPECT_EQ(committed_writers.load(), 4);
+  }
+
+  auto database = Database::Create(path).MoveValue();
+  ASSERT_NE(database, nullptr);
+  {
+    SqlEngine engine(*database);
+    TransactionContext ctx = database->BeginReadOnlyContext();
+    auto res =
+        engine.Execute(ctx, "SELECT COUNT(*) FROM stream_big WHERE id >= 1000");
+    ASSERT_TRUE(res.HasValue()) << engine.LastError();
+    EXPECT_EQ(res.Value().Collect(),
+              std::vector<Row>({Row({Value(int64_t{6})})}));
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  database->DeleteAll();
+}
+
 }  // namespace tinylamb

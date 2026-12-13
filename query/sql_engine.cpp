@@ -1161,6 +1161,8 @@ class TimedSelectReuse final : public ExecutorBase {
         plan_->retired.store(true, std::memory_order_relaxed);
         ForgetThreadCompiledPlan(fingerprint_, plan_->opt_bits,
                                  plan_->memory_settings);
+        PreparedPlanCache::Instance().Erase(fingerprint_, plan_->opt_bits,
+                                            plan_->memory_settings);
       }
       return;
     }
@@ -1184,6 +1186,8 @@ class TimedSelectReuse final : public ExecutorBase {
       plan_->retired.store(true, std::memory_order_relaxed);
       ForgetThreadCompiledPlan(fingerprint_, plan_->opt_bits,
                                plan_->memory_settings);
+      PreparedPlanCache::Instance().Erase(fingerprint_, plan_->opt_bits,
+                                          plan_->memory_settings);
     }
   }
 
@@ -4728,8 +4732,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                            &result_column_types_, &result_columns_);
   };
   if (grouped_pipeline_enabled && !depends_on_representative_row) {
-    StatusOr<Plan> pipe_core = shared_core ? StatusOr<Plan>(shared_core)
-                                           : Optimizer::Optimize(core, ctx);
+    OptimizerOptions opt_options = OptimizerOptions::Default();
+    opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+    StatusOr<Plan> pipe_core =
+        shared_core ? StatusOr<Plan>(shared_core)
+                    : Optimizer::Optimize(core, ctx, opt_options);
     if (!pipe_core.HasValue()) {
       WarnOnUnexpectedOptimizerFailure(pipe_core.GetStatus(),
                                        "Optimizer::Optimize");
@@ -4777,8 +4784,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       return relational_executor.MoveValue();
     }
   }
-  StatusOr<Plan> core_plan_or = shared_core ? StatusOr<Plan>(shared_core)
-                                            : Optimizer::Optimize(core, ctx);
+  OptimizerOptions core_opt_options = OptimizerOptions::Default();
+  core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  StatusOr<Plan> core_plan_or =
+      shared_core ? StatusOr<Plan>(shared_core)
+                  : Optimizer::Optimize(core, ctx, core_opt_options);
   if (!core_plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(core_plan_or.GetStatus(),
                                      "Optimizer::Optimize");
@@ -8453,7 +8463,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // folded a LIMIT / an incremental sort) on it must not outlive the
   // statement in the compiled-plan cache.
   const bool clustered_order_before = AnyResolvedTableHasClusteredOrder(ctx);
-  StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx);
+  OptimizerOptions opt_options = OptimizerOptions::Default();
+  opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx, opt_options);
   if (!plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(plan_or.GetStatus(),
                                      "Optimizer::Optimize");
@@ -8827,6 +8839,9 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
   }
   if (compiled->retired.load(std::memory_order_relaxed)) {
     ForgetThreadCompiledPlan(fingerprint, opt_bits);
+    if (from_global_cache) {
+      PreparedPlanCache::Instance().Erase(fingerprint, opt_bits);
+    }
     return std::nullopt;
   }
   if (CompliancePrimaryKeyMode() &&
@@ -8861,29 +8876,40 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
     PlanCacheStats().epoch_invalidations.fetch_add(1,
                                                    std::memory_order_relaxed);
     ForgetThreadCompiledPlan(fingerprint, opt_bits);
+    if (from_global_cache) {
+      PreparedPlanCache::Instance().Erase(fingerprint, opt_bits);
+    }
     return std::nullopt;
   }
   if (compiled->kind != CompiledPlan::Kind::kInsert &&
       !compiled->parameter_slots.empty()) {
-    // ParameterSlot::Bind() mutates the slots embedded in `compiled->plan`
-    // in place. Never mutate a plan retrieved from the process-global cache
-    // or one still borrowed by another live executor.
-    if (from_global_cache ||
-        compiled->active_executors.load(std::memory_order_acquire) > 0) {
-      return std::nullopt;
-    }
-    for (const Expression& expression : compiled->parameter_slots) {
-      const auto* slot = dynamic_cast<const ParameterSlot*>(expression.get());
-      if (slot == nullptr || slot->Index() >= parameters.size() ||
-          slot->ExpectedType() != parameters[slot->Index()].type) {
-        PlanCacheStats().parameter_mismatches.fetch_add(
-            1, std::memory_order_relaxed);
+    if (AreParameterSlotsImmutable(*compiled) &&
+        (compiled->plan == nullptr ||
+         !compiled->plan->ContainsParameterSlots())) {
+      // Immutable PreparedValues-backed ParameterSlots (outside compiled->plan)
+      // are safe to serve across sessions and concurrent live executors by
+      // binding a fresh execution clone without mutating `compiled`.
+      CompiledPlanPtr exec_compiled =
+          CloneCompiledPlanForExecution(*compiled, parameters);
+      if (!exec_compiled) {
         return std::nullopt;
       }
-    }
-    for (const Expression& expression : compiled->parameter_slots) {
-      auto* slot = dynamic_cast<ParameterSlot*>(expression.get());
-      slot->Bind(parameters[slot->Index()]);
+      if (from_global_cache) {
+        RememberThreadCompiledPlan(fingerprint, compiled);
+        from_global_cache = false;
+      }
+      compiled = std::move(exec_compiled);
+    } else {
+      // ParameterSlot::Bind() mutates the slots embedded in `compiled->plan`
+      // in place. Never mutate a plan retrieved from the process-global cache
+      // or one still borrowed by another live executor.
+      if (from_global_cache ||
+          compiled->active_executors.load(std::memory_order_acquire) > 0) {
+        return std::nullopt;
+      }
+      if (!RebindPlanParameters(*compiled, parameters)) {
+        return std::nullopt;
+      }
     }
   } else if (compiled->kind != CompiledPlan::Kind::kInsert &&
              compiled->parameters != parameters) {

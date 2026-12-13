@@ -48,6 +48,12 @@ struct OptimizerOptions {
   // degrades gracefully: Explore stops adding alternatives and Optimize
   // returns the best plan found so far.
   size_t search_step_budget{0};
+  // Deterministic per-operator memory budget B_op (0 = derive from
+  // ProcessMemoryBudget / QueryMemoryCoordinator).
+  size_t operator_memory_budget_bytes{0};
+  // When false (e.g. EXPLAIN without ANALYZE), disables snapshot full-table
+  // probe scans during join elimination / TopN 1:1 proofs.
+  bool allow_snapshot_proof_scans{true};
 
   [[nodiscard]] static const OptimizerOptions& Default() {
     static const OptimizerOptions options = [] {

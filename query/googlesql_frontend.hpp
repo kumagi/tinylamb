@@ -22,6 +22,11 @@ namespace frontend_detail {
 // branch), and the call fails if no such node exists.
 bool InjectDistinctOnKeys(std::string& ast, const std::string& keys_ast,
                           std::optional<size_t> select_offset = std::nullopt);
+
+// Creates an exclusive 0700 per-process directory under /tmp via mkdtemp() for
+// AutoZygoteManager's Unix-domain socket. Returns empty string on failure or
+// non-POSIX platforms.
+[[nodiscard]] std::string CreateAutoZygoteTempDir();
 }  // namespace frontend_detail
 
 struct GoogleSqlParseResult {
@@ -47,6 +52,12 @@ class GoogleSqlFrontend {
   // eviction test prove the cache stays bounded instead of only checking that
   // a fresh statement still parses.
   [[nodiscard]] static size_t CachedStatementCountForTest();
+  // Test hook: total tracked bytes (positive + negative) currently charged to
+  // ProcessMemoryBudget::Global() (MemoryPoolKind::kColumnar).
+  [[nodiscard]] static size_t CachedBytesForTest();
+  // Test hook: clears all positive and negative parse cache shards and releases
+  // their tracked ProcessMemoryBudget charge.
+  static void ClearParseCacheForTest();
   // Test hook: pure parser for TINYLAMB_PARSE_CACHE_SIZE -> per-shard cap.
   [[nodiscard]] static size_t ParseCachePerShardLimitForTest(const char* env);
 };

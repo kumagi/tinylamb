@@ -55,6 +55,7 @@ inline constexpr size_t kWindowDefaultSpillPartitions = 8;
 struct WindowMemoryPolicy {
   size_t memory_budget_bytes{0};
   size_t spill_partition_count{kWindowDefaultSpillPartitions};
+  size_t estimated_row_bytes{kWindowEstimatedRowBytes};
 };
 
 // Rows of the estimated width that fit in `memory`'s budget. An unbounded
@@ -64,17 +65,21 @@ struct WindowMemoryPolicy {
   if (memory.memory_budget_bytes == 0) {
     return std::numeric_limits<size_t>::max();
   }
-  return std::max<size_t>(
-      1, memory.memory_budget_bytes / kWindowEstimatedRowBytes);
+  return std::max<size_t>(1,
+                          memory.memory_budget_bytes /
+                              std::max<size_t>(1, memory.estimated_row_bytes));
 }
 
 // The policy a row estimate gets: buffered-only while the input fits the
-// default budget, the spilling shape once it does not. A NaN (degenerate)
+// budget, the spilling shape once it does not. A NaN (degenerate)
 // estimate keeps the buffered shape rather than winning the spill-heavy one by
 // accident; an infinite estimate means "too big to fit" and spills.
-[[nodiscard]] inline WindowMemoryPolicy WindowPolicyForRows(double rows) {
+[[nodiscard]] inline WindowMemoryPolicy WindowPolicyForRows(
+    double rows, size_t budget_bytes = kWindowDefaultMemoryBudgetBytes,
+    size_t row_bytes = kWindowEstimatedRowBytes) {
   WindowMemoryPolicy policy;
-  policy.memory_budget_bytes = kWindowDefaultMemoryBudgetBytes;
+  policy.memory_budget_bytes = budget_bytes;
+  policy.estimated_row_bytes = std::max<size_t>(1, row_bytes);
   if (!(rows > static_cast<double>(WindowRowCapacity(policy)))) {
     policy.memory_budget_bytes = 0;
   }

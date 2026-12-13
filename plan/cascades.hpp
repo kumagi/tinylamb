@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_PLAN_CASCADES_HPP
 #define TINYLAMB_PLAN_CASCADES_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -68,6 +69,9 @@ enum class LogicalOperator : uint8_t {
   // memo can cost/select it while its internal lowering remains specialized.
   kRelational,
 };
+
+inline constexpr size_t kLogicalOperatorCount =
+    static_cast<size_t>(LogicalOperator::kRelational) + 1U;
 
 // One logical expression inside a memo group. `predicate` carries the
 // Selection predicate or the Join condition; `target_list` carries the
@@ -216,6 +220,10 @@ struct Group {
   std::optional<size_t> logical_properties_expression_count{};
   bool logical_properties_stale{true};
   std::vector<GroupId> logical_property_dependents{};
+  // Intrusive prefix-hash index over `expressions` (hash of operation + table
+  // + children) so Memo::AddExpression deduplicates in O(1) expected time.
+  std::unordered_map<uint64_t, size_t> expr_bucket_head{};
+  std::vector<size_t> expr_bucket_next{};
 };
 
 // A WHERE conjunct together with the relations it touches (D5).
@@ -257,6 +265,7 @@ class Memo {
   [[nodiscard]] const Group& Get(GroupId group) const;
   [[nodiscard]] Group& Get(GroupId group);
   [[nodiscard]] size_t GroupCount() const { return groups_.size(); }
+  [[nodiscard]] size_t RelationCount() const { return relation_index_.size(); }
   [[nodiscard]] size_t ExpressionCount(GroupId group) const;
 
   // Constructs a Join expression whose condition payload is the canonical set
@@ -679,12 +688,21 @@ class RuleSet {
   bool Remove(std::string_view name);
   [[nodiscard]] bool Contains(std::string_view name) const;
   [[nodiscard]] const std::vector<Rule>& Rules() const { return rules_; }
+  [[nodiscard]] const std::vector<size_t>& IndicesFor(
+      LogicalOperator operation) const {
+    const auto idx = static_cast<size_t>(operation);
+    return idx < kLogicalOperatorCount ? by_op_[idx] : all_indices_;
+  }
   [[nodiscard]] std::vector<std::string> Names() const;
 
   static const RuleSet& Default();
 
  private:
+  void RebuildIndex();
+
   std::vector<Rule> rules_;
+  std::array<std::vector<size_t>, kLogicalOperatorCount> by_op_{};
+  std::vector<size_t> all_indices_{};
 };
 
 class ImplementationRuleSet;
@@ -702,6 +720,10 @@ struct RuleContext {
   std::unordered_map<std::string, std::vector<NamedExpression>>
       scan_projections;
   const ImplementationRuleSet* implementation_rules{nullptr};
+  // Deterministic per-operator memory budget (B_op, ADR-0004 D2) derived at
+  // query planning start from ProcessMemoryBudget / QueryMemoryCoordinator.
+  // Zero means "unspecified" (direct unit tests keep the 64 MiB default).
+  size_t operator_memory_budget_bytes{0};
 
   static const RuleContext& Empty();
 };
@@ -771,6 +793,49 @@ struct MemoryBudget {
                                              double input_rows,
                                              const MemoryBudget& budget = {});
 
+// Estimates per-row memory footprint in bytes from the schema's column types
+// (handling VARCHAR/BYTES/ARRAY/STRUCT/VECTOR widths) with a lower floor.
+[[nodiscard]] size_t EstimateSchemaRowBytes(const Schema& schema,
+                                            size_t floor_bytes = 64);
+
+// Resolves the effective per-operator memory budget from RuleContext (or
+// falls back to `default_bytes` when RuleContext leaves it unset).
+[[nodiscard]] inline size_t EffectiveOperatorMemoryBudgetBytes(
+    const RuleContext& context, size_t default_bytes) noexcept {
+  return context.operator_memory_budget_bytes > 0
+             ? context.operator_memory_budget_bytes
+             : default_bytes;
+}
+
+// Resolves the effective per-row byte width for memory capacity planning:
+// uses schema-derived column widths whenever B_op is wired from the optimizer,
+// and keeps `default_row_bytes` for direct RuleContext::Empty() shape tests.
+[[nodiscard]] inline size_t EffectiveEstimatedRowBytes(
+    const RuleContext& context, const Schema& schema,
+    size_t default_row_bytes = 64) {
+  return context.operator_memory_budget_bytes > 0
+             ? EstimateSchemaRowBytes(schema, default_row_bytes)
+             : default_row_bytes;
+}
+
+// Builds a cascades::MemoryBudget pairing the effective B_op from `context`
+// with the schema-derived row width.
+[[nodiscard]] inline MemoryBudget EffectiveMemoryBudget(
+    const RuleContext& context, const Schema& schema, size_t default_bytes,
+    size_t floor_row_bytes = 64) {
+  MemoryBudget budget;
+  budget.max_memory_bytes = static_cast<double>(
+      EffectiveOperatorMemoryBudgetBytes(context, default_bytes));
+  budget.row_size_bytes = static_cast<double>(
+      EffectiveEstimatedRowBytes(context, schema, floor_row_bytes));
+  return budget;
+}
+
+// Deterministic per-operator planner budget B_op derived from
+// ProcessMemoryBudget / QueryMemoryCoordinator without reading transient
+// Used().
+[[nodiscard]] size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept;
+
 struct PlanAlternative {
   Plan plan;
   double local_cost{0};
@@ -824,9 +889,18 @@ class ImplementationRuleSet {
   [[nodiscard]] const std::vector<ImplementationRule>& Rules() const {
     return rules_;
   }
+  [[nodiscard]] const std::vector<size_t>& IndicesFor(
+      LogicalOperator operation) const {
+    const auto idx = static_cast<size_t>(operation);
+    return idx < kLogicalOperatorCount ? by_op_[idx] : all_indices_;
+  }
 
  private:
+  void RebuildIndex();
+
   std::vector<ImplementationRule> rules_;
+  std::array<std::vector<size_t>, kLogicalOperatorCount> by_op_{};
+  std::vector<size_t> all_indices_{};
 };
 
 struct BestPlan {
@@ -861,6 +935,14 @@ class SearchEngine {
   [[nodiscard]] bool OptimizeLimitReached() const {
     return optimize_limit_reached_;
   }
+  // Controls exact upper-bound branch-and-bound pruning during OptimizeGroup
+  // (enabled by default for ImplementationRuleSet; toggleable for parity
+  // tests).
+  void SetBranchAndBoundForTest(bool enabled) {
+    branch_and_bound_override_ = enabled;
+  }
+  [[nodiscard]] size_t PrunedBranches() const { return pruned_branches_; }
+  [[nodiscard]] size_t OptimizeSteps() const { return optimize_steps_; }
   // Number of transformation rules that threw and were contained during the
   // last Explore(); a non-zero value means some alternatives were skipped.
   [[nodiscard]] size_t RuleFailureCount() const { return rule_failure_count_; }
@@ -892,18 +974,27 @@ class SearchEngine {
       const LogicalExpression& expression, const PhysicalProperties& required);
 
  private:
-  void ExploreGroup(GroupId group, const std::function<void(GroupId)>& enqueue);
+  struct MemoizedBest {
+    bool exact{false};
+    double failed_lower_bound{0.0};
+    std::optional<BestPlan> best;
+  };
+
+  void ExploreGroup(GroupId group, const std::function<void(GroupId)>& enqueue,
+                    const std::unordered_set<GroupId>* dirty_children);
   [[nodiscard]] std::optional<BestPlan> OptimizeGroup(
       GroupId group, const PhysicalProperties& properties,
       const Implement& implement, const RuleContext& context);
   [[nodiscard]] std::optional<BestPlan> OptimizeGroupImpl(
       GroupId group, const PhysicalProperties& properties,
-      const Implement& implement, const RuleContext& context, bool* hit_cycle);
+      const Implement& implement, const RuleContext& context,
+      double upper_bound, bool is_root, bool* hit_cycle, bool* pruned);
 
   Memo memo_;
   const RuleSet* rules_;
   std::unordered_map<GroupId, size_t> next_expression_;
-  std::unordered_map<std::string, std::optional<BestPlan>> best_;
+  std::unordered_map<GroupId, std::unordered_set<GroupId>> dirty_children_;
+  std::unordered_map<std::string, MemoizedBest> best_;
   std::unordered_set<std::string> applied_rules_;
   std::unordered_set<std::string> optimizing_;
   // Diagnostics: per-rule application counts, dumped from Explore() when
@@ -919,6 +1010,9 @@ class SearchEngine {
   size_t optimize_step_limit_{0};
   size_t optimize_steps_{0};
   bool optimize_limit_reached_{false};
+  std::optional<bool> branch_and_bound_override_{};
+  bool branch_and_bound_active_{false};
+  size_t pruned_branches_{0};
   size_t rule_failure_count_{0};
 };
 

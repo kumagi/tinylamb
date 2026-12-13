@@ -1464,6 +1464,7 @@ GreedyConnectedSplit(const Memo& memo,
 // still uses an ostringstream for the full expression encoding.
 class IdentityBuffer {
  public:
+  void Reserve(size_t capacity) { text_.reserve(capacity); }
   IdentityBuffer& operator<<(std::string_view text) {
     text_.append(text);
     return *this;
@@ -1866,7 +1867,8 @@ std::string LogicalOperatorName(LogicalOperator op) {
 }  // namespace rule_detail
 
 std::string LogicalExpression::Fingerprint() const {
-  std::ostringstream out;
+  rule_detail::IdentityBuffer out;
+  out.Reserve(128);
   out << LogicalOperatorName(operation) << ':' << table;
   for (GroupId child : children) {
     out << ':' << child;
@@ -1880,9 +1882,10 @@ std::string LogicalExpression::Fingerprint() const {
   for (const NamedExpression& item : target_list) {
     // A target expression can be a null handle when a rule built a
     // placeholder; the fingerprint must not dereference it (SIGSEGV).
-    out << "#t:" << item.name << '='
-        << (item.expression ? ExpressionIdentity(item.expression)
-                            : std::string());
+    out << "#t:" << item.name << '=';
+    if (item.expression) {
+      out << ExpressionIdentity(item.expression);
+    }
   }
   if (operation == LogicalOperator::kSort ||
       operation == LogicalOperator::kTopN) {
@@ -1935,15 +1938,13 @@ std::string LogicalExpression::Fingerprint() const {
   if (operation == LogicalOperator::kValues) {
     const std::vector<Row>& value_rows = ValuesRows();
     out << "#v:" << output_schema.ColumnCount() << ':' << value_rows.size();
-    rule_detail::IdentityBuffer val_buf;
     for (const Row& row : value_rows) {
-      val_buf << ':' << row.Count() << ':';
+      out << ':' << row.Count() << ':';
       for (size_t c = 0; c < row.Count(); ++c) {
-        rule_detail::AppendIdentityValue(val_buf, row[c]);
-        val_buf << ';';
+        rule_detail::AppendIdentityValue(out, row[c]);
+        out << ';';
       }
     }
-    out << std::move(val_buf).Take();
   }
   if (output_schema.ColumnCount() > 0) {
     out << "#sc:";
@@ -1964,13 +1965,19 @@ std::string LogicalExpression::Fingerprint() const {
   if (!partition_by.empty() && !aggregation_has_grouping_sets) {
     out << "#pb:";
     for (const Expression& expr : partition_by) {
-      out << (expr ? ExpressionIdentity(expr) : std::string()) << ';';
+      if (expr) {
+        out << ExpressionIdentity(expr);
+      }
+      out << ';';
     }
   }
   if (!grouping_sets.empty()) {
     out << "#gs:";
     for (const Expression& expr : grouping_sets) {
-      out << (expr ? ExpressionIdentity(expr) : std::string()) << ';';
+      if (expr) {
+        out << ExpressionIdentity(expr);
+      }
+      out << ';';
     }
   }
   if (!unnest_alias.empty()) {
@@ -2027,7 +2034,7 @@ std::string LogicalExpression::Fingerprint() const {
       out << ';';
     }
   }
-  return out.str();
+  return std::move(out).Take();
 }
 
 std::string Memo::GroupKey(const std::vector<std::string>& relations) {
@@ -2248,9 +2255,13 @@ namespace {
 std::pair<std::vector<std::string>, std::vector<std::string>> ConnectedSplit(
     const Memo& memo, const std::vector<std::string>& relations) {
   const uint64_t within = memo.RelationMask(relations);
+  const bool connected = memo.InducedSubgraphConnected(within);
   for (const std::string& pivot : relations) {
     const uint64_t pivot_mask = memo.RelationMask({pivot});
     if (!memo.CutConnected(pivot_mask, within)) {
+      continue;
+    }
+    if (connected && !memo.InducedSubgraphConnected(within & ~pivot_mask)) {
       continue;
     }
     std::vector<std::string> left{pivot};
@@ -2402,19 +2413,12 @@ bool Memo::InducedSubgraphConnected(uint64_t within) const {
   if (std::popcount(within) <= 1) {
     return true;
   }
-  const uint64_t start = within & -within;
+  const uint64_t start = within & (~within + 1);
   uint64_t seen = start;
-  std::vector<uint64_t> stack{start};
-  while (!stack.empty()) {
-    const uint64_t node = stack.back();
-    stack.pop_back();
-    uint64_t pending = NeighborBits(node, within) & ~seen;
-    while (pending != 0) {
-      const uint64_t bit = pending & -pending;
-      pending ^= bit;
-      seen |= bit;
-      stack.push_back(bit);
-    }
+  uint64_t frontier = start;
+  while (frontier != 0) {
+    frontier = NeighborBits(frontier, within) & ~seen;
+    seen |= frontier;
   }
   return seen == within;
 }
@@ -2562,12 +2566,30 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       }
       const Group& left = Get(expression.children[0]);
       const Group& right = Get(expression.children[1]);
-      std::vector<std::string> intersection;
-      std::ranges::set_intersection(left.relations, right.relations,
-                                    std::back_inserter(intersection));
-      if (!intersection.empty() ||
-          UnionRelations(left.relations, right.relations) != target.relations) {
-        CHECK_MSG(false, "apply children are not equivalent to group");
+      const bool exact_masks =
+          left.relation_mask != 0 && right.relation_mask != 0 &&
+          target.relation_mask != 0 &&
+          static_cast<size_t>(std::popcount(left.relation_mask)) ==
+              left.relations.size() &&
+          static_cast<size_t>(std::popcount(right.relation_mask)) ==
+              right.relations.size() &&
+          static_cast<size_t>(std::popcount(target.relation_mask)) ==
+              target.relations.size();
+      if (exact_masks) {
+        if ((left.relation_mask & right.relation_mask) != 0 ||
+            (left.relation_mask | right.relation_mask) !=
+                target.relation_mask) {
+          CHECK_MSG(false, "apply children are not equivalent to group");
+        }
+      } else {
+        std::vector<std::string> intersection;
+        std::ranges::set_intersection(left.relations, right.relations,
+                                      std::back_inserter(intersection));
+        if (!intersection.empty() ||
+            UnionRelations(left.relations, right.relations) !=
+                target.relations) {
+          CHECK_MSG(false, "apply children are not equivalent to group");
+        }
       }
       break;
     }
@@ -2580,14 +2602,30 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       }
       const Group& left = Get(expression.children[0]);
       const Group& right = Get(expression.children[1]);
-      std::vector<std::string> intersection;
-      std::ranges::set_intersection(left.relations, right.relations,
-                                    std::back_inserter(intersection));
-      if (!intersection.empty() ||
-          UnionRelations(left.relations, right.relations) != target.relations) {
-        if (target.tag.empty()) {
-          CHECK_MSG(false, "join children are not equivalent to group");
-        }
+      const bool exact_masks =
+          left.relation_mask != 0 && right.relation_mask != 0 &&
+          target.relation_mask != 0 &&
+          static_cast<size_t>(std::popcount(left.relation_mask)) ==
+              left.relations.size() &&
+          static_cast<size_t>(std::popcount(right.relation_mask)) ==
+              right.relations.size() &&
+          static_cast<size_t>(std::popcount(target.relation_mask)) ==
+              target.relations.size();
+      bool mismatch = false;
+      if (exact_masks) {
+        mismatch =
+            (left.relation_mask & right.relation_mask) != 0 ||
+            (left.relation_mask | right.relation_mask) != target.relation_mask;
+      } else {
+        std::vector<std::string> intersection;
+        std::ranges::set_intersection(left.relations, right.relations,
+                                      std::back_inserter(intersection));
+        mismatch =
+            !intersection.empty() ||
+            UnionRelations(left.relations, right.relations) != target.relations;
+      }
+      if (mismatch && target.tag.empty()) {
+        CHECK_MSG(false, "join children are not equivalent to group");
       }
       break;
     }
@@ -2598,8 +2636,23 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       }
       const Group& left = Get(expression.children[0]);
       const Group& right = Get(expression.children[1]);
-      if (left.relations != target.relations &&
-          UnionRelations(left.relations, right.relations) != target.relations) {
+      const bool exact_masks =
+          left.relation_mask != 0 && right.relation_mask != 0 &&
+          target.relation_mask != 0 &&
+          static_cast<size_t>(std::popcount(left.relation_mask)) ==
+              left.relations.size() &&
+          static_cast<size_t>(std::popcount(right.relation_mask)) ==
+              right.relations.size() &&
+          static_cast<size_t>(std::popcount(target.relation_mask)) ==
+              target.relations.size();
+      const bool equivalent =
+          exact_masks ? (left.relation_mask == target.relation_mask ||
+                         (left.relation_mask | right.relation_mask) ==
+                             target.relation_mask)
+                      : (left.relations == target.relations ||
+                         UnionRelations(left.relations, right.relations) ==
+                             target.relations);
+      if (!equivalent) {
         CHECK_MSG(false, "join children are not equivalent to group");
       }
       break;
@@ -2613,12 +2666,37 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       if (expression.children.size() < 2) {
         CHECK_MSG(false, "set operation needs at least two children");
       }
-      std::vector<std::string> relations;
-      for (const GroupId child : expression.children) {
-        relations = UnionRelations(relations, Get(child).relations);
+      bool exact_masks =
+          target.relation_mask != 0 &&
+          static_cast<size_t>(std::popcount(target.relation_mask)) ==
+              target.relations.size();
+      uint64_t combined_mask = 0;
+      if (exact_masks) {
+        for (const GroupId child : expression.children) {
+          const Group& child_group = Get(child);
+          if (child_group.relation_mask == 0 ||
+              static_cast<size_t>(std::popcount(child_group.relation_mask)) !=
+                  child_group.relations.size()) {
+            exact_masks = false;
+            break;
+          }
+          combined_mask |= child_group.relation_mask;
+        }
       }
-      if (relations != target.relations) {
-        CHECK_MSG(false, "set operation children are not equivalent to group");
+      if (exact_masks) {
+        if (combined_mask != target.relation_mask) {
+          CHECK_MSG(false,
+                    "set operation children are not equivalent to group");
+        }
+      } else {
+        std::vector<std::string> relations;
+        for (const GroupId child : expression.children) {
+          relations = UnionRelations(relations, Get(child).relations);
+        }
+        if (relations != target.relations) {
+          CHECK_MSG(false,
+                    "set operation children are not equivalent to group");
+        }
       }
       break;
     }
@@ -2639,18 +2717,27 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       if (expression.children[0] == group) {
         CHECK_MSG(false, "logical operator references its own group");
       }
-      const auto& child_rels = Get(expression.children[0]).relations;
+      const Group& child_group = Get(expression.children[0]);
+      const auto& child_rels = child_group.relations;
       // A unary operator preserves the exact relation set. Compare as sets
       // (the two vectors may list the same aliases in a different order):
       // the old "all relations name the same physical table" escape hatch
       // let {t AS a, t AS b} and {t AS a} mix in one chain, violating
       // "one group, one meaning" for self-joins.
+      const bool exact_masks =
+          child_group.relation_mask != 0 && target.relation_mask != 0 &&
+          static_cast<size_t>(std::popcount(child_group.relation_mask)) ==
+              child_rels.size() &&
+          static_cast<size_t>(std::popcount(target.relation_mask)) ==
+              target.relations.size();
       const bool same_relation_set =
-          child_rels.size() == target.relations.size() &&
-          std::ranges::all_of(child_rels, [&](const std::string& rel) {
-            return std::ranges::find(target.relations, rel) !=
-                   target.relations.end();
-          });
+          exact_masks
+              ? (child_group.relation_mask == target.relation_mask)
+              : (child_rels.size() == target.relations.size() &&
+                 std::ranges::all_of(child_rels, [&](const std::string& rel) {
+                   return std::ranges::find(target.relations, rel) !=
+                          target.relations.end();
+                 }));
       if (!same_relation_set) {
         CHECK_MSG(false, "operator must preserve the group's relation set");
       }
@@ -2680,29 +2767,62 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
   // rejected duplicate must not trip the degradation flag either:
   // mirrored associativity rotations re-derive existing expressions by
   // design and those retries have to stay free.
-  // The fingerprint starts with the operator, table and child groups. Most
-  // join alternatives differ there already; avoid serializing their complete
-  // predicate trees merely to reject an unequal prefix. Compute a candidate
-  // identity lazily, and keep recomputing existing payloads when needed so
-  // externally rebound parameters or qualified columns cannot stale a cache.
+  // Index expressions in the group by their (operation, table, children) prefix
+  // hash so duplicate lookup is O(1) expected time (OPT-16). Full Fingerprint()
+  // is computed lazily only for prefix collisions so externally rebound
+  // parameters or qualified columns cannot stale a cached string.
+  const auto prefix_hash_of = [](const LogicalExpression& expr) {
+    uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](uint64_t value) {
+      h ^= value;
+      h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(expr.operation));
+    mix(expr.table.size());
+    for (unsigned char c : expr.table) {
+      mix(c);
+    }
+    mix(expr.children.size());
+    for (GroupId child : expr.children) {
+      mix(child);
+    }
+    return h;
+  };
+  constexpr size_t kNoNextExpr = std::numeric_limits<size_t>::max();
+  if (target.expr_bucket_next.size() != target.expressions.size()) {
+    target.expr_bucket_head.clear();
+    target.expr_bucket_next.assign(target.expressions.size(), kNoNextExpr);
+    for (size_t i = 0; i < target.expressions.size(); ++i) {
+      const uint64_t h = prefix_hash_of(target.expressions[i]);
+      auto [it, inserted] = target.expr_bucket_head.emplace(h, i);
+      if (!inserted) {
+        target.expr_bucket_next[i] = it->second;
+        it->second = i;
+      }
+    }
+  }
+  const uint64_t prefix_hash = prefix_hash_of(expression);
   std::optional<std::string> fingerprint;
-  const bool duplicate =
-      std::ranges::any_of(target.expressions, [&](const auto& existing) {
-        if (existing.operation != expression.operation ||
-            existing.table != expression.table ||
-            existing.children != expression.children) {
-          // Fingerprint() starts with `operator:table:children...`, so this
-          // prefix comparison cannot reject a genuine duplicate. Its payload
-          // is serialized by ExpressionIdentity, which encodes column
-          // qualifiers and collation, so no predicate detail is dropped
-          // before the full comparison below.
-          return false;
-        }
-        if (!fingerprint) {
-          fingerprint = expression.Fingerprint();
-        }
-        return existing.Fingerprint() == *fingerprint;
-      });
+  bool duplicate = false;
+  if (const auto head = target.expr_bucket_head.find(prefix_hash);
+      head != target.expr_bucket_head.end()) {
+    for (size_t idx = head->second; idx != kNoNextExpr;
+         idx = target.expr_bucket_next[idx]) {
+      const auto& existing = target.expressions[idx];
+      if (existing.operation != expression.operation ||
+          existing.table != expression.table ||
+          existing.children != expression.children) {
+        continue;
+      }
+      if (!fingerprint) {
+        fingerprint = expression.Fingerprint();
+      }
+      if (existing.Fingerprint() == *fingerprint) {
+        duplicate = true;
+        break;
+      }
+    }
+  }
   if (!duplicate && target.expressions.size() >= expression_cap_) {
     if (!degraded_) {
       LOG(WARN) << "Cascades memo group " << group
@@ -2727,7 +2847,16 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       dependents.push_back(group);
     }
   }
+  const size_t new_index = target.expressions.size();
   target.expressions.PushBack(std::move(expression));
+  auto [bucket_it, inserted] =
+      target.expr_bucket_head.emplace(prefix_hash, new_index);
+  if (inserted) {
+    target.expr_bucket_next.push_back(kNoNextExpr);
+  } else {
+    target.expr_bucket_next.push_back(bucket_it->second);
+    bucket_it->second = new_index;
+  }
   ++revision_;
   touched_groups_.push_back(group);
   DeriveLogicalProperties(group);
@@ -2833,16 +2962,17 @@ bool HasCanonicalStoredJoinPredicate(const Memo& memo, GroupId left,
 }
 }  // namespace
 
-// Partitions `group` into join pairs. Connected graphs use DPHyp's csg-cmp
-// restriction so a chain or star does not materialize cross-product splits.
+// Partitions `group` into join pairs. Connected graphs use adjacency-driven
+// DPHyp csg-cmp enumeration with F-component complement pruning (OPT-14) so
+// chains visit O(n) states and stars visit O(n^2) states instead of scanning
+// 2^(n-1) subsets, and cross-product splits are never materialized.
 namespace {
 void EnumerateJoinGroup(Memo& memo, GroupId group,
                         const LogicalExpression& expression) {
   const std::vector<std::string> relations = memo.Get(group).relations;
-  if (relations.size() < 3 || relations.size() > kMaxJoinEnumerationRelations ||
-      relations.size() >= std::numeric_limits<uint64_t>::digits) {
-    // Keep the shift below well-defined even if the enumeration ceiling is
-    // raised past the width of the bit mask in a future change.
+  const size_t n = relations.size();
+  if (n < 3 || n >= std::numeric_limits<uint64_t>::digits) {
+    // Keep bit shifts well-defined within 64-bit relation masks.
     return;
   }
   if (!HasCanonicalStoredJoinPredicate(memo, expression.children[0],
@@ -2854,88 +2984,185 @@ void EnumerateJoinGroup(Memo& memo, GroupId group,
   }
   const uint64_t within = memo.Get(group).relation_mask;
   const bool connected = memo.InducedSubgraphConnected(within);
-  const bool prune_open_cuts = !memo.JoinGraphDisconnected();
-  const uint64_t limit = uint64_t{1} << relations.size();
-  std::vector<uint64_t> global_bit(relations.size());
-  for (size_t i = 0; i < relations.size(); ++i) {
-    global_bit[i] = memo.RelationMask({relations[i]});
-  }
-  // A 16-relation group walks 2^15 bipartitions. Precompute the join graph's
-  // adjacency in the *local* bit space once, but only for a connected graph:
-  // this is a constant-factor bit prefilter (it avoids building vectors and
-  // calling the memo's full connectivity walkers for a rejected mask), not a
-  // complexity change -- the local BFS below is still run per bipartition.
-  // A disconnected graph never calls the prefilter, so paying the O(n^2)
-  // CutConnected scan there would be pure overhead.
-  std::vector<uint64_t> adjacent;
-  if (connected) {
-    adjacent.assign(relations.size(), 0);
-    for (size_t a = 0; a < relations.size(); ++a) {
-      for (size_t b = a + 1; b < relations.size(); ++b) {
-        // Restricting `within` to the pair makes a conjunct with the mask
-        // exactly {a,b} count as an edge too.
-        if (memo.CutConnected(global_bit[a], global_bit[a] | global_bit[b])) {
-          adjacent[a] |= uint64_t{1} << b;
-          adjacent[b] |= uint64_t{1} << a;
+  constexpr size_t kMaxJoinEnumerationSubgroups = 512;
+  const size_t total_rels = memo.RelationCount();
+  const bool enforce_group_cap = total_rels > 12 && n < total_rels;
+  if (!connected) {
+    if (n > kMaxJoinEnumerationRelations ||
+        (enforce_group_cap &&
+         memo.GroupCount() >= kMaxJoinEnumerationSubgroups)) {
+      // Disconnected graphs above 16 relations (or bounded subgroups of large
+      // graphs) keep the greedy seed split plus its commuted orientation
+      // without triggering associativity blow-up.
+      memo.AddExpression(
+          group, memo.NewJoin(expression.children[1], expression.children[0]));
+      return;
+    }
+    const bool prune_open_cuts = !memo.JoinGraphDisconnected();
+    const uint64_t limit = uint64_t{1} << n;
+    std::vector<uint64_t> global_bit(n);
+    for (size_t i = 0; i < n; ++i) {
+      global_bit[i] = memo.RelationMask({relations[i]});
+    }
+    size_t emitted_pairs = 0;
+    constexpr size_t kMaxDisconnectedPairs = 2048;
+    for (uint64_t local = 1;
+         local + 1 < limit && emitted_pairs < kMaxDisconnectedPairs; ++local) {
+      if (enforce_group_cap &&
+          memo.GroupCount() >= kMaxJoinEnumerationSubgroups) {
+        break;
+      }
+      if ((local & 1U) == 0) {
+        continue;
+      }
+      uint64_t left_global = 0;
+      std::vector<std::string> left;
+      std::vector<std::string> right;
+      left.reserve(n);
+      right.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        if (((local >> i) & 1U) != 0) {
+          left_global |= global_bit[i];
+          left.push_back(relations[i]);
+        } else {
+          right.push_back(relations[i]);
         }
       }
+      if (prune_open_cuts && !memo.CutConnected(left_global, within)) {
+        continue;
+      }
+      const GroupId left_group = memo.EnsureGroup(std::move(left));
+      const GroupId right_group = memo.EnsureGroup(std::move(right));
+      memo.AddExpression(group, memo.NewJoin(left_group, right_group));
+      memo.AddExpression(group, memo.NewJoin(right_group, left_group));
+      ++emitted_pairs;
+    }
+    return;
+  }
+
+  // Connected subgraph: precompute exact local primal adjacency matching
+  // Memo::NeighborBits(node, within), then run iterative DPHyp csg-cmp
+  // search with F-component complement pruning.
+  // Because SearchEngine::Explore visits descendants bottom-up, bound subgroup
+  // proliferation on >12-relation graphs (e.g. 20-table stars) while always
+  // letting the top-level join group enumerate its direct connected cuts.
+  if (enforce_group_cap && memo.GroupCount() >= kMaxJoinEnumerationSubgroups) {
+    memo.AddExpression(
+        group, memo.NewJoin(expression.children[1], expression.children[0]));
+    return;
+  }
+  std::array<uint64_t, 64> global_bit{};
+  for (size_t i = 0; i < n; ++i) {
+    global_bit[i] = memo.RelationMask({relations[i]});
+  }
+  std::array<uint64_t, 64> adjacent{};
+  for (size_t a = 0; a < n; ++a) {
+    for (size_t b = a + 1; b < n; ++b) {
+      if (memo.CutConnected(global_bit[a], global_bit[a] | global_bit[b])) {
+        adjacent[a] |= uint64_t{1} << b;
+        adjacent[b] |= uint64_t{1} << a;
+      }
     }
   }
-  const auto locally_connected = [&adjacent](uint64_t mask) {
-    if (adjacent.empty() || mask == 0) {
-      return false;
-    }
-    uint64_t seen = mask & (~mask + 1);  // lowest set bit
-    uint64_t frontier = seen;
-    while (frontier != 0) {
-      uint64_t next = 0;
-      uint64_t bits = frontier;
-      while (bits != 0) {
-        const auto i = static_cast<size_t>(std::countr_zero(bits));
-        next |= adjacent[i];
-        bits &= bits - 1;
-      }
-      frontier = next & mask & ~seen;
-      seen |= frontier;
-    }
-    return seen == mask;
+  struct DphypFrame {
+    uint64_t s_mask;
+    uint64_t f_mask;
+    bool emit_self;
   };
-  for (uint64_t local = 1; local + 1 < limit; ++local) {
-    if ((local & 1U) == 0) {
+  std::vector<DphypFrame> stack;
+  stack.reserve(n * 2);
+  stack.push_back({uint64_t{1}, 0, true});
+  const uint64_t full_mask = (uint64_t{1} << n) - 1;
+  const size_t max_pairs = n <= kMaxJoinEnumerationRelations ? 2048 : 256;
+  size_t emitted_pairs = 0;
+  while (!stack.empty() && emitted_pairs < max_pairs) {
+    if (enforce_group_cap &&
+        memo.GroupCount() >= kMaxJoinEnumerationSubgroups) {
+      break;
+    }
+    const DphypFrame frame = stack.back();
+    stack.pop_back();
+    const uint64_t s_mask = frame.s_mask;
+    const uint64_t f_mask = frame.f_mask;
+    const uint64_t r_mask = full_mask & ~s_mask;
+    if (r_mask == 0) {
       continue;
     }
-    if (connected && (!locally_connected(local) ||
-                      !locally_connected((limit - 1) & ~local))) {
+    const uint64_t seed_source = f_mask != 0 ? f_mask : r_mask;
+    const uint64_t seed = seed_source & (~seed_source + 1);
+    uint64_t comp = seed;
+    uint64_t bfs = seed;
+    while (bfs != 0) {
+      uint64_t next = 0;
+      while (bfs != 0) {
+        const auto u = static_cast<size_t>(std::countr_zero(bfs));
+        next |= adjacent[u];
+        bfs &= bfs - 1;
+      }
+      bfs = next & r_mask & ~comp;
+      comp |= bfs;
+    }
+    // Committed complement vertices in f_mask already span multiple components
+    // of G[r_mask]; growing s_mask further can never reconnect them.
+    if ((f_mask & ~comp) != 0) {
       continue;
     }
-    uint64_t left_global = 0;
-    std::vector<std::string> left;
-    std::vector<std::string> right;
-    left.reserve(relations.size());
-    right.reserve(relations.size());
-    for (size_t i = 0; i < relations.size(); ++i) {
-      if (((local >> i) & 1U) != 0) {
-        left_global |= global_bit[i];
-        left.push_back(relations[i]);
-      } else {
-        right.push_back(relations[i]);
+    if (frame.emit_self && comp == r_mask) {
+      std::vector<std::string> left;
+      std::vector<std::string> right;
+      const auto left_count = static_cast<size_t>(std::popcount(s_mask));
+      left.reserve(left_count);
+      right.reserve(n - left_count);
+      for (size_t i = 0; i < n; ++i) {
+        if (((s_mask >> i) & 1U) != 0) {
+          left.push_back(relations[i]);
+        } else {
+          right.push_back(relations[i]);
+        }
+      }
+      const GroupId left_group = memo.EnsureGroup(std::move(left));
+      const GroupId right_group = memo.EnsureGroup(std::move(right));
+      memo.AddExpression(group, memo.NewJoin(left_group, right_group));
+      memo.AddExpression(group, memo.NewJoin(right_group, left_group));
+      ++emitted_pairs;
+      if (emitted_pairs >= max_pairs ||
+          (enforce_group_cap &&
+           memo.GroupCount() >= kMaxJoinEnumerationSubgroups)) {
+        break;
       }
     }
-    if (prune_open_cuts && !memo.CutConnected(left_global, within)) {
+    uint64_t s_neighbors = 0;
+    uint64_t s_bits = s_mask;
+    while (s_bits != 0) {
+      const auto u = static_cast<size_t>(std::countr_zero(s_bits));
+      s_neighbors |= adjacent[u];
+      s_bits &= s_bits - 1;
+    }
+    const uint64_t frontier = s_neighbors & r_mask & ~f_mask;
+    if (frontier == 0) {
       continue;
     }
-    if (connected) {
-      const uint64_t right_global = within & ~left_global;
-      if (!memo.InducedSubgraphConnected(left_global) ||
-          !memo.InducedSubgraphConnected(right_global)) {
+    // Vertices outside comp cannot belong to any connected complement
+    // containing f_mask, so any adjacent vertex in `other` is forced into S.
+    const uint64_t other = r_mask & ~comp;
+    if (f_mask != 0 && other != 0) {
+      const uint64_t forced = frontier & other;
+      if (forced != 0) {
+        const uint64_t v = forced & (~forced + 1);
+        if ((s_mask | v) != full_mask) {
+          stack.push_back({s_mask | v, f_mask, true});
+        }
         continue;
       }
     }
-    const GroupId left_group = memo.EnsureGroup(std::move(left));
-    const GroupId right_group = memo.EnsureGroup(std::move(right));
-    memo.AddExpression(group, memo.NewJoin(left_group, right_group));
-    memo.AddExpression(group, memo.NewJoin(right_group, left_group));
+    const uint64_t v = frontier & (~frontier + 1);
+    stack.push_back({s_mask, f_mask | v, false});
+    if ((s_mask | v) != full_mask) {
+      stack.push_back({s_mask | v, f_mask, true});
+    }
   }
+  memo.AddExpression(
+      group, memo.NewJoin(expression.children[1], expression.children[0]));
 }
 }  // namespace
 
@@ -3674,9 +3901,16 @@ const RuleSet& RuleSet::Default() {
                                                expression)) {
             return;
           }
-          const GroupId inner = memo.EnsureGroup(
-              UnionRelations(memo.Get(bindings.at("lr")).relations,
-                             memo.Get(bindings.at("right")).relations));
+          const Group& lr = memo.Get(bindings.at("lr"));
+          const Group& right = memo.Get(bindings.at("right"));
+          if (!memo.JoinGraphDisconnected()) {
+            const uint64_t inner_mask = lr.relation_mask | right.relation_mask;
+            if (inner_mask != 0 && !memo.InducedSubgraphConnected(inner_mask)) {
+              return;
+            }
+          }
+          const GroupId inner =
+              memo.EnsureGroup(UnionRelations(lr.relations, right.relations));
           memo.AddExpression(group, memo.NewJoin(bindings.at("ll"), inner));
         },
         LogicalOperator::kJoin));
@@ -3694,9 +3928,16 @@ const RuleSet& RuleSet::Default() {
                                                expression)) {
             return;
           }
-          const GroupId inner = memo.EnsureGroup(
-              UnionRelations(memo.Get(bindings.at("left")).relations,
-                             memo.Get(bindings.at("rl")).relations));
+          const Group& left = memo.Get(bindings.at("left"));
+          const Group& rl = memo.Get(bindings.at("rl"));
+          if (!memo.JoinGraphDisconnected()) {
+            const uint64_t inner_mask = left.relation_mask | rl.relation_mask;
+            if (inner_mask != 0 && !memo.InducedSubgraphConnected(inner_mask)) {
+              return;
+            }
+          }
+          const GroupId inner =
+              memo.EnsureGroup(UnionRelations(left.relations, rl.relations));
           memo.AddExpression(group, memo.NewJoin(inner, bindings.at("rr")));
         },
         LogicalOperator::kJoin));

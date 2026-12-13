@@ -74,6 +74,9 @@ struct AggregateMemoryPolicy {
   size_t spill_partition_count{kAggregateDefaultSpillPartitions};
   // Rows a merge window holds while the sort shape merges spilled runs.
   size_t merge_window_rows{kAggregateDefaultMergeWindowRows};
+  // Estimated width per group/row (bytes) used to convert the byte budget into
+  // group capacity; defaults to kAggregateEstimatedRowBytes for direct callers.
+  size_t estimated_row_bytes{kAggregateEstimatedRowBytes};
 };
 
 // Groups of the estimated width that fit in `memory`'s budget. The hash shape
@@ -86,8 +89,9 @@ struct AggregateMemoryPolicy {
   if (memory.memory_budget_bytes == 0) {
     return std::numeric_limits<size_t>::max();
   }
-  return std::max<size_t>(
-      1, memory.memory_budget_bytes / kAggregateEstimatedRowBytes);
+  return std::max<size_t>(1,
+                          memory.memory_budget_bytes /
+                              std::max<size_t>(1, memory.estimated_row_bytes));
 }
 
 // Partitions the hash shape may split spilled rows across. One partition means
