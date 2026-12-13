@@ -151,7 +151,8 @@ class IndexScanIterator : public IteratorBase {
   // DISTINCT consumer; invisible candidates must still advance row by row.
   void AdvanceToNextKey();
   void SetDistinctKeysMode(bool enable) { distinct_keys_mode_ = enable; }
-  void UpdateIteratorState(bool step_backward = false);
+  void UpdateIteratorState(bool step_backward = false,
+                           bool list_already_reloaded = false);
   bool ReloadResolveHeadValueList();
   void ResolveRow() const;
   void DecodeVisibleRow(std::string_view image) const;
@@ -188,6 +189,10 @@ class IndexScanIterator : public IteratorBase {
   // hold an index read gate; DML resolve-head scans reload before each step.
   std::vector<IndexValueType> value_list_;
   bool entry_loaded_{false};
+  bool current_entry_composite_{false};
+  bool has_last_composite_prefix_{false};
+  std::string current_key_prefix_;
+  std::string last_composite_key_prefix_;
   bool distinct_keys_mode_{false};
   size_t value_lists_decoded_{0};
   size_t value_entries_decoded_{0};

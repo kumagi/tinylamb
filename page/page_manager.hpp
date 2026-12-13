@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_PAGE_MANAGER_HPP
 #define TINYLAMB_PAGE_MANAGER_HPP
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -139,6 +140,7 @@ struct LsmTreeState {
   lsn_t committed_destroy_lsn{0};
   bool flushing_immutable{false};
   bool compacting{false};
+  bool dirty_since_checkpoint{true};
   size_t accounted_bytes{0};
   size_t accounted_committed_bytes{0};
   size_t accounted_emergency_bytes{0};
@@ -182,6 +184,7 @@ struct LsmTreeState {
   void SetCommittedEntryLocked(std::string key, CommittedEntry entry) {
     ++next_generation;  // lookup-visible (P3834/386)
     ++committed_mutations_since_flush;
+    dirty_since_checkpoint = true;
     auto [it, inserted] =
         committed_mem.try_emplace(std::move(key), std::move(entry));
     if (inserted) {
@@ -255,6 +258,7 @@ struct LsmTreeState {
     const size_t bytes = RunBytes(run);
     runs.push_back(std::move(run));
     runs_bytes += bytes;
+    dirty_since_checkpoint = true;
   }
 
   void ReplaceRunRangeLocked(size_t start_idx, size_t count,
@@ -274,6 +278,7 @@ struct LsmTreeState {
                   std::move(*replacement));
       runs_bytes += bytes;
     }
+    dirty_since_checkpoint = true;
   }
 
   void ReplaceRunPrefixLocked(size_t prefix_count,
@@ -293,6 +298,7 @@ struct LsmTreeState {
     immutable_mutations_since_flush = 0;
     runs.clear();
     runs_bytes = 0;
+    dirty_since_checkpoint = true;
   }
 
   [[nodiscard]] size_t EstimateCommittedMemBytesLocked() const noexcept {
@@ -401,17 +407,17 @@ class PageManager {
       bool ascending, const Transaction* reader = nullptr,
       Status* status_out = nullptr) const;
 
-  // Lazy ascending variant of LsmScanRange: takes the same one-shot
-  // visibility snapshot at open time, then yields resolved live
+  // Lazy ascending or descending variant of LsmScanRange: takes the same
+  // one-shot visibility snapshot at open time, then yields resolved live
   // (key, value) pairs on demand so early-terminating consumers (LIMIT
-  // pushdown) never materialize the whole range. The emitted sequence is
-  // identical to draining LsmScanRange(..., ascending=true, ...). The
+  // pushdown, DESC LIMIT 1) never materialize the whole range. The emitted
+  // sequence is identical to draining LsmScanRange(..., ascending, ...). The
   // returned cursor owns a duplicated LSM file descriptor, so it stays
   // readable across LSM file-generation rotation; `reader` provides the
   // same MVCC/transaction-local visibility rules as LsmScanRange.
   std::unique_ptr<LsmScanCursor> OpenLsmScanCursor(
       page_id_t tree_id, std::string_view begin, std::string_view end,
-      const Transaction* reader = nullptr) const;
+      const Transaction* reader = nullptr, bool ascending = true) const;
   // Approximate entry count of [begin, end] (inclusive; empty `end` means
   // unbounded above) without decoding a run block. Memory overlays are
   // counted entry by entry; each disk run adds the entry counts of the blocks
@@ -487,11 +493,11 @@ class PageManager {
     return evicted_page_count_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] size_t EvictedDirBytes() const noexcept {
-    std::scoped_lock lk(blocks_mu_);
+    std::scoped_lock lk(blocks_meta_mu_);
     return evicted_pages_.Bytes();
   }
   [[nodiscard]] size_t UncommittedSpillCount() const noexcept {
-    std::scoped_lock lk(blocks_mu_);
+    std::scoped_lock lk(blocks_meta_mu_);
     return uncommitted_spills_.size();
   }
   [[nodiscard]] uint64_t UncommittedSpillEvictions() const noexcept {
@@ -503,6 +509,12 @@ class PageManager {
   [[nodiscard]] size_t LastCheckpointDiskFixupPeakEntries() const noexcept {
     return last_checkpoint_disk_fixup_peak_entries_.load(
         std::memory_order_relaxed);
+  }
+  [[nodiscard]] size_t LastCheckpointLsmTreesRewritten() const noexcept {
+    return last_checkpoint_lsm_trees_rewritten_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] size_t LastCheckpointLsmTreesSkipped() const noexcept {
+    return last_checkpoint_lsm_trees_skipped_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] size_t TotalLsmWriteBufferBytes() const noexcept {
     return total_lsm_mem_bytes_.load(std::memory_order_relaxed);
@@ -576,15 +588,58 @@ class PageManager {
   [[nodiscard]] size_t EffectiveLsmBlockCacheLimit() const noexcept;
   [[nodiscard]] std::string BlocksFilePath(uint64_t generation) const;
   [[nodiscard]] std::string LsmFilePath(uint64_t generation) const;
+  static constexpr size_t kNumBlockShards = 64;
+  static constexpr size_t kBlockShardMask = kNumBlockShards - 1;
+
+  struct alignas(64) BlockShard {
+    mutable std::mutex mu;
+    std::unordered_map<page_id_t, std::shared_ptr<Page>> blocks;
+    std::deque<page_id_t> eviction_fifo;
+  };
+
+  struct AllBlockShardsLock {
+    std::array<std::unique_lock<std::mutex>, kNumBlockShards> locks;
+    explicit AllBlockShardsLock(
+        std::array<BlockShard, kNumBlockShards>& shards) {
+      for (size_t i = 0; i < kNumBlockShards; ++i) {
+        locks[i] = std::unique_lock<std::mutex>(shards[i].mu);
+      }
+    }
+    AllBlockShardsLock(const AllBlockShardsLock&) = delete;
+    AllBlockShardsLock& operator=(const AllBlockShardsLock&) = delete;
+    AllBlockShardsLock(AllBlockShardsLock&&) = delete;
+    AllBlockShardsLock& operator=(AllBlockShardsLock&&) = delete;
+  };
+
+  [[nodiscard]] static constexpr size_t BlockShardIndex(
+      page_id_t pid) noexcept {
+    return static_cast<size_t>(pid & kBlockShardMask);
+  }
+  [[nodiscard]] BlockShard& BlockShardFor(page_id_t pid) noexcept {
+    return block_shards_[BlockShardIndex(pid)];
+  }
+  [[nodiscard]] const BlockShard& BlockShardFor(page_id_t pid) const noexcept {
+    return block_shards_[BlockShardIndex(pid)];
+  }
+  void AdvanceCommittedMaxPageId(page_id_t pid) noexcept {
+    page_id_t cur = committed_max_page_id_.load(std::memory_order_relaxed);
+    while (pid > cur && !committed_max_page_id_.compare_exchange_weak(
+                            cur, pid, std::memory_order_acq_rel,
+                            std::memory_order_relaxed)) {
+    }
+  }
+
   void AccountPageMemoryLocked(Page& p) noexcept;
   void ReleasePageMemoryOnEraseLocked(Page& p) noexcept;
   void AccountEvictedDirDeltaLocked(ssize_t bytes_delta) noexcept;
   void ReleaseAllAccountedMemory() noexcept;
-  void NotePageTouchedLocked(Page& p);
+  void NotePageTouchedLocked(BlockShard& shard, Page& p);
   void CloseBlocksFileLocked();
   void CloseLsmFileLocked();
   void CleanupStaleBlocksFiles(uint64_t keep_generation) const;
   void CleanupStaleLsmFiles(uint64_t keep_generation) const;
+  void CleanupStaleLsmFiles(
+      const std::unordered_set<uint64_t>& keep_generations) const;
   Status OpenOrCreateBlocksFileLocked(uint64_t generation, bool truncate,
                                       uint64_t* file_size_out = nullptr);
   Status OpenOrCreateLsmFileLocked(uint64_t generation, bool truncate,
@@ -704,18 +759,28 @@ class PageManager {
   mutable std::mutex checkpoint_io_mu_;
   int lock_fd_{-1};
 
-  mutable std::mutex blocks_mu_;
-  std::map<page_id_t, std::shared_ptr<Page>> blocks_;
+  // 64-sharded resident block map and per-shard eviction FIFO (`pid & 63`).
+  // Lock order (docs/lock_order.md):
+  //   eviction_mu_ -> Page::Latch() -> block_shards_[0..63].mu (ascending)
+  //     -> blocks_meta_mu_ -> trees_mu_ -> blocks_file_mu_ -> lsm_file_mu_
+  mutable std::array<BlockShard, kNumBlockShards> block_shards_;
+
+  // Protects global page-ID allocator, evicted descriptor table, uncommitted
+  // spill map, and pending-destroy / recovery-floor metadata. Never acquired on
+  // resident GetPage hits.
+  mutable std::mutex blocks_meta_mu_;
   EvictedPageTable evicted_pages_;
   size_t evicted_dir_emergency_bytes_{0};
   size_t evicted_dir_untracked_bytes_{0};
   page_id_t max_page_id_{10};
-  page_id_t committed_max_page_id_{10};
+  std::atomic<page_id_t> committed_max_page_id_{10};
   BoundedFreeIdSet free_ids_;
   std::unordered_map<txn_id_t, std::vector<page_id_t>> pending_destroyed_pages_;
+  bool checkpoint_tracking_faultins_{false};
+  std::vector<page_id_t> checkpoint_faulted_pids_;
 
   mutable std::mutex eviction_mu_;
-  std::deque<page_id_t> eviction_fifo_;
+  size_t eviction_shard_cursor_{0};
   alignas(64) std::atomic<size_t> resident_bytes_{0};
   alignas(64) std::atomic<uint64_t> row_chain_epoch_{0};
   std::atomic<size_t> resident_emergency_bytes_{0};
@@ -735,6 +800,8 @@ class PageManager {
   std::atomic<uint64_t> uncommitted_spill_evictions_{0};
   std::atomic<uint64_t> uncommitted_spill_faults_{0};
   std::atomic<size_t> last_checkpoint_disk_fixup_peak_entries_{0};
+  std::atomic<size_t> last_checkpoint_lsm_trees_rewritten_{0};
+  std::atomic<size_t> last_checkpoint_lsm_trees_skipped_{0};
   [[nodiscard]] std::shared_ptr<SpillStore> GetOrCreateUncommittedSpillStore();
   void DropUncommittedSpillSegment(uint64_t seg_id) noexcept;
   struct ReclaimBridge {
@@ -775,6 +842,8 @@ class PageManager {
   // rotating/closing the old fd until active append/stream users have finished.
   mutable std::atomic<int> lsm_fd_{-1};
   mutable std::shared_ptr<const ManagedLsmFile> active_lsm_file_;
+  mutable std::unordered_map<uint64_t, std::shared_ptr<const ManagedLsmFile>>
+      retained_lsm_files_;
   mutable uint64_t lsm_generation_{0};
   mutable uint64_t lsm_append_offset_{0};
   // Serializes complete SSTable append streams so a failed stream can reclaim

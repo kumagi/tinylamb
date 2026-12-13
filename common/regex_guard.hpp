@@ -637,6 +637,24 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
   return false;
 }
 
+// Per-thread regex cache bounds (X-18): every thread_local regex cache caps
+// both entry count and estimated byte footprint so 32T/64T worker pools cannot
+// accumulate unbounded unbudgeted TLS memory.
+inline constexpr size_t kRegexTlsCacheMaxEntries = 64;
+inline constexpr size_t kRegexTlsCacheMaxBytes = size_t{256} << 10;
+
+struct RegexTlsCacheStats {
+  size_t entries{0};
+  size_t bytes{0};
+};
+
+struct RegexTlsCacheSnapshot {
+  RegexTlsCacheStats byte_pattern;
+  RegexTlsCacheStats utf8_pattern;
+  RegexTlsCacheStats replacement;
+  RegexTlsCacheStats contains;
+};
+
 // Compile `pattern` after the nested-repetition check above; callers get a
 // uniform StatusError for both rejected and malformed patterns.
 namespace regex_guard_detail {
@@ -649,29 +667,53 @@ std::string RewriteRe2InlineFlags(
     std::string_view pattern, bool utf8_dot,
     std::regex_constants::syntax_option_type* out_flags);
 
+inline std::string BytePatternTransform(
+    const std::string& original,
+    std::regex_constants::syntax_option_type* out_flags) {
+  return RewriteRe2InlineFlags(original, /*utf8_dot=*/false, out_flags);
+}
+
+inline std::string Utf8PatternTransform(
+    const std::string& original,
+    std::regex_constants::syntax_option_type* out_flags) {
+  return RewriteRe2InlineFlags(original, /*utf8_dot=*/true, out_flags);
+}
+
 template <auto Transform>
-StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
+struct PatternCacheState {
   struct Entry {
     std::string pattern;
     std::regex compiled;
     size_t bytes = 0;
+    uint64_t stamp = 0;
   };
-  // P464: the old gate skipped caching patterns over 4096 bytes, so a stable
-  // huge pattern recompiled per row -- the most expensive part of the call.
-  // Cache any size while the per-thread total stays inside the budget,
-  // evicting round-robin-oldest entries first.
-  static thread_local std::array<std::optional<Entry>, 8> cache;
-  static thread_local size_t head = 0;
-  static thread_local size_t count = 0;
-  static thread_local size_t used = 0;
+  std::vector<Entry> entries;
+  size_t used_bytes = 0;
+  uint64_t clock = 0;
+
+  static PatternCacheState& ThreadLocal() {
+    static thread_local PatternCacheState state;
+    return state;
+  }
+};
+
+template <auto Transform>
+StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
+  using CacheState = PatternCacheState<Transform>;
+  using Entry = typename CacheState::Entry;
+  // P464 / X-18: cache compiled patterns per thread under strict entry (<= 64)
+  // and byte (<= 256 KiB) caps with LRU eviction; single entries larger than
+  // the byte cap are compiled and returned without caching.
+  CacheState& state = CacheState::ThreadLocal();
   try {
-    for (const auto& entry : cache) {
-      if (entry && entry->pattern == pattern) {
+    for (Entry& entry : state.entries) {
+      if (entry.pattern == pattern) {
+        entry.stamp = ++state.clock;
         // std::regex is a handle type (libstdc++/libc++ store the NFA behind a
         // shared_ptr), so this value return shares the cached program rather
         // than recompiling or deep-copying it. The StatusOr-by-value API is
         // intentional; keep it so callers own the compiled program.
-        return entry->compiled;
+        return entry.compiled;
       }
     }
     if (RegexPatternHasNestedRepetition(pattern)) {
@@ -715,28 +757,41 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
       }
       return std::regex(transformed, syntax_flags);
     }();
-    // std::regex exposes no introspection; charge 16x the pattern text as a
-    // conservative estimate of its NFA/submatch programs plus fixed overhead.
-    const size_t bytes = (pattern.size() * 16) + (size_t{1} << 10);
-    constexpr size_t kPatternCacheBudget = size_t{2} << 20;
-    if (bytes <= kPatternCacheBudget) {
-      // Evict the oldest entries only while a slot or bytes are needed.
-      while (count == cache.size() || used + bytes > kPatternCacheBudget) {
-        auto& slot = cache[head];
-        if (!slot.has_value()) {
-          return StatusError(StatusCode::kRuntimeError,
-                             "regex pattern cache count is inconsistent");
+    // std::regex exposes no introspection; charge 16x the pattern text plus
+    // key storage and fixed overhead as a conservative estimate of its NFA.
+    constexpr size_t kFixedBytes = sizeof(Entry) + (size_t{1} << 10);
+    size_t bytes = kRegexTlsCacheMaxBytes + 1;
+    if (kFixedBytes <= kRegexTlsCacheMaxBytes &&
+        pattern.size() <= (kRegexTlsCacheMaxBytes - kFixedBytes) / 17) {
+      bytes = kFixedBytes + (pattern.size() * 17);
+    }
+    if (bytes <= kRegexTlsCacheMaxBytes) {
+      while (!state.entries.empty() &&
+             (state.entries.size() >= kRegexTlsCacheMaxEntries ||
+              state.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
+        size_t victim = 0;
+        uint64_t oldest = state.entries[0].stamp;
+        for (size_t i = 1; i < state.entries.size(); ++i) {
+          if (state.entries[i].stamp < oldest) {
+            oldest = state.entries[i].stamp;
+            victim = i;
+          }
         }
-        used -= slot->bytes;
-        slot.reset();
-        head = (head + 1) % cache.size();
-        --count;
+        state.used_bytes -= state.entries[victim].bytes;
+        if (victim + 1 != state.entries.size()) {
+          state.entries[victim] = std::move(state.entries.back());
+        }
+        state.entries.pop_back();
       }
-      auto& entry = cache[(head + count) % cache.size()].emplace(
-          Entry{.pattern = pattern, .compiled = compiled, .bytes = bytes});
-      used += bytes;
-      ++count;
-      return entry.compiled;
+      if (state.entries.size() < kRegexTlsCacheMaxEntries &&
+          state.used_bytes + bytes <= kRegexTlsCacheMaxBytes) {
+        state.entries.push_back(Entry{.pattern = pattern,
+                                      .compiled = compiled,
+                                      .bytes = bytes,
+                                      .stamp = ++state.clock});
+        state.used_bytes += bytes;
+        return state.entries.back().compiled;
+      }
     }
     return compiled;
   } catch (const std::bad_alloc&) {
@@ -765,11 +820,7 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
 
 inline StatusOr<std::regex> CompileCheckedRegex(const std::string& pattern) {
   return regex_guard_detail::CompileCheckedPattern<
-      [](const std::string& original,
-         std::regex_constants::syntax_option_type* out_flags) -> std::string {
-        return regex_guard_detail::RewriteRe2InlineFlags(
-            original, /*utf8_dot=*/false, out_flags);
-      }>(pattern);
+      &regex_guard_detail::BytePatternTransform>(pattern);
 }
 
 // Compiles a STRING-oriented regular expression where an unescaped '.' outside
@@ -827,6 +878,11 @@ StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
 // P464 test hook: number of full replacement-program compiles (cache misses)
 // executed on this thread since start.
 [[nodiscard]] size_t ReplacementProgramFullCompilesForTest();
+
+// X-18 test hook: current thread's entry counts and byte footprints across all
+// per-thread regex caches.
+[[nodiscard]] RegexTlsCacheSnapshot
+CurrentThreadRegexCacheStatsForTest() noexcept;
 
 // Zero-copy variant of ReplaceCheckedRegex: when the result is a slice of
 // `input` (for example on non-match or when an anchored full-input match

@@ -40,6 +40,7 @@
 #include "common/platform/process.hpp"
 #include "common/serdes.hpp"
 #include "common/spill/spill_store.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/status_or.hpp"
 #include "common/unwind_guard.hpp"
 #include "page/page_manager.hpp"
@@ -1667,7 +1668,6 @@ std::atomic<int64_t>& StatementTimeoutOverrideMs() noexcept {
   static std::atomic<int64_t> val{-1};
   return val;
 }
-thread_local int64_t tl_statement_deadline_ns = 0;
 
 Status CheckDeadlineNs(int64_t deadline) {
   if (deadline == 0) {
@@ -1784,24 +1784,24 @@ Status Transaction::CheckStatementTimeout() const noexcept {
 
 Transaction::ScopedThreadStatementDeadline::ScopedThreadStatementDeadline(
     int64_t deadline_ns) noexcept
-    : prev_deadline_ns_(tl_statement_deadline_ns) {
+    : prev_deadline_ns_(ThreadStatementDeadlineSlot()) {
   if (deadline_ns != 0) {
-    tl_statement_deadline_ns = prev_deadline_ns_ == 0
-                                   ? deadline_ns
-                                   : std::min(prev_deadline_ns_, deadline_ns);
+    int64_t& slot = ThreadStatementDeadlineSlot();
+    slot = prev_deadline_ns_ == 0 ? deadline_ns
+                                  : std::min(prev_deadline_ns_, deadline_ns);
   }
 }
 
 Transaction::ScopedThreadStatementDeadline::~ScopedThreadStatementDeadline() {
-  tl_statement_deadline_ns = prev_deadline_ns_;
+  ThreadStatementDeadlineSlot() = prev_deadline_ns_;
 }
 
 Status Transaction::CheckThreadStatementTimeout() noexcept {
-  return CheckDeadlineNs(tl_statement_deadline_ns);
+  return CheckDeadlineNs(::tinylamb::ThreadStatementDeadlineNs());
 }
 
 int64_t Transaction::ThreadStatementDeadlineNs() noexcept {
-  return tl_statement_deadline_ns;
+  return ::tinylamb::ThreadStatementDeadlineNs();
 }
 
 }  // namespace tinylamb

@@ -789,6 +789,10 @@ Status ApplyRewritePieces(const std::vector<RewritePiece>& pieces,
   return Status::kSuccess;
 }
 
+#ifdef TINYLAMB_HAVE_RE2
+constexpr size_t kRe2MaxMemBytes = size_t{64} << 10;
+#endif
+
 StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
                                                 std::string_view replacement,
                                                 bool byte_mode) {
@@ -880,7 +884,7 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
     RE2::Options options;
     options.set_encoding(RE2::Options::EncodingLatin1);
     options.set_log_errors(false);
-    options.set_max_mem(1 << 20);
+    options.set_max_mem(static_cast<int64_t>(kRe2MaxMemBytes));
     auto linear = std::make_unique<RE2>(*linear_pattern, options);
     if (linear->ok() && !RE2::FullMatch("", *linear)) {
       std::string error;
@@ -895,69 +899,101 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
   return program;
 }
 
-StatusOr<const ReplacementProgram*> LookupOrCompileReplacement(
-    std::string_view pattern, std::string_view replacement, bool byte_mode,
-    std::optional<ReplacementProgram>* temporary) {
+struct ReplacementCacheState {
   struct Entry {
     std::string pattern;
     std::string replacement;
     bool byte_mode = false;
     ReplacementProgram program;
     size_t bytes = 0;
+    uint64_t stamp = 0;
   };
-  // P464: the old gate dropped programs over 4096 bytes of pattern *or*
-  // replacement from the cache, forcing a full recompile (nested-repetition
-  // scan + std::regex + RE2) per row for a stable large replacement
-  // template.  Cache any program whose conservative size estimate fits the
-  // per-thread budget, evicting round-robin-oldest entries as needed.
-  static thread_local std::array<std::optional<Entry>, 8> cache;
-  static thread_local size_t head = 0;
-  static thread_local size_t count = 0;
-  static thread_local size_t used = 0;
-  for (const auto& entry : cache) {
-    if (entry && entry->pattern == pattern &&
-        entry->replacement == replacement && entry->byte_mode == byte_mode) {
-      return &entry->program;
+  std::vector<Entry> entries;
+  size_t used_bytes = 0;
+  uint64_t clock = 0;
+
+  static ReplacementCacheState& ThreadLocal() {
+    static thread_local ReplacementCacheState state;
+    return state;
+  }
+};
+
+size_t EstimateReplacementProgramBytes(
+    std::string_view pattern, std::string_view replacement,
+    const ReplacementProgram& compiled) noexcept {
+  size_t bytes = sizeof(ReplacementCacheState::Entry) + (size_t{1} << 10);
+  const auto add_sat = [&](size_t extra) {
+    bytes = extra > std::numeric_limits<size_t>::max() - bytes
+                ? std::numeric_limits<size_t>::max()
+                : bytes + extra;
+  };
+  add_sat(pattern.size());
+  add_sat(pattern.size() > std::numeric_limits<size_t>::max() / 16
+              ? std::numeric_limits<size_t>::max()
+              : pattern.size() * 16);
+  add_sat(replacement.size());
+  add_sat(compiled.format.size());
+  for (const RewritePiece& piece : compiled.rewrite_pieces) {
+    add_sat(sizeof(RewritePiece));
+    add_sat(piece.literal.size());
+  }
+#ifdef TINYLAMB_HAVE_RE2
+  if (compiled.linear != nullptr) {
+    add_sat(kRe2MaxMemBytes);
+  }
+#endif
+  return bytes;
+}
+
+StatusOr<const ReplacementProgram*> LookupOrCompileReplacement(
+    std::string_view pattern, std::string_view replacement, bool byte_mode,
+    std::optional<ReplacementProgram>* temporary) {
+  // P464 / X-18: cache compiled replacement programs per thread under strict
+  // entry (<= 64) and byte (<= 256 KiB) caps with LRU eviction; entries
+  // exceeding the byte cap execute via `temporary` without caching.
+  ReplacementCacheState& state = ReplacementCacheState::ThreadLocal();
+  for (ReplacementCacheState::Entry& entry : state.entries) {
+    if (entry.pattern == pattern && entry.replacement == replacement &&
+        entry.byte_mode == byte_mode) {
+      entry.stamp = ++state.clock;
+      return &entry.program;
     }
   }
   ASSIGN_OR_RETURN(ReplacementProgram, compiled,
                    CompileReplacement(pattern, replacement, byte_mode));
   ++g_replacement_full_compiles;
-  size_t bytes = pattern.size() + replacement.size() + compiled.format.size() +
-                 (size_t{1} << 10);
-#ifdef TINYLAMB_HAVE_RE2
-  if (compiled.linear != nullptr) {
-    // The compile path caps RE2 at max_mem = 1 MiB; book the full cap.
-    bytes += size_t{1} << 20;
-  }
-#endif
-  // 8 entries x (1 MiB RE2 cap + text) worst case.  The entries outlive any
-  // single query (thread-local), so they are budgeted here rather than
-  // charged to the per-query kQuery pool, which small OOC budgets would
-  // wedge.
-  constexpr size_t kProgramCacheBudget = size_t{8} << 20;
-  if (bytes <= kProgramCacheBudget) {
-    // Evict the oldest entries only while a slot or bytes are needed.
-    while (count == cache.size() || used + bytes > kProgramCacheBudget) {
-      auto& slot = cache[head];
-      if (!slot.has_value()) {
-        return StatusError(StatusCode::kRuntimeError,
-                           "regex program cache count is inconsistent");
+  const size_t bytes =
+      EstimateReplacementProgramBytes(pattern, replacement, compiled);
+  if (bytes <= kRegexTlsCacheMaxBytes) {
+    while (!state.entries.empty() &&
+           (state.entries.size() >= kRegexTlsCacheMaxEntries ||
+            state.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
+      size_t victim = 0;
+      uint64_t oldest = state.entries[0].stamp;
+      for (size_t i = 1; i < state.entries.size(); ++i) {
+        if (state.entries[i].stamp < oldest) {
+          oldest = state.entries[i].stamp;
+          victim = i;
+        }
       }
-      used -= slot->bytes;
-      slot.reset();
-      head = (head + 1) % cache.size();
-      --count;
+      state.used_bytes -= state.entries[victim].bytes;
+      if (victim + 1 != state.entries.size()) {
+        state.entries[victim] = std::move(state.entries.back());
+      }
+      state.entries.pop_back();
     }
-    auto& entry = cache[(head + count) % cache.size()].emplace(
-        Entry{.pattern = std::string(pattern),
-              .replacement = std::string(replacement),
-              .byte_mode = byte_mode,
-              .program = std::move(compiled),
-              .bytes = bytes});
-    used += bytes;
-    ++count;
-    return &entry.program;
+    if (state.entries.size() < kRegexTlsCacheMaxEntries &&
+        state.used_bytes + bytes <= kRegexTlsCacheMaxBytes) {
+      state.entries.push_back(
+          ReplacementCacheState::Entry{.pattern = std::string(pattern),
+                                       .replacement = std::string(replacement),
+                                       .byte_mode = byte_mode,
+                                       .program = std::move(compiled),
+                                       .bytes = bytes,
+                                       .stamp = ++state.clock});
+      state.used_bytes += bytes;
+      return &state.entries.back().program;
+    }
   }
   return &temporary->emplace(std::move(compiled));
 }
@@ -1759,8 +1795,35 @@ struct ContainsProgram {
   std::regex regex;
   std::string mandatory_literal;
   std::optional<BitsetThompsonNfa> nfa;
+  size_t bytes{0};
   uint64_t stamp{0};
 };
+
+struct ContainsCacheState {
+  std::vector<ContainsProgram> entries;
+  size_t used_bytes{0};
+  uint64_t clock{0};
+
+  static ContainsCacheState& ThreadLocal() {
+    static thread_local ContainsCacheState state;
+    return state;
+  }
+};
+
+size_t EstimateContainsProgramBytes(const ContainsProgram& prog) noexcept {
+  size_t bytes = sizeof(ContainsProgram) + (size_t{1} << 10);
+  const auto add_sat = [&](size_t extra) {
+    bytes = extra > std::numeric_limits<size_t>::max() - bytes
+                ? std::numeric_limits<size_t>::max()
+                : bytes + extra;
+  };
+  add_sat(prog.pattern.size());
+  add_sat(prog.pattern.size() > std::numeric_limits<size_t>::max() / 16
+              ? std::numeric_limits<size_t>::max()
+              : prog.pattern.size() * 16);
+  add_sat(prog.mandatory_literal.size());
+  return bytes;
+}
 
 bool IsAllAscii(std::string_view input) noexcept {
   uint8_t acc = 0;
@@ -1777,6 +1840,7 @@ ContainsProgram BuildContainsProgram(std::string_view pattern,
       .regex = std::move(compiled_regex),
       .mandatory_literal = {},
       .nfa = std::nullopt,
+      .bytes = 0,
       .stamp = 0,
   };
   FastRegexParser parser{
@@ -2109,11 +2173,7 @@ StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern) {
     return CompileCheckedRegex(pattern);
   }
   return regex_guard_detail::CompileCheckedPattern<
-      [](const std::string& original,
-         std::regex_constants::syntax_option_type* out_flags) -> std::string {
-        return regex_guard_detail::RewriteRe2InlineFlags(
-            original, /*utf8_dot=*/true, out_flags);
-      }>(pattern);
+      &regex_guard_detail::Utf8PatternTransform>(pattern);
 }
 
 StatusOr<bool> CheckedRegexContains(std::string_view input,
@@ -2124,36 +2184,44 @@ StatusOr<bool> CheckedRegexContains(std::string_view input,
     return std::regex_search(input.begin(), input.end(), re);
   }
 
-  static thread_local std::array<std::optional<ContainsProgram>, 16> cache;
-  static thread_local uint64_t clock = 0;
-  for (std::optional<ContainsProgram>& slot : cache) {
-    if (slot.has_value() && slot->pattern == pattern) {
-      slot->stamp = ++clock;
-      return ExecuteContainsProgram(*slot, input);
+  ContainsCacheState& state = ContainsCacheState::ThreadLocal();
+  for (ContainsProgram& slot : state.entries) {
+    if (slot.pattern == pattern) {
+      slot.stamp = ++state.clock;
+      return ExecuteContainsProgram(slot, input);
     }
   }
 
   ASSIGN_OR_RETURN(std::regex, re,
                    CompileCheckedUtf8Regex(std::string(pattern)));
   ContainsProgram built = BuildContainsProgram(pattern, std::move(re));
-  if (pattern.size() <= 4096) {
-    size_t victim = 0;
-    uint64_t oldest_stamp = std::numeric_limits<uint64_t>::max();
-    for (size_t i = 0; i < cache.size(); ++i) {
-      auto& candidate_slot = cache[i];
-      if (!candidate_slot.has_value()) {
-        victim = i;
-        break;
+  built.bytes = EstimateContainsProgramBytes(built);
+  if (built.bytes <= kRegexTlsCacheMaxBytes) {
+    while (!state.entries.empty() &&
+           (state.entries.size() >= kRegexTlsCacheMaxEntries ||
+            state.used_bytes + built.bytes > kRegexTlsCacheMaxBytes)) {
+      size_t victim = 0;
+      uint64_t oldest_stamp = state.entries[0].stamp;
+      for (size_t i = 1; i < state.entries.size(); ++i) {
+        if (state.entries[i].stamp < oldest_stamp) {
+          oldest_stamp = state.entries[i].stamp;
+          victim = i;
+        }
       }
-      const auto& candidate = candidate_slot.value();
-      if (candidate.stamp < oldest_stamp) {
-        victim = i;
-        oldest_stamp = candidate.stamp;
+      state.used_bytes -= state.entries[victim].bytes;
+      if (victim + 1 != state.entries.size()) {
+        state.entries[victim] = std::move(state.entries.back());
       }
+      state.entries.pop_back();
     }
-    built.stamp = ++clock;
-    const ContainsProgram& cached = cache[victim].emplace(std::move(built));
-    return ExecuteContainsProgram(cached, input);
+    if (state.entries.size() < kRegexTlsCacheMaxEntries &&
+        state.used_bytes + built.bytes <= kRegexTlsCacheMaxBytes) {
+      built.stamp = ++state.clock;
+      const size_t entry_bytes = built.bytes;
+      state.entries.push_back(std::move(built));
+      state.used_bytes += entry_bytes;
+      return ExecuteContainsProgram(state.entries.back(), input);
+    }
   }
   return ExecuteContainsProgram(built, input);
 } catch (const std::bad_alloc&) {
@@ -2368,6 +2436,25 @@ StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
 // budgeted cache behavior for >4096-byte replacement templates.
 size_t ReplacementProgramFullCompilesForTest() {
   return g_replacement_full_compiles;
+}
+
+RegexTlsCacheSnapshot CurrentThreadRegexCacheStatsForTest() noexcept {
+  const auto& byte_state = regex_guard_detail::PatternCacheState<
+      &regex_guard_detail::BytePatternTransform>::ThreadLocal();
+  const auto& utf8_state = regex_guard_detail::PatternCacheState<
+      &regex_guard_detail::Utf8PatternTransform>::ThreadLocal();
+  const auto& rep_state = ReplacementCacheState::ThreadLocal();
+  const auto& contains_state = ContainsCacheState::ThreadLocal();
+  return RegexTlsCacheSnapshot{
+      .byte_pattern = {.entries = byte_state.entries.size(),
+                       .bytes = byte_state.used_bytes},
+      .utf8_pattern = {.entries = utf8_state.entries.size(),
+                       .bytes = utf8_state.used_bytes},
+      .replacement = {.entries = rep_state.entries.size(),
+                      .bytes = rep_state.used_bytes},
+      .contains = {.entries = contains_state.entries.size(),
+                   .bytes = contains_state.used_bytes},
+  };
 }
 
 }  // namespace tinylamb

@@ -156,6 +156,9 @@ struct DecodedLsmBlock {
 struct LsmRunSpec {
   uint64_t run_id{0};
   std::span<const LsmRunBlockMeta> blocks;
+  // Optional per-run file descriptor override (for runs retained across
+  // multiple `<db>.lsm.<gen>` generations). When < 0, falls back to `in_fd`.
+  int fd{-1};
 };
 
 // Byte-bounded LRU cache for decoded SSTable blocks under
@@ -232,8 +235,11 @@ class LsmRunCursor {
                uint32_t first_block = 0);
 
   Status SeekToFirst();
+  Status SeekToLast();
   Status Seek(std::string_view key);
+  Status SeekForPrev(std::string_view key);
   Status Next();
+  Status Prev();
 
   [[nodiscard]] bool Valid() const noexcept {
     return block_ != nullptr && entry_idx_ < block_->entries.size();
@@ -315,6 +321,18 @@ class LsmScanCursor {  // NOLINT(cppcoreguidelines-special-member-functions):
   // of the resolved (key, value) pair and true is returned. Returns false at
   // end-of-range or on error (see status()).
   virtual bool Next(std::pair<std::string, std::string>* out) = 0;
+
+  // Descending cursors only: repositions to the greatest live entry strictly
+  // below `key` within the cursor's [begin, end] range, writes it to `*out`,
+  // and returns true (leaving subsequent Next() calls to continue descending
+  // below that entry). Returns false if no live entry exists below `key`, on
+  // ascending cursors, or on error (see status()).
+  virtual bool SeekBefore(std::string_view key,
+                          std::pair<std::string, std::string>* out) {
+    (void)key;
+    (void)out;
+    return false;
+  }
 
   // Status of the scan: kSuccess while healthy (including clean
   // end-of-range), or the first error encountered.

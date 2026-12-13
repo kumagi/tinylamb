@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
@@ -85,6 +86,8 @@ class Logger final {
   // needed (see docs/wal_format.md), so a long-running database stops
   // growing its log without renumbering LSNs or moving live bytes.
   static constexpr size_t kDefaultLogSegmentSize = size_t{16} << 20;
+  // Default sequential read-ahead buffer size for WAL recovery scans.
+  static constexpr size_t kDefaultReadAheadBytes = size_t{1} << 20;
   // Upper bound matching ReadSegmentMetadata so WriteSegmentMetadata /
   // Logger::Create / TINYLAMB_LOG_SEGMENT_BYTES never persist an unreadable
   // segment geometry.
@@ -124,13 +127,20 @@ class Logger final {
   [[nodiscard]] bool FixedSizeSegments() const { return fixed_size_segments_; }
   static StatusOr<bool> FixedSizeSegmentFormat(
       const std::filesystem::path& base);
+  static StatusOr<std::pair<bool, size_t>> SegmentFormatAndSize(
+      const std::filesystem::path& base);
   static StatusOr<size_t> SegmentLogicalSize(const std::filesystem::path& base,
                                              uint64_t index,
                                              size_t segment_size,
                                              bool allow_torn_footer = false);
+  static StatusOr<size_t> SegmentLogicalSizeFromFd(
+      int fd, uint64_t index, size_t segment_size, bool fixed_size,
+      bool allow_torn_footer = false);
   // Serializes validation with footer writes from this live logger.
   [[nodiscard]] StatusOr<size_t> ReadSegmentLogicalSize(
       uint64_t index, bool allow_torn_footer) const;
+  [[nodiscard]] StatusOr<size_t> ReadSegmentLogicalSizeFromFd(
+      int fd, uint64_t index, bool allow_torn_footer) const;
   Logger(const Logger&) = delete;
   Logger(Logger&&) = delete;
   Logger& operator=(const Logger&) = delete;

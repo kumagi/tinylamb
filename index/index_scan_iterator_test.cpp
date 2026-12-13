@@ -1633,4 +1633,128 @@ TEST_F(IndexScanIteratorTest,
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
+TEST_F(IndexScanIteratorTest,
+       CompositeSqlNonUniqueEntriesScanAscendingDescendingAndDistinct) {
+  const std::string table_name = "comp_sql_nu_" + RandomString();
+  std::vector<RowPosition> k7_positions;
+  std::vector<RowPosition> k9_positions;
+  {
+    auto writer = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, created,
+        db_->CreateTable(
+            writer, Schema(table_name, {Column("id", ValueType::kInt64),
+                                        Column("k", ValueType::kInt64),
+                                        Column("tag", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        writer, table_name,
+        IndexSchema("k_inc_nu", {1}, {2}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          writer.GetTable(table_name));
+    const Index& idx = tbl->GetIndex(0);
+    BPlusTree tree(idx.Root());
+
+    for (int64_t i = 0; i < 6; ++i) {
+      const int64_t key_val = (i < 4) ? 7 : 9;
+      const std::string tag = "tag_" + std::to_string(i);
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl->Insert(writer.txn_, Row({Value(i), Value(key_val),
+                                        Value(std::string(tag))})));
+      if (key_val == 7) {
+        k7_positions.push_back(pos);
+      } else {
+        k9_positions.push_back(pos);
+      }
+      // Replace the legacy blob with composite `(memcomparable_key || 0xFE ||
+      // RowPosition) -> Encode(include_row)` entries to verify dual-format
+      // scan.
+      std::ignore =
+          tree.Delete(writer.txn_, Value(key_val).EncodeMemcomparableFormat());
+      const std::string comp_key = LsmIndex::EncodeSqlCompositeKey(
+          Value(key_val).EncodeMemcomparableFormat(), pos);
+      const std::string inc_val = Encode(Row({Value(std::string(tag))}));
+      ASSERT_SUCCESS(tree.Insert(writer.txn_, comp_key, inc_val));
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
+                              reader.GetTable(table_name));
+  const Index& idx = tbl->GetIndex(0);
+
+  std::vector<int64_t> asc_ids;
+  IndexScanIterator asc(*tbl, idx, reader.txn_, Value(7), Value(7),
+                        /*ascending=*/true);
+  for (; asc.IsValid(); ++asc) {
+    EXPECT_EQ(asc.GetKey()[0], Value(7));
+    const Row& row = *asc;
+    asc_ids.push_back(row[0].AsInt64());
+    EXPECT_EQ(asc.Include()[0],
+              Value("tag_" + std::to_string(row[0].AsInt64())));
+  }
+
+  EXPECT_EQ(asc.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(asc_ids.size(), k7_positions.size());
+  EXPECT_EQ(asc.ValueListsDecoded(), 1U);
+  EXPECT_EQ(asc.ValueEntriesDecoded(), k7_positions.size());
+
+  std::vector<int64_t> desc_keys;
+  IndexScanIterator desc(*tbl, idx, reader.txn_, Value(), Value(),
+                         /*ascending=*/false);
+  for (; desc.IsValid(); --desc) {
+    desc_keys.push_back(desc.GetKey()[0].AsInt64());
+  }
+
+  EXPECT_EQ(desc.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(desc_keys, (std::vector<int64_t>{9, 9, 7, 7, 7, 7}));
+  EXPECT_EQ(desc.ValueListsDecoded(), 2U);
+  EXPECT_EQ(desc.ValueEntriesDecoded(), 6U);
+
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(IndexScanIteratorTest,
+       ResolveHeadDuplicateDeleteAvoidsRedundantDoubleDecode) {
+  const std::string table_name = "rh_no_double_" + RandomString();
+  {
+    auto writer = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, created,
+        db_->CreateTable(writer,
+                         Schema(table_name, {Column("id", ValueType::kInt64),
+                                             Column("k", ValueType::kInt64)})));
+    for (int64_t id = 0; id < 10; ++id) {
+      ASSERT_SUCCESS(
+          created.Insert(writer.txn_, Row({Value(id), Value(42)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db_->CreateIndex(writer, table_name,
+                         IndexSchema("k_idx", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  auto dml = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              dml.GetTable(table_name));
+  IndexScanIterator scan(*table, table->GetIndex(0), dml.txn_,
+                         std::vector<Value>{Value(42)},
+                         std::vector<Value>{Value(42)}, /*ascending=*/true,
+                         /*resolve_head=*/true);
+  int deleted = 0;
+  while (scan.IsValid()) {
+    const RowPosition pos = scan.Position();
+    ASSERT_SUCCESS(table->Delete(dml.txn_, pos));
+    ++deleted;
+    ++scan;
+  }
+
+  EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(deleted, 10);
+  // 1 initial decode + 10 step reloads (no redundant 2nd decode per step).
+  EXPECT_LE(scan.ValueListsDecoded(), 11U);
+  ASSERT_SUCCESS(dml.PreCommit());
+}
+
 }  // namespace tinylamb

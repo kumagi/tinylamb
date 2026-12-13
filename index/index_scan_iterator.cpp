@@ -71,10 +71,56 @@ std::string EncodeEndParts(const Index& index,
                            const std::vector<Value>& parts) {
   size_t encoded_count = 0;
   std::string encoded = EncodeParts(index, parts, &encoded_count);
-  if (!encoded.empty() && encoded_count < index.sc_.key_.size()) {
+  // Append 0xFF when matching a prefix OR a non-unique / versioned index so
+  // composite `(memcomparable_key || 0xFE || RowPosition)` entries share the
+  // exact inclusive range with legacy entries of the same key arity.
+  if (!encoded.empty() &&
+      (encoded_count < index.sc_.key_.size() || !index.StoresSingleValue())) {
     encoded.push_back(static_cast<char>(0xff));
   }
   return encoded;
+}
+
+// Decodes either a legacy key (`expected_cols` self-delimiting memcomparable
+// Values) or a composite SQL non-unique key
+// (`memcomparable_key || 0xFE || BE64(page_id) || BE16(slot)`).
+Status DecodeIndexKeyOrComposite(std::string_view raw_key, size_t expected_cols,
+                                 Row* keys_out, std::string* key_prefix_out,
+                                 bool* is_composite_out,
+                                 RowPosition* composite_pos_out) {
+  *is_composite_out = false;
+  if (expected_cols == 0) {
+    if (key_prefix_out != nullptr) {
+      key_prefix_out->assign(raw_key);
+    }
+    return keys_out->TryDecodeMemcomparableFormat(raw_key);
+  }
+  keys_out->values_.clear();
+  keys_out->values_.reserve(expected_cols);
+  std::string_view rest = raw_key;
+  for (size_t i = 0; i < expected_cols; ++i) {
+    Value v;
+    ASSIGN_OR_RETURN(size_t, advanced, v.TryDecodeMemcomparableFormat(rest));
+    rest.remove_prefix(advanced);
+    keys_out->values_.push_back(std::move(v));
+  }
+  const size_t prefix_len = raw_key.size() - rest.size();
+  if (rest.empty()) {
+    if (key_prefix_out != nullptr) {
+      key_prefix_out->assign(raw_key.data(), prefix_len);
+    }
+    return Status::kSuccess;
+  }
+  if (LsmIndex::DecodeSqlCompositePos(rest, composite_pos_out)) {
+    *is_composite_out = true;
+    if (key_prefix_out != nullptr) {
+      key_prefix_out->assign(raw_key.data(), prefix_len);
+    }
+    return Status::kSuccess;
+  }
+  keys_out->Clear();
+  return StatusError(StatusCode::kCorrupt,
+                     "unexpected trailing bytes in index key");
 }
 
 // The decoded key image holds exactly the index key columns in key order;
@@ -285,13 +331,19 @@ StatusOr<std::vector<Row>> IndexScanIterator::PartitionBoundaries(
   boundaries.reserve(encoded.size());
   for (std::string& key : encoded) {
     Row row;
+    bool is_composite = false;
+    RowPosition unused_pos;
     // Partition boundaries come from the index, so a malformed key must be
     // reported as a corrupt scan rather than escaping as a shim exception.
-    if (const Status decoded = row.TryDecodeMemcomparableFormat(key);
+    if (const Status decoded =
+            DecodeIndexKeyOrComposite(key, index.sc_.key_.size(), &row, nullptr,
+                                      &is_composite, &unused_pos);
         decoded != Status::kSuccess) {
       return decoded;
     }
-    boundaries.push_back(std::move(row));
+    if (boundaries.empty() || boundaries.back() != row) {
+      boundaries.push_back(std::move(row));
+    }
   }
   return boundaries;
 }
@@ -381,6 +433,10 @@ void IndexScanIterator::Clear() {
   current_row_.Clear();
   value_list_.clear();
   entry_loaded_ = false;
+  current_entry_composite_ = false;
+  has_last_composite_prefix_ = false;
+  current_key_prefix_.clear();
+  last_composite_key_prefix_.clear();
   // There is no row left to resolve: operator* must not re-enter ResolveRow()
   // (otherwise ++/--/AdvanceToNextKey could resurrect a cleared row). Drop the
   // heap-image cache as well -- with pos_ reset to {0,0} a retained
@@ -393,7 +449,8 @@ void IndexScanIterator::Clear() {
   heap_image_slots_.clear();
 }
 
-void IndexScanIterator::UpdateIteratorState(bool step_backward) {
+void IndexScanIterator::UpdateIteratorState(bool step_backward,
+                                            bool list_already_reloaded) {
   if (!iter_.IsValid()) {
     if (iter_.GetStatus() != Status::kSuccess) {
       status_ = iter_.GetStatus();
@@ -401,11 +458,12 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
     Clear();
     return;
   }
-  if (!entry_loaded_ || resolve_head_) {
+  if (!entry_loaded_ || (resolve_head_ && !list_already_reloaded)) {
     // Every cursor step must refresh keys_: single-value scans skip vanished
     // entries below, and keys_ is copied straight into TryReadIndexOnly's
     // result. Keep the load in one place so both paths agree on the key.
-    const auto reload_current_key = [this]() -> bool {
+    RowPosition composite_pos;
+    const auto reload_current_key = [this, &composite_pos]() -> bool {
       std::string key_copy;
       const std::string_view encoded_key =
           iter_.stable_leaf_cache_
@@ -417,7 +475,9 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
         Clear();
         return false;
       }
-      const Status decoded = keys_.TryDecodeMemcomparableFormat(encoded_key);
+      const Status decoded = DecodeIndexKeyOrComposite(
+          encoded_key, index_.sc_.key_.size(), &keys_, &current_key_prefix_,
+          &current_entry_composite_, &composite_pos);
       if (decoded != Status::kSuccess) {
         status_ = decoded;
         Clear();
@@ -443,7 +503,7 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
     }
     // LsmIndexIterator::Value() yields an 8-byte all-zero "empty value
     // list" when the key vanished between cursor creation and this probe.
-    // Skip the stale entry for both single-value and multi-value scans:
+    // Skip the stale entry for single-value, composite, and multi-value scans:
     // decoding it as a RowPosition fails with kCorrupt, and falling through
     // on a multi-value scan would Clear() and end the scan prematurely.
     static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
@@ -480,6 +540,32 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
         return;
       }
     }
+    if (current_entry_composite_) {
+      value_offset_ = -1;
+      value_list_.clear();
+      pos_ = composite_pos;
+      if (encoded_value.empty()) {
+        include_.Clear();
+      } else {
+        auto decoded_include = Decode<Row>(encoded_value);
+        if (!decoded_include.HasValue()) {
+          status_ = decoded_include.GetStatus();
+          Clear();
+          return;
+        }
+        include_ = decoded_include.MoveValue();
+      }
+      if (!has_last_composite_prefix_ ||
+          last_composite_key_prefix_ != current_key_prefix_) {
+        ++value_lists_decoded_;
+        last_composite_key_prefix_ = current_key_prefix_;
+        has_last_composite_prefix_ = true;
+      }
+      ++value_entries_decoded_;
+      entry_loaded_ = true;
+      return;
+    }
+    has_last_composite_prefix_ = false;
     if (StoredAsSingleValue()) {
       // DecodeIndexValue returns StatusOr: the failure is propagated below.
       auto value = DecodeIndexValue(encoded_value);
@@ -536,7 +622,7 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
     }
     entry_loaded_ = true;
   }
-  if (StoredAsSingleValue()) {
+  if (StoredAsSingleValue() || current_entry_composite_) {
     return;
   }
   if (value_offset_ < 0) {
@@ -766,7 +852,7 @@ void IndexScanIterator::DecodeVisibleRow(std::string_view image) const {
   }
   ++rows_decoded_;
   if (index_.RetainsDeletedEntries() &&
-      index_.GenerateKey(current_row_) != iter_.Key()) {
+      index_.GenerateKey(current_row_) != current_key_prefix_) {
     // A retained entry may point at a row whose indexed key was changed by a
     // newer visible version.  It is valid for an old snapshot, but not this
     // one.  Rechecking here also keeps direct BeginIndexScan callers correct
@@ -814,7 +900,8 @@ IteratorBase& IndexScanIterator::operator++() {
   if (CheckTimeoutOnStep()) {
     return *this;
   }
-  if (StoredAsSingleValue()) {
+  bool list_already_reloaded = false;
+  if (StoredAsSingleValue() || current_entry_composite_) {
     ++iter_;
     entry_loaded_ = false;
   } else {
@@ -823,6 +910,7 @@ IteratorBase& IndexScanIterator::operator++() {
       if (!ReloadResolveHeadValueList()) {
         return *this;
       }
+      list_already_reloaded = true;
       const auto it = std::ranges::find_if(
           value_list_, [&](const auto& v) { return v.pos == previous_pos; });
       if (it != value_list_.end()) {
@@ -835,9 +923,10 @@ IteratorBase& IndexScanIterator::operator++() {
       ++iter_;
       entry_loaded_ = false;
       value_offset_ = -1;
+      list_already_reloaded = false;
     }
   }
-  UpdateIteratorState();
+  UpdateIteratorState(/*step_backward=*/false, list_already_reloaded);
   return *this;
 }
 
@@ -849,7 +938,41 @@ void IndexScanIterator::AdvanceToNextKey() {
     return;
   }
   current_row_resolved_ = false;
-  if (ascending_) {
+  if (current_entry_composite_) {
+    const std::string prev_prefix = current_key_prefix_;
+    if (ascending_) {
+      constexpr int kLinearSkipLimit = 8;
+      int skipped = 0;
+      do {
+        ++iter_;
+        ++skipped;
+      } while (iter_.IsValid() && iter_.KeyView().starts_with(prev_prefix) &&
+               iter_.KeyView().size() ==
+                   prev_prefix.size() + 1 + RowPosition::Size() &&
+               static_cast<uint8_t>(iter_.KeyView()[prev_prefix.size()]) ==
+                   LsmIndex::kSqlCompositePosTag &&
+               skipped < kLinearSkipLimit);
+      if (iter_.IsValid() && iter_.KeyView().starts_with(prev_prefix) &&
+          iter_.KeyView().size() ==
+              prev_prefix.size() + 1 + RowPosition::Size() &&
+          static_cast<uint8_t>(iter_.KeyView()[prev_prefix.size()]) ==
+              LsmIndex::kSqlCompositePosTag) {
+        const bool keep_cache = iter_.StableLeafCacheEnabled();
+        std::string seek_after = prev_prefix;
+        seek_after.push_back(static_cast<char>(0xff));
+        iter_ = BPlusTreeIterator(&bpt_, &txn_, seek_after,
+                                  EncodeEndParts(index_, end_key_),
+                                  /*ascending=*/true);
+        if (keep_cache) {
+          iter_.EnableStableLeafCache();
+        } else {
+          iter_.DisableStableLeafCache();
+        }
+      }
+    } else {
+      (void)iter_.SeekBefore(prev_prefix);
+    }
+  } else if (ascending_) {
     ++iter_;
   } else {
     --iter_;
@@ -875,7 +998,8 @@ IteratorBase& IndexScanIterator::operator--() {
   // retreats one step in scan order, and for a DESC scan both move toward
   // smaller keys.  Do not "fix" this into a mirror of operator++ without
   // updating those tests and every caller that relies on it.
-  if (StoredAsSingleValue()) {
+  bool list_already_reloaded = false;
+  if (StoredAsSingleValue() || current_entry_composite_) {
     --iter_;
     entry_loaded_ = false;
   } else {
@@ -884,6 +1008,7 @@ IteratorBase& IndexScanIterator::operator--() {
       if (!ReloadResolveHeadValueList()) {
         return *this;
       }
+      list_already_reloaded = true;
       const auto it = std::ranges::find_if(
           value_list_, [&](const auto& v) { return v.pos == previous_pos; });
       if (it != value_list_.end()) {
@@ -897,6 +1022,7 @@ IteratorBase& IndexScanIterator::operator--() {
           --iter_;
           entry_loaded_ = false;
           value_offset_ = -1;
+          list_already_reloaded = false;
         } else {
           value_offset_ = static_cast<int64_t>(value_list_.size()) - 1;
         }
@@ -905,9 +1031,10 @@ IteratorBase& IndexScanIterator::operator--() {
       --iter_;
       entry_loaded_ = false;
       value_offset_ = -1;
+      list_already_reloaded = false;
     }
   }
-  UpdateIteratorState(/*step_backward=*/true);
+  UpdateIteratorState(/*step_backward=*/true, list_already_reloaded);
   return *this;
 }
 
