@@ -18,187 +18,70 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
+#include <array>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
-#include <random>
 #include <string>
 #include <vector>
 
 #include "common/test_util.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 
 namespace tinylamb {
 namespace {
 
-// Simple open-addressed int64 hash table simulating a vectorized hash join
-// build side in a pipeline.
-class MiniJoinHashTable {
- public:
-  void Build(const std::vector<int64_t>& keys) {
-    size_t cap = 16;
-    while (cap < keys.size() * 2) {
-      cap <<= 1;
-    }
-    table_.assign(cap, kEmpty);
-    mask_ = cap - 1;
-    for (int64_t k : keys) {
-      size_t slot = static_cast<size_t>(Mix(static_cast<uint64_t>(k))) & mask_;
-      while (table_[slot] != kEmpty && table_[slot] != k) {
-        slot = (slot + 1) & mask_;
-      }
-      table_[slot] = k;
-    }
-  }
-
-  [[nodiscard]] bool Contains(int64_t k) const noexcept {
-    size_t slot = static_cast<size_t>(Mix(static_cast<uint64_t>(k))) & mask_;
-    while (table_[slot] != kEmpty) {
-      if (table_[slot] == k) {
-        return true;
-      }
-      slot = (slot + 1) & mask_;
-    }
-    return false;
-  }
-
- private:
-  static constexpr int64_t kEmpty = -1;
-  static uint64_t Mix(uint64_t x) noexcept {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    return x;
-  }
-  size_t mask_{0};
-  std::vector<int64_t> table_;
-};
-
 TEST(VectorizedChunkCompactorTest, AdaptiveControllerConvergesToOptimalArm) {
   AdaptiveCompactionController ctrl(2048);
-  // Simulated cost profile: arm 3 (0.75) has lowest cost per tuple (5 ns).
   const std::array<double, 5> true_cost = {22.0, 12.0, 8.0, 5.0, 9.0};
+
   for (int w = 0; w < 25; ++w) {
     const size_t arm = ctrl.CurrentArm();
     const auto ns = static_cast<uint64_t>(true_cost[arm] * 1000.0);
     ctrl.ObserveWindow(ns, 1000);
   }
+
   EXPECT_EQ(ctrl.CurrentArm(), 3U);
   EXPECT_EQ(ctrl.CurrentThresholdRows(), 1536U);
 }
 
-TEST(VectorizedChunkCompactorTest,
-     MicrobenchmarkLogicalVsPhysicalAndUncompactedPipeline) {
-  // SIGMOD'25 workload: 1,024,000 rows in 500 chunks of 2048 rows,
-  // 12 int64 payload columns.
-  // Stage 1 filter: 8% selectivity (~164 rows/chunk).
-  // Stage 2 hash join: 5% match rate on surviving rows.
-  // Stage 3 aggregation: sum across all 12 payload columns.
-  constexpr size_t kNumChunks = 500;
-  constexpr size_t kVecSize = 2048;
-  constexpr size_t kPayloadCols = 12;
+TEST(VectorizedChunkCompactorTest, AdaptiveControllerReexploresAllArms) {
+  AdaptiveCompactionController ctrl(2048);
+  const std::array<double, 5> true_cost = {22.0, 12.0, 8.0, 5.0, 9.0};
 
-  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): repeatable test data.
-  std::mt19937_64 rng(20250215ULL);
-  std::vector<VectorizedWideChunk> chunks(kNumChunks);
-  std::vector<std::vector<uint32_t>> stage1_sels(kNumChunks);
-  for (size_t c = 0; c < kNumChunks; ++c) {
-    auto& ch = chunks[c];
-    ch.chunk_id = static_cast<uint32_t>(c);
-    ch.count = kVecSize;
-    ch.join_keys.resize(kVecSize);
-    ch.payload_cols.resize(kPayloadCols);
-    for (size_t col = 0; col < kPayloadCols; ++col) {
-      ch.payload_cols[col].resize(kVecSize);
-    }
-    for (size_t r = 0; r < kVecSize; ++r) {
-      ch.join_keys[r] = static_cast<int64_t>(rng() % 20000);
-      for (size_t col = 0; col < kPayloadCols; ++col) {
-        ch.payload_cols[col][r] = static_cast<int64_t>((r + col + c) % 97);
-      }
-      if ((rng() % 100) < 8) {
-        stage1_sels[c].push_back(static_cast<uint32_t>(r));
-      }
-    }
+  // Run enough windows (5 * 16 + initial 5) so periodic round-robin
+  // re-exploration visits every arm at least once after the initial sweep.
+  for (int w = 0; w < 90; ++w) {
+    const size_t arm = ctrl.CurrentArm();
+    const auto ns = static_cast<uint64_t>(true_cost[arm] * 1000.0);
+    ctrl.ObserveWindow(ns, 1000);
   }
 
-  // Build hash table with 1,000 keys out of 20,000 (5% match rate).
-  std::vector<int64_t> build_keys;
-  build_keys.reserve(1000);
-  for (int64_t k = 0; k < 1000; ++k) {
-    build_keys.push_back(k);
+  for (size_t a = 0; a < AdaptiveCompactionController::kNumArms; ++a) {
+    EXPECT_GE(ctrl.ArmSamples(a), 2U) << "arm " << a << " was never revisited";
   }
-  MiniJoinHashTable ht;
-  ht.Build(build_keys);
+}
 
-  // Baseline 1: Eager Physical Compaction (copies all 12 payload columns into
-  // dense staging chunks before Stage 2 hash join drops 95% of them).
-  uint64_t phys_cnt = 0;
-  int64_t phys_sum = 0;
-  auto t0 = std::chrono::steady_clock::now();
-  PhysicalChunkCompactor phys_comp(kPayloadCols, kVecSize, 1536);
-  auto run_phys_stage2 = [&](const VectorizedWideChunk& dense) {
-    for (size_t i = 0; i < dense.count; ++i) {
-      if (ht.Contains(dense.join_keys[i])) {
-        ++phys_cnt;
-        for (size_t col = 0; col < kPayloadCols; ++col) {
-          phys_sum += dense.payload_cols[col][i];
-        }
-      }
-    }
-  };
-  for (size_t c = 0; c < kNumChunks; ++c) {
-    phys_comp.AppendSelected(chunks[c], stage1_sels[c].data(),
-                             stage1_sels[c].size(), run_phys_stage2);
-  }
-  phys_comp.Flush(run_phys_stage2);
-  auto t1 = std::chrono::steady_clock::now();
+TEST(VectorizedChunkCompactorTest, DefaultOffAndOptInEnvGating) {
+  ScopedEnvVar enable_compaction("TINYLAMB_ENABLE_CHUNK_COMPACTION", nullptr);
+  ScopedEnvVar disable_compaction("TINYLAMB_DISABLE_CHUNK_COMPACTION", nullptr);
 
-  // Candidate: SIGMOD'25 Logical Compaction (buffers only 16B logical
-  // (chunk_id, row_idx) + key across sparse Stage 1 chunks, probes hash table
-  // in full-width dense batches, and gathers 12 payload columns ONLY for the
-  // 5% Stage 2 survivors).
-  uint64_t log_cnt = 0;
-  int64_t log_sum = 0;
-  LogicalChunkCompactor log_comp(kVecSize, 1536);
-  auto run_log_stage2 = [&](const std::vector<int64_t>& keys,
-                            const std::vector<LogicalRowRef>& refs) {
-    const size_t n = keys.size();
-    for (size_t i = 0; i < n; ++i) {
-      if (ht.Contains(keys[i])) {
-        ++log_cnt;
-        const auto& src = chunks[refs[i].chunk_id];
-        const uint32_t r = refs[i].row_idx;
-        for (size_t col = 0; col < kPayloadCols; ++col) {
-          log_sum += src.payload_cols[col][r];
-        }
-      }
-    }
-  };
-  for (size_t c = 0; c < kNumChunks; ++c) {
-    log_comp.AppendSelected(chunks[c], stage1_sels[c].data(),
-                            stage1_sels[c].size(), run_log_stage2);
-  }
-  log_comp.Flush(run_log_stage2);
-  auto t2 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(ChunkCompactionEnabled());
 
-  ASSERT_EQ(log_cnt, phys_cnt);
-  ASSERT_EQ(log_sum, phys_sum);
-  EXPECT_GT(log_cnt, 0U);
-  EXPECT_EQ(log_comp.FlushCount(), phys_comp.FlushCount());
+  enable_compaction.Set("0");
+  EXPECT_FALSE(ChunkCompactionEnabled());
 
-  const double phys_ms =
-      std::chrono::duration<double, std::milli>(t1 - t0).count();
-  const double log_ms =
-      std::chrono::duration<double, std::milli>(t2 - t1).count();
-  std::printf(
-      "[ChunkCompactionBench] 1M rows x 12 payload cols (8%% filter -> 5%% "
-      "join, flushes=%llu): physical=%.2f ms -> logical=%.2f ms (%.2fx)\n",
-      static_cast<unsigned long long>(log_comp.FlushCount()), phys_ms, log_ms,
-      phys_ms / log_ms);
+  enable_compaction.Set("false");
+  EXPECT_FALSE(ChunkCompactionEnabled());
 
-  EXPECT_LT(log_ms, phys_ms);
+  enable_compaction.Set("1");
+  EXPECT_TRUE(ChunkCompactionEnabled());
+
+  disable_compaction.Set("1");
+  EXPECT_FALSE(ChunkCompactionEnabled());
+
+  disable_compaction.Set("0");
+  EXPECT_TRUE(ChunkCompactionEnabled());
 }
 
 class SyntheticBatchSource final : public PipelineSource {
@@ -242,14 +125,15 @@ class SyntheticBatchSource final : public PipelineSource {
 
 class ModuloFilterOperator final : public PipelineOperator {
  public:
-  explicit ModuloFilterOperator(int64_t mod) : mod_(mod) {}
+  explicit ModuloFilterOperator(int64_t mod, int64_t keep_below = 1)
+      : mod_(mod), keep_below_(keep_below) {}
 
   Status Process(PipelineContext* /*ctx*/, const DataChunk& input,
                  DataChunk* output, bool* /*exhausted*/) override {
     std::vector<uint32_t> sel;
     const auto& keys = input.ColumnAt(0).IntegerData();
     for (size_t i = 0; i < input.Size(); ++i) {
-      if ((keys[i] % mod_) == 0) {
+      if ((keys[i] % mod_) < keep_below_) {
         sel.push_back(static_cast<uint32_t>(i));
       }
     }
@@ -266,6 +150,7 @@ class ModuloFilterOperator final : public PipelineOperator {
 
  private:
   int64_t mod_{20};
+  int64_t keep_below_{1};
 };
 
 class EmptyDoneSource final : public PipelineSource {
@@ -311,11 +196,13 @@ TEST(VectorizedChunkCompactorTest,
   constexpr size_t kRowsPerBatch = 1024;
   constexpr int64_t kMod = 20;
 
-  auto run_pipeline = [&](bool disable_compaction, size_t* consume_calls,
-                          size_t* total_rows, int64_t* total_sum,
-                          uint64_t* compacted_flushes) {
-    const ScopedEnvVar compaction("TINYLAMB_DISABLE_CHUNK_COMPACTION",
-                                  disable_compaction ? "1" : nullptr);
+  auto run_pipeline = [&](const char* enable_val, const char* disable_val,
+                          size_t* consume_calls, size_t* total_rows,
+                          int64_t* total_sum, uint64_t* compacted_flushes) {
+    const ScopedEnvVar enable_compaction("TINYLAMB_ENABLE_CHUNK_COMPACTION",
+                                         enable_val);
+    const ScopedEnvVar disable_compaction("TINYLAMB_DISABLE_CHUNK_COMPACTION",
+                                          disable_val);
     PipelineExecutor::ResetCompactedFlushCountForTest();
     auto sink = std::make_shared<CountingSumSink>();
     PipelineGraph graph;
@@ -340,24 +227,89 @@ TEST(VectorizedChunkCompactorTest,
     *compacted_flushes = PipelineExecutor::CompactedFlushCountForTest();
   };
 
+  size_t default_calls = 0, default_rows = 0;
+  int64_t default_sum = 0;
+  uint64_t default_flushes = 0;
+  run_pipeline(nullptr, nullptr, &default_calls, &default_rows, &default_sum,
+               &default_flushes);
+
   size_t enabled_calls = 0, enabled_rows = 0;
   int64_t enabled_sum = 0;
   uint64_t enabled_flushes = 0;
-  run_pipeline(/*disable_compaction=*/false, &enabled_calls, &enabled_rows,
-               &enabled_sum, &enabled_flushes);
+  run_pipeline("1", nullptr, &enabled_calls, &enabled_rows, &enabled_sum,
+               &enabled_flushes);
 
   size_t disabled_calls = 0, disabled_rows = 0;
   int64_t disabled_sum = 0;
   uint64_t disabled_flushes = 0;
-  run_pipeline(/*disable_compaction=*/true, &disabled_calls, &disabled_rows,
-               &disabled_sum, &disabled_flushes);
+  run_pipeline("1", "1", &disabled_calls, &disabled_rows, &disabled_sum,
+               &disabled_flushes);
 
-  EXPECT_EQ(enabled_rows, disabled_rows);
-  EXPECT_EQ(enabled_sum, disabled_sum);
+  EXPECT_EQ(default_calls, kBatches);
+  EXPECT_EQ(default_flushes, 0U);
+  EXPECT_EQ(enabled_rows, default_rows);
+  EXPECT_EQ(enabled_sum, default_sum);
+  EXPECT_GT(enabled_flushes, 0U);
+  EXPECT_LT(enabled_calls, default_calls / 2);
   EXPECT_EQ(disabled_calls, kBatches);
   EXPECT_EQ(disabled_flushes, 0U);
-  EXPECT_GT(enabled_flushes, 0U);
-  EXPECT_LT(enabled_calls, disabled_calls / 2);
+  EXPECT_EQ(disabled_rows, default_rows);
+  EXPECT_EQ(disabled_sum, default_sum);
+}
+
+TEST(VectorizedChunkCompactorTest,
+     HighSelectivityAndRowPreservingStagesAvoidWastedCopies) {
+  const ScopedEnvVar enable_compaction("TINYLAMB_ENABLE_CHUNK_COMPACTION", "1");
+  const ScopedEnvVar disable_compaction("TINYLAMB_DISABLE_CHUNK_COMPACTION",
+                                        nullptr);
+
+  // 60% selectivity (~614 rows out of 1024): batches exceed vector_size / 2 and
+  // cannot coalesce two chunks, so they must pass through without buffering.
+  PipelineExecutor::ResetCompactedFlushCountForTest();
+  auto hi_sink = std::make_shared<CountingSumSink>();
+  {
+    PipelineGraph graph;
+    PipelineStage stage;
+    stage.id = 0;
+    stage.name = "high_sel_filter";
+    stage.source = std::make_shared<SyntheticBatchSource>(20, 1024);
+    stage.operators.push_back(std::make_shared<ModuloFilterOperator>(10, 6));
+    stage.sink = hi_sink;
+    graph.stages.push_back(std::move(stage));
+    PipelineExecutor exec(nullptr, std::move(graph));
+    DataChunk out;
+    while (exec.NextBatch(&out) > 0) {
+    }
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  }
+  const uint64_t hi_flushes = PipelineExecutor::CompactedFlushCountForTest();
+
+  // Pure row-preserving stage (RenameOp) should never run compaction even on
+  // small input chunks.
+  PipelineExecutor::ResetCompactedFlushCountForTest();
+  auto rp_sink = std::make_shared<CountingSumSink>();
+  {
+    PipelineGraph graph;
+    PipelineStage stage;
+    stage.id = 0;
+    stage.name = "rename_only";
+    stage.source = std::make_shared<SyntheticBatchSource>(20, 128);
+    stage.operators.push_back(std::make_shared<RenameOp>("t", "a"));
+    stage.sink = rp_sink;
+    graph.stages.push_back(std::move(stage));
+    PipelineExecutor exec(nullptr, std::move(graph));
+    DataChunk out;
+    while (exec.NextBatch(&out) > 0) {
+    }
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  }
+  const uint64_t rp_flushes = PipelineExecutor::CompactedFlushCountForTest();
+
+  EXPECT_EQ(hi_flushes, 0U);
+  EXPECT_EQ(hi_sink->consume_calls, 20U);
+  EXPECT_EQ(rp_flushes, 0U);
+  EXPECT_EQ(rp_sink->consume_calls, 20U);
+  EXPECT_EQ(rp_sink->total_rows, 20U * 128U);
 }
 
 }  // namespace

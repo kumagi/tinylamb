@@ -148,10 +148,9 @@ TEST(PolarAdaptiveRouterTest, Microbenchmark500KRowsSkewedPredicatesVsStatic) {
         ++polar_hits;
       }
     }
-    const double batch_ns =
-        std::chrono::duration<double, std::nano>(
-            std::chrono::steady_clock::now() - bt0)
-            .count();
+    const double batch_ns = std::chrono::duration<double, std::nano>(
+                                std::chrono::steady_clock::now() - bt0)
+                                .count();
     router.RecordFeedback(arm, end - base, batch_ns);
   }
   auto t3 = std::chrono::steady_clock::now();
@@ -190,9 +189,8 @@ TEST(PolarAdaptiveRouterTest, EndToEndSqlSelectionParityAndActivation) {
     Table tbl = db->GetTable(ctx, "logs").MoveValue();
     for (int64_t i = 0; i < 12000; ++i) {
       std::string payload =
-          (i % 10 == 0)
-              ? "prefix_skip_payload_row"
-              : "prefix_common_event_payload_body_data_common_marker";
+          (i % 10 == 0) ? "prefix_skip_payload_row"
+                        : "prefix_common_event_payload_body_data_common_marker";
       std::string tag = (i % 100 == 7) ? "rare_target_tag" : "ordinary_tag";
       Row row({Value(i), Value(i % 50), Value(std::move(payload)),
                Value(std::move(tag))});
@@ -230,17 +228,117 @@ TEST(PolarAdaptiveRouterTest, EndToEndSqlSelectionParityAndActivation) {
       "AND id >= 100 "
       "ORDER BY id ASC";
 
-  ScopedEnvVar router("TINYLAMB_DISABLE_POLAR_ROUTER", nullptr);
+  ScopedEnvVar enable_router("TINYLAMB_ENABLE_POLAR_ROUTER", nullptr);
+  ScopedEnvVar disable_router("TINYLAMB_DISABLE_POLAR_ROUTER", nullptr);
+  EXPECT_FALSE(PolarRouterEnabled());
+
+  ResetPolarRouterActivationsForTest();
+  const auto default_rows = run_sql(q_mixed);
+  const uint64_t default_activations = PolarRouterActivationsForTest();
+
+  enable_router.Set("0");
+  EXPECT_FALSE(PolarRouterEnabled());
+
+  enable_router.Set("1");
+  EXPECT_TRUE(PolarRouterEnabled());
   ResetPolarRouterActivationsForTest();
   const auto polar_rows = run_sql(q_mixed);
-  const uint64_t activations = PolarRouterActivationsForTest();
+  const uint64_t polar_activations = PolarRouterActivationsForTest();
 
-  router.Set("1");
-  const auto base_rows = run_sql(q_mixed);
+  disable_router.Set("1");
+  EXPECT_FALSE(PolarRouterEnabled());
+  const auto disabled_rows = run_sql(q_mixed);
 
-  ASSERT_FALSE(polar_rows.empty());
-  EXPECT_EQ(polar_rows, base_rows);
-  EXPECT_GT(activations, 0U);
+  ASSERT_FALSE(default_rows.empty());
+  EXPECT_EQ(default_activations, 0U);
+  EXPECT_GT(polar_activations, 0U);
+  EXPECT_EQ(polar_rows, default_rows);
+  EXPECT_EQ(disabled_rows, default_rows);
+
+  db->DeleteAll();
+}
+
+TEST(PolarAdaptiveRouterTest,
+     FourPlusCompiledConjunctsMultipleBatchesNoSkippedPredicates) {
+  const std::string db_name = "polar_router_m4_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  Schema schema(
+      "events",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("a", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("b", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("c", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("d", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("s", ValueType::kVarChar, Constraint(Constraint::kNotNull))});
+  std::vector<int64_t> expected_ids;
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, schema).HasValue());
+    Table tbl = db->GetTable(ctx, "events").MoveValue();
+    // 20,000 rows (~20 batches of 1024) with phase-shifted selectivities across
+    // batches so the dynamic least-resistance arm (m >= 4) is picked repeatedly
+    // and re-sorted mid-batch during RefreshLeastResistanceArm(). Including a
+    // bytecode-compiled VARCHAR equality conjunct ensures the compiled POLAR
+    // router executes even when INT64 JIT kernels are enabled.
+    for (int64_t i = 0; i < 20000; ++i) {
+      const int64_t batch = i / 1024;
+      const int64_t phase = batch % 5;
+      // In each phase, a different predicate becomes the most selective so the
+      // dynamic arm permutation changes during iteration.
+      const int64_t a =
+          (phase == 0) ? (i % 17 == 0 ? 1 : 0) : (i % 2 == 0 ? 1 : 0);
+      const int64_t b =
+          (phase == 1) ? (i % 19 == 0 ? 1 : 0) : (i % 3 != 0 ? 1 : 0);
+      const int64_t c =
+          (phase == 2) ? (i % 23 == 0 ? 1 : 0) : (i % 4 != 0 ? 1 : 0);
+      const int64_t d =
+          (phase == 3) ? (i % 29 == 0 ? 1 : 0) : (i % 5 != 0 ? 1 : 0);
+      const bool s_ok = (phase == 4) ? (i % 31 == 0) : (i % 6 != 0);
+      Row row({Value(i), Value(a), Value(b), Value(c), Value(d),
+               Value(s_ok ? "ok" : "no")});
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, row).HasValue());
+      if (a == 1 && b == 1 && c == 1 && d == 1 && s_ok) {
+        expected_ids.push_back(i);
+      }
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_FALSE(expected_ids.empty());
+
+  auto run_ids = [&](const std::string& query) -> std::vector<int64_t> {
+    auto ctx = db->BeginReadOnlyContext();
+    SqlEngine engine(*db);
+    auto prepared = engine.Prepare(ctx, query);
+    if (!prepared.HasValue()) {
+      ADD_FAILURE() << "Prepare failed: " << engine.LastError();
+      return {};
+    }
+    std::vector<int64_t> ids;
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      ids.push_back(row[0].value.int_value);
+      row = Row();
+    }
+    EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess);
+    return ids;
+  };
+
+  const std::string q_five_conjuncts =
+      "SELECT id FROM events "
+      "WHERE a = 1 AND b = 1 AND c = 1 AND d = 1 AND s = 'ok' "
+      "ORDER BY id ASC";
+  ScopedEnvVar enable_router("TINYLAMB_ENABLE_POLAR_ROUTER", "1");
+  ScopedEnvVar disable_router("TINYLAMB_DISABLE_POLAR_ROUTER", nullptr);
+  ResetPolarRouterActivationsForTest();
+  const std::vector<int64_t> polar_ids = run_ids(q_five_conjuncts);
+  const uint64_t polar_activations = PolarRouterActivationsForTest();
+
+  enable_router.Set(nullptr);
+  const std::vector<int64_t> default_ids = run_ids(q_five_conjuncts);
+
+  EXPECT_GT(polar_activations, 0U);
+  EXPECT_EQ(polar_ids, expected_ids);
+  EXPECT_EQ(default_ids, expected_ids);
 
   db->DeleteAll();
 }

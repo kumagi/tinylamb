@@ -8,6 +8,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/vectorized_chunk_compactor.hpp"
 
 namespace tinylamb {
@@ -359,10 +360,15 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
 
   RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
   RETURN_IF_FAIL(stage->source->Open(ctx_.get()));
+  // Compaction is opt-in (PAPER-06 / PIPE-08) and only applies when at least
+  // one stage operator can actually reduce batch cardinality.
+  const bool has_selective_operator = std::ranges::any_of(
+      stage->operators,
+      [](const auto& op) { return op != nullptr && !op->IsRowPreserving(); });
   const bool enable_compaction =
-      !stage->operators.empty() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_CHUNK_COMPACTION") ==
-          nullptr;
+      has_selective_operator && ChunkCompactionEnabled();
+  constexpr size_t kCompactionMaxPassThroughRows = kDefaultVectorSize / 2;
+  constexpr size_t kCompactionMaxBufferedBytes = size_t{256} << 10;
   if (dop == 1) {
     for (const auto& op : stage->operators) {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
@@ -371,18 +377,21 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     DataChunk batch;
     DataChunk compact_buf;
     size_t compact_sources = 0;
+    uint64_t pending_copy_ns = 0;
     AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
-    auto consume_and_spill = [&](const DataChunk& chunk,
-                                 bool compacted) -> Status {
-      const auto t0 = enable_compaction ? std::chrono::steady_clock::now()
-                                        : std::chrono::steady_clock::time_point{};
+    auto consume_and_spill = [&](const DataChunk& chunk, bool compacted,
+                                 uint64_t copy_ns) -> Status {
+      const auto t0 = enable_compaction
+                          ? std::chrono::steady_clock::now()
+                          : std::chrono::steady_clock::time_point{};
       RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, chunk));
       if (enable_compaction) {
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
-        compactor_ctrl.ObserveWindow(
-            static_cast<uint64_t>(std::max<int64_t>(1, dt)), chunk.Size());
+        const uint64_t total_ns =
+            static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns;
+        compactor_ctrl.ObserveWindow(total_ns, chunk.Size());
         if (compacted) {
           g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
         }
@@ -410,34 +419,58 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         continue;
       }
       if (!enable_compaction) {
-        RETURN_IF_FAIL(consume_and_spill(batch, false));
+        RETURN_IF_FAIL(consume_and_spill(batch, false, 0));
         continue;
       }
       const size_t threshold = compactor_ctrl.CurrentThresholdRows();
-      if (threshold == 0 || (compact_buf.Empty() && batch.Size() >= threshold)) {
-        RETURN_IF_FAIL(consume_and_spill(batch, false));
+      if (threshold == 0 || (compact_buf.Empty() &&
+                             (batch.Size() >= threshold ||
+                              batch.Size() > kCompactionMaxPassThroughRows))) {
+        RETURN_IF_FAIL(consume_and_spill(batch, false, 0));
         continue;
       }
       if (!compact_buf.Empty() &&
-          compact_buf.Size() + batch.Size() > kDefaultVectorSize) {
-        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2));
+          (compact_buf.Size() + batch.Size() > kDefaultVectorSize ||
+           EstimateChunkMemoryBytes(compact_buf) >=
+               kCompactionMaxBufferedBytes)) {
+        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
+                                         pending_copy_ns));
         compact_buf.Reset();
         compact_sources = 0;
+        pending_copy_ns = 0;
       }
-      if (compact_buf.Empty() && batch.Size() >= threshold) {
-        RETURN_IF_FAIL(consume_and_spill(batch, false));
-        continue;
+      if (compact_buf.Empty()) {
+        if (batch.Size() >= threshold ||
+            batch.Size() > kCompactionMaxPassThroughRows) {
+          RETURN_IF_FAIL(consume_and_spill(batch, false, 0));
+          continue;
+        }
+        // Stage the first sparse chunk by swap (zero copy).
+        std::swap(compact_buf, batch);
+        compact_sources = 1;
+        pending_copy_ns = 0;
+      } else {
+        const auto ct0 = std::chrono::steady_clock::now();
+        compact_buf.AppendChunk(batch);
+        const auto cdt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - ct0)
+                             .count();
+        pending_copy_ns += static_cast<uint64_t>(std::max<int64_t>(0, cdt));
+        ++compact_sources;
       }
-      compact_buf.AppendChunk(batch);
-      ++compact_sources;
-      if (compact_buf.Size() >= threshold) {
-        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2));
+      if (compact_buf.Size() >= threshold ||
+          EstimateChunkMemoryBytes(compact_buf) >=
+              kCompactionMaxBufferedBytes) {
+        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
+                                         pending_copy_ns));
         compact_buf.Reset();
         compact_sources = 0;
+        pending_copy_ns = 0;
       }
     }
     if (!compact_buf.Empty()) {
-      RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2));
+      RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
+                                       pending_copy_ns));
       compact_buf.Reset();
     }
   } else {
@@ -475,9 +508,10 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       DataChunk scratch;
       DataChunk compact_buf;
       size_t compact_sources = 0;
+      uint64_t pending_copy_ns = 0;
       AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
-      auto consume_worker = [&](const DataChunk& chunk,
-                                bool compacted) -> Status {
+      auto consume_worker = [&](const DataChunk& chunk, bool compacted,
+                                uint64_t copy_ns) -> Status {
         const auto t0 = enable_compaction
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
@@ -486,8 +520,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
-          compactor_ctrl.ObserveWindow(
-              static_cast<uint64_t>(std::max<int64_t>(1, dt)), chunk.Size());
+          const uint64_t total_ns =
+              static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns;
+          compactor_ctrl.ObserveWindow(total_ns, chunk.Size());
           if (compacted) {
             g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
           }
@@ -561,31 +596,55 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           }
           Status consume_st = Status::kSuccess;
           if (!enable_compaction) {
-            consume_st = consume_worker(batch, false);
+            consume_st = consume_worker(batch, false, 0);
           } else {
             const size_t threshold = compactor_ctrl.CurrentThresholdRows();
             if (threshold == 0 ||
-                (compact_buf.Empty() && batch.Size() >= threshold)) {
-              consume_st = consume_worker(batch, false);
+                (compact_buf.Empty() &&
+                 (batch.Size() >= threshold ||
+                  batch.Size() > kCompactionMaxPassThroughRows))) {
+              consume_st = consume_worker(batch, false, 0);
             } else {
               if (!compact_buf.Empty() &&
-                  compact_buf.Size() + batch.Size() > kDefaultVectorSize) {
-                consume_st = consume_worker(compact_buf, compact_sources >= 2);
+                  (compact_buf.Size() + batch.Size() > kDefaultVectorSize ||
+                   EstimateChunkMemoryBytes(compact_buf) >=
+                       kCompactionMaxBufferedBytes)) {
+                consume_st = consume_worker(compact_buf, compact_sources >= 2,
+                                            pending_copy_ns);
                 compact_buf.Reset();
                 compact_sources = 0;
+                pending_copy_ns = 0;
               }
               if (consume_st.ok()) {
-                if (compact_buf.Empty() && batch.Size() >= threshold) {
-                  consume_st = consume_worker(batch, false);
-                } else {
-                  compact_buf.AppendChunk(batch);
-                  ++compact_sources;
-                  if (compact_buf.Size() >= threshold) {
-                    consume_st =
-                        consume_worker(compact_buf, compact_sources >= 2);
-                    compact_buf.Reset();
-                    compact_sources = 0;
+                if (compact_buf.Empty()) {
+                  if (batch.Size() >= threshold ||
+                      batch.Size() > kCompactionMaxPassThroughRows) {
+                    consume_st = consume_worker(batch, false, 0);
+                  } else {
+                    std::swap(compact_buf, batch);
+                    compact_sources = 1;
+                    pending_copy_ns = 0;
                   }
+                } else {
+                  const auto ct0 = std::chrono::steady_clock::now();
+                  compact_buf.AppendChunk(batch);
+                  const auto cdt =
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - ct0)
+                          .count();
+                  pending_copy_ns +=
+                      static_cast<uint64_t>(std::max<int64_t>(0, cdt));
+                  ++compact_sources;
+                }
+                if (!compact_buf.Empty() &&
+                    (compact_buf.Size() >= threshold ||
+                     EstimateChunkMemoryBytes(compact_buf) >=
+                         kCompactionMaxBufferedBytes)) {
+                  consume_st = consume_worker(compact_buf, compact_sources >= 2,
+                                              pending_copy_ns);
+                  compact_buf.Reset();
+                  compact_sources = 0;
+                  pending_copy_ns = 0;
                 }
               }
             }
@@ -597,8 +656,8 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           }
         }
         if (worker_statuses[worker_id].ok() && !compact_buf.Empty()) {
-          const Status flush_st =
-              consume_worker(compact_buf, compact_sources >= 2);
+          const Status flush_st = consume_worker(
+              compact_buf, compact_sources >= 2, pending_copy_ns);
           compact_buf.Reset();
           if (!flush_st.ok()) {
             worker_statuses[worker_id] = flush_st;
@@ -699,35 +758,40 @@ Status PipelineExecutor::Initialize() {
   };
   ensure_init();
 
-  // Saving Private Hash Join (PVLDB 2025): when 2+ concurrent hash joins share
-  // a pipeline memory grant (and no explicit per-op override is forced),
+  // Saving Private Hash Join (PVLDB 2025, opt-in via
+  // TINYLAMB_ENABLE_JOIN_MEMORY_PLANNER=1): when 2+ concurrent hash joins share
+  // a bounded pipeline grant (and no explicit per-op override is forced),
   // compute dynamic memory assignments A_1..A_N so smaller build sides stay
-  // fully resident and only the largest join(s) spill.
+  // resident while preserving fair shares for non-join blocking sinks and
+  // skipping static clamping if any join lacks a build-size estimate.
   if (ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_MEMORY_PLANNER") ==
-          nullptr) {
+      !ctx_->grant.Unlimited() && JoinMemoryPlannerEnabled()) {
     std::vector<PipelineStage*> join_stages;
     std::vector<JoinMemoryDemand> demands;
+    size_t other_blocking_sinks = 0;
+    bool any_unknown_build_size = false;
     for (PipelineStage& stage : graph_.stages) {
       if (stage.sink == nullptr) {
         continue;
       }
       if (auto demand = stage.sink->ConcurrentJoinMemoryDemand();
           demand.has_value()) {
+        if (demand->build_bytes == 0) {
+          any_unknown_build_size = true;
+        }
         join_stages.push_back(&stage);
         demands.push_back(*demand);
+      } else {
+        ++other_blocking_sinks;
       }
     }
-    if (join_stages.size() >= 2) {
-      size_t total_join_budget = 0;
-      if (!ctx_->grant.Unlimited()) {
-        total_join_budget = ctx_->grant.GrantedBytes();
-      } else {
-        const size_t pool_max =
-            ProcessMemoryBudget::Global().EffectivePoolMaxBytes(
-                MemoryPoolKind::kQuery);
-        total_join_budget = pool_max > 0 ? (pool_max / 4) : (size_t{64} << 20);
-      }
+    if (join_stages.size() >= 2 && !any_unknown_build_size) {
+      const size_t granted = ctx_->grant.GrantedBytes();
+      const size_t total_sinks = join_stages.size() + other_blocking_sinks;
+      const size_t total_join_budget =
+          other_blocking_sinks == 0
+              ? granted
+              : (granted / total_sinks) * join_stages.size();
       if (total_join_budget > 0) {
         const JoinMemoryAllocation alloc =
             AssignConcurrentJoinMemory(demands, total_join_budget);
@@ -868,18 +932,23 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   }
 }
 
+namespace {
+
+bool OperatorsAllowRuntimeFilterPushdown(
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
+  return std::ranges::none_of(ops, [](const auto& op) {
+    return op != nullptr && op->BlocksRuntimeFilterPushdown();
+  });
+}
+
+}  // namespace
+
 bool PipelineExecutor::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
-  auto operators_preserve_slots =
-      [](const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
-        return std::ranges::none_of(ops, [](const auto& op) {
-          return op != nullptr && (op->Describe() == "Projection" ||
-                                   op->Describe() == "FusedFilterProject");
-        });
-      };
   if (root_source_ != nullptr) {
-    return graph_.stages.size() <= 1 && operators_preserve_slots(root_ops_) &&
+    return graph_.stages.size() <= 1 &&
+           OperatorsAllowRuntimeFilterPushdown(root_ops_) &&
            root_source_->AttachRuntimeFilter(group, column, type);
   }
   if (graph_.stages.size() != 1) {
@@ -887,7 +956,7 @@ bool PipelineExecutor::AttachRuntimeFilter(
   }
   PipelineStage& only = graph_.stages.front();
   if (only.sink != nullptr || !only.source ||
-      !operators_preserve_slots(only.operators)) {
+      !OperatorsAllowRuntimeFilterPushdown(only.operators)) {
     return false;
   }
   return only.source->AttachRuntimeFilter(group, column, type);
@@ -897,15 +966,9 @@ bool PipelineExecutor::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
-  auto operators_preserve_slots =
-      [](const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
-        return std::ranges::none_of(ops, [](const auto& op) {
-          return op != nullptr && (op->Describe() == "Projection" ||
-                                   op->Describe() == "FusedFilterProject");
-        });
-      };
   if (root_source_ != nullptr) {
-    return graph_.stages.size() <= 1 && operators_preserve_slots(root_ops_) &&
+    return graph_.stages.size() <= 1 &&
+           OperatorsAllowRuntimeFilterPushdown(root_ops_) &&
            root_source_->AttachCompositeRuntimeFilter(group, columns, types,
                                                       case_insensitive);
   }
@@ -914,7 +977,7 @@ bool PipelineExecutor::AttachCompositeRuntimeFilter(
   }
   PipelineStage& only = graph_.stages.front();
   if (only.sink != nullptr || !only.source ||
-      !operators_preserve_slots(only.operators)) {
+      !OperatorsAllowRuntimeFilterPushdown(only.operators)) {
     return false;
   }
   return only.source->AttachCompositeRuntimeFilter(group, columns, types,

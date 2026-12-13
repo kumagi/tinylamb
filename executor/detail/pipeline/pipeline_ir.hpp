@@ -172,6 +172,15 @@ class PipelineOperator {
   // True when this operator can be executed concurrently across parallel
   // worker threads (either stateless or via per-worker CloneForWorker()).
   [[nodiscard]] virtual bool IsParallelSafe() const noexcept { return false; }
+  // Fail-closed: returns true when pushing a downstream join runtime filter
+  // below this operator would violate semantics (e.g. Projection /
+  // FusedFilterProject remap slots, LimitOp changes row selection for LIMIT /
+  // OFFSET, AdjacentDistinctOp is stateful). Only slot-preserving,
+  // row-independent operators (FilterOp, RenameOp) override this to return
+  // false.
+  [[nodiscard]] virtual bool BlocksRuntimeFilterPushdown() const noexcept {
+    return true;
+  }
   // Optional per-worker clone for parallel-safe operators that hold mutable
   // scratch buffers (e.g. Selection/Projection evaluators). Returning nullptr
   // indicates the operator instance itself is re-entrant across threads.

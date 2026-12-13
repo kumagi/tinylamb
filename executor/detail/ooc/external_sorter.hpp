@@ -30,6 +30,11 @@ struct OocSortKey {
   // Used by internal GROUP BY / DISTINCT skew sorters whose keys are already
   // canonicalized via CanonicalDistinctValue (folded CI + binary byte peers).
   bool ignore_collation_tags{false};
+  // When true (with or without ignore_collation_tags), skip mixed-collation
+  // validation and fold each non-interval VARCHAR value iff its own collation
+  // tag is Collation::kCaseInsensitive before byte comparison, matching
+  // CanonicalDistinctValue without duplicating payload columns.
+  bool fold_ci_values{false};
 };
 
 // Bounded-memory external K-way merge sorter and Top-N operator over `Row`s

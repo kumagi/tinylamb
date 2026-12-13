@@ -655,10 +655,10 @@ class OocHashBuildSink final : public PipelineSink {
     }
     constexpr size_t kMinJoinBytes = size_t{64} << 10;
     return JoinMemoryDemand{
-        .build_bytes =
-            std::max<size_t>(kMinJoinBytes, join_ctx_->spec.estimated_build_bytes),
+        .build_bytes = join_ctx_->spec.estimated_build_bytes,
         .min_bytes = kMinJoinBytes,
-        .probe_weight = std::max<size_t>(1, join_ctx_->spec.estimated_probe_rows),
+        .probe_weight =
+            std::max<size_t>(1, join_ctx_->spec.estimated_probe_rows),
     };
   }
   void SetPlannedMemoryBudget(size_t bytes) noexcept override {

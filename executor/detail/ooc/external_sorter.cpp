@@ -87,6 +87,28 @@ Status WriteIndexedRowBlock(SpillSegmentWriter* writer,
   return asc ? u : ~u;
 }
 
+[[nodiscard]] inline int CompareFoldedVarChar(std::string_view lhs, bool lhs_ci,
+                                              std::string_view rhs,
+                                              bool rhs_ci) noexcept {
+  if (!lhs_ci && !rhs_ci) {
+    return lhs.compare(rhs);
+  }
+  const size_t n = std::min(lhs.size(), rhs.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto lc =
+        static_cast<unsigned char>(lhs_ci ? AsciiToLower(lhs[i]) : lhs[i]);
+    const auto rc =
+        static_cast<unsigned char>(rhs_ci ? AsciiToLower(rhs[i]) : rhs[i]);
+    if (lc != rc) {
+      return lc < rc ? -1 : 1;
+    }
+  }
+  if (lhs.size() != rhs.size()) {
+    return lhs.size() < rhs.size() ? -1 : 1;
+  }
+  return 0;
+}
+
 }  // namespace
 
 // P34/61: loser tree over the merge streams (memory.md §3.4 requirement,
@@ -226,12 +248,17 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
       return nulls_first ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
     }
     int cmp = 0;
-    if (options_.keys[i].ignore_collation_tags &&
+    if ((options_.keys[i].ignore_collation_tags ||
+         options_.keys[i].fold_ci_values) &&
         lhs[col_idx].type == ValueType::kVarChar &&
         rhs[col_idx].type == ValueType::kVarChar &&
         !lhs[col_idx].IsInterval() && !rhs[col_idx].IsInterval()) {
-      const int raw = lhs[col_idx].value.varchar_value.compare(
-          rhs[col_idx].value.varchar_value);
+      const bool fold = options_.keys[i].fold_ci_values;
+      const int raw = CompareFoldedVarChar(
+          lhs[col_idx].value.varchar_value,
+          fold && CollationOf(lhs[col_idx]) == Collation::kCaseInsensitive,
+          rhs[col_idx].value.varchar_value,
+          fold && CollationOf(rhs[col_idx]) == Collation::kCaseInsensitive);
       cmp = key_orders_[i].Ascending() ? raw : -raw;
     } else {
       cmp = key_orders_[i].Compare(lhs[col_idx], rhs[col_idx]);
@@ -417,6 +444,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
   const bool asc0 = key_orders_[0].Ascending();
   const bool nf0 = key_orders_[0].NullsFirst();
   const bool ignore_coll0 = options_.keys[0].ignore_collation_tags;
+  const bool fold_ci0 = options_.keys[0].fold_ci_values;
   const Collation key_coll0 = key_orders_[0].KeyCollation();
   const uint8_t null_rank_val = nf0 ? 0 : 2;
 
@@ -428,6 +456,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
     kDouble,
     kVarCharBinary,
     kVarCharCi,
+    kVarCharFolded,
   };
   PreviewKind kind = PreviewKind::kNone;
   bool use_preview = true;
@@ -463,14 +492,19 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
             break;
           }
           const std::string_view sv = v.value.varchar_value;
-          if (!ignore_coll0 && EnumRank(sv) >= 0) {
+          if (!ignore_coll0 && !fold_ci0 && EnumRank(sv) >= 0) {
             use_preview = false;
             break;
           }
-          const bool ci =
-              !ignore_coll0 && ResolveCollation(key_coll0, CollationOf(v)) ==
-                                   Collation::kCaseInsensitive;
-          row_kind = ci ? PreviewKind::kVarCharCi : PreviewKind::kVarCharBinary;
+          if (fold_ci0) {
+            row_kind = PreviewKind::kVarCharFolded;
+          } else {
+            const bool ci =
+                !ignore_coll0 && ResolveCollation(key_coll0, CollationOf(v)) ==
+                                     Collation::kCaseInsensitive;
+            row_kind =
+                ci ? PreviewKind::kVarCharCi : PreviewKind::kVarCharBinary;
+          }
           break;
         }
         default:
@@ -506,6 +540,11 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
             break;
           case PreviewKind::kVarCharCi:
             preview = EncodeVarCharPreview(v.value.varchar_value, true, asc0);
+            break;
+          case PreviewKind::kVarCharFolded:
+            preview = EncodeVarCharPreview(
+                v.value.varchar_value,
+                CollationOf(v) == Collation::kCaseInsensitive, asc0);
             break;
           case PreviewKind::kNone:
             break;
@@ -589,12 +628,17 @@ int ExternalSorter::CompareKeyCells(const MergeStream& lhs,
       return nulls_first ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
     }
     int cmp = 0;
-    if (options_.keys[i].ignore_collation_tags &&
+    if ((options_.keys[i].ignore_collation_tags ||
+         options_.keys[i].fold_ci_values) &&
         lhs.key_cells[i].type == ValueType::kVarChar &&
         rhs.key_cells[i].type == ValueType::kVarChar &&
         !lhs.key_cells[i].IsInterval() && !rhs.key_cells[i].IsInterval()) {
-      const int raw = lhs.key_cells[i].value.varchar_value.compare(
-          rhs.key_cells[i].value.varchar_value);
+      const bool fold = options_.keys[i].fold_ci_values;
+      const int raw = CompareFoldedVarChar(
+          lhs.key_cells[i].value.varchar_value,
+          fold && CollationOf(lhs.key_cells[i]) == Collation::kCaseInsensitive,
+          rhs.key_cells[i].value.varchar_value,
+          fold && CollationOf(rhs.key_cells[i]) == Collation::kCaseInsensitive);
       cmp = key_orders_[i].Ascending() ? raw : -raw;
     } else {
       cmp = key_orders_[i].Compare(lhs.key_cells[i], rhs.key_cells[i]);
@@ -977,7 +1021,8 @@ Status ExternalSorter::AddRow(Row&& row) {
     return Status::kSuccess;
   }
   for (size_t i = 0; i < key_orders_.size(); ++i) {
-    if (options_.keys[i].ignore_collation_tags) {
+    if (options_.keys[i].ignore_collation_tags ||
+        options_.keys[i].fold_ci_values) {
       continue;
     }
     const size_t col = options_.keys[i].column_index;

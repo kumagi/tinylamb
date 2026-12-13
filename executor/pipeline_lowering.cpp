@@ -81,10 +81,12 @@ struct RptLoweringTracker {
   };
 
   bool recording_transfer_scan{false};
-  std::unordered_map<const PlanBase*, std::vector<std::shared_ptr<PipelineSource>>>
+  std::unordered_map<const PlanBase*,
+                     std::vector<std::shared_ptr<PipelineSource>>>
       main_leaf_sources;
   std::unordered_map<const PlanBase*, size_t> main_leaf_first_stage;
-  std::unordered_map<const PlanBase*, std::vector<std::shared_ptr<PipelineSource>>>
+  std::unordered_map<const PlanBase*,
+                     std::vector<std::shared_ptr<PipelineSource>>>
       transfer_leaf_sources;
   std::unordered_map<const ProductPlan*, JoinBuildRecord> join_builds;
 
@@ -2357,7 +2359,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               RptLoweringTracker::JoinBuildRecord{
                   .join_ctx = join_ctx,
                   .build_stage_id = build_stage_id,
-              };
+          };
         }
       }
 
@@ -2547,9 +2549,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       if (ok_keys &&
           !ctx.txn_.IndexKeysMayBeStale(prod->RightIndex()->Root()) &&
           !any_null_safe && prod->Lookup().has_value()) {
-        LoweredStream left_stream;
-        RETURN_IF_FAIL(
-            LowerNode(prod->Left(), ctx, custom_hook, graph, &left_stream));
+        // Resolve lookup probe offsets BEFORE lowering prod->Left() so a failed
+        // lookup resolution does not leave orphaned stages in `graph->stages`
+        // before falling through to the hash-join fallback (PIPE-10).
         const LookupSeek seek = *prod->Lookup();
         std::vector<slot_t> probe_left;
         std::vector<slot_t> probe_right;
@@ -2557,6 +2559,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                               &probe_left) &&
             ResolveKeyOffsets(prod->RightTable()->GetSchema(),
                               seek.right_columns, &probe_right)) {
+          LoweredStream left_stream;
+          RETURN_IF_FAIL(
+              LowerNode(prod->Left(), ctx, custom_hook, graph, &left_stream));
           std::optional<slot_t> second_range_col;
           if (seek.second_range_left_column.has_value()) {
             const int off = prod->Left()->GetSchema().Offset(

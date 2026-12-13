@@ -729,9 +729,20 @@ class DistinctOutputSource final : public PipelineSource {
 
     std::vector<OocSortKey> sort_keys;
     if (!key_cols_.empty()) {
+      if (has_seq_suffix_ &&
+          payload_width_ > std::numeric_limits<slot_t>::max()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "distinct spill sequence column index out of range");
+      }
+      sort_keys.reserve(key_cols_.size() + (has_seq_suffix_ ? 1U : 0U));
       for (slot_t c : key_cols_) {
+        sort_keys.push_back(OocSortKey{.column_index = c,
+                                       .ignore_collation_tags = true,
+                                       .fold_ci_values = true});
+      }
+      if (has_seq_suffix_) {
         sort_keys.push_back(
-            OocSortKey{.column_index = c, .ignore_collation_tags = true});
+            OocSortKey{.column_index = static_cast<slot_t>(payload_width_)});
       }
     }
     ExternalSorter::Options opts;
@@ -753,11 +764,18 @@ class DistinctOutputSource final : public PipelineSource {
               return StatusError(StatusCode::kInvalidArgument,
                                  "distinct spill row is too wide to sort");
             }
+            if (has_seq_suffix_ &&
+                payload_width_ > std::numeric_limits<slot_t>::max()) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "distinct spill sequence column index out of range");
+            }
             std::vector<OocSortKey> keys;
             keys.reserve(arity + (has_seq_suffix_ ? 1U : 0U));
             for (size_t c = 0; c < arity; ++c) {
               keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(c),
-                                        .ignore_collation_tags = true});
+                                        .ignore_collation_tags = true,
+                                        .fold_ci_values = true});
             }
             if (has_seq_suffix_) {
               keys.push_back(OocSortKey{
