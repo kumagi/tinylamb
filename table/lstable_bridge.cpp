@@ -1147,12 +1147,13 @@ StatusOr<ExecResult> LSTableStore::ExecuteFragment(const Fragment& fragment,
 namespace {
 
 struct AtomicFullPaxRebuildTelemetry {
-  std::atomic<uint64_t> rebuild_count{0};
-  std::atomic<uint64_t> cache_hit_count{0};
-  std::atomic<uint64_t> cache_miss_count{0};
-  std::atomic<uint64_t> existing_pax_reuse{0};
-  std::atomic<uint64_t> rebuilt_rows{0};
-  std::atomic<uint64_t> rebuilt_bytes{0};
+  alignas(64) std::atomic<bool> enabled{false};
+  alignas(64) std::atomic<uint64_t> rebuild_count{0};
+  alignas(64) std::atomic<uint64_t> cache_hit_count{0};
+  alignas(64) std::atomic<uint64_t> cache_miss_count{0};
+  alignas(64) std::atomic<uint64_t> existing_pax_reuse{0};
+  alignas(64) std::atomic<uint64_t> rebuilt_rows{0};
+  alignas(64) std::atomic<uint64_t> rebuilt_bytes{0};
 };
 
 AtomicFullPaxRebuildTelemetry& FullPaxRebuildStats() noexcept {
@@ -1178,6 +1179,7 @@ LSTableStore::GetFullPaxRebuildTelemetry() noexcept {
 
 void LSTableStore::ResetFullPaxRebuildTelemetry() noexcept {
   auto& s = FullPaxRebuildStats();
+  s.enabled.store(true, std::memory_order_release);
   s.rebuild_count.store(0, std::memory_order_relaxed);
   s.cache_hit_count.store(0, std::memory_order_relaxed);
   s.cache_miss_count.store(0, std::memory_order_relaxed);
@@ -1187,13 +1189,15 @@ void LSTableStore::ResetFullPaxRebuildTelemetry() noexcept {
 }
 
 std::shared_ptr<const PaxChunk> LSTableStore::TryGetCachedFullPaxChunk() const {
+  auto& s = FullPaxRebuildStats();
+  const bool track = s.enabled.load(std::memory_order_relaxed);
   if (full_pax_ready_.load(std::memory_order_acquire)) {
-    if (full_pax_chunk_ != nullptr) {
-      FullPaxRebuildStats().cache_hit_count.fetch_add(
-          1, std::memory_order_relaxed);
-    } else {
-      FullPaxRebuildStats().cache_miss_count.fetch_add(
-          1, std::memory_order_relaxed);
+    if (track) [[unlikely]] {
+      if (full_pax_chunk_ != nullptr) {
+        s.cache_hit_count.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        s.cache_miss_count.fetch_add(1, std::memory_order_relaxed);
+      }
     }
     return full_pax_chunk_;
   }
@@ -1202,12 +1206,14 @@ std::shared_ptr<const PaxChunk> LSTableStore::TryGetCachedFullPaxChunk() const {
   }
   if (pax_chunk != nullptr && pax_chunk->TotalRowCount() == total_rows &&
       loaded_columns.empty() && !has_unsigned_column) {
-    FullPaxRebuildStats().existing_pax_reuse.fetch_add(
-        1, std::memory_order_relaxed);
+    if (track) [[unlikely]] {
+      s.existing_pax_reuse.fetch_add(1, std::memory_order_relaxed);
+    }
     return pax_chunk;
   }
-  FullPaxRebuildStats().cache_miss_count.fetch_add(1,
-                                                   std::memory_order_relaxed);
+  if (track) [[unlikely]] {
+    s.cache_miss_count.fetch_add(1, std::memory_order_relaxed);
+  }
   return nullptr;
 }
 
@@ -1246,9 +1252,10 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
   }
   std::scoped_lock lk(full_pax_mutex_);
   if (full_pax_ready_.load(std::memory_order_relaxed)) {
-    if (full_pax_chunk_ != nullptr) {
-      FullPaxRebuildStats().cache_hit_count.fetch_add(
-          1, std::memory_order_relaxed);
+    auto& s = FullPaxRebuildStats();
+    if (full_pax_chunk_ != nullptr && s.enabled.load(std::memory_order_relaxed))
+        [[unlikely]] {
+      s.cache_hit_count.fetch_add(1, std::memory_order_relaxed);
     }
     return full_pax_chunk_;
   }
@@ -1446,9 +1453,12 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         full_pax_chunk_ = std::make_shared<const PaxChunk>(chunk.MoveValue());
         full_pax_memory_charge_ = std::move(keep_charge);
         auto& s = FullPaxRebuildStats();
-        s.rebuild_count.fetch_add(1, std::memory_order_relaxed);
-        s.rebuilt_rows.fetch_add(total_rows, std::memory_order_relaxed);
-        s.rebuilt_bytes.fetch_add(serialized_bytes, std::memory_order_relaxed);
+        if (s.enabled.load(std::memory_order_relaxed)) [[unlikely]] {
+          s.rebuild_count.fetch_add(1, std::memory_order_relaxed);
+          s.rebuilt_rows.fetch_add(total_rows, std::memory_order_relaxed);
+          s.rebuilt_bytes.fetch_add(serialized_bytes,
+                                    std::memory_order_relaxed);
+        }
       }
     }
   } catch (...) {

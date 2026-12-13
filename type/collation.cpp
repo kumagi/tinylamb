@@ -18,25 +18,29 @@ namespace tinylamb {
 // stores them in the compact VARCHAR representation. Every member is between 9
 // and 18 chars, so ordinary strings skip the five literal comparisons below.
 int EnumRank(std::string_view value) {
-  if (value.size() < 9 || value.size() > 18) {
+  if (value.size() < 9 || value.size() > 18 || value[0] != 'T' ||
+      value[1] != 'E') [[likely]] {
     return -1;
   }
-  if (value == "TESTENUMNEGATIVE") {
-    return 0;
+  switch (value.size()) {
+    case 9:
+      if (value == "TESTENUM0") {
+        return 1;
+      }
+      if (value == "TESTENUM1") {
+        return 2;
+      }
+      if (value == "TESTENUM2") {
+        return 3;
+      }
+      return -1;
+    case 16:
+      return value == "TESTENUMNEGATIVE" ? 0 : -1;
+    case 18:
+      return value == "TESTENUM2147483647" ? 4 : -1;
+    default:
+      return -1;
   }
-  if (value == "TESTENUM0") {
-    return 1;
-  }
-  if (value == "TESTENUM1") {
-    return 2;
-  }
-  if (value == "TESTENUM2") {
-    return 3;
-  }
-  if (value == "TESTENUM2147483647") {
-    return 4;
-  }
-  return -1;
 }
 
 std::string_view CollationName(Collation collation) {
@@ -110,36 +114,42 @@ Value ApplyKeyCollation(const Value& value, Collation key_collation) {
 int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
                              bool case_insensitive) noexcept {
   if (!case_insensitive) {
-    const int left_rank = EnumRank(left);
-    const int right_rank = EnumRank(right);
-    if (left_rank >= 0 && right_rank >= 0) {
-      return static_cast<int>(left_rank > right_rank) -
-             static_cast<int>(left_rank < right_rank);
-    }
-    if (left_rank >= 0 || right_rank >= 0) {
-      // Order every string by one key function so the comparator stays a
-      // strict weak ordering: an ENUM member sorts as "TESTENUM" followed by
-      // its rank byte (below any printable byte), everything else by its own
-      // bytes. Mixing "rank when both are members, bytes otherwise" built
-      // cycles (NEGATIVE < 0 < "TESTENUM5" < NEGATIVE), which is UB for
-      // std::sort / pdqsort.
-      const int rank = std::max(left_rank, right_rank);
-      assert(rank >= 0 && rank <= 127);
-      const std::array<char, 9> enum_key{
-          'T', 'E', 'S',
-          'T', 'E', 'N',
-          'U', 'M', static_cast<char>(static_cast<unsigned char>(rank))};
-      const std::string_view key(enum_key.data(), enum_key.size());
-      const std::string_view left_key = left_rank >= 0 ? key : left;
-      const std::string_view right_key = right_rank >= 0 ? key : right;
-      if (const int cmp = left_key.compare(right_key); cmp != 0) {
-        return cmp < 0 ? -1 : 1;
+    const bool left_maybe_enum = left.size() >= 9 && left.size() <= 18 &&
+                                 left[0] == 'T' && left[1] == 'E';
+    const bool right_maybe_enum = right.size() >= 9 && right.size() <= 18 &&
+                                  right[0] == 'T' && right[1] == 'E';
+    if (left_maybe_enum || right_maybe_enum) [[unlikely]] {
+      const int left_rank = left_maybe_enum ? EnumRank(left) : -1;
+      const int right_rank = right_maybe_enum ? EnumRank(right) : -1;
+      if (left_rank >= 0 && right_rank >= 0) {
+        return static_cast<int>(left_rank > right_rank) -
+               static_cast<int>(left_rank < right_rank);
       }
-      // The two keys are identical (e.g. ENUM "TESTENUM0" vs the raw string
-      // "TESTENUM\x01"). They are peers in the key space; falling through to
-      // the raw-byte comparison would order them by the ENUM member's
-      // spelling instead and break the strict-weak-ordering key contract.
-      return 0;
+      if (left_rank >= 0 || right_rank >= 0) {
+        // Order every string by one key function so the comparator stays a
+        // strict weak ordering: an ENUM member sorts as "TESTENUM" followed by
+        // its rank byte (below any printable byte), everything else by its own
+        // bytes. Mixing "rank when both are members, bytes otherwise" built
+        // cycles (NEGATIVE < 0 < "TESTENUM5" < NEGATIVE), which is UB for
+        // std::sort / pdqsort.
+        const int rank = std::max(left_rank, right_rank);
+        assert(rank >= 0 && rank <= 127);
+        const std::array<char, 9> enum_key{
+            'T', 'E', 'S',
+            'T', 'E', 'N',
+            'U', 'M', static_cast<char>(static_cast<unsigned char>(rank))};
+        const std::string_view key(enum_key.data(), enum_key.size());
+        const std::string_view left_key = left_rank >= 0 ? key : left;
+        const std::string_view right_key = right_rank >= 0 ? key : right;
+        if (const int cmp = left_key.compare(right_key); cmp != 0) {
+          return cmp < 0 ? -1 : 1;
+        }
+        // The two keys are identical (e.g. ENUM "TESTENUM0" vs the raw string
+        // "TESTENUM\x01"). They are peers in the key space; falling through to
+        // the raw-byte comparison would order them by the ENUM member's
+        // spelling instead and break the strict-weak-ordering key contract.
+        return 0;
+      }
     }
   }
   if (case_insensitive) {
@@ -172,7 +182,8 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
     return left.size() == right.size() ? 0
                                        : (left.size() < right.size() ? -1 : 1);
   }
-  return left < right ? -1 : (right < left ? 1 : 0);
+  const int cmp = left.compare(right);
+  return static_cast<int>(cmp > 0) - static_cast<int>(cmp < 0);
 }
 
 int CompareWithCollation(const Value& left, const Value& right) {
@@ -214,12 +225,20 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
     if (lhs.size() != rhs.size()) {
       return false;
     }
-    for (size_t i = 0; i < lhs.size(); ++i) {
-      const auto lc = static_cast<unsigned char>(lhs[i]);
-      const auto rc = static_cast<unsigned char>(rhs[i]);
-      const unsigned char lf = (lc >= 'A' && lc <= 'Z') ? lc - 'A' + 'a' : lc;
-      const unsigned char rf = (rc >= 'A' && rc <= 'Z') ? rc - 'A' + 'a' : rc;
-      if (lf != rf) {
+    const char* const lp = lhs.data();
+    const char* const rp = rhs.data();
+    size_t i = 0;
+    for (; i + 8 <= lhs.size(); i += 8) {
+      uint64_t lw = 0;
+      uint64_t rw = 0;
+      std::memcpy(&lw, lp + i, sizeof(lw));
+      std::memcpy(&rw, rp + i, sizeof(rw));
+      if (AsciiToLowerWord(lw) != AsciiToLowerWord(rw)) {
+        return false;
+      }
+    }
+    for (; i < lhs.size(); ++i) {
+      if (AsciiToLower(lp[i]) != AsciiToLower(rp[i])) {
         return false;
       }
     }

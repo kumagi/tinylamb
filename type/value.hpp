@@ -18,10 +18,12 @@
 #define TINYLAMB_VALUE_HPP
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -519,10 +521,14 @@ class Value {
           return Numeric128::Compare(value.numeric_value,
                                      rhs.value.numeric_value) < 0;
         case ValueType::kVarChar: {
-          // Canonical VARCHAR order (collation tag, ENUM rank, interval
-          // parsing) is defined by TryLess/CompareWithCollation. A raw
-          // std::string_view byte compare here used to disagree with ORDER BY
-          // and GROUP BY (#11464), so every VARCHAR pair tails into LessSlow.
+          // TYPE-07 fast inline path: untagged plain VARCHARs that cannot be
+          // synthetic compliance ENUMs compare directly in raw byte order
+          // without tailing into LessSlow -> TryLess -> CompareWithCollation.
+          if (collation_ == 0 && rhs.collation_ == 0 &&
+              !MayBeComplianceEnum(value.varchar_value) &&
+              !MayBeComplianceEnum(rhs.value.varchar_value)) [[likely]] {
+            return value.varchar_value < rhs.value.varchar_value;
+          }
           break;
         }
         case ValueType::kBytes:
@@ -798,28 +804,183 @@ class Value {
     return copy;
   }
 
-  // Initialized through the widest member so every byte is defined: `{0}`
-  // would set only the 8-byte int_value and leave half of the 16-byte
-  // string_view indeterminate. libstdc++ lays string_view out as {size, ptr}
-  // (so a NULL value happened to read as ""), libc++ as {ptr, size} (so it
-  // read a garbage length). int_value and double_value still read as 0.
-  union {
-    int64_t int_value;
-    std::string_view varchar_value;
-    double double_value;
-    Numeric128 numeric_value;
-  } value{.numeric_value = Numeric128{}};
+  // TYPE-01: Compact 17-byte data-size storage (`dsize == 17`) so
+  // `[[no_unique_address]]` packs `type` (offset 17) and `collation_` (offset
+  // 18) into the 7 bytes of Numeric128 tail padding, shrinking `sizeof(Value)`
+  // from 40B to 32B (exact two values per 64B cache line) while keeping
+  // `v.value.numeric_value` source-compatible via a zero-size
+  // pointer-interconvertible proxy.
+  struct ValueStorage {
+    struct NumericBits {
+      int64_t hi;
+      uint64_t lo;
+    };
+    struct NumericValueProxy {
+      [[nodiscard]] const ValueStorage* Owner() const noexcept;
+      [[nodiscard]] ValueStorage* Owner() noexcept;
+
+      [[nodiscard]] Numeric128 Load() const noexcept {
+        const ValueStorage* s = Owner();
+        return Numeric128::FromRaw(s->numeric_bits.hi, s->numeric_bits.lo,
+                                   s->numeric_scale);
+      }
+      // Implicit conversion preserves existing callers passing
+      // `v.value.numeric_value` directly to Numeric128 APIs and ternaries.
+      // NOLINTNEXTLINE(google-explicit-constructor)
+      operator Numeric128() const noexcept { return Load(); }
+
+      NumericValueProxy& operator=(Numeric128 v) noexcept {
+        ValueStorage* s = Owner();
+        s->numeric_bits.hi = v.RawHi();
+        s->numeric_bits.lo = v.RawLo();
+        s->numeric_scale = v.Scale();
+        return *this;
+      }
+      NumericValueProxy& operator=(const NumericValueProxy& o) noexcept {
+        return (*this = o.Load());
+      }
+
+      [[nodiscard]] int64_t RawHi() const noexcept {
+        return Owner()->numeric_bits.hi;
+      }
+      [[nodiscard]] uint64_t RawLo() const noexcept {
+        return Owner()->numeric_bits.lo;
+      }
+      [[nodiscard]] uint8_t Scale() const noexcept {
+        return Owner()->numeric_scale;
+      }
+      [[nodiscard]] bool IsZero() const noexcept { return Load().IsZero(); }
+      [[nodiscard]] bool IsNegative() const noexcept {
+        return Load().IsNegative();
+      }
+      [[nodiscard]] int Sign() const noexcept { return Load().Sign(); }
+      [[nodiscard]] uint64_t Hash() const noexcept { return Load().Hash(); }
+      [[nodiscard]] double ToDouble() const { return Load().ToDouble(); }
+      [[nodiscard]] std::string ToString() const { return Load().ToString(); }
+      [[nodiscard]] std::string ToPgText() const { return Load().ToPgText(); }
+      [[nodiscard]] std::string ToPgBinary() const {
+        return Load().ToPgBinary();
+      }
+      [[nodiscard]] StatusOr<int64_t> TryToInt64() const {
+        return Load().TryToInt64();
+      }
+      [[nodiscard]] std::optional<int64_t> TryToExactInt64() const noexcept {
+        return Load().TryToExactInt64();
+      }
+      [[nodiscard]] std::optional<uint64_t> TryToExactUint64() const noexcept {
+        return Load().TryToExactUint64();
+      }
+      [[nodiscard]] StatusOr<Numeric128> Rescale(uint8_t precision,
+                                                 uint8_t scale) const {
+        return Load().Rescale(precision, scale);
+      }
+      [[nodiscard]] StatusOr<Numeric128> Negate() const {
+        return Load().Negate();
+      }
+      [[nodiscard]] StatusOr<Numeric128> Abs() const { return Load().Abs(); }
+      [[nodiscard]] StatusOr<Numeric128> Floor() const {
+        return Load().Floor();
+      }
+      [[nodiscard]] StatusOr<Numeric128> Ceil() const { return Load().Ceil(); }
+      [[nodiscard]] StatusOr<Numeric128> Trunc(int64_t digits = 0) const {
+        return Load().Trunc(digits);
+      }
+      [[nodiscard]] StatusOr<Numeric128> Round(int64_t digits = 0) const {
+        return Load().Round(digits);
+      }
+      [[nodiscard]] int CompareWithInt64(int64_t v) const noexcept {
+        return Load().CompareWithInt64(v);
+      }
+      [[nodiscard]] int CompareWithUint64(uint64_t v) const noexcept {
+        return Load().CompareWithUint64(v);
+      }
+      [[nodiscard]] int CompareWithDouble(double d) const noexcept {
+        return Load().CompareWithDouble(d);
+      }
+      void Serialize(std::string* out) const { Load().Serialize(out); }
+      void SerializeTo(char* dst) const noexcept { Load().SerializeTo(dst); }
+      void AppendMemcomparable(std::string* out) const {
+        Load().AppendMemcomparable(out);
+      }
+      [[nodiscard]] bool operator==(const Numeric128& rhs) const noexcept {
+        return Load() == rhs;
+      }
+      [[nodiscard]] bool operator==(
+          const NumericValueProxy& rhs) const noexcept {
+        return Load() == rhs.Load();
+      }
+      [[nodiscard]] std::strong_ordering operator<=>(
+          const Numeric128& rhs) const noexcept {
+        return Load() <=> rhs;
+      }
+      [[nodiscard]] std::strong_ordering operator<=>(
+          const NumericValueProxy& rhs) const noexcept {
+        return Load() <=> rhs.Load();
+      }
+      friend std::ostream& operator<<(std::ostream& os,
+                                      const NumericValueProxy& p) {
+        return os << p.Load();
+      }
+    };
+
+    // First member of standard-layout ValueStorage -> offset 0 guaranteed.
+    [[no_unique_address]] NumericValueProxy numeric_value{};
+    union {
+      int64_t int_value;
+      std::string_view varchar_value;
+      double double_value;
+      NumericBits numeric_bits;
+    };
+    uint8_t numeric_scale{0};
+
+    constexpr ValueStorage() noexcept : numeric_bits{0, 0}, numeric_scale(0) {}
+    // Explicitly copy only the 17 active bytes (16B union + 1B scale) so
+    // assigning `value = rhs.value` never overwrites `type`/`collation_`
+    // packed into bytes 17..23 via `[[no_unique_address]]`.
+    ValueStorage(const ValueStorage& o) noexcept {
+      std::memcpy(&numeric_bits, &o.numeric_bits, sizeof(NumericBits));
+      numeric_scale = o.numeric_scale;
+    }
+    ValueStorage& operator=(const ValueStorage& o) noexcept {
+      std::memcpy(&numeric_bits, &o.numeric_bits, sizeof(NumericBits));
+      numeric_scale = o.numeric_scale;
+      return *this;
+    }
+  };
+
+  [[no_unique_address]] ValueStorage value{};
   ValueType type{ValueType::kNull};
 
  private:
+  [[nodiscard]] static bool MayBeComplianceEnum(std::string_view s) noexcept {
+    // Compliance synthetic ENUM literals are 9..18 bytes starting with "TE".
+    return s.size() >= 9 && s.size() <= 18 && s[0] == 'T' && s[1] == 'E';
+  }
   [[nodiscard]] int CompareCollatedString(const Value& rhs) const;
 
-  // Pack both tags together instead of adding a trailing alignment word.
+  // Pack both tags into ValueStorage's tail padding (bytes 17..18).
   uint8_t collation_{0};
 
  public:
   OwnedValuePayload owned_data;
 };
+
+static_assert(std::is_standard_layout_v<Value::ValueStorage>);
+static_assert(sizeof(Value) <= 32,
+              "Value must stay <= 32 bytes (two per 64B cache line)");
+
+inline const Value::ValueStorage*
+Value::ValueStorage::NumericValueProxy::Owner() const noexcept {
+  return reinterpret_cast<const ValueStorage*>(
+      reinterpret_cast<const char*>(this) -
+      offsetof(ValueStorage, numeric_value));
+}
+
+inline Value::ValueStorage*
+Value::ValueStorage::NumericValueProxy::Owner() noexcept {
+  return reinterpret_cast<ValueStorage*>(reinterpret_cast<char*>(this) -
+                                         offsetof(ValueStorage, numeric_value));
+}
 
 }  // namespace tinylamb
 

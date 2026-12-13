@@ -198,11 +198,24 @@ struct RawByteScratch {
     return true;
   }
 
-  void TrimIfLarge(size_t max_cap = 4U << 20U) {
+  void TrimIfLarge(size_t max_cap = size_t{256} << 10U) {
     if (capacity > max_cap) {
       data.reset();
       capacity = 0;
       memory_charge.ReleaseAll();
+    }
+  }
+};
+
+constexpr size_t kTlsVectorMaxRetainedBytes = size_t{256} << 10U;
+
+template <typename Vec>
+struct ScopedTlsVectorTrim {
+  Vec& vec;
+  size_t max_bytes{kTlsVectorMaxRetainedBytes};
+  ~ScopedTlsVectorTrim() noexcept {
+    if (vec.capacity() * sizeof(typename Vec::value_type) > max_bytes) {
+      Vec().swap(vec);
     }
   }
 };
@@ -924,6 +937,7 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
       return false;
     }
     thread_local std::vector<uint32_t> dict_lens;
+    const ScopedTlsVectorTrim trim_dict_lens{dict_lens};
     dict_lens.resize(dict_size);
     uint32_t prev_len = 0;
     size_t total_dict_bytes = 0;
@@ -985,6 +999,8 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
   thread_local RawByteScratch dict_bytes;
   thread_local std::vector<uint32_t> dict_ends;
   thread_local std::vector<uint32_t> row_ids;
+  const ScopedTlsVectorTrim trim_dict_ends{dict_ends};
+  const ScopedTlsVectorTrim trim_row_ids{row_ids};
   uint32_t dict_size = 0;
   unsigned bw = 0;
   size_t pos = 0;
@@ -1131,6 +1147,7 @@ bool MatchVarCharFrontDictContains(std::span<const uint8_t> encoded,
   matching_rows_out->clear();
   thread_local RawByteScratch dict_bytes;
   thread_local std::vector<uint32_t> dict_ends;
+  const ScopedTlsVectorTrim trim_dict_ends{dict_ends};
   uint32_t dict_size = 0;
   unsigned bw = 0;
   size_t pos = 0;
@@ -1175,6 +1192,7 @@ bool MatchVarCharFrontDictContains(std::span<const uint8_t> encoded,
   }
 
   thread_local std::vector<uint8_t> dict_match;
+  const ScopedTlsVectorTrim trim_dict_match{dict_match};
   dict_match.assign(dict_size, 0U);
   bool any_dict_match = false;
   const uint32_t* const dends = dict_ends.data();
@@ -1387,7 +1405,8 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     const uint32_t full_tiles = n / fastlanes::kTileSize;
     const uint32_t rem_rows = n % fastlanes::kTileSize;
     const size_t tile_bytes = fastlanes::TileByteSize(bw);
-    const size_t tiles_total_bytes = static_cast<size_t>(full_tiles) * tile_bytes;
+    const size_t tiles_total_bytes =
+        static_cast<size_t>(full_tiles) * tile_bytes;
     const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
     if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
       return false;
@@ -1473,7 +1492,8 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     const uint32_t tiled_rows = full_tiles * fastlanes::kTileSize;
     const uint32_t rem_rows = n - tiled_rows;
     const size_t tile_bytes = fastlanes::TileByteSize(bw);
-    const size_t tiles_total_bytes = static_cast<size_t>(full_tiles) * tile_bytes;
+    const size_t tiles_total_bytes =
+        static_cast<size_t>(full_tiles) * tile_bytes;
     const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
     if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
       return false;
@@ -2192,7 +2212,8 @@ bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
     try {
       // The buffer is dynamically sized and the decompressor overwrites it.
       // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-      frame_out->owned_buf = std::make_unique_for_overwrite<uint8_t[]>(orig_len);
+      frame_out->owned_buf =
+          std::make_unique_for_overwrite<uint8_t[]>(orig_len);
     } catch (...) {
       frame_out->memory_charge.ReleaseAll();
       return false;

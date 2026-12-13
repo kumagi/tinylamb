@@ -223,13 +223,15 @@ using pax_detail::ReadBE16;
 using pax_detail::ReadBE32;
 using pax_detail::ReadBE64;
 
-struct AtomicSchemeOpCounters {
+struct alignas(64) AtomicSchemeOpCounters {
   std::atomic<uint64_t> direct_compressed_rgs{0};
   std::atomic<uint64_t> decompressed_jit_rgs{0};
   std::atomic<uint64_t> fallback_rgs{0};
   std::atomic<uint64_t> decompressed_rows{0};
   std::atomic<uint64_t> decompressed_bytes{0};
 };
+
+alignas(64) std::atomic<bool> g_pax_decomp_telemetry_enabled{false};
 
 using AtomicDecompTable =
     std::array<std::array<AtomicSchemeOpCounters,
@@ -327,6 +329,10 @@ void RecordDirectCompressed(PaxJitStats* st, PaxChunk::Scheme scheme,
     }
     ++st->rgs_jit_direct_compressed;
   }
+  if (!g_pax_decomp_telemetry_enabled.load(std::memory_order_relaxed))
+      [[likely]] {
+    return;
+  }
   const auto si = static_cast<size_t>(scheme);
   const auto oi = static_cast<size_t>(op);
   if (si < kPaxSchemeCount && oi < static_cast<size_t>(PaxJitOpKind::kCount)) {
@@ -349,6 +355,10 @@ void RecordDecompressedJit(PaxJitStats* st, PaxChunk::Scheme scheme,
     st->decompressed_rows += rows;
     st->decompressed_bytes += bytes;
   }
+  if (!g_pax_decomp_telemetry_enabled.load(std::memory_order_relaxed))
+      [[likely]] {
+    return;
+  }
   const auto si = static_cast<size_t>(scheme);
   const auto oi = static_cast<size_t>(op);
   if (si < kPaxSchemeCount && oi < static_cast<size_t>(PaxJitOpKind::kCount)) {
@@ -370,6 +380,10 @@ void RecordFallbackDecomp(PaxJitStats* st, PaxChunk::Scheme scheme,
     }
     st->decompressed_rows += rows;
     st->decompressed_bytes += bytes;
+  }
+  if (!g_pax_decomp_telemetry_enabled.load(std::memory_order_relaxed))
+      [[likely]] {
+    return;
   }
   const auto si = static_cast<size_t>(scheme);
   const auto oi = static_cast<size_t>(op);
@@ -11131,6 +11145,7 @@ PaxCompressedJit::GetDecompressionTelemetry() noexcept {
 }
 
 void PaxCompressedJit::ResetDecompressionTelemetry() noexcept {
+  g_pax_decomp_telemetry_enabled.store(true, std::memory_order_release);
   auto& table = DecompTelemetryTable();
   for (size_t s = 0; s < kPaxSchemeCount; ++s) {
     for (size_t o = 0; o < static_cast<size_t>(PaxJitOpKind::kCount); ++o) {

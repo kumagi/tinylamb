@@ -142,11 +142,12 @@ class BoundedSegmentByteSource {
       out->CopyFromStringView(std::string_view());
       return Status::kSuccess;
     }
-    std::string tmp;
-    tmp.resize(len);
+    std::string tmp(len, '\0');
     RETURN_IF_FAIL(reader_->ReadExact(tmp.data(), len));
     *bytes_remaining_ -= len;
-    out->CopyFromStringView(tmp);
+    // Move directly into Value's owned StringPayload (1x peak memory, no
+    // second allocation/memcpy).
+    out->SetString(std::move(tmp));
     return Status::kSuccess;
   }
 
@@ -159,11 +160,10 @@ class BoundedSegmentByteSource {
       out->CopyFromBytesView(std::string_view());
       return Status::kSuccess;
     }
-    std::string tmp;
-    tmp.resize(len);
+    std::string tmp(len, '\0');
     RETURN_IF_FAIL(reader_->ReadExact(tmp.data(), len));
     *bytes_remaining_ -= len;
-    out->CopyFromBytesView(tmp);
+    out->SetBytes(std::move(tmp));
     return Status::kSuccess;
   }
 
@@ -516,10 +516,20 @@ Status DecodeRowBlockStreamImpl(uint32_t row_count, ByteSource* src,
   }
   const size_t initial_size = rows_out->size();
   // Cap upfront reserve to match DecodeRowImpl/DecodeValueImpl so a huge
-  // row_count with tiny rows never performs a single giant allocation.
+  // row_count with tiny rows never performs a single giant allocation, while
+  // using geometric growth across multi-block appends to avoid O(N^2) copies.
   const auto reserve_n = std::min<size_t>(
       {row_count, kUpfrontReserveCap, (budget->Remaining() / sizeof(Row)) + 1});
-  rows_out->reserve(initial_size + reserve_n);
+  if (reserve_n <= std::numeric_limits<size_t>::max() - initial_size) {
+    const size_t needed = initial_size + reserve_n;
+    if (needed > rows_out->capacity()) {
+      const size_t cap = rows_out->capacity();
+      const size_t doubled = cap <= std::numeric_limits<size_t>::max() / 2
+                                 ? cap * 2U
+                                 : std::numeric_limits<size_t>::max();
+      rows_out->reserve(std::max(needed, doubled));
+    }
+  }
   for (uint32_t i = 0; i < row_count; ++i) {
     StatusOr<Row> row = DecodeRowImpl(src, budget);
     if (!row.HasValue()) {
