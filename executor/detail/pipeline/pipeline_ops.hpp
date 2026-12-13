@@ -13,7 +13,6 @@
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/scan_filter.hpp"
-#include "executor/distinct.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
 #include "expression/bytecode.hpp"
@@ -203,6 +202,8 @@ class ParallelTableScanSource final : public PipelineSource {
   struct alignas(64) WorkerState {
     std::optional<Iterator> iter;
     TypedCellBatch typed_batch;
+    DataChunk typed_chunk;
+    std::vector<uint32_t> filter_sel;
     std::string tuple_buf;
     bool eof{false};
   };
@@ -243,6 +244,7 @@ class ParallelTableScanSource final : public PipelineSource {
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
 
   std::vector<Expression> row_filter_conjuncts_;
+  std::optional<BytecodeProgram> row_filter_bytecode_;
   std::unique_ptr<relational_detail::CompiledScanFilter> row_filter_;
   std::unique_ptr<relational_detail::WorkerScanFilterPrograms>
       row_filter_programs_;

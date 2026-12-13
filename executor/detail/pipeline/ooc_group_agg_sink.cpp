@@ -15,6 +15,7 @@
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -2170,6 +2171,408 @@ class
 
 }  // namespace
 
+struct OocGroupAggSink::CompactState {
+  static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
+  static constexpr uint8_t kKindMask = 0x07U;
+  static constexpr uint8_t kKindEmpty = 0U;
+  static constexpr uint8_t kKindInt64 = 1U;
+  static constexpr uint8_t kKindDate = 2U;
+  static constexpr uint8_t kKindDouble = 3U;
+  static constexpr uint8_t kKindNan = 4U;
+  static constexpr uint8_t kFlagInfSeen = 0x08U;
+
+  struct CompactAggSlot {
+    int64_t count{0};
+    union {
+      int64_t i64{0};
+      double f64;
+    };
+  };
+  static_assert(sizeof(CompactAggSlot) == 16);
+
+  CompactState(size_t ng_in, size_t na_in)
+      : ng(ng_in),
+        na(na_in),
+        key_types(ng_in, ValueType::kNull),
+        agg_expected_types(na_in, ValueType::kNull) {}
+
+  [[nodiscard]] bool Empty() const noexcept { return num_groups == 0; }
+  [[nodiscard]] size_t Size() const noexcept { return num_groups; }
+  [[nodiscard]] size_t GroupCostBytes() const noexcept {
+    return (ng * sizeof(int64_t)) + 1 + (na * (sizeof(CompactAggSlot) + 1)) + 4;
+  }
+
+  void Reset() noexcept {
+    num_groups = 0;
+    std::vector<int64_t>().swap(keys);
+    std::vector<uint8_t>().swap(key_nulls);
+    std::vector<CompactAggSlot>().swap(slots);
+    std::vector<uint8_t>().swap(slot_meta);
+    std::vector<uint32_t>().swap(buckets);
+    std::fill(key_types.begin(), key_types.end(), ValueType::kNull);
+    std::fill(agg_expected_types.begin(), agg_expected_types.end(),
+              ValueType::kNull);
+  }
+
+  [[nodiscard]] static uint64_t MixKey(const int64_t* kvals, uint8_t null_mask,
+                                       size_t ng) noexcept {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ null_mask;
+    for (size_t i = 0; i < ng; ++i) {
+      uint64_t x = static_cast<uint64_t>(kvals[i]) * 0x9e3779b97f4a7c15ULL;
+      x ^= x >> 30;
+      x *= 0xbf58476d1ce4e5b9ULL;
+      h ^= x;
+      h = std::rotl(h, 13) * 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    return h;
+  }
+
+  [[nodiscard]] uint64_t HashGroupKeyForPartition(size_t g) const noexcept {
+    uint64_t h = MixKey(&keys[g * ng], key_nulls[g], ng);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+  }
+
+  void ReserveGroups(size_t expected) {
+    if (expected > num_groups) {
+      keys.reserve(expected * ng);
+      key_nulls.reserve(expected);
+      slots.reserve(expected * na);
+      slot_meta.reserve(expected * na);
+    }
+    size_t cap = 16;
+    const size_t target = (expected * 10) / 7 + 8;
+    while (cap < target) {
+      cap <<= 1;
+    }
+    if (cap > buckets.size()) {
+      Rehash(cap);
+    }
+  }
+
+  void Rehash(size_t new_cap) {
+    std::vector<uint32_t> next(new_cap, kEmptyBucket);
+    const size_t mask = new_cap - 1;
+    for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
+      size_t idx =
+          static_cast<size_t>(MixKey(&keys[gid * ng], key_nulls[gid], ng)) &
+          mask;
+      while (next[idx] != kEmptyBucket) {
+        idx = (idx + 1) & mask;
+      }
+      next[idx] = gid;
+    }
+    buckets.swap(next);
+  }
+
+  [[nodiscard]] bool KeysMatch(uint32_t gid, const int64_t* kvals,
+                               uint8_t null_mask) const noexcept {
+    if (key_nulls[gid] != null_mask) {
+      return false;
+    }
+    const int64_t* stored = &keys[gid * ng];
+    if (ng == 1) {
+      return stored[0] == kvals[0];
+    }
+    for (size_t i = 0; i < ng; ++i) {
+      if (stored[i] != kvals[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  uint32_t FindOrInsert(const int64_t* kvals, uint8_t null_mask,
+                        bool* inserted) {
+    if ((num_groups + 1) * 10 >= buckets.size() * 7) {
+      Rehash(buckets.empty() ? 16 : buckets.size() * 2);
+    }
+    const size_t mask = buckets.size() - 1;
+    size_t idx = static_cast<size_t>(MixKey(kvals, null_mask, ng)) & mask;
+    while (buckets[idx] != kEmptyBucket) {
+      const uint32_t gid = buckets[idx];
+      if (KeysMatch(gid, kvals, null_mask)) {
+        *inserted = false;
+        return gid;
+      }
+      idx = (idx + 1) & mask;
+    }
+    const auto gid = static_cast<uint32_t>(num_groups++);
+    for (size_t i = 0; i < ng; ++i) {
+      keys.push_back(kvals[i]);
+    }
+    key_nulls.push_back(null_mask);
+    slots.resize(num_groups * na);
+    slot_meta.resize(num_groups * na, kKindEmpty);
+    buckets[idx] = gid;
+    *inserted = true;
+    return gid;
+  }
+
+  [[nodiscard]] Value KeyValueAt(size_t g, size_t k) const {
+    if ((key_nulls[g] & (1U << k)) != 0U) {
+      return Value();
+    }
+    const int64_t raw = keys[g * ng + k];
+    return key_types[k] == ValueType::kDate ? Value::DateFromDays(raw)
+                                            : Value(raw);
+  }
+
+  static StatusOr<Value> FinishSlotValue(const AggregateExpression* agg,
+                                         const CompactAggSlot& slot,
+                                         uint8_t meta) {
+    if (agg == nullptr) {
+      return Value();
+    }
+    const uint8_t kind = meta & kKindMask;
+    switch (agg->GetType()) {
+      case AggregationType::kCount:
+        return Value(slot.count);
+      case AggregationType::kAvg:
+        if (slot.count == 0) {
+          return Value();
+        }
+        return Value(slot.f64 / static_cast<double>(slot.count));
+      case AggregationType::kSum:
+        if (slot.count == 0 || kind == kKindEmpty) {
+          return Value();
+        }
+        if (kind == kKindInt64) {
+          return Value(slot.i64);
+        }
+        if ((meta & kFlagInfSeen) == 0U && std::isinf(slot.f64)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "SUM overflow: result is infinite");
+        }
+        return Value(slot.f64);
+      case AggregationType::kMin:
+      case AggregationType::kMax:
+        if (kind == kKindNan) {
+          return Value(std::numeric_limits<double>::quiet_NaN());
+        }
+        if (slot.count == 0 || kind == kKindEmpty) {
+          return Value();
+        }
+        if (kind == kKindDate) {
+          return Value::DateFromDays(slot.i64);
+        }
+        if (kind == kKindInt64) {
+          return Value(slot.i64);
+        }
+        return Value(slot.f64);
+      default:
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported compact aggregate finish");
+    }
+  }
+
+  static Status MergeSlot(const AggregateExpression* agg, CompactAggSlot* dst,
+                          uint8_t* dst_meta, const CompactAggSlot& src,
+                          uint8_t src_meta) {
+    if (agg == nullptr) {
+      return Status::kSuccess;
+    }
+    const AggregationType t = agg->GetType();
+    if (t == AggregationType::kCount) {
+      dst->count += src.count;
+      return Status::kSuccess;
+    }
+    const uint8_t sk = src_meta & kKindMask;
+    if (sk == kKindEmpty && src.count == 0) {
+      return Status::kSuccess;
+    }
+    const uint8_t dk = *dst_meta & kKindMask;
+    if (dk == kKindEmpty && dst->count == 0) {
+      *dst = src;
+      *dst_meta = src_meta;
+      return Status::kSuccess;
+    }
+    switch (t) {
+      case AggregationType::kAvg:
+        dst->f64 += src.f64;
+        dst->count += src.count;
+        *dst_meta = kKindDouble;
+        return Status::kSuccess;
+      case AggregationType::kSum:
+        if (dk == kKindInt64 && sk == kKindInt64) {
+          int64_t next = 0;
+          if (__builtin_add_overflow(dst->i64, src.i64, &next)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow in SUM");
+          }
+          dst->i64 = next;
+          dst->count += src.count;
+          return Status::kSuccess;
+        }
+        {
+          const double dval =
+              (dk == kKindInt64) ? static_cast<double>(dst->i64) : dst->f64;
+          const double sval =
+              (sk == kKindInt64) ? static_cast<double>(src.i64) : src.f64;
+          dst->f64 = dval + sval;
+          dst->count += src.count;
+          *dst_meta = kKindDouble | ((*dst_meta | src_meta) & kFlagInfSeen);
+        }
+        return Status::kSuccess;
+      case AggregationType::kMin:
+      case AggregationType::kMax: {
+        const bool is_min = (t == AggregationType::kMin);
+        if (dk == kKindNan || sk == kKindNan) {
+          *dst_meta = kKindNan;
+          dst->count += src.count;
+          return Status::kSuccess;
+        }
+        if ((dk == kKindInt64 || dk == kKindDate) && dk == sk) {
+          if (is_min ? (src.i64 < dst->i64) : (src.i64 > dst->i64)) {
+            dst->i64 = src.i64;
+          }
+          dst->count += src.count;
+          return Status::kSuccess;
+        }
+        const double dval =
+            (dk == kKindDouble) ? dst->f64 : static_cast<double>(dst->i64);
+        const double sval =
+            (sk == kKindDouble) ? src.f64 : static_cast<double>(src.i64);
+        dst->f64 = is_min ? std::min(dval, sval) : std::max(dval, sval);
+        dst->count += src.count;
+        *dst_meta = kKindDouble;
+        return Status::kSuccess;
+      }
+      default:
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported compact aggregate merge");
+    }
+  }
+
+  Status MergeFromGroup(const CompactState& other, size_t src_gid,
+                        const std::vector<const AggregateExpression*>& aggs,
+                        bool* inserted_out = nullptr) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (key_types[k] == ValueType::kNull) {
+        key_types[k] = other.key_types[k];
+      }
+    }
+    bool inserted = false;
+    const uint32_t dst_gid = FindOrInsert(&other.keys[src_gid * ng],
+                                          other.key_nulls[src_gid], &inserted);
+    if (inserted_out != nullptr) {
+      *inserted_out = inserted;
+    }
+    for (size_t a = 0; a < na; ++a) {
+      RETURN_IF_FAIL(MergeSlot(
+          aggs[a], &slots[dst_gid * na + a], &slot_meta[dst_gid * na + a],
+          other.slots[src_gid * na + a], other.slot_meta[src_gid * na + a]));
+    }
+    return Status::kSuccess;
+  }
+
+  static Status SerializeSlotPartial(const AggregateExpression* agg,
+                                     const CompactAggSlot& slot, uint8_t meta,
+                                     std::string* dst) {
+    if (agg == nullptr) {
+      return Status::kSuccess;
+    }
+    auto append_pod = [dst](const auto& pod) {
+      dst->append(reinterpret_cast<const char*>(&pod), sizeof(pod));
+    };
+    const uint8_t kind = meta & kKindMask;
+    switch (agg->GetType()) {
+      case AggregationType::kCount:
+        append_pod(slot.count);
+        return Status::kSuccess;
+      case AggregationType::kSum: {
+        append_pod(slot.count);
+        const int64_t int_total = (kind == kKindInt64) ? slot.i64 : 0;
+        const uint64_t uint_total = 0;
+        const double total = (kind == kKindDouble) ? slot.f64 : 0.0;
+        const auto flags =
+            static_cast<uint8_t>(((kind == kKindDouble) ? 2U : 0U) |
+                                 (((meta & kFlagInfSeen) != 0U) ? 4U : 0U));
+        append_pod(int_total);
+        append_pod(uint_total);
+        append_pod(total);
+        append_pod(flags);
+        return Status::kSuccess;
+      }
+      case AggregationType::kAvg:
+        append_pod(slot.count);
+        append_pod(slot.count > 0 ? slot.f64 : 0.0);
+        append_pod(uint8_t{0});
+        return Status::kSuccess;
+      case AggregationType::kMin:
+      case AggregationType::kMax: {
+        append_pod(slot.count);
+        append_pod(static_cast<uint8_t>(kind == kKindNan ? 1U : 0U));
+        ASSIGN_OR_RETURN(Value, extreme, FinishSlotValue(agg, slot, meta));
+        return EncodeSpillValue(extreme, dst);
+      }
+      default:
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported compact partial serialization");
+    }
+  }
+
+  Status FinishToRows(PipelineContext* ctx,
+                      const std::vector<const AggregateExpression*>& aggs,
+                      const Expression& having_predicate,
+                      const std::vector<Expression>& having_conjuncts,
+                      const Schema& output_schema,
+                      std::optional<size_t> output_limit,
+                      std::vector<Row>* out_rows) const {
+    const size_t reserve_groups = output_limit.has_value()
+                                      ? std::min(num_groups, *output_limit)
+                                      : num_groups;
+    if (out_rows->empty()) {
+      out_rows->reserve(reserve_groups);
+    } else {
+      relational_detail::ReserveGeometric(*out_rows, reserve_groups);
+    }
+    for (size_t g = 0; g < num_groups; ++g) {
+      if (ctx != nullptr && (g & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
+      if (output_limit.has_value() && out_rows->size() >= *output_limit) {
+        break;
+      }
+      std::vector<Value> vals;
+      vals.reserve(ng + na);
+      for (size_t k = 0; k < ng; ++k) {
+        vals.push_back(KeyValueAt(g, k));
+      }
+      for (size_t a = 0; a < na; ++a) {
+        ASSIGN_OR_RETURN(
+            Value, v,
+            FinishSlotValue(aggs[a], slots[g * na + a], slot_meta[g * na + a]));
+        vals.push_back(std::move(v));
+      }
+      Row finished(std::move(vals));
+      if (having_predicate) {
+        ASSIGN_OR_RETURN(bool, keep,
+                         EvaluateHavingOnRow(having_predicate, having_conjuncts,
+                                             output_schema, finished));
+        if (!keep) {
+          continue;
+        }
+      }
+      out_rows->push_back(std::move(finished));
+    }
+    return Status::kSuccess;
+  }
+
+  size_t ng{0};
+  size_t na{0};
+  size_t num_groups{0};
+  std::vector<int64_t> keys;
+  std::vector<uint8_t> key_nulls;
+  std::vector<CompactAggSlot> slots;
+  std::vector<uint8_t> slot_meta;
+  std::vector<uint32_t> buckets;
+  std::vector<ValueType> key_types;
+  std::vector<ValueType> agg_expected_types;
+};
+
 // --- OocGroupAggSink ---
 
 OocGroupAggSink::OocGroupAggSink(
@@ -2204,12 +2607,40 @@ OocGroupAggSink::OocGroupAggSink(Schema input_schema,
 OocGroupAggSink::~OocGroupAggSink() {
   workers_.clear();
   partitioner_.reset();
+  compact_.reset();
   agg_table_.reset();
   ResetInt64KeyIndex();
+  ReleaseMemBytes(mem_bytes_);
   raw_rows_.clear();
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
+}
+
+void OocGroupAggSink::ChargeMemBytes(size_t delta) noexcept {
+  mem_bytes_ += delta;
+  if (shared_mem_counter_ != nullptr && delta > 0) {
+    shared_mem_counter_->fetch_add(delta, std::memory_order_relaxed);
+  }
+}
+
+void OocGroupAggSink::ReleaseMemBytes(size_t delta) noexcept {
+  const size_t actual = std::min(mem_bytes_, delta);
+  mem_bytes_ -= actual;
+  if (shared_mem_counter_ != nullptr && actual > 0) {
+    shared_mem_counter_->fetch_sub(actual, std::memory_order_relaxed);
+  }
+}
+
+void OocGroupAggSink::ResetAllMemBytes() noexcept {
+  ReleaseMemBytes(mem_bytes_);
+}
+
+bool OocGroupAggSink::HasPendingGroups() const noexcept {
+  if (compact_active_ && compact_ != nullptr && !compact_->Empty()) {
+    return true;
+  }
+  return agg_table_ != nullptr && !agg_table_->empty();
 }
 
 bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
@@ -2270,7 +2701,7 @@ StatusOr<bool> OocGroupAggSink::KeepsGroupRow(const Row& group_row) const {
 }
 
 void OocGroupAggSink::ResetInt64KeyIndex() noexcept {
-  std::unordered_map<int64_t, size_t>().swap(int64_group_index_);
+  int64_group_index_.Clear();
   int64_null_group_id_.reset();
   int64_key_type_ = ValueType::kNull;
   int64_key_is_unsigned_ = false;
@@ -2284,12 +2715,18 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   }
   budget_bytes_ = budget_bytes;
   partition_key_status_ = Status::kSuccess;
+  const size_t max_refill =
+      (shared_mem_counter_ != nullptr && worker_count_ > 4)
+          ? size_t{16384}
+          : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+  const size_t min_refill =
+      (shared_mem_counter_ != nullptr && worker_count_ > 4) ? size_t{4096}
+                                                            : size_t{65536};
   const size_t refill =
       budget_bytes_ > 0
-          ? std::min<size_t>(
-                QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                std::max<size_t>(65536, budget_bytes_ / 4))
-          : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+          ? std::min<size_t>(max_refill,
+                             std::max<size_t>(min_refill, budget_bytes_ / 4))
+          : max_refill;
   grant_cache_.emplace(&ctx->grant, refill);
 
   group_key_slots_.assign(group_keys_.size(), std::nullopt);
@@ -2373,7 +2810,19 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   }
 
   agg_direct_slots_.assign(aggregates_.size(), DirectAggSlot{});
+  agg_child_bytecode_.resize(aggregates_.size());
+  for (auto& bc : agg_child_bytecode_) {
+    bc.reset();
+  }
   all_aggregates_direct_ = true;
+  compact_capable_ =
+      all_combinable_ && !group_keys_.empty() && group_keys_.size() <= 4;
+  for (size_t ki = 0; ki < group_keys_.size(); ++ki) {
+    if (!group_key_slots_[ki].has_value()) {
+      compact_capable_ = false;
+      break;
+    }
+  }
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const AggregateExpression* agg = aggregates_[ai];
     if (agg == nullptr) {
@@ -2382,9 +2831,18 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg->Distinct() || agg->HasWhereFilter() || agg->NeedsGroupContext() ||
         agg->HasInnerGroupBy() || !agg->InnerOrderBy().empty()) {
       all_aggregates_direct_ = false;
+      compact_capable_ = false;
       continue;
     }
-    if (agg->GetType() == AggregationType::kCount &&
+    const AggregationType agg_t = agg->GetType();
+    const bool compact_type_ok =
+        (agg_t == AggregationType::kCount || agg_t == AggregationType::kSum ||
+         agg_t == AggregationType::kAvg || agg_t == AggregationType::kMin ||
+         agg_t == AggregationType::kMax);
+    if (!compact_type_ok) {
+      compact_capable_ = false;
+    }
+    if (agg_t == AggregationType::kCount &&
         (agg->Child() == nullptr ||
          (agg->Child()->Type() == TypeTag::kColumnValue &&
           agg->Child()->AsColumnValue().GetColumnName().name == "*"))) {
@@ -2405,16 +2863,32 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
       }
     }
     all_aggregates_direct_ = false;
+    if (compact_capable_ && agg->Child() != nullptr && BytecodeEnabled()) {
+      agg_child_bytecode_[ai] = BytecodeCompiler::Compile(
+          agg->Child(), input_schema_, BytecodeCompiler::Context::kValue);
+      if (!agg_child_bytecode_[ai].has_value()) {
+        compact_capable_ = false;
+      }
+    } else {
+      compact_capable_ = false;
+    }
   }
 
   agg_table_ =
       std::make_unique<AggregateGroupTable>(&input_schema_, &aggregates_);
   ResetInt64KeyIndex();
+  compact_active_ = compact_capable_;
+  if (compact_active_) {
+    compact_ =
+        std::make_unique<CompactState>(group_keys_.size(), aggregates_.size());
+  } else {
+    compact_.reset();
+  }
   int64_key_index_active_ = all_combinable_ && group_keys_.size() == 1 &&
                             group_key_slots_[0].has_value();
   int64_fast_key_rows_ = 0;
   flushed_groups_ = 0;
-  mem_bytes_ = 0;
+  ResetAllMemBytes();
   last_reported_peak_bytes_ = 0;
   total_input_rows_ = 0;
   filtered_input_rows_ = 0;
@@ -2427,6 +2901,9 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   workers_.clear();
   combined_worker_leaves_.clear();
   combined_ = false;
+  shared_worker_mem_bytes_.store(0, std::memory_order_relaxed);
+  shared_mem_counter_ = nullptr;
+  parent_budget_bytes_ = 0;
   worker_count_ = std::max<size_t>(1, worker_count);
   // Register consumer_guard_ BEFORE reading OperatorBudgetBytes() so the
   // per-operator budget reflects this consumer in ActiveConsumerCount.
@@ -2465,6 +2942,9 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   if (input_filter_) {
     child->SetInputFilter(input_filter_);
   }
+  child->shared_mem_counter_ = &shared_worker_mem_bytes_;
+  child->parent_budget_bytes_ = budget_bytes_;
+  child->worker_count_ = worker_count_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
                                          /*register_consumer_guard=*/false));
   workers_[worker_id] = std::move(child);
@@ -2511,7 +2991,7 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   if (all_combinable_) {
-    if (!group_keys_.empty() && agg_table_ != nullptr && !agg_table_->empty()) {
+    if (!group_keys_.empty() && HasPendingGroups()) {
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
@@ -2561,8 +3041,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   active_workers.reserve(workers_.size());
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     if (workers_[wi] != nullptr &&
-        (workers_[wi]->spilled_ || (workers_[wi]->agg_table_ != nullptr &&
-                                    !workers_[wi]->agg_table_->empty()))) {
+        (workers_[wi]->spilled_ || workers_[wi]->HasPendingGroups())) {
       active_workers.push_back(wi);
     }
   }
@@ -2621,9 +3100,154 @@ Status OocGroupAggSink::ExtractCanonicalGroupKeys(const Row& input_row,
   return Status::kSuccess;
 }
 
+Status OocGroupAggSink::DemoteCompactToAggTable() {
+  if (!compact_active_) {
+    return Status::kSuccess;
+  }
+  if (compact_ == nullptr || compact_->Empty()) {
+    compact_active_ = false;
+    compact_.reset();
+    return Status::kSuccess;
+  }
+  agg_table_ =
+      std::make_unique<AggregateGroupTable>(&input_schema_, &aggregates_);
+  ResetInt64KeyIndex();
+  const size_t ng = compact_->ng;
+  const size_t na = compact_->na;
+  int64_key_index_active_ =
+      all_combinable_ && ng == 1 && group_key_slots_[0].has_value();
+  if (ng == 1) {
+    int64_key_type_ = compact_->key_types[0];
+    int64_key_is_unsigned_ = false;
+    int64_group_index_.Reserve(compact_->Size());
+  }
+  size_t new_mem = 0;
+  std::vector<Value> key_vals(ng);
+  for (size_t g = 0; g < compact_->Size(); ++g) {
+    for (size_t k = 0; k < ng; ++k) {
+      key_vals[k] = compact_->KeyValueAt(g, k);
+    }
+    ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(key_vals));
+    if (ng == 1) {
+      if ((compact_->key_nulls[g] & 1U) != 0U) {
+        int64_null_group_id_ = gid;
+      } else {
+        int64_group_index_.Insert(compact_->keys[g],
+                                  static_cast<uint32_t>(gid));
+      }
+    }
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] == nullptr) {
+        continue;
+      }
+      ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, dst,
+                       agg_table_->StateFor(gid, a));
+      const CompactState::CompactAggSlot& slot = compact_->slots[g * na + a];
+      const uint8_t meta = compact_->slot_meta[g * na + a];
+      const uint8_t kind = meta & CompactState::kKindMask;
+      dst->count = slot.count;
+      switch (aggregates_[a]->GetType()) {
+        case AggregationType::kCount:
+          break;
+        case AggregationType::kSum:
+          if (kind == CompactState::kKindInt64) {
+            dst->int_total = slot.i64;
+          } else if (kind == CompactState::kKindDouble) {
+            dst->total = slot.f64;
+            dst->total_is_double = true;
+            dst->sum_saw_infinite_input_ =
+                (meta & CompactState::kFlagInfSeen) != 0U;
+          }
+          break;
+        case AggregationType::kAvg:
+          dst->total = slot.count > 0 ? slot.f64 : 0.0;
+          break;
+        case AggregationType::kMin:
+        case AggregationType::kMax:
+          dst->saw_nan_ = (kind == CompactState::kKindNan);
+          if (kind == CompactState::kKindDate) {
+            dst->extreme = Value::DateFromDays(slot.i64);
+          } else if (kind == CompactState::kKindInt64) {
+            dst->extreme = Value(slot.i64);
+          } else if (kind == CompactState::kKindDouble) {
+            dst->extreme = Value(slot.f64);
+          }
+          break;
+        default:
+          return StatusError(StatusCode::kInvalidArgument,
+                             "unsupported compact aggregate demotion");
+      }
+    }
+    new_mem += EstimateRowMemoryBytes(agg_table_->Key(gid)) +
+               (na * (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+               80;
+  }
+  if (new_mem > mem_bytes_) {
+    const size_t delta = new_mem - mem_bytes_;
+    ChargeMemBytes(delta);
+    if (grant_cache_.has_value()) {
+      (void)grant_cache_->Reserve(delta);
+    }
+  } else if (mem_bytes_ > new_mem) {
+    const size_t delta = mem_bytes_ - new_mem;
+    ReleaseMemBytes(delta);
+    if (grant_cache_.has_value()) {
+      grant_cache_->Release(delta);
+    }
+  }
+  if (!spilled_) {
+    ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+  }
+  compact_.reset();
+  compact_active_ = false;
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
+  if (compact_ == nullptr || compact_->Empty()) {
+    ReleaseMemBytes(mem_bytes_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    return Status::kSuccess;
+  }
+  const size_t gcnt = compact_->ng;
+  const size_t na = compact_->na;
+  std::string blob;
+  for (size_t g = 0; g < compact_->Size(); ++g) {
+    std::vector<Value> packed;
+    packed.reserve(gcnt + na);
+    for (size_t k = 0; k < gcnt; ++k) {
+      packed.push_back(compact_->KeyValueAt(g, k));
+    }
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] == nullptr) {
+        packed.emplace_back();
+        continue;
+      }
+      blob.clear();
+      RETURN_IF_FAIL(CompactState::SerializeSlotPartial(
+          aggregates_[a], compact_->slots[g * na + a],
+          compact_->slot_meta[g * na + a], &blob));
+      packed.emplace_back(std::move(blob));
+    }
+    RETURN_IF_FAIL(target->AddRow(Row(std::move(packed))));
+  }
+  compact_->Reset();
+  ReleaseMemBytes(mem_bytes_);
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+  }
+  return Status::kSuccess;
+}
+
 Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
+  if (compact_active_ && compact_ != nullptr) {
+    return FlushCompactInto(target);
+  }
   if (agg_table_ == nullptr || agg_table_->empty()) {
     flushed_groups_ = 0;
+    ReleaseMemBytes(mem_bytes_);
     return Status::kSuccess;
   }
   const size_t gcnt = group_keys_.size();
@@ -2655,7 +3279,7 @@ Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
   int64_key_index_active_ = all_combinable_ && group_keys_.size() == 1 &&
                             group_key_slots_[0].has_value();
   flushed_groups_ = 0;
-  mem_bytes_ = 0;
+  ReleaseMemBytes(mem_bytes_);
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
@@ -2706,6 +3330,382 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
     grant_cache_->ReleaseAll();
   }
   spilled_ = true;
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::TryConsumeCompactChunk(
+    PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+    bool use_selection, bool always_spill, bool* handled) {
+  *handled = false;
+  if (!compact_active_ || compact_ == nullptr || input.HasSelection()) {
+    if (compact_active_) {
+      RETURN_IF_FAIL(DemoteCompactToAggTable());
+    }
+    return Status::kSuccess;
+  }
+  const size_t ng = compact_->ng;
+  const size_t na = compact_->na;
+  if (use_selection) {
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] != nullptr && !agg_direct_slots_[a].is_count_star &&
+          !agg_direct_slots_[a].child_slot.has_value()) {
+        RETURN_IF_FAIL(DemoteCompactToAggTable());
+        return Status::kSuccess;
+      }
+    }
+  }
+
+  std::array<const int64_t*, 4> key_ptrs{};
+  std::array<const ColumnVector*, 4> key_cols{};
+  std::array<bool, 4> key_all_null{};
+  std::array<bool, 4> key_has_nulls{};
+  std::array<ValueType, 4> chunk_key_types{};
+  for (size_t k = 0; k < ng; ++k) {
+    const slot_t slot = *group_key_slots_[k];
+    if (slot >= input.ColumnCount()) {
+      RETURN_IF_FAIL(DemoteCompactToAggTable());
+      return Status::kSuccess;
+    }
+    const ColumnVector& col = input.ColumnAt(slot);
+    const ValueType col_type = col.Type();
+    const bool is_int_like =
+        (col_type == ValueType::kInt64 || col_type == ValueType::kDate);
+    const bool is_unsigned =
+        (col_type == ValueType::kInt64 && col.IsUnsigned());
+    const bool type_ok = (col_type == ValueType::kNull) ||
+                         (is_int_like && !is_unsigned &&
+                          col.IntegerData().size() >= input.Size() &&
+                          (compact_->key_types[k] == ValueType::kNull ||
+                           compact_->key_types[k] == col_type));
+    if (col.IsHeterogeneous() || col.Size() != input.Size() || !type_ok) {
+      RETURN_IF_FAIL(DemoteCompactToAggTable());
+      return Status::kSuccess;
+    }
+    key_cols[k] = &col;
+    key_all_null[k] = (col_type == ValueType::kNull);
+    key_has_nulls[k] = key_all_null[k] || HasAnyNullInColumn(col);
+    key_ptrs[k] = key_all_null[k] ? nullptr : col.IntegerData().data();
+    chunk_key_types[k] = col_type;
+  }
+
+  std::vector<ColumnVector> owned_eval_cols(na);
+  struct AggInputView {
+    AggregationType agg_type{AggregationType::kCount};
+    bool is_count_star{false};
+    bool all_null{false};
+    bool has_nulls{false};
+    ValueType col_type{ValueType::kNull};
+    const ColumnVector* col{nullptr};
+    const int64_t* i64{nullptr};
+    const double* f64{nullptr};
+  };
+  std::vector<AggInputView> agg_views(na);
+  for (size_t a = 0; a < na; ++a) {
+    const AggregateExpression* agg = aggregates_[a];
+    if (agg == nullptr) {
+      continue;
+    }
+    AggInputView& v = agg_views[a];
+    v.agg_type = agg->GetType();
+    if (agg_direct_slots_[a].is_count_star) {
+      v.is_count_star = true;
+      continue;
+    }
+    const ColumnVector* col = nullptr;
+    if (agg_direct_slots_[a].child_slot.has_value()) {
+      const slot_t cslot = *agg_direct_slots_[a].child_slot;
+      if (cslot >= input.ColumnCount()) {
+        RETURN_IF_FAIL(DemoteCompactToAggTable());
+        return Status::kSuccess;
+      }
+      col = &input.ColumnAt(cslot);
+    } else {
+      ASSIGN_OR_RETURN(ColumnVector, eval_col,
+                       agg_child_bytecode_[a]->TryEvaluateBatch(input));
+      owned_eval_cols[a] = std::move(eval_col);
+      col = &owned_eval_cols[a];
+    }
+    if (col->IsHeterogeneous() || col->Size() != input.Size()) {
+      RETURN_IF_FAIL(DemoteCompactToAggTable());
+      return Status::kSuccess;
+    }
+    const ValueType ctype = col->Type();
+    v.col_type = ctype;
+    v.col = col;
+    v.all_null = (ctype == ValueType::kNull);
+    v.has_nulls = v.all_null || HasAnyNullInColumn(*col);
+    if (v.agg_type == AggregationType::kCount || v.all_null) {
+      continue;
+    }
+    const bool unsigned_int = (ctype == ValueType::kInt64 && col->IsUnsigned());
+    if (unsigned_int) {
+      RETURN_IF_FAIL(DemoteCompactToAggTable());
+      return Status::kSuccess;
+    }
+    if (v.agg_type == AggregationType::kSum ||
+        v.agg_type == AggregationType::kAvg) {
+      if (ctype == ValueType::kInt64 &&
+          col->IntegerData().size() >= input.Size()) {
+        v.i64 = col->IntegerData().data();
+      } else if (ctype == ValueType::kDouble &&
+                 col->DoubleData().size() >= input.Size()) {
+        v.f64 = col->DoubleData().data();
+      } else {
+        RETURN_IF_FAIL(DemoteCompactToAggTable());
+        return Status::kSuccess;
+      }
+      if (v.agg_type == AggregationType::kSum &&
+          compact_->agg_expected_types[a] != ValueType::kNull &&
+          compact_->agg_expected_types[a] != ctype) {
+        RETURN_IF_FAIL(DemoteCompactToAggTable());
+        return Status::kSuccess;
+      }
+    } else if (v.agg_type == AggregationType::kMin ||
+               v.agg_type == AggregationType::kMax) {
+      if ((ctype == ValueType::kInt64 || ctype == ValueType::kDate) &&
+          col->IntegerData().size() >= input.Size()) {
+        v.i64 = col->IntegerData().data();
+      } else if (ctype == ValueType::kDouble &&
+                 col->DoubleData().size() >= input.Size()) {
+        v.f64 = col->DoubleData().data();
+      } else {
+        RETURN_IF_FAIL(DemoteCompactToAggTable());
+        return Status::kSuccess;
+      }
+      if (compact_->agg_expected_types[a] != ValueType::kNull &&
+          compact_->agg_expected_types[a] != ctype) {
+        RETURN_IF_FAIL(DemoteCompactToAggTable());
+        return Status::kSuccess;
+      }
+    }
+  }
+
+  auto restore_latched_types = [&]() {
+    for (size_t k = 0; k < ng; ++k) {
+      if (compact_->key_types[k] == ValueType::kNull &&
+          chunk_key_types[k] != ValueType::kNull) {
+        compact_->key_types[k] = chunk_key_types[k];
+      }
+    }
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] != nullptr && !agg_views[a].is_count_star &&
+          !agg_views[a].all_null &&
+          (agg_views[a].agg_type == AggregationType::kSum ||
+           agg_views[a].agg_type == AggregationType::kMin ||
+           agg_views[a].agg_type == AggregationType::kMax) &&
+          compact_->agg_expected_types[a] == ValueType::kNull) {
+        compact_->agg_expected_types[a] = agg_views[a].col_type;
+      }
+    }
+  };
+  restore_latched_types();
+
+  if (!spilled_ && always_spill) {
+    RETURN_IF_FAIL(EnsurePartitioner(ctx));
+    RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+    spilled_ = true;
+    restore_latched_types();
+  }
+
+  auto flush_compact_if_needed = [&](bool grant_exhausted) -> Status {
+    bool cap_exceeded = false;
+    if (shared_mem_counter_ != nullptr) {
+      if (parent_budget_bytes_ > 0 && compact_->Size() >= 2) {
+        if (spilled_) {
+          const size_t worker_spill_cap =
+              std::max<size_t>(size_t{8} << 10, budget_bytes_);
+          cap_exceeded = (mem_bytes_ > worker_spill_cap);
+        } else {
+          const size_t min_worker_flush =
+              std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2);
+          const size_t total_shared =
+              shared_mem_counter_->load(std::memory_order_relaxed);
+          cap_exceeded = (total_shared > parent_budget_bytes_ &&
+                          mem_bytes_ >= min_worker_flush);
+        }
+      }
+    } else {
+      const size_t pre_agg_cap =
+          spilled_
+              ? (budget_bytes_ > 0 ? std::max<size_t>(16384, budget_bytes_ / 4)
+                                   : (2ULL << 20))
+              : budget_bytes_;
+      cap_exceeded = (pre_agg_cap > 0 && mem_bytes_ > pre_agg_cap &&
+                      compact_->Size() >= 2);
+    }
+    const bool grant_flush = grant_exhausted && !compact_->Empty();
+    if (!cap_exceeded && !grant_flush) {
+      return Status::kSuccess;
+    }
+    if (!spilled_) {
+      RETURN_IF_FAIL(EnsurePartitioner(ctx));
+      spilled_ = true;
+    }
+    RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+    restore_latched_types();
+    return Status::kSuccess;
+  };
+
+  const size_t group_cost = compact_->GroupCostBytes();
+  std::array<int64_t, 4> kvals{};
+  for (size_t idx = 0; idx < active_rows; ++idx) {
+    const size_t r =
+        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
+    uint8_t null_mask = 0;
+    if (ng == 1) {
+      const bool is_null =
+          key_all_null[0] || (key_has_nulls[0] && key_cols[0]->IsNull(r));
+      if (is_null) {
+        null_mask = 1U;
+        kvals[0] = 0;
+      } else {
+        kvals[0] = key_ptrs[0][r];
+      }
+    } else {
+      for (size_t k = 0; k < ng; ++k) {
+        const bool is_null =
+            key_all_null[k] || (key_has_nulls[k] && key_cols[k]->IsNull(r));
+        if (is_null) {
+          null_mask |= static_cast<uint8_t>(1U << k);
+          kvals[k] = 0;
+        } else {
+          kvals[k] = key_ptrs[k][r];
+        }
+      }
+    }
+
+    bool inserted = false;
+    const uint32_t gid =
+        compact_->FindOrInsert(kvals.data(), null_mask, &inserted);
+    bool grant_exhausted = false;
+    if (inserted) {
+      ChargeMemBytes(group_cost);
+      if (!spilled_) {
+        ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+      }
+      if (grant_cache_.has_value() && !grant_cache_->Reserve(group_cost)) {
+        grant_exhausted = true;
+      }
+    }
+
+    CompactState::CompactAggSlot* row_slots = &compact_->slots[gid * na];
+    uint8_t* row_meta = &compact_->slot_meta[gid * na];
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] == nullptr) {
+        continue;
+      }
+      const AggInputView& av = agg_views[a];
+      CompactState::CompactAggSlot& slot = row_slots[a];
+      uint8_t& meta = row_meta[a];
+      if (av.is_count_star) {
+        slot.count += 1;
+        continue;
+      }
+      const bool val_null = av.all_null || (av.has_nulls && av.col->IsNull(r));
+      if (val_null) {
+        continue;
+      }
+      switch (av.agg_type) {
+        case AggregationType::kCount:
+          slot.count += 1;
+          break;
+        case AggregationType::kSum:
+          if (av.i64 != nullptr) {
+            const int64_t val = av.i64[r];
+            if ((meta & CompactState::kKindMask) == CompactState::kKindEmpty) {
+              meta = CompactState::kKindInt64;
+              slot.i64 = val;
+              slot.count = 1;
+            } else {
+              int64_t next = 0;
+              if (__builtin_add_overflow(slot.i64, val, &next)) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   "integer overflow in SUM");
+              }
+              slot.i64 = next;
+              ++slot.count;
+            }
+          } else {
+            const double val = av.f64[r];
+            if (std::isinf(val)) {
+              meta |= CompactState::kFlagInfSeen;
+            }
+            if ((meta & CompactState::kKindMask) == CompactState::kKindEmpty) {
+              meta = (meta & CompactState::kFlagInfSeen) |
+                     CompactState::kKindDouble;
+              slot.f64 = val;
+              slot.count = 1;
+            } else {
+              slot.f64 += val;
+              ++slot.count;
+            }
+          }
+          break;
+        case AggregationType::kAvg: {
+          const double val =
+              (av.f64 != nullptr) ? av.f64[r] : static_cast<double>(av.i64[r]);
+          if (slot.count == 0) {
+            meta = CompactState::kKindDouble;
+            slot.f64 = val;
+            slot.count = 1;
+          } else {
+            slot.f64 += val;
+            ++slot.count;
+          }
+          break;
+        }
+        case AggregationType::kMin:
+        case AggregationType::kMax: {
+          const bool is_min = (av.agg_type == AggregationType::kMin);
+          if (av.i64 != nullptr) {
+            const int64_t val = av.i64[r];
+            const uint8_t kind = (av.col_type == ValueType::kDate)
+                                     ? CompactState::kKindDate
+                                     : CompactState::kKindInt64;
+            if ((meta & CompactState::kKindMask) == CompactState::kKindEmpty) {
+              meta = kind;
+              slot.i64 = val;
+              slot.count = 1;
+            } else {
+              if (is_min ? (val < slot.i64) : (val > slot.i64)) {
+                slot.i64 = val;
+              }
+              ++slot.count;
+            }
+          } else {
+            const double val = av.f64[r];
+            if (std::isnan(val)) {
+              meta = CompactState::kKindNan;
+              ++slot.count;
+            } else if ((meta & CompactState::kKindMask) ==
+                       CompactState::kKindEmpty) {
+              meta = CompactState::kKindDouble;
+              slot.f64 = val;
+              slot.count = 1;
+            } else if ((meta & CompactState::kKindMask) ==
+                       CompactState::kKindDouble) {
+              if (is_min ? (val < slot.f64) : (val > slot.f64)) {
+                slot.f64 = val;
+              }
+              ++slot.count;
+            } else {
+              ++slot.count;
+            }
+          }
+          break;
+        }
+        default:
+          return StatusError(StatusCode::kInvalidArgument,
+                             "unsupported compact aggregate op");
+      }
+    }
+
+    RETURN_IF_FAIL(flush_compact_if_needed(grant_exhausted));
+  }
+  if (ng == 1) {
+    int64_fast_key_rows_ += active_rows;
+  }
+  *handled = true;
   return Status::kSuccess;
 }
 
@@ -2878,6 +3878,14 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   }
 
   if (all_combinable_) {
+    if (compact_active_) {
+      bool handled = false;
+      RETURN_IF_FAIL(TryConsumeCompactChunk(
+          ctx, input, active_rows, use_selection, always_spill, &handled));
+      if (handled) {
+        return Status::kSuccess;
+      }
+    }
     if (flushed_groups_ > 0) {
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
@@ -2908,8 +3916,26 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             : budget_bytes_;
 
     auto flush_if_needed = [&](bool grant_exhausted) -> Status {
-      const bool cap_exceeded = (pre_agg_cap > 0 && mem_bytes_ > pre_agg_cap &&
-                                 agg_table_->size() >= 2);
+      bool cap_exceeded = false;
+      if (shared_mem_counter_ != nullptr) {
+        if (parent_budget_bytes_ > 0 && agg_table_->size() >= 2) {
+          if (spilled_) {
+            const size_t worker_spill_cap =
+                std::max<size_t>(size_t{8} << 10, budget_bytes_);
+            cap_exceeded = (mem_bytes_ > worker_spill_cap);
+          } else {
+            const size_t min_worker_flush =
+                std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2);
+            cap_exceeded =
+                (shared_mem_counter_->load(std::memory_order_relaxed) >
+                     parent_budget_bytes_ &&
+                 mem_bytes_ >= min_worker_flush);
+          }
+        }
+      } else {
+        cap_exceeded = (pre_agg_cap > 0 && mem_bytes_ > pre_agg_cap &&
+                        agg_table_->size() >= 2);
+      }
       const bool grant_flush = grant_exhausted && !agg_table_->empty();
       if (!cap_exceeded && !grant_flush) {
         return Status::kSuccess;
@@ -3011,9 +4037,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             }
           } else {
             const int64_t raw_key = key_data[r];
-            if (const auto it = int64_group_index_.find(raw_key);
-                it != int64_group_index_.end()) {
-              gid = it->second;
+            const uint32_t existing_gid = int64_group_index_.Find(raw_key);
+            if (existing_gid != FlatInt64GroupMap::kEmpty) {
+              gid = existing_gid;
             } else {
               key_scratch[0] =
                   (col_type == ValueType::kDate)
@@ -3024,7 +4050,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
               ASSIGN_OR_RETURN(size_t, created_gid,
                                agg_table_->FindOrCreate(key_scratch));
               gid = created_gid;
-              int64_group_index_.emplace(raw_key, gid);
+              int64_group_index_.Insert(raw_key, static_cast<uint32_t>(gid));
               inserted = (agg_table_->size() > old_groups);
             }
           }
@@ -3035,7 +4061,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                 (aggregates_.size() *
                  (sizeof(relational_detail::AggregateAccumulator) + 16)) +
                 80;
-            mem_bytes_ += group_cost;
+            ChargeMemBytes(group_cost);
             if (!spilled_) {
               ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
             }
@@ -3093,7 +4119,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             (aggregates_.size() *
              (sizeof(relational_detail::AggregateAccumulator) + 16)) +
             64;
-        mem_bytes_ += group_cost;
+        ChargeMemBytes(group_cost);
         if (!spilled_) {
           ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
         }
@@ -3148,6 +4174,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   std::unique_ptr<OocGroupAggSink> adopted_base_worker;
   const ScopeExit destroy_adopted_table([&]() noexcept {
     if (adopted_base_worker != nullptr) {
+      compact_.reset();
       agg_table_.reset();
       adopted_base_worker.reset();
     }
@@ -3174,7 +4201,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
       any_spilled |= w->spilled_;
       const size_t w_groups =
-          w->agg_table_ != nullptr ? w->agg_table_->size() : 0;
+          (w->compact_active_ && w->compact_ != nullptr)
+              ? w->compact_->Size()
+              : (w->agg_table_ != nullptr ? w->agg_table_->size() : 0);
       const bool has_leaves = wi < combined_worker_leaves_.size() &&
                               combined_worker_leaves_[wi].has_value();
       if (w->spilled_ || w_groups > 0 || has_leaves) {
@@ -3198,13 +4227,28 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     };
 
     if (!any_spilled) {
+      bool all_compact = !active_indices.empty();
+      for (const size_t wi : active_indices) {
+        if (!workers_[wi]->compact_active_ ||
+            workers_[wi]->compact_ == nullptr) {
+          all_compact = false;
+          break;
+        }
+      }
+      if (!all_compact) {
+        for (const size_t wi : active_indices) {
+          if (workers_[wi]->compact_active_) {
+            RETURN_IF_FAIL(workers_[wi]->DemoteCompactToAggTable());
+          }
+        }
+      }
+
       if (active_indices.empty()) {
         workers_.clear();
-      } else if (active_indices.size() == 1) {
-        // Zero-copy single-worker adopt (keep `only` alive in
-        // `adopted_base_worker` until `agg_table_` is destroyed).
+      } else if (all_compact && active_indices.size() == 1) {
         auto& only = workers_[active_indices[0]];
-        agg_table_ = std::move(only->agg_table_);
+        compact_ = std::move(only->compact_);
+        compact_active_ = true;
         mem_bytes_ = only->mem_bytes_;
         last_reported_peak_bytes_ = std::max(last_reported_peak_bytes_,
                                              only->last_reported_peak_bytes_);
@@ -3212,8 +4256,249 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           grant_cache_->ReleaseAll();
         }
         grant_cache_ = std::move(only->grant_cache_);
+        only->shared_mem_counter_ = nullptr;
+        only->mem_bytes_ = 0;
+        only->compact_active_ = false;
+        workers_.clear();
+      } else if (active_indices.size() == 1) {
+        // Zero-copy single-worker adopt (keep `only` alive in
+        // `adopted_base_worker` until `agg_table_` is destroyed).
+        auto& only = workers_[active_indices[0]];
+        agg_table_ = std::move(only->agg_table_);
+        compact_active_ = false;
+        compact_.reset();
+        mem_bytes_ = only->mem_bytes_;
+        last_reported_peak_bytes_ = std::max(last_reported_peak_bytes_,
+                                             only->last_reported_peak_bytes_);
+        if (grant_cache_.has_value()) {
+          grant_cache_->ReleaseAll();
+        }
+        grant_cache_ = std::move(only->grant_cache_);
+        only->shared_mem_counter_ = nullptr;
         only->mem_bytes_ = 0;
         adopted_base_worker = std::move(only);
+        workers_.clear();
+      } else if (all_compact) {
+        const bool can_parallel_radix =
+            !group_keys_.empty() && total_partial_groups > 4096 &&
+            !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+            (budget_bytes_ == 0 || total_partial_bytes <= budget_bytes_) &&
+            (!having_predicate_ ||
+             !relational_detail::ContainsQuery(having_predicate_));
+        if (can_parallel_radix) {
+          size_t num_parts = 4;
+          const size_t max_parts = std::min<size_t>(active_indices.size(), 32);
+          while (num_parts * 2 <= max_parts &&
+                 total_partial_groups / (num_parts * 2) >= 256) {
+            num_parts *= 2;
+          }
+          const size_t num_active = active_indices.size();
+          const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+          std::vector<std::vector<std::vector<uint32_t>>> buckets(
+              num_active, std::vector<std::vector<uint32_t>>(num_parts));
+          const Status scatter_st =
+              RunParallelTasks(num_active, [&](size_t ai) {
+                Transaction::ScopedThreadStatementDeadline deadline_guard(
+                    deadline_ns);
+                OocGroupAggSink* w = workers_[active_indices[ai]].get();
+                const size_t ng = w->compact_->Size();
+                auto& wb = buckets[ai];
+                const size_t est_per_part = (ng / num_parts) + 8;
+                for (size_t p = 0; p < num_parts; ++p) {
+                  wb[p].reserve(est_per_part);
+                }
+                for (size_t g = 0; g < ng; ++g) {
+                  const size_t p = static_cast<size_t>(
+                      w->compact_->HashGroupKeyForPartition(g) &
+                      (num_parts - 1));
+                  wb[p].push_back(static_cast<uint32_t>(g));
+                }
+              });
+          RETURN_IF_FAIL(scatter_st);
+
+          std::vector<std::vector<Row>> part_out_rows(num_parts);
+          std::vector<Status> part_statuses(num_parts, Status::kSuccess);
+          const Status merge_st = RunParallelTasks(num_parts, [&](size_t p) {
+            Transaction::ScopedThreadStatementDeadline deadline_guard(
+                deadline_ns);
+            OocQueryScope ooc_scope(&ctx->ooc_metrics);
+            try {
+              CompactState local_compact(group_keys_.size(),
+                                         aggregates_.size());
+              size_t est_groups = 0;
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                est_groups = std::max(est_groups, buckets[ai][p].size());
+              }
+              local_compact.ReserveGroups(est_groups);
+              size_t step_iter = 0;
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                const CompactState& src =
+                    *workers_[active_indices[ai]]->compact_;
+                const auto& gids = buckets[ai][p];
+                for (const uint32_t g : gids) {
+                  if (ctx != nullptr && (step_iter++ & 4095U) == 0) {
+                    if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+                      part_statuses[p] = cst;
+                      return;
+                    }
+                  }
+                  const Status mst =
+                      local_compact.MergeFromGroup(src, g, aggregates_);
+                  if (!mst.ok()) {
+                    part_statuses[p] = mst;
+                    return;
+                  }
+                }
+              }
+              part_statuses[p] = local_compact.FinishToRows(
+                  ctx, aggregates_, having_predicate_, having_conjuncts_,
+                  output_schema_, std::nullopt, &part_out_rows[p]);
+            } catch (const std::bad_alloc&) {
+              part_statuses[p] = Status::kMemoryLimitExceeded;
+            } catch (const std::exception& e) {
+              part_statuses[p] =
+                  StatusError(StatusCode::kRuntimeError, e.what());
+            }
+          });
+          for (auto& w : workers_) {
+            if (w != nullptr) {
+              if (w->grant_cache_.has_value()) {
+                w->grant_cache_->ReleaseAll();
+              }
+              w->shared_mem_counter_ = nullptr;
+              w->mem_bytes_ = 0;
+              w.reset();
+            }
+          }
+          workers_.clear();
+          RETURN_IF_FAIL(merge_st);
+          for (const Status& st : part_statuses) {
+            RETURN_IF_FAIL(st);
+          }
+          size_t total_out = 0;
+          for (const auto& pv : part_out_rows) {
+            total_out += pv.size();
+          }
+          if (output_limit_.has_value()) {
+            total_out = std::min(total_out, *output_limit_);
+          }
+          std::vector<Row> out_rows;
+          out_rows.reserve(total_out);
+          for (auto& pv : part_out_rows) {
+            for (Row& r : pv) {
+              if (output_limit_.has_value() &&
+                  out_rows.size() >= *output_limit_) {
+                break;
+              }
+              out_rows.push_back(std::move(r));
+            }
+            if (output_limit_.has_value() &&
+                out_rows.size() >= *output_limit_) {
+              break;
+            }
+          }
+          output_groups_ =
+              std::make_shared<std::atomic<size_t>>(out_rows.size());
+          finalized_ = true;
+          compact_.reset();
+          compact_active_ = false;
+          agg_table_.reset();
+          ResetInt64KeyIndex();
+          mem_bytes_ = 0;
+          auto out_guard = std::move(consumer_guard_);
+          consumer_guard_.reset();
+          auto out_cache = std::move(grant_cache_);
+          grant_cache_.reset();
+          return std::make_shared<RowVectorSource>(
+              std::move(out_rows), label_ + "Output", std::move(out_guard),
+              std::move(out_cache));
+        }
+
+        const size_t base_wi = active_indices[largest_pos];
+        {
+          auto& base = workers_[base_wi];
+          compact_ = std::move(base->compact_);
+          compact_active_ = true;
+          mem_bytes_ = base->mem_bytes_;
+          last_reported_peak_bytes_ = std::max(last_reported_peak_bytes_,
+                                               base->last_reported_peak_bytes_);
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
+          }
+          grant_cache_ = std::move(base->grant_cache_);
+          base->shared_mem_counter_ = nullptr;
+          base->mem_bytes_ = 0;
+          base->compact_active_ = false;
+          base.reset();
+        }
+        const size_t group_cost = compact_->GroupCostBytes();
+        for (size_t ai = 0; ai < active_indices.size(); ++ai) {
+          if (ai == largest_pos) {
+            continue;
+          }
+          auto& w = workers_[active_indices[ai]];
+          if (w->grant_cache_.has_value()) {
+            w->grant_cache_->ReleaseAll();
+          }
+          if (w->compact_ == nullptr || w->compact_->Empty()) {
+            w->shared_mem_counter_ = nullptr;
+            w->mem_bytes_ = 0;
+            w.reset();
+            continue;
+          }
+          if (spilled_) {
+            RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+            w->shared_mem_counter_ = nullptr;
+            w.reset();
+            continue;
+          }
+          for (size_t g = 0; g < w->compact_->Size(); ++g) {
+            if (spilled_) {
+              // Flush remaining groups [g..Size) of w directly.
+              const size_t gcnt = w->compact_->ng;
+              const size_t na = w->compact_->na;
+              std::string blob;
+              for (size_t rg = g; rg < w->compact_->Size(); ++rg) {
+                std::vector<Value> packed;
+                packed.reserve(gcnt + na);
+                for (size_t k = 0; k < gcnt; ++k) {
+                  packed.push_back(w->compact_->KeyValueAt(rg, k));
+                }
+                for (size_t a = 0; a < na; ++a) {
+                  if (aggregates_[a] == nullptr) {
+                    packed.emplace_back();
+                    continue;
+                  }
+                  blob.clear();
+                  RETURN_IF_FAIL(CompactState::SerializeSlotPartial(
+                      aggregates_[a], w->compact_->slots[rg * na + a],
+                      w->compact_->slot_meta[rg * na + a], &blob));
+                  packed.emplace_back(std::move(blob));
+                }
+                RETURN_IF_FAIL(partitioner_->AddRow(Row(std::move(packed))));
+              }
+              break;
+            }
+            bool inserted = false;
+            RETURN_IF_FAIL(compact_->MergeFromGroup(*w->compact_, g,
+                                                    aggregates_, &inserted));
+            if (inserted) {
+              mem_bytes_ += group_cost;
+              ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+              const bool grant_exhausted = grant_cache_.has_value() &&
+                                           !grant_cache_->Reserve(group_cost);
+              if ((budget_bytes_ > 0 && mem_bytes_ > budget_bytes_ &&
+                   compact_->Size() >= 2) ||
+                  grant_exhausted) {
+                RETURN_IF_FAIL(ensure_parent_partitioner());
+                RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+              }
+            }
+          }
+          w->shared_mem_counter_ = nullptr;
+          w->mem_bytes_ = 0;
+          w.reset();
+        }
         workers_.clear();
       } else {
         const bool can_parallel_radix =
@@ -3290,14 +4575,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             OocQueryScope ooc_scope(&ctx->ooc_metrics);
             try {
               AggregateGroupTable local_table(&input_schema_, &aggregates_);
-              std::unordered_map<int64_t, size_t> local_int_idx;
+              FlatInt64GroupMap local_int_idx;
               std::optional<size_t> local_null_gid;
               if (single_int64_homog) {
                 size_t est_groups = 0;
                 for (size_t ai = 0; ai < num_active; ++ai) {
                   est_groups = std::max(est_groups, buckets[ai][p].size());
                 }
-                local_int_idx.reserve(est_groups);
+                local_int_idx.Reserve(est_groups);
               }
               std::string fallback_blob;
               size_t step_iter = 0;
@@ -3330,9 +4615,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                     } else if (kv_val.type == homog_type &&
                                kv_val.IsUnsigned() == homog_unsigned) {
                       const int64_t kv = kv_val.value.int_value;
-                      auto it = local_int_idx.find(kv);
-                      if (it != local_int_idx.end()) {
-                        dst_gid = it->second;
+                      const uint32_t found_gid = local_int_idx.Find(kv);
+                      if (found_gid != FlatInt64GroupMap::kEmpty) {
+                        dst_gid = found_gid;
                       } else {
                         auto gid_or = local_table.FindOrCreate(key);
                         if (!gid_or.HasValue()) {
@@ -3340,7 +4625,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                           return;
                         }
                         dst_gid = gid_or.Value();
-                        local_int_idx.emplace(kv, dst_gid);
+                        local_int_idx.Insert(kv,
+                                             static_cast<uint32_t>(dst_gid));
                       }
                     } else {
                       auto gid_or = local_table.FindOrCreate(key);
@@ -3552,7 +4838,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         if (w == nullptr) {
           continue;
         }
-        if (w->agg_table_ != nullptr && !w->agg_table_->empty()) {
+        if (w->HasPendingGroups()) {
           RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
         }
         if (wi < combined_worker_leaves_.size() &&
@@ -3588,6 +4874,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     }
   }
   if (!spilled_) {
+    if (compact_active_ && compact_ != nullptr) {
+      std::vector<Row> out_rows;
+      RETURN_IF_FAIL(compact_->FinishToRows(ctx, aggregates_, having_predicate_,
+                                            having_conjuncts_, output_schema_,
+                                            output_limit_, &out_rows));
+      output_groups_ = std::make_shared<std::atomic<size_t>>(out_rows.size());
+      finalized_ = true;
+      compact_.reset();
+      compact_active_ = false;
+      agg_table_.reset();
+      ResetInt64KeyIndex();
+      ResetAllMemBytes();
+      auto out_guard = std::move(consumer_guard_);
+      consumer_guard_.reset();
+      auto out_cache = std::move(grant_cache_);
+      grant_cache_.reset();
+      return std::make_shared<RowVectorSource>(
+          std::move(out_rows), label_ + "Output", std::move(out_guard),
+          std::move(out_cache));
+    }
     size_t non_combinable_agg_bytes = 0;
     if (!all_combinable_) {
       // Keep agg_table_'s accumulated working set charged in grant_cache_

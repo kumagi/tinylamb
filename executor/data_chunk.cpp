@@ -2337,6 +2337,99 @@ void DataChunk::AppendGatherPhysical(const DataChunk& source,
   size_ += count;
 }
 
+void DataChunk::AppendJoinedGather(const DataChunk& left,
+                                   const uint32_t* left_sel,
+                                   const DataChunk& right,
+                                   const uint32_t* right_sel, size_t count,
+                                   bool position_from_left) {
+  if (has_selection_) {
+    MaterializeSelection();
+  }
+  if (count == 0) {
+    return;
+  }
+  CHECK_MSG(!left.has_selection_ && !right.has_selection_,
+            "AppendJoinedGather requires materialized source chunks");
+  const size_t ln = left.ColumnCount();
+  const size_t rn = right.ColumnCount();
+  const size_t total_cols = ln + rn;
+  if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
+    bool same_types = columns_.size() == total_cols;
+    for (size_t i = 0; same_types && i < ln; ++i) {
+      if (columns_[i].Type() != left.ColumnAt(i).Type()) {
+        same_types = false;
+      }
+    }
+    for (size_t i = 0; same_types && i < rn; ++i) {
+      if (columns_[ln + i].Type() != right.ColumnAt(i).Type()) {
+        same_types = false;
+      }
+    }
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(total_cols);
+      for (size_t i = 0; i < ln; ++i) {
+        types.push_back(left.ColumnAt(i).Type());
+      }
+      for (size_t i = 0; i < rn; ++i) {
+        types.push_back(right.ColumnAt(i).Type());
+      }
+      Initialize(types, std::max(count, kDefaultVectorSize));
+    } else {
+      if (zone_maps_.size() != total_cols) {
+        zone_maps_.resize(total_cols);
+      }
+      if (column_names_.size() != total_cols) {
+        column_names_.resize(total_cols);
+      }
+      for (size_t i = 0; i < total_cols; ++i) {
+        columns_[i].Reset();
+        zone_maps_[i].Reset();
+        if (!column_names_[i].empty()) {
+          column_names_[i].clear();
+        }
+      }
+      positions_.clear();
+    }
+    for (size_t i = 0; i < ln; ++i) {
+      columns_[i].SetAllowHeterogeneous(true);
+      if (left.ColumnAt(i).IsUnsigned()) {
+        columns_[i].SetUnsigned(true);
+      }
+    }
+    for (size_t i = 0; i < rn; ++i) {
+      columns_[ln + i].SetAllowHeterogeneous(true);
+      if (right.ColumnAt(i).IsUnsigned()) {
+        columns_[ln + i].SetUnsigned(true);
+      }
+    }
+    schema_fixed_ = false;
+    rebind_on_first_row_ = false;
+  }
+  CHECK_MSG(ColumnCount() == total_cols, "joined data chunk width mismatch");
+  for (size_t i = 0; i < ln; ++i) {
+    const ColumnVector& col = left.ColumnAt(i);
+    columns_[i].AppendGatherFrom(col, left_sel, count);
+    UpdateZoneMapGather(col, left_sel, count, &zone_maps_[i]);
+  }
+  for (size_t i = 0; i < rn; ++i) {
+    const ColumnVector& col = right.ColumnAt(i);
+    columns_[ln + i].AppendGatherFrom(col, right_sel, count);
+    UpdateZoneMapGather(col, right_sel, count, &zone_maps_[ln + i]);
+  }
+  ReserveGeometric(positions_, count);
+  if (position_from_left) {
+    for (size_t i = 0; i < count; ++i) {
+      positions_.push_back(left.PositionAtPhysical(left_sel[i]));
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      positions_.push_back(right.PositionAtPhysical(right_sel[i]));
+    }
+  }
+  size_ += count;
+}
+
 void DataChunk::AppendChunk(const DataChunk& source) {
   if (has_selection_) {
     MaterializeSelection();
