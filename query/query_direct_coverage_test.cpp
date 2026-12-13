@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
@@ -378,21 +379,17 @@ namespace {
 class ScopedEnvOverride {
  public:
   ScopedEnvOverride(const char* name, const char* value) : name_(name) {
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    if (const char* old = std::getenv(name)) {
+    if (const auto old = platform::GetEnvString(name); old.has_value()) {
       had_old_ = true;
-      old_ = old;
+      old_ = *old;
     }
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    ::setenv(name_, value, 1);
+    platform::SetEnv(name_, value, 1);
   }
   ~ScopedEnvOverride() {
     if (had_old_) {
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      ::setenv(name_, old_.c_str(), 1);
+      platform::SetEnv(name_, old_.c_str(), 1);
     } else {
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      ::unsetenv(name_);
+      platform::UnsetEnv(name_);
     }
   }
   ScopedEnvOverride(const ScopedEnvOverride&) = delete;

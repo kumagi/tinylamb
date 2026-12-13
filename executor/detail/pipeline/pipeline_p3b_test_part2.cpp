@@ -18,6 +18,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
@@ -4440,14 +4441,14 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
     bool had_prev{false};
     std::string prev;
     ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* p = std::getenv(n)) {  // NOLINT(concurrency-mt-unsafe)
+      if (const auto p = platform::GetEnvString(n); p.has_value()) {
         had_prev = true;
-        prev = p;
+        prev = *p;
       }
       if (val != nullptr) {
-        setenv(n, val, 1);  // NOLINT(concurrency-mt-unsafe)
+        platform::SetEnv(n, val, 1);
       } else {
-        unsetenv(n);  // NOLINT(concurrency-mt-unsafe)
+        platform::UnsetEnv(n);
       }
     }
     ScopedEnv(const ScopedEnv&) = delete;
@@ -4456,9 +4457,9 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
     ScopedEnv& operator=(ScopedEnv&&) = delete;
     ~ScopedEnv() {
       if (had_prev) {
-        setenv(name.c_str(), prev.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
+        platform::SetEnv(name.c_str(), prev.c_str(), 1);
       } else {
-        unsetenv(name.c_str());  // NOLINT(concurrency-mt-unsafe)
+        platform::UnsetEnv(name.c_str());
       }
     }
   };

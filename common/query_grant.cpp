@@ -77,7 +77,18 @@ QueryMemoryGrant::LocalBatchCache::LocalBatchCache(QueryMemoryGrant* grant,
     : grant_(grant),
       alive_(grant != nullptr ? grant->LifetimeToken()
                               : std::weak_ptr<const bool>{}),
-      refill_bytes_(refill_bytes) {}
+      refill_bytes_(refill_bytes) {
+  // Prevent a single worker/operator's local prefetch chunk from swallowing an
+  // entire small query grant (e.g. 256 KiB) and starving sibling operators or
+  // parallel workers sharing the same QueryMemoryGrant.
+  if (grant_ != nullptr) {
+    const size_t granted = grant_->GrantedBytes();
+    if (granted > 0 && granted < std::numeric_limits<size_t>::max()) {
+      const size_t cap = std::max<size_t>(size_t{4} << 10, granted / 16);
+      refill_bytes_ = std::min(refill_bytes_, cap);
+    }
+  }
+}
 
 bool QueryMemoryGrant::LocalBatchCache::Reserve(size_t bytes) {
   if (bytes == 0) {

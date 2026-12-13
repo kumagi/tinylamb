@@ -394,11 +394,27 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   const bool all_ops_parallel_safe = std::ranges::all_of(
       stage->operators,
       [](const auto& op) { return op != nullptr && op->IsParallelSafe(); });
-  const size_t dop =
-      (ctx_->permitted_dop > 1 && stage->sink->SupportsParallelConsume() &&
-       all_ops_parallel_safe)
-          ? ctx_->permitted_dop
-          : 1;
+  size_t stage_dop = 1;
+  if (ctx_->permitted_dop > 1 && stage->sink->SupportsParallelConsume() &&
+      all_ops_parallel_safe) {
+    const size_t min_dop_bytes =
+        std::max<size_t>(size_t{64} << 10, graph_.min_grant_bytes);
+    size_t stage_budget = ctx_->OperatorBudgetBytes();
+    if (ctx_->grant.GrantedBytes() > 0) {
+      const size_t rem =
+          ctx_->grant.GrantedBytes() > ctx_->grant.UsedBytes()
+              ? (ctx_->grant.GrantedBytes() - ctx_->grant.UsedBytes())
+              : 0;
+      stage_budget = std::min(stage_budget, rem);
+    }
+    if (stage->source != nullptr &&
+        stage->source->RequiresBufferMemoryGrant()) {
+      stage_budget /= 2;
+    }
+    stage_dop = QueryMemoryGrant::ComputeEffectiveDop(
+        ctx_->permitted_dop, stage_budget, min_dop_bytes);
+  }
+  const size_t dop = stage_dop;
   ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
 
   RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));

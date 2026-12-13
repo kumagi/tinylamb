@@ -2429,6 +2429,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   DataChunk active_probe_chunk;
   DataChunk pending_build_chunk;
   size_t pending_build_row{0};
+  uint64_t pending_chunk_disk_offset{0};
+  size_t pending_chunk_disk_row{0};
   JoinHashIndex slice_index;
   QueryMemoryGrant::LocalBatchCache* grant_cache{nullptr};
   bool any_null_safe{false};
@@ -2437,6 +2439,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   bool build_eof{false};
   bool loading_build_slice{false};
   uint64_t next_build_offset{0};
+  size_t pending_build_skip_rows{0};
   JoinHashIndex::KeyMode key_mode{JoinHashIndex::KeyMode::kBytes};
   ValueType int_key_type{ValueType::kInt64};
   bool probe_pass_eof{false};
@@ -2481,31 +2484,41 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     }
     RETURN_IF_FAIL(build_slice_reader->Seek(next_build_offset));
     bool reached_eof = false;
+    const size_t bitmap_bytes = probe_matched_bits.capacity();
+    const size_t avail_for_slice =
+        budget_bytes > bitmap_bytes ? (budget_bytes - bitmap_bytes) : 0;
     const size_t slice_cap =
         chunked_skew_mode
-            ? (budget_bytes > 0 ? std::max<size_t>(1024, budget_bytes / 2)
-                                : size_t{16384})
+            ? (avail_for_slice > 0 ? std::max<size_t>(1024, avail_for_slice / 2)
+                                   : size_t{1024})
             : std::numeric_limits<size_t>::max();
     size_t slice_bytes = 0;
     // Stage chunk cursor in locals so a failed ReadDataChunk / Reserve / Open
-    // leaves (pending_build_chunk, pending_build_row, next_build_offset)
-    // untouched for a clean retry.
+    // leaves (pending_build_chunk, pending_build_row, next_build_offset,
+    // pending_build_skip_rows) untouched for a clean retry.
     DataChunk work_chunk;
     size_t work_row = pending_build_row;
+    uint64_t cur_chunk_disk_offset = pending_chunk_disk_offset;
+    size_t cur_chunk_disk_base_row = pending_chunk_disk_row;
+    size_t skip_rows = pending_build_skip_rows;
     const bool using_saved_chunk = (work_row < pending_build_chunk.Size());
     if (using_saved_chunk) {
       for (size_t i = work_row; i < pending_build_chunk.Size(); ++i) {
         work_chunk.AppendFrom(pending_build_chunk, i);
       }
+      cur_chunk_disk_base_row += work_row;
       work_row = 0;
     }
     while (true) {
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       if (work_row >= work_chunk.Size()) {
+        cur_chunk_disk_offset = build_slice_reader->Offset();
+        cur_chunk_disk_base_row = 0;
         ASSIGN_OR_RETURN(bool, has,
                          ReadDataChunk(build_slice_reader.get(), &work_chunk,
                                        &codec_scratch));
-        work_row = 0;
+        work_row = std::min(skip_rows, work_chunk.Size());
+        skip_rows = 0;
         if (!has) {
           work_chunk.Reset();
           reached_eof = true;
@@ -2537,25 +2550,47 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         break;
       }
     }
-    // Reset `work_chunk` once fully consumed; otherwise retain it as
-    // `pending_build_chunk` and account its full resident bytes under
-    // `grant_cache`.
+    // Reset `work_chunk` once fully consumed; otherwise compact it down to its
+    // unconsumed suffix so `pending_bytes` never double-counts rows already
+    // copied into `slice_build_rows`. Under tight grants, drop the cached
+    // suffix and resume via `(cur_chunk_disk_offset, cur_chunk_disk_row)`.
     size_t pending_bytes = 0;
+    uint64_t commit_build_offset = build_slice_reader->Offset();
+    size_t commit_skip_rows = 0;
+    uint64_t commit_chunk_disk_offset = cur_chunk_disk_offset;
+    size_t commit_chunk_disk_row = cur_chunk_disk_base_row + work_row;
     if (work_row >= work_chunk.Size()) {
       work_chunk.Reset();
       work_row = 0;
+      commit_chunk_disk_row = 0;
     } else {
+      if (work_row > 0) {
+        DataChunk suffix;
+        for (size_t i = work_row; i < work_chunk.Size(); ++i) {
+          suffix.AppendFrom(work_chunk, i);
+        }
+        work_chunk = std::move(suffix);
+        work_row = 0;
+      }
       pending_bytes = EstimateChunkMemoryBytes(work_chunk);
     }
-    const size_t bitmap_bytes = probe_matched_bits.capacity();
     if (grant_cache != nullptr &&
         (!slice_build_rows.empty() || bitmap_bytes > 0)) {
-      if (!grant_cache->Reserve(
-              slice_bytes +
-              EstimateJoinHashIndexBytes(slice_build_rows.size()) +
-              pending_bytes + bitmap_bytes)) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "OOC hash join: slice index grant exhausted");
+      const size_t core_bytes =
+          slice_bytes + EstimateJoinHashIndexBytes(slice_build_rows.size()) +
+          bitmap_bytes;
+      if (!grant_cache->Reserve(core_bytes + pending_bytes)) {
+        if (pending_bytes > 0 && grant_cache->Reserve(core_bytes)) {
+          work_chunk.Reset();
+          work_row = 0;
+          pending_bytes = 0;
+          commit_build_offset = commit_chunk_disk_offset;
+          commit_skip_rows = commit_chunk_disk_row;
+          commit_chunk_disk_row = 0;
+        } else {
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "OOC hash join: slice index grant exhausted");
+        }
       }
     }
 
@@ -2640,9 +2675,13 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     draining_unmatched_build = false;
     pending_build_chunk = std::move(work_chunk);
     pending_build_row = work_row;
-    next_build_offset = build_slice_reader->Offset();
-    build_eof =
-        reached_eof && (pending_build_row >= pending_build_chunk.Size());
+    pending_chunk_disk_offset = commit_chunk_disk_offset;
+    pending_chunk_disk_row = commit_chunk_disk_row;
+    next_build_offset = commit_build_offset;
+    pending_build_skip_rows = commit_skip_rows;
+    build_eof = reached_eof &&
+                (pending_build_row >= pending_build_chunk.Size()) &&
+                pending_build_skip_rows == 0;
     loading_build_slice = false;
     return Status::kSuccess;
   }

@@ -1987,8 +1987,13 @@ std::vector<PlanAlternative> ScanAlternatives(
     // scans intentionally drop the clustered-order claim).
     std::vector<slot_t> scan_slots;
     scan_slots.reserve(fallback_select.size() + scan_peeks.size());
+    // When integer peek filters are present on a clustered table and the query
+    // asks for an ordering, keep the full-width scan so its clustered-order
+    // claim survives (avoiding a Sort enforcer over a secondary range scan);
+    // unfiltered scans still narrow so covering IndexOnlyScan remains
+    // preferred.
     const bool keep_clustered_order =
-        !required.ordering.empty() &&
+        !scan_peeks.empty() && !required.ordering.empty() &&
         ClusteredOrderColumn(table, statistics) != kNoClusteredColumn;
     // Narrow full scans to the required columns at the iterator by default
     // (disable via TINYLAMB_SCAN_PROJECTION=0 / false / off).

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/platform/endian.hpp"
+#include "common/platform/process.hpp"
 #include "expression/pax_jit_internal.hpp"
 #include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
@@ -33,12 +34,10 @@ namespace tinylamb {
 namespace {
 
 void SetTestEnv(const char* name, const char* value) {
-  setenv(name, value, 1);  // NOLINT(concurrency-mt-unsafe) test-only env toggle
+  platform::SetEnv(name, value, 1);
 }
 
-void UnsetTestEnv(const char* name) {
-  unsetenv(name);  // NOLINT(concurrency-mt-unsafe) test-only env toggle
-}
+void UnsetTestEnv(const char* name) { platform::UnsetEnv(name); }
 
 SortedRun MakeSortedRun(const std::vector<Row>& rows, const Schema& sc) {
   std::vector<char> blob;

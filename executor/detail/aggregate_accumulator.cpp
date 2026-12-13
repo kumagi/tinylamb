@@ -1709,6 +1709,8 @@ std::string ApproxQuantilesKll::InferElementTypeName() const {
       return "STRING";
     case ValueType::kDate:
       return "DATE";
+    case ValueType::kBytes:
+      return "BYTES";
     default:
       return "INT64";
   }
