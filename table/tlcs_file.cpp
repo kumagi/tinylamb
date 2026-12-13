@@ -55,6 +55,7 @@
 #endif
 
 #include "common/crc32c.hpp"
+#include "common/grafite_filter.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -3439,6 +3440,11 @@ TlcsFile::~TlcsFile() {
     varchar_bounds_cache_.clear();
   }
   {
+    std::scoped_lock lk(grafite_mu_);
+    grafite_cache_.clear();
+    grafite_cache_bytes_ = 0;
+  }
+  {
     size_t stream_freed = 0;
     for (auto& shard : stream_cache_shards_) {
       std::scoped_lock lk(shard.mu);
@@ -3710,6 +3716,21 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
                                             vb_freed);
       freed += vb_freed;
     }
+  }
+  if (freed < target_bytes) {
+    std::unordered_map<uint64_t, std::shared_ptr<const GrafiteFilter>>
+        dropped_gf;
+    size_t gf_freed = 0;
+    {
+      std::unique_lock<std::mutex> lk(grafite_mu_, std::try_to_lock);
+      if (lk.owns_lock() && grafite_cache_bytes_ > 0) {
+        dropped_gf.swap(grafite_cache_);
+        gf_freed = grafite_cache_bytes_;
+        grafite_cache_bytes_ = 0;
+      }
+    }
+    dropped_gf.clear();
+    freed += gf_freed;
   }
   return freed;
 }
@@ -4126,6 +4147,38 @@ bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
   return false;
 }
 
+std::shared_ptr<const GrafiteFilter> TlcsFile::GetCachedGrafiteFilter(
+    uint32_t block_idx, slot_t col_idx) const noexcept {
+  const uint64_t key =
+      (static_cast<uint64_t>(block_idx) << 16U) | static_cast<uint64_t>(col_idx);
+  std::scoped_lock lk(grafite_mu_);
+  const auto it = grafite_cache_.find(key);
+  return it != grafite_cache_.end() ? it->second : nullptr;
+}
+
+void TlcsFile::CacheGrafiteFilter(
+    uint32_t block_idx, slot_t col_idx,
+    std::shared_ptr<const GrafiteFilter> filter) const {
+  if (filter == nullptr || filter->Empty()) {
+    return;
+  }
+  const size_t bytes = filter->SizeBytes();
+  if (bytes > kMaxGrafiteCacheBytes) {
+    return;
+  }
+  const uint64_t key =
+      (static_cast<uint64_t>(block_idx) << 16U) | static_cast<uint64_t>(col_idx);
+  std::scoped_lock lk(grafite_mu_);
+  if (grafite_cache_.contains(key)) {
+    return;
+  }
+  if (grafite_cache_bytes_ + bytes > kMaxGrafiteCacheBytes) {
+    return;
+  }
+  grafite_cache_.emplace(key, std::move(filter));
+  grafite_cache_bytes_ += bytes;
+}
+
 namespace {
 
 bool HasTrailingUnescapedBackslashLocal(std::string_view pattern) noexcept {
@@ -4383,6 +4436,75 @@ bool TlcsFile::BlockMatchesZoneMaps(
           break;
         default:
           break;
+      }
+    }
+    if (GrafiteFilter::Enabled()) {
+      struct PeekBound {
+        slot_t col{0};
+        int64_t lo{std::numeric_limits<int64_t>::min()};
+        int64_t hi{std::numeric_limits<int64_t>::max()};
+        bool empty{false};
+      };
+      std::vector<PeekBound> bounds;
+      for (const IntegerPeekCompare& cmp : *peek_compares) {
+        if (cmp.column >= blk.columns.size()) {
+          continue;
+        }
+        if (cmp.op != BinaryOperation::kEquals &&
+            cmp.op != BinaryOperation::kGreaterThan &&
+            cmp.op != BinaryOperation::kGreaterThanEquals &&
+            cmp.op != BinaryOperation::kLessThan &&
+            cmp.op != BinaryOperation::kLessThanEquals) {
+          continue;
+        }
+        auto it = std::ranges::find_if(bounds, [&](const PeekBound& pb) {
+          return pb.col == cmp.column;
+        });
+        if (it == bounds.end()) {
+          bounds.push_back({.col = cmp.column});
+          it = std::prev(bounds.end());
+        }
+        switch (cmp.op) {
+          case BinaryOperation::kEquals:
+            it->lo = std::max(it->lo, cmp.constant);
+            it->hi = std::min(it->hi, cmp.constant);
+            break;
+          case BinaryOperation::kGreaterThanEquals:
+            it->lo = std::max(it->lo, cmp.constant);
+            break;
+          case BinaryOperation::kGreaterThan:
+            if (cmp.constant == std::numeric_limits<int64_t>::max()) {
+              it->empty = true;
+            } else {
+              it->lo = std::max(it->lo, cmp.constant + 1);
+            }
+            break;
+          case BinaryOperation::kLessThanEquals:
+            it->hi = std::min(it->hi, cmp.constant);
+            break;
+          case BinaryOperation::kLessThan:
+            if (cmp.constant == std::numeric_limits<int64_t>::min()) {
+              it->empty = true;
+            } else {
+              it->hi = std::min(it->hi, cmp.constant - 1);
+            }
+            break;
+          default:
+            break;
+        }
+        if (it->lo > it->hi) {
+          it->empty = true;
+        }
+      }
+      for (const PeekBound& pb : bounds) {
+        if (pb.empty) {
+          return false;
+        }
+        const auto gf = GetCachedGrafiteFilter(block_idx, pb.col);
+        if (gf != nullptr && !gf->MayContainRange(pb.lo, pb.hi)) {
+          GrafiteFilter::RecordBlockPruned();
+          return false;
+        }
       }
     }
   }
@@ -6281,6 +6403,36 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       default:
         return StatusError(StatusCode::kCorrupt,
                            "tlcs unknown column encoding");
+    }
+    if (varchar_rows.empty() &&
+        (meta.type == ValueType::kInt64 || meta.type == ValueType::kDate) &&
+        !meta.is_unsigned && meta.has_min_max && n >= 64U &&
+        chunk.int_cells.size() == n && GrafiteFilter::Enabled()) {
+      const uint64_t span = static_cast<uint64_t>(meta.max_int) -
+                            static_cast<uint64_t>(meta.min_int);
+      if (span > static_cast<uint64_t>(n) * 4ULL &&
+          GetCachedGrafiteFilter(block_idx, cid) == nullptr) {
+        std::vector<int64_t> non_null_keys;
+        non_null_keys.reserve(n);
+        if (chunk.has_null) {
+          for (uint32_t r = 0; r < n; ++r) {
+            if (!chunk.IsNull(r)) {
+              non_null_keys.push_back(chunk.int_cells[r]);
+            }
+          }
+        } else {
+          non_null_keys.assign(chunk.int_cells.begin(), chunk.int_cells.end());
+        }
+        if (!non_null_keys.empty()) {
+          const uint64_t seed =
+              (static_cast<uint64_t>(block_idx) << 16U) ^
+              static_cast<uint64_t>(cid) ^ 0x9E3779B97F4A7C15ULL;
+          CacheGrafiteFilter(
+              block_idx, cid,
+              GrafiteFilter::Build(non_null_keys,
+                                   GrafiteFilter::kDefaultExtraBits, seed));
+        }
+      }
     }
     if (use_stream_cache) {
       const uint64_t key = (static_cast<uint64_t>(block_idx) << 16U) |
