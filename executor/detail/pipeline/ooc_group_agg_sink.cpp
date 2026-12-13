@@ -4741,6 +4741,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           output_groups_ =
               std::make_shared<std::atomic<size_t>>(out_rows.size());
           finalized_ = true;
+          compact_.reset();
+          compact_active_ = false;
           agg_table_.reset();
           ResetInt64KeyIndex();
           mem_bytes_ = 0;
@@ -4760,6 +4762,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         {
           auto& base = workers_[base_wi];
           agg_table_ = std::move(base->agg_table_);
+          compact_active_ = false;
+          compact_.reset();
           mem_bytes_ = base->mem_bytes_;
           last_reported_peak_bytes_ = std::max(last_reported_peak_bytes_,
                                                base->last_reported_peak_bytes_);
@@ -4767,6 +4771,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             grant_cache_->ReleaseAll();
           }
           grant_cache_ = std::move(base->grant_cache_);
+          base->shared_mem_counter_ = nullptr;
           base->mem_bytes_ = 0;
           adopted_base_worker = std::move(base);
         }
