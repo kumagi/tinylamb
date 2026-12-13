@@ -49,13 +49,13 @@ inline size_t QueryParallelWorkerLimit(size_t requested) {
   if (budget.snapshot_reads != nullptr) {
     const size_t reads = std::max<size_t>(
         1, budget.snapshot_reads->load(std::memory_order_relaxed));
-    // Prefer parallelism between requests while interactive work is in
-    // flight. Snapshot scans still run on their caller, leaving the other
-    // SQL workers and the I/O coordinator available for short requests.
-    if (active > reads) {
-      return 1;
-    }
-    return std::min(requested, std::max<size_t>(1, budget.cpu_slots / reads));
+    // Reserve one slot per concurrent non-snapshot request and divide the
+    // remaining slots proportionally among snapshot reads instead of collapsing
+    // all analytic scans to 1 thread whenever a single writer is in flight.
+    const size_t writers = active > reads ? active - reads : 0;
+    const size_t read_slots =
+        budget.cpu_slots > writers ? budget.cpu_slots - writers : 1;
+    return std::min(requested, std::max<size_t>(1, read_slots / reads));
   }
   return std::min(requested, std::max<size_t>(1, budget.cpu_slots / active));
 }

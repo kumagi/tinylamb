@@ -30,11 +30,11 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -84,6 +84,70 @@ namespace {
 std::mutex& ProcessEnvironmentMutex() {
   static std::mutex mutex;
   return mutex;
+}
+
+alignas(64) std::atomic<uint64_t> g_env_generation{1};
+
+struct TransparentStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+  size_t operator()(const std::string& s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
+
+struct TransparentStringEqual {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+
+struct CachedEnvEntry {
+  uint64_t generation{0};
+  std::optional<std::string> value;
+};
+
+using ThreadEnvCache =
+    std::unordered_map<std::string, CachedEnvEntry, TransparentStringHash,
+                       TransparentStringEqual>;
+
+const std::optional<std::string>* LookupEnvCached(const char* name) {
+  if (name == nullptr) {
+    return nullptr;
+  }
+  // Keep a per-thread, per-key copy with transparent string_view lookup so
+  // cache hits avoid ProcessEnvironmentMutex(), environ scans, and temporary
+  // std::string allocations, while std::unordered_map node stability preserves
+  // returned const char* pointers for other keys across inserts/updates.
+  thread_local ThreadEnvCache tl_env_cache;
+  const uint64_t cur_gen = g_env_generation.load(std::memory_order_acquire);
+  const std::string_view key(name);
+  auto it = tl_env_cache.find(key);
+  if (it != tl_env_cache.end() && it->second.generation == cur_gen) {
+    return &it->second.value;
+  }
+  uint64_t snap_gen = 0;
+  std::optional<std::string> fetched;
+  {
+    std::scoped_lock lock(ProcessEnvironmentMutex());
+    snap_gen = g_env_generation.load(std::memory_order_relaxed);
+    const char* raw = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+    if (raw != nullptr) {
+      fetched.emplace(raw);
+    }
+  }
+  if (it != tl_env_cache.end()) {
+    it->second.generation = snap_gen;
+    it->second.value = std::move(fetched);
+    return &it->second.value;
+  }
+  auto [inserted, _] = tl_env_cache.emplace(
+      std::string(key),
+      CachedEnvEntry{.generation = snap_gen, .value = std::move(fetched)});
+  return &inserted->second.value;
 }
 
 }  // namespace
@@ -145,31 +209,24 @@ int GetPid() {
 #endif
 }
 
+uint64_t EnvGeneration() noexcept {
+  return g_env_generation.load(std::memory_order_acquire);
+}
+
 std::optional<std::string> GetEnvString(const char* name) {
-  if (name == nullptr) {
+  const std::optional<std::string>* entry = LookupEnvCached(name);
+  if (entry == nullptr) {
     return std::nullopt;
   }
-  std::scoped_lock lock(ProcessEnvironmentMutex());
-  const char* raw = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
-  if (raw == nullptr) {
-    return std::nullopt;
-  }
-  return std::string(raw);
+  return *entry;
 }
 
 const char* GetEnv(const char* name) {
-  std::optional<std::string> value = GetEnvString(name);
-  if (!value.has_value()) {
+  const std::optional<std::string>* entry = LookupEnvCached(name);
+  if (entry == nullptr || !entry->has_value()) {
     return nullptr;
   }
-  // Keep a per-thread, per-key copy so concurrent SetEnv/UnsetEnv on another
-  // thread cannot free the string while the caller still holds the pointer.
-  // std::unordered_map guarantees node/reference stability across inserts of
-  // other keys.
-  thread_local std::unordered_map<std::string, std::string> tl_env_cache;
-  auto& slot = tl_env_cache[name];
-  slot = std::move(*value);
-  return slot.c_str();
+  return (*entry)->c_str();
 }
 
 std::string StrError(int error) {
@@ -194,9 +251,15 @@ int SetEnv(const char* name, const char* value, int overwrite) {
     return -1;
   }
   ::SetEnvironmentVariableA(name, value);
+  g_env_generation.fetch_add(1, std::memory_order_release);
   return 0;
 #else
-  return ::setenv(name, value, overwrite);  // NOLINT(concurrency-mt-unsafe)
+  const int rc =
+      ::setenv(name, value, overwrite);  // NOLINT(concurrency-mt-unsafe)
+  if (rc == 0) {
+    g_env_generation.fetch_add(1, std::memory_order_release);
+  }
+  return rc;
 #endif
 }
 
@@ -215,9 +278,14 @@ int UnsetEnv(const char* name) {
     return -1;
   }
   ::SetEnvironmentVariableA(name, nullptr);
+  g_env_generation.fetch_add(1, std::memory_order_release);
   return 0;
 #else
-  return ::unsetenv(name);  // NOLINT(concurrency-mt-unsafe)
+  const int rc = ::unsetenv(name);  // NOLINT(concurrency-mt-unsafe)
+  if (rc == 0) {
+    g_env_generation.fetch_add(1, std::memory_order_release);
+  }
+  return rc;
 #endif
 }
 
@@ -609,31 +677,39 @@ uint64_t CurrentProcessRssBytes() noexcept {
   if (n <= 0) {
     return 0;
   }
-  char* end = nullptr;
   // /proc/self/statm fields: size resident shared ... (in pages).
-  (void)::strtoull(buf.data(), &end, 10);
-  // strtoull leaves end == buf.data() when it consumed no digits. The buffer
-  // is zero-filled but the line can end in '\n', so testing *end alone is not
-  // enough to detect a malformed first field; without this check the second
-  // strtoull would re-parse the same bad input and report a bogus 0 RSS.
-  if (end == buf.data() || end == nullptr || *end == '\0') {
+  const char* p = buf.data();
+  const char* const buf_end = buf.data() + static_cast<size_t>(n);
+  while (p < buf_end && (*p == ' ' || *p == '\t')) {
+    ++p;
+  }
+  uint64_t size_pages = 0;
+  const auto first_res = std::from_chars(p, buf_end, size_pages);
+  if (first_res.ec != std::errc{} || first_res.ptr == p) {
     return 0;
   }
-  char* resident_end = nullptr;
-  const unsigned long long resident_pages = ::strtoull(end, &resident_end, 10);
-  if (resident_end == end) {
+  p = first_res.ptr;
+  if (p >= buf_end || (*p != ' ' && *p != '\t')) {
     return 0;
   }
-  const long page_size = ::sysconf(_SC_PAGESIZE);
+  while (p < buf_end && (*p == ' ' || *p == '\t')) {
+    ++p;
+  }
+  uint64_t resident_pages = 0;
+  const auto second_res = std::from_chars(p, buf_end, resident_pages);
+  if (second_res.ec != std::errc{} || second_res.ptr == p) {
+    return 0;
+  }
+  static const long page_size = ::sysconf(_SC_PAGESIZE);
   if (page_size <= 0) {
     return 0;
   }
-  const auto pages = static_cast<uint64_t>(resident_pages);
   const auto page_bytes = static_cast<uint64_t>(page_size);
-  if (pages != 0 && page_bytes > std::numeric_limits<uint64_t>::max() / pages) {
+  if (resident_pages != 0 &&
+      page_bytes > std::numeric_limits<uint64_t>::max() / resident_pages) {
     return std::numeric_limits<uint64_t>::max();
   }
-  return pages * page_bytes;
+  return resident_pages * page_bytes;
 #else
   return 0;
 #endif
@@ -708,61 +784,83 @@ bool ReleaseFreeHeapToOs() noexcept {
 }
 
 namespace {
+#ifdef __linux__
 // T2630: cgroup memory limit ("max"/absent/unparsable => 0 = unlimited).
 // v1 encodes "no limit" as a huge PAGE_COUNTER_MAX sentinel, filtered by
-// the >= 2^60 cutoff.
+// the >= 2^60 cutoff. Uses stack-buffered open/read + std::from_chars to
+// avoid iostream/locale/heap overhead.
 uint64_t ReadCgroupMemoryLimit(const char* path) noexcept {
-  // noexcept boundary: iostream/string allocation failure must degrade to
-  // "no limit" instead of terminating the process.
-  try {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-      return 0;
-    }
-    std::string text;
-    std::getline(in, text);
-    while (!text.empty() &&
-           (text.back() == '\r' || text.back() == '\n' || text.back() == ' ')) {
-      text.pop_back();
-    }
-    if (text.empty() || text == "max") {
-      return 0;
-    }
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
-    // Reject trailing garbage as well: query_grant.cpp's ReadGrantEnvU64 uses
-    // the same strict "*end == '\0'" rule, so a value like "1073741824garbage"
-    // must not silently become 1073741824 here.
-    if (errno != 0 || end == text.c_str() || *end != '\0' ||
-        value >= (1ULL << 60)) {
-      return 0;
-    }
-    return static_cast<uint64_t>(value);
-  } catch (...) {
+  const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
     return 0;
   }
+  std::array<char, 64> buf{};
+  const ssize_t n = ::read(fd, buf.data(), buf.size() - 1);
+  ::close(fd);
+  if (n <= 0) {
+    return 0;
+  }
+  std::string_view text(buf.data(), static_cast<size_t>(n));
+  if (const size_t nl = text.find('\n'); nl != std::string_view::npos) {
+    text = text.substr(0, nl);
+  }
+  while (!text.empty() && (text.back() == '\r' || text.back() == ' ')) {
+    text.remove_suffix(1);
+  }
+  if (text.empty() || text == "max") {
+    return 0;
+  }
+  uint64_t value = 0;
+  const auto res =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  // Reject trailing garbage or overflow (same strict rule as ReadGrantEnvU64).
+  if (res.ec != std::errc{} || res.ptr != text.data() + text.size() ||
+      value >= (1ULL << 60)) {
+    return 0;
+  }
+  return value;
 }
+#endif
 }  // namespace
 
 uint64_t PhysicalMemoryBytes() noexcept {
 #if defined(__linux__) || defined(__APPLE__)
-  const long pages = ::sysconf(_SC_PHYS_PAGES);
-  const long page_size = ::sysconf(_SC_PAGESIZE);
-  uint64_t total = 0;
-  if (pages > 0 && page_size > 0) {
+  static const uint64_t host_bytes = []() noexcept -> uint64_t {
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page_size <= 0) {
+      return 0;
+    }
     const auto page_count = static_cast<uint64_t>(pages);
     const auto bytes_per_page = static_cast<uint64_t>(page_size);
     constexpr auto max_bytes = std::numeric_limits<uint64_t>::max();
-    total = page_count > max_bytes / bytes_per_page
-                ? max_bytes
-                : page_count * bytes_per_page;
-  }
+    return page_count > max_bytes / bytes_per_page
+               ? max_bytes
+               : page_count * bytes_per_page;
+  }();
 #ifdef __linux__
+  // Cache the cgroup-clamped result with a 5-second TTL so hot paths never
+  // pay repeated sysconf + /sys/fs/cgroup open/read syscalls while still
+  // picking up live container limit updates.
+  constexpr int64_t kPhysicalMemoryTtlNs = 5'000'000'000LL;
+  static std::atomic<uint64_t> cached_bytes{0};
+  static std::atomic<int64_t> cached_at_ns{0};
+  static std::atomic<bool> has_cached{false};
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  if (has_cached.load(std::memory_order_acquire)) {
+    const int64_t last_ns = cached_at_ns.load(std::memory_order_relaxed);
+    if (now_ns >= last_ns && now_ns - last_ns < kPhysicalMemoryTtlNs) {
+      return cached_bytes.load(std::memory_order_relaxed);
+    }
+  }
   // T2630: inside a container sysconf reports the HOST's RAM; auto-sized
   // budgets (memory_budget.cpp TINYLAMB_MEMORY_LIMIT_BYTES=auto) derived
   // from it overshot the cgroup and got the process OOM-killed.  Clamp by
   // the cgroup v2 / v1 memory limit when one is set.
+  uint64_t total = host_bytes;
   const uint64_t v2 = ReadCgroupMemoryLimit("/sys/fs/cgroup/memory.max");
   const uint64_t v1 =
       ReadCgroupMemoryLimit("/sys/fs/cgroup/memory/memory.limit_in_bytes");
@@ -771,15 +869,23 @@ uint64_t PhysicalMemoryBytes() noexcept {
       total = limit;
     }
   }
-#endif
+  cached_bytes.store(total, std::memory_order_relaxed);
+  cached_at_ns.store(now_ns, std::memory_order_relaxed);
+  has_cached.store(true, std::memory_order_release);
   return total;
+#else
+  return host_bytes;
+#endif
 #elif defined(TINYLAMB_OS_WINDOWS)
-  MEMORYSTATUSEX st{};
-  st.dwLength = sizeof(st);
-  if (!::GlobalMemoryStatusEx(&st)) {
-    return 0;
-  }
-  return static_cast<uint64_t>(st.ullTotalPhys);
+  static const uint64_t host_bytes = []() noexcept -> uint64_t {
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (!::GlobalMemoryStatusEx(&st)) {
+      return 0;
+    }
+    return static_cast<uint64_t>(st.ullTotalPhys);
+  }();
+  return host_bytes;
 #else
   return 0;
 #endif

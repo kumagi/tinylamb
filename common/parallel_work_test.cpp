@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/platform/cpu_affinity.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "gtest/gtest.h"
 
@@ -41,7 +42,8 @@ TEST(ParallelWorkTest, ReusesHelpersAndExecutesEveryIndex) {
     seen.insert(ids.begin(), ids.end());
   }
   const size_t max_expected_threads =
-      std::min<size_t>(64U, std::max(1U, std::thread::hardware_concurrency())) +
+      std::min<size_t>(256U,
+                       std::max(1U, std::thread::hardware_concurrency())) +
       1U;
   EXPECT_GE(seen.size(), 2U);
   EXPECT_LE(seen.size(), max_expected_threads);
@@ -154,6 +156,47 @@ TEST(ParallelWorkTest, ConcurrentSubmissionsCompleteCleanly) {
   }
 
   EXPECT_EQ(total.load(std::memory_order_relaxed), kThreads * kTasksPerThread);
+}
+
+TEST(ParallelWorkTest, MaxThreadsEnvClampsWorkerCountAndPoolHelpers) {
+  const auto saved = platform::GetEnvString("TINYLAMB_MAX_THREADS");
+  struct RestoreEnv {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::optional<std::string> prev;
+    ~RestoreEnv() {
+      if (prev.has_value()) {
+        (void)platform::SetEnv("TINYLAMB_MAX_THREADS", prev->c_str(), 1);
+      } else {
+        (void)platform::UnsetEnv("TINYLAMB_MAX_THREADS");
+      }
+    }
+  } restore{saved};
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "1", 1), 0);
+  EXPECT_EQ(ParallelWorkerCount(64), 1U);
+  const std::thread::id main_tid = std::this_thread::get_id();
+  std::atomic<size_t> ran{0};
+  ASSERT_TRUE(RunParallelTasks(8, [&](size_t) {
+                EXPECT_EQ(std::this_thread::get_id(), main_tid);
+                ran.fetch_add(1, std::memory_order_relaxed);
+              }).ok());
+  EXPECT_EQ(ran.load(), 8U);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "2", 1), 0);
+  EXPECT_LE(ParallelWorkerCount(64), 2U);
+  const auto cpus = platform::CpuSet::CurrentThread();
+  if (std::thread::hardware_concurrency() >= 2 &&
+      (!cpus || cpus->Count() >= 2)) {
+    EXPECT_EQ(ParallelWorkerCount(64), 2U);
+  }
+  std::atomic<size_t> ran_two{0};
+  ASSERT_TRUE(RunParallelTasks(16, [&](size_t) {
+                ran_two.fetch_add(1, std::memory_order_relaxed);
+              }).ok());
+  EXPECT_EQ(ran_two.load(), 16U);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "invalid", 1), 0);
+  EXPECT_GE(ParallelWorkerCount(64), 1U);
+  EXPECT_LE(ParallelWorkerCount(64), 256U);
 }
 
 }  // namespace tinylamb

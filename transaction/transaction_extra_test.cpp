@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -1363,6 +1365,151 @@ TEST(TransactionExtraTest,
   tm.SweepCommittedVersionChains();
   EXPECT_EQ(tm.RuntimeStats().version_chains, 0U);
   RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest, HotRowCommittedChainGrowsAndTracksEnvGeneration) {
+  const std::string log_name = "hot_row_geom-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  tm.SetSynchronousCommit(false);
+  const RowPosition rp{21, 0};
+  std::string heap = "init";
+  {
+    Transaction init = tm.Begin();
+    ASSERT_TRUE(init.AddWriteSet(rp));
+    ASSERT_EQ(init.RegisterVersionWrite(rp, std::nullopt, heap),
+              Status::kSuccess);
+    ASSERT_EQ(tm.PreCommit(init), Status::kSuccess);
+  }
+  Transaction pinned = tm.Begin(/*read_only=*/true);
+
+  constexpr int kUpdates = 512;
+  for (int i = 1; i <= kUpdates; ++i) {
+    const std::string next = "val_" + std::to_string(i);
+    Transaction w = tm.Begin();
+    ASSERT_TRUE(w.AddWriteSet(rp, heap));
+    ASSERT_EQ(w.RegisterVersionWrite(rp, heap, next), Status::kSuccess);
+    ASSERT_EQ(tm.PreCommit(w), Status::kSuccess);
+    heap = next;
+  }
+
+  const auto pinned_val = tm.ReadVersion(pinned, rp, heap);
+  ASSERT_EQ(pinned_val.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(pinned_val.Value(), std::optional<std::string>("init"));
+  Transaction latest = tm.Begin(/*read_only=*/true);
+  const auto latest_val = tm.ReadVersion(latest, rp, heap);
+  ASSERT_EQ(latest_val.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(latest_val.Value(),
+            std::optional<std::string>("val_" + std::to_string(kUpdates)));
+
+  const auto saved =
+      platform::GetEnvString("TINYLAMB_DISABLE_INDEX_RESERVATION");
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION", "4", 1), 0);
+  EXPECT_EQ(TransactionManager::ReservationBisectMode(), 4);
+  if (saved.has_value()) {
+    ASSERT_EQ(platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
+                               saved->c_str(), 1),
+              0);
+  } else {
+    ASSERT_EQ(platform::UnsetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION"), 0);
+    EXPECT_EQ(TransactionManager::ReservationBisectMode(), 0);
+  }
+
+  ASSERT_EQ(tm.PreCommit(pinned), Status::kSuccess);
+  ASSERT_EQ(tm.PreCommit(latest), Status::kSuccess);
+  ASSERT_EQ(logger_holder->WaitForDurable(logger_holder->BufferedLSN()),
+            Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest, DeadlockDetectorAndBatchedCommitWakeWaitersCleanly) {
+  const std::string db_name = "deadlock_lo_" + RandomString() + ".db";
+  const std::string log_name = "deadlock_lo_" + RandomString() + ".log";
+  auto pm_or = PageManager::Create(db_name);
+  ASSERT_TRUE(pm_or.HasValue());
+  std::unique_ptr<PageManager> pm = pm_or.MoveValue();
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  {
+    TransactionManager tm(pm.get(), logger_holder.get(), nullptr);
+    tm.SetSynchronousCommit(false);
+    tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kDeadlockDetect);
+
+    // Verify off-lock batched CommitVersions notification wakes a contended
+    // waiter across a multi-row transaction.
+    const RowPosition target_rp{31, 0};
+    {
+      Transaction holder = tm.Begin();
+      ASSERT_TRUE(holder.AddWriteSet(target_rp));
+      ASSERT_EQ(holder.RegisterVersionWrite(target_rp, std::nullopt, "h"),
+                Status::kSuccess);
+      for (slot_t s = 1; s <= 16; ++s) {
+        const RowPosition extra{31, s};
+        ASSERT_TRUE(holder.AddWriteSet(extra));
+        ASSERT_EQ(holder.RegisterVersionWrite(extra, std::nullopt, "e"),
+                  Status::kSuccess);
+      }
+      std::atomic<bool> waiter_started{false};
+      std::atomic<bool> waiter_ok{false};
+      std::thread waiter([&] {
+        Transaction w = tm.Begin();
+        waiter_started.store(true, std::memory_order_release);
+        if (w.AddWriteSet(target_rp, "h")) {
+          waiter_ok.store(true, std::memory_order_release);
+          (void)tm.Abort(w);
+        }
+      });
+      while (!waiter_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      ASSERT_EQ(tm.PreCommit(holder), Status::kSuccess);
+      waiter.join();
+      EXPECT_TRUE(waiter_ok.load(std::memory_order_acquire));
+    }
+
+    // Verify AB/BA deadlock wounds one participant cleanly with PageManager
+    // wired (exercising NotifyTableTailWaiters outside transaction_table_lock).
+    const RowPosition rp_a{32, 0};
+    const RowPosition rp_b{33, 0};
+    Transaction t1 = tm.Begin();
+    Transaction t2 = tm.Begin();
+    ASSERT_TRUE(t1.AddWriteSet(rp_a));
+    ASSERT_TRUE(t2.AddWriteSet(rp_b));
+
+    std::atomic<bool> t1_got_b{false};
+    std::atomic<bool> t2_got_a{false};
+    std::thread th1([&] {
+      if (t1.AddWriteSet(rp_b)) {
+        t1_got_b.store(true, std::memory_order_release);
+        (void)tm.Abort(t1);
+      } else {
+        (void)tm.Abort(t1);
+      }
+    });
+    std::thread th2([&] {
+      if (t2.AddWriteSet(rp_a)) {
+        t2_got_a.store(true, std::memory_order_release);
+        (void)tm.Abort(t2);
+      } else {
+        (void)tm.Abort(t2);
+      }
+    });
+    th1.join();
+    th2.join();
+
+    EXPECT_NE(t1_got_b.load(std::memory_order_acquire),
+              t2_got_a.load(std::memory_order_acquire));
+    ASSERT_EQ(logger_holder->WaitForDurable(logger_holder->BufferedLSN()),
+              Status::kSuccess);
+  }
+  pm->CloseDatabaseFile();
+  pm.reset();
+  RemoveLogAndSegments(log_name);
+  std::error_code ec;
+  std::filesystem::remove(db_name, ec);
+  std::filesystem::remove(db_name + ".lock", ec);
 }
 
 }  // namespace

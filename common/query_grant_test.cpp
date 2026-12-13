@@ -254,4 +254,40 @@ TEST(QueryGrantTest, SpillableQueryReclaimHookSignalsAndReturnsUnusedGrant) {
   b.ResetForTest(0);
 }
 
+TEST(QueryGrantTest, ActiveWaitersStayZeroOnFastPathAndWakeUnderContention) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/1000, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+
+  auto fast = coord.AcquireGrant(600, 600, /*wait_timeout_ms=*/50);
+  ASSERT_TRUE(fast.HasValue());
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+
+  auto zero_timeout = coord.AcquireGrant(500, 500, /*wait_timeout_ms=*/0);
+  EXPECT_FALSE(zero_timeout.HasValue());
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+
+  std::atomic<bool> acquired{false};
+  std::thread waiter([&] {
+    auto g = coord.AcquireGrant(500, 500, /*wait_timeout_ms=*/5000);
+    if (g.HasValue()) {
+      acquired.store(true, std::memory_order_release);
+      g.Value().ReleaseGrant();
+    }
+  });
+  for (int i = 0; i < 200 && b.ActiveReleaseWaiters() == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  fast.Value().ReleaseGrant();
+  waiter.join();
+
+  EXPECT_TRUE(acquired.load(std::memory_order_acquire));
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+}
+
 }  // namespace tinylamb

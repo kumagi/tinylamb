@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "common/container_util.hpp"
 #include "common/exception_status.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
@@ -357,7 +358,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     try {
       newly_reserved.reserve(needed_blocks);
       plan.reserve(needed_blocks + 1);
-      seg.blocks.reserve(seg.blocks.size() + needed_blocks);
+      ReserveGeometric(seg.blocks, needed_blocks);
     } catch (const std::bad_alloc&) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "spill store append plan allocation failed");
@@ -511,7 +512,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     }
     SegmentState& seg = it->second;
     try {
-      seg.blocks.reserve(seg.blocks.size() + newly_reserved.size());
+      ReserveGeometric(seg.blocks, newly_reserved.size());
       seg.blocks.insert(seg.blocks.end(), newly_reserved.begin(),
                         newly_reserved.end());
     } catch (const std::bad_alloc&) {

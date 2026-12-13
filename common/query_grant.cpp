@@ -460,11 +460,17 @@ QueryMemoryCoordinator::QueryMemoryCoordinator(ProcessMemoryBudget* budget)
     : budget_(budget) {
   if (budget_ != nullptr) {
     std::weak_ptr<ReleaseSignal> weak_signal = signal_;
-    release_listener_id_ = budget_->RegisterReleaseListener([weak_signal] {
-      if (const auto sig = weak_signal.lock()) {
-        sig->cv.notify_all();
-      }
-    });
+    release_listener_id_ = budget_->RegisterReleaseListener(
+        [weak_signal] {
+          if (const auto sig = weak_signal.lock()) {
+            sig->epoch.fetch_add(1, std::memory_order_acq_rel);
+            {
+              std::scoped_lock lk(sig->mu);
+            }
+            sig->cv.notify_all();
+          }
+        },
+        /*only_when_waiters_active=*/true);
   }
 }
 
@@ -505,10 +511,13 @@ uint64_t QueryMemoryCoordinator::WaitTimeoutMsFromEnv() noexcept {
 }
 
 void QueryMemoryCoordinator::NotifyReleased() {
-  // The wake-up is pure: waiters re-run their reservation attempt when they
-  // resume, and there is no state mutated under mu_ for them to observe.
-  // Notifying while holding mu_ only made every woken waiter block again on
-  // this same mutex.
+  // Bump epoch and synchronize with sig->mu so a waiter between try_once() and
+  // cv.wait_for() cannot miss this notification, while notifying outside mu
+  // avoids immediately re-blocking woken waiters on the mutex.
+  signal_->epoch.fetch_add(1, std::memory_order_acq_rel);
+  {
+    std::scoped_lock lk(signal_->mu);
+  }
   signal_->cv.notify_all();
 }
 
@@ -580,9 +589,38 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
         static_cast<uint64_t>(std::max<int64_t>(0, waited)));
   }
 
-  std::unique_lock<std::mutex> lk(mu_);
+  if (timeout == 0) {
+    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+    return StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "timed out after " +
+            std::to_string(std::max<int64_t>(0, waited) / 1'000'000) +
+            "ms waiting for memory grant of at least " +
+            std::to_string(min_bytes > 0 ? min_bytes : target_max) +
+            " bytes from pool 'query' (pool_max=" +
+            std::to_string(pool_ceiling) + ", soft_limit=" +
+            std::to_string(budget_ != nullptr ? budget_->SoftLimit() : 0) +
+            ")");
+  }
+
+  // Register as an active waiter BEFORE re-checking try_once() so any
+  // concurrent Release() either happened before our wait registration (making
+  // freed bytes visible to try_once()) or sees ActiveReleaseWaiters() > 0 and
+  // bumps sig->epoch + notifies sig->cv (eliminating lost wakeups).
+  ProcessMemoryBudget::ScopedReleaseWait wait_guard(budget_);
   const auto sig = signal_;  // keep the wake-up target alive across the wait
   while (true) {
+    const uint64_t seen_epoch = sig->epoch.load(std::memory_order_acquire);
+    if (try_once(&granted, &last_err)) {
+      const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+      return QueryMemoryGrant(
+          budget_, granted, /*limited=*/true,
+          static_cast<uint64_t>(std::max<int64_t>(0, waited)));
+    }
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(now - start)
@@ -592,17 +630,10 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     }
     const auto slice =
         std::chrono::milliseconds(std::min<uint64_t>(timeout - elapsed_ms, 10));
-    sig->cv.wait_for(lk, slice);
-    lk.unlock();
-    if (try_once(&granted, &last_err)) {
-      const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - start)
-                              .count();
-      return QueryMemoryGrant(
-          budget_, granted, /*limited=*/true,
-          static_cast<uint64_t>(std::max<int64_t>(0, waited)));
-    }
-    lk.lock();
+    std::unique_lock<std::mutex> lk(sig->mu);
+    sig->cv.wait_for(lk, slice, [&] {
+      return sig->epoch.load(std::memory_order_acquire) != seen_epoch;
+    });
   }
 
   const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(

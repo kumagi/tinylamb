@@ -716,8 +716,8 @@ class PageManager {
 
   mutable std::mutex eviction_mu_;
   std::deque<page_id_t> eviction_fifo_;
-  std::atomic<size_t> resident_bytes_{0};
-  std::atomic<uint64_t> row_chain_epoch_{0};
+  alignas(64) std::atomic<size_t> resident_bytes_{0};
+  alignas(64) std::atomic<uint64_t> row_chain_epoch_{0};
   std::atomic<size_t> resident_emergency_bytes_{0};
   std::atomic<size_t> resident_untracked_bytes_{0};
   std::atomic<size_t> test_buffer_pool_limit_bytes_{0};
@@ -785,7 +785,7 @@ class PageManager {
   std::condition_variable lsm_stream_cv_;
   mutable std::atomic<uint64_t> next_lsm_run_id_{1};
   mutable LsmBlockCache lsm_cache_;
-  mutable std::atomic<size_t> total_lsm_mem_bytes_{0};
+  alignas(64) mutable std::atomic<size_t> total_lsm_mem_bytes_{0};
   mutable std::atomic<size_t> total_committed_lsm_mem_bytes_{0};
   mutable std::atomic<size_t> total_lsm_mem_emergency_bytes_{0};
   mutable std::atomic<size_t> total_lsm_mem_untracked_bytes_{0};
@@ -796,10 +796,10 @@ class PageManager {
 
   static constexpr size_t kCompactionPersistOpsThreshold = 131072;
 
-  std::atomic<txn_id_t> max_committed_txn_id_{0};
+  alignas(64) std::atomic<txn_id_t> max_committed_txn_id_{0};
   // Largest commit end passed to commit reflection; see NoteCommitReflected.
-  std::atomic<lsn_t> max_reflected_commit_end_{0};
-  std::atomic<size_t> unpersisted_committed_ops_{0};
+  alignas(64) std::atomic<lsn_t> max_reflected_commit_end_{0};
+  alignas(64) std::atomic<size_t> unpersisted_committed_ops_{0};
   mutable std::mutex compaction_cb_mu_;
   std::function<void()> compaction_cb_;
   mutable std::mutex durable_waiter_mu_;
@@ -813,9 +813,9 @@ class PageManager {
   mutable std::shared_mutex stub_install_mu_;
   std::unordered_map<page_id_t, lsn_t> recovery_destroy_floors_;
 
-  mutable std::atomic<uint64_t> cache_hits_{0};
-  mutable std::atomic<uint64_t> cache_misses_{0};
-  mutable std::atomic<uint64_t> evicted_faultins_{0};
+  alignas(64) mutable std::atomic<uint64_t> cache_hits_{0};
+  alignas(64) mutable std::atomic<uint64_t> cache_misses_{0};
+  alignas(64) mutable std::atomic<uint64_t> evicted_faultins_{0};
 
   struct TailReservation {
     txn_id_t owner{0};

@@ -76,15 +76,20 @@ TEST(QueryParallelismBudgetTest,
      MixedWorkUsesRequestParallelismBeforeAnalyticTeams) {
   std::atomic<size_t> pending{4}, reads{1};
   ScopedQueryParallelismBudget budget(&pending, 8, &reads);
-  EXPECT_EQ(QueryParallelWorkerLimit(8), 1U);
+  // 3 writers + 1 read across 8 slots -> (8 - 3) / 1 = 5.
+  EXPECT_EQ(QueryParallelWorkerLimit(8), 5U);
   pending.store(16);
   EXPECT_EQ(QueryParallelWorkerLimit(8), 1U);
   pending.store(1);
   EXPECT_EQ(QueryParallelWorkerLimit(8), 8U);
   pending.store(2);
-  EXPECT_EQ(QueryParallelWorkerLimit(8), 1U);
+  // 1 writer + 1 read across 8 slots -> (8 - 1) / 1 = 7.
+  EXPECT_EQ(QueryParallelWorkerLimit(8), 7U);
   reads.store(2);
   EXPECT_EQ(QueryParallelWorkerLimit(8), 4U);
+  pending.store(4);
+  // 2 writers + 2 reads across 8 slots -> (8 - 2) / 2 = 3.
+  EXPECT_EQ(QueryParallelWorkerLimit(8), 3U);
   EXPECT_EQ(QueryParallelWorkerLimit(2), 2U);
 }
 

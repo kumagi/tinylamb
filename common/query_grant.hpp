@@ -228,11 +228,12 @@ class QueryMemoryCoordinator {
   // the duration of the wait (the coordinator itself must still outlive any
   // waiter -- unchanged contract, mu_ stays a member).
   struct ReleaseSignal {
+    std::mutex mu;
     std::condition_variable cv;
+    std::atomic<uint64_t> epoch{0};
   };
 
   ProcessMemoryBudget* budget_;
-  std::mutex mu_;
   std::shared_ptr<ReleaseSignal> signal_{std::make_shared<ReleaseSignal>()};
   uint64_t release_listener_id_{0};
 };

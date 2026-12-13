@@ -70,12 +70,12 @@ struct OocTelemetrySnapshot {
 // instance via OocQueryScope so EXPLAIN ANALYZE reports exact per-query OOC
 // counters even when other queries run concurrently.
 struct OocQueryMetrics {
-  std::atomic<size_t> op_peak_bytes{0};
-  std::atomic<uint64_t> spill_bytes{0};
+  alignas(64) std::atomic<size_t> op_peak_bytes{0};
+  alignas(64) std::atomic<uint64_t> spill_bytes{0};
   std::atomic<uint64_t> spill_ops{0};
-  std::atomic<uint32_t> max_partition_depth{0};
+  alignas(64) std::atomic<uint32_t> max_partition_depth{0};
   std::atomic<uint64_t> skew_fallbacks{0};
-  std::atomic<uint64_t> reclaim_calls{0};
+  alignas(64) std::atomic<uint64_t> reclaim_calls{0};
   std::atomic<uint64_t> reclaim_bytes{0};
 
   void RecordOperatorPeakBytes(size_t bytes) noexcept;
@@ -358,6 +358,20 @@ class ProcessMemoryBudget {
                                ReclaimRecency recency = {});
   void UnregisterReclaimHook(uint64_t hook_id);
 
+  // Parsed pool budget configuration computed from environment variables.
+  // Exposed so unit tests can verify limit/floor invariants directly.
+  struct PoolBudgetConfig {
+    size_t limit{0};
+    size_t storage_limit{0};
+    size_t columnar_limit{0};
+    size_t storage_floor{0};
+    size_t columnar_floor{0};
+    size_t query_floor{0};
+    size_t tx_floor{0};
+    size_t emergency_limit{0};
+  };
+  [[nodiscard]] static PoolBudgetConfig ComputeConfigFromEnv() noexcept;
+
   // Release listener registration (used by QueryMemoryCoordinator wakeup).
   // Callbacks run synchronously on the thread that releases budgeted memory.
   // UnregisterReleaseListener removes the entry from future invocations but
@@ -365,8 +379,46 @@ class ProcessMemoryBudget {
   // callback must not capture the registrant's `this`; capture a weak_ptr or
   // otherwise keep the callback valid independent of the owner's lifetime
   // (see QueryMemoryCoordinator's weak_signal capture in query_grant.cpp).
-  uint64_t RegisterReleaseListener(ReleaseNotifyCallback cb);
+  // When `only_when_waiters_active` is true, Release() skips invoking this
+  // listener entirely while ActiveReleaseWaiters() == 0.
+  uint64_t RegisterReleaseListener(ReleaseNotifyCallback cb,
+                                   bool only_when_waiters_active = false);
   void UnregisterReleaseListener(uint64_t listener_id);
+
+  // Tracks threads actively waiting in QueryMemoryCoordinator::AcquireGrant so
+  // ProcessMemoryBudget::Release() skips release-listener dispatch on the
+  // common no-waiter path without risking lost wakeups.
+  void BeginReleaseWait() noexcept {
+    active_waiters_.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
+  void EndReleaseWait() noexcept {
+    active_waiters_.fetch_sub(1, std::memory_order_release);
+  }
+  [[nodiscard]] uint32_t ActiveReleaseWaiters() const noexcept {
+    return active_waiters_.load(std::memory_order_acquire);
+  }
+  class ScopedReleaseWait {
+   public:
+    explicit ScopedReleaseWait(ProcessMemoryBudget* budget) noexcept
+        : budget_(budget) {
+      if (budget_ != nullptr) {
+        budget_->BeginReleaseWait();
+      }
+    }
+    ScopedReleaseWait(const ScopedReleaseWait&) = delete;
+    ScopedReleaseWait& operator=(const ScopedReleaseWait&) = delete;
+    ScopedReleaseWait(ScopedReleaseWait&&) = delete;
+    ScopedReleaseWait& operator=(ScopedReleaseWait&&) = delete;
+    ~ScopedReleaseWait() {
+      if (budget_ != nullptr) {
+        budget_->EndReleaseWait();
+      }
+    }
+
+   private:
+    ProcessMemoryBudget* budget_{nullptr};
+  };
 
   void ReserveForced(MemoryPoolKind pool, size_t bytes) noexcept;
   void Release(MemoryPoolKind pool, size_t bytes) noexcept;
@@ -403,6 +455,8 @@ class ProcessMemoryBudget {
   void ResetForTest(size_t limit_bytes, size_t storage_limit_bytes = 0,
                     size_t columnar_limit_bytes = 0,
                     bool check_rss_pressure = false) noexcept;
+  void ApplyConfigForTest(const PoolBudgetConfig& cfg,
+                          bool check_rss_pressure = false) noexcept;
 
   // Default directory for large temporary spill files when TINYLAMB_TEMP is
   // unset. Callers creating disk-backed DBs can register their DB directory so
@@ -453,7 +507,8 @@ class ProcessMemoryBudget {
   // counters (unlike ResetForTest), so a fuzzer can shrink or grow the
   // buffer pool while databases are open and keep the cap across a
   // crash-reopen (recovery then runs under the same cap).  `0` restores the
-  // documented default (`min(4 GiB, limit / 4)` / `min(8 GiB, limit / 2)`).
+  // proportional default (`limit / 4` / `limit / 2`, or `4 GiB` / `8 GiB`
+  // when unlimited).
   void SetStoragePoolLimitForTest(size_t bytes) noexcept;
   void SetColumnarPoolLimitForTest(size_t bytes) noexcept;
   // If `countdown` > 0, the `countdown`-th reservation / spill I/O call
@@ -498,9 +553,12 @@ class ProcessMemoryBudget {
   struct ReleaseListenerEntry {
     uint64_t id{0};
     ReleaseNotifyCallback cb;
+    bool only_when_waiters_active{false};
   };
 
-  std::atomic<size_t> limit_{kDefaultLimitBytes};
+  // Read-mostly configuration atomics grouped away from hot write counters to
+  // eliminate cross-core false sharing.
+  alignas(64) std::atomic<size_t> limit_{kDefaultLimitBytes};
   std::atomic<size_t> storage_limit_{size_t{4} << 30};
   std::atomic<size_t> columnar_limit_{0};
   std::atomic<size_t> storage_floor_{0};
@@ -512,33 +570,47 @@ class ProcessMemoryBudget {
   // yet never spams the query hot path.
   mutable std::atomic<bool> tx_floor_clamp_warned_{false};
   std::atomic<size_t> emergency_limit_{size_t{64} << 20};
-  std::atomic<size_t> emergency_used_{0};
-  std::atomic<size_t> storage_used_{0};
-  std::atomic<size_t> columnar_used_{0};
-  std::atomic<size_t> query_used_{0};
-  std::atomic<size_t> tx_used_{0};
-  std::atomic<size_t> total_used_{0};
-  std::atomic<size_t> storage_peak_{0};
-  std::atomic<size_t> columnar_peak_{0};
-  std::atomic<size_t> query_peak_{0};
-  std::atomic<size_t> tx_peak_{0};
-  std::atomic<size_t> total_peak_{0};
   std::atomic<bool> check_rss_pressure_{true};
-  mutable std::atomic<uint64_t> last_rss_bytes_{0};
+  std::atomic<size_t> op_memory_override_bytes_{0};
+  std::atomic<bool> always_spill_enabled_{false};
+  std::atomic<size_t> temp_limit_bytes_{0};
+  std::atomic<uint64_t> inject_memory_fail_countdown_{0};
+  std::atomic<uint64_t> inject_spill_io_fail_countdown_{0};
+
+  // Hot mutable pool usage and peak counters separated onto distinct 64-byte
+  // cache lines so parallel operators updating different pools do not bounce
+  // cache lines across cores.
+  alignas(64) std::atomic<size_t> storage_used_{0};
+  alignas(64) std::atomic<size_t> columnar_used_{0};
+  alignas(64) std::atomic<size_t> query_used_{0};
+  alignas(64) std::atomic<size_t> tx_used_{0};
+  alignas(64) std::atomic<size_t> total_used_{0};
+  alignas(64) std::atomic<size_t> emergency_used_{0};
+  alignas(64) std::atomic<size_t> temp_bytes_used_{0};
+  alignas(64) std::atomic<size_t> storage_peak_{0};
+  alignas(64) std::atomic<size_t> columnar_peak_{0};
+  alignas(64) std::atomic<size_t> query_peak_{0};
+  alignas(64) std::atomic<size_t> tx_peak_{0};
+  alignas(64) std::atomic<size_t> total_peak_{0};
+
+  // Hot RSS sampling tick isolated from the infrequently updated cached RSS
+  // values so SampledRssBytes() fast paths stay read-only on last_rss_bytes_.
+  alignas(64) mutable std::atomic<uint64_t> rss_sample_tick_{0};
+  alignas(64) mutable std::atomic<uint64_t> last_rss_bytes_{0};
+  mutable std::atomic<int64_t> last_rss_ns_{0};
   mutable std::atomic<uint64_t> peak_rss_bytes_{0};
   mutable std::atomic<uint64_t> peak_unaccounted_rss_bytes_{0};
-  mutable std::atomic<uint64_t> rss_sample_tick_{0};
-  mutable std::atomic<int64_t> last_rss_ns_{0};
 
-  mutable std::mutex hooks_mu_;
+  alignas(64) mutable std::mutex hooks_mu_;
   uint64_t next_hook_id_{1};
   std::vector<ReclaimHookEntry> reclaim_hooks_;
   std::vector<ReleaseListenerEntry> release_listeners_;
   // Copy-on-write snapshot of the (filtered, non-null) release listeners so
-  // Release() stays off hooks_mu_: an atomic counter short-circuits the empty
-  // case and the shared_ptr load never contends with hook registration or
-  // fails the way a try_lock did (dropped notifications cost waiters a full
-  // poll slice).  Published only under hooks_mu_.
+  // Release() stays off hooks_mu_: active_waiters_ and
+  // unconditional_release_listener_count_ short-circuit the common no-waiter
+  // path before loading release_view_. Published only under hooks_mu_.
+  alignas(64) std::atomic<uint32_t> active_waiters_{0};
+  alignas(64) std::atomic<uint64_t> unconditional_release_listener_count_{0};
   std::atomic<uint64_t> release_listener_count_{0};
 #if defined(__cpp_lib_atomic_shared_ptr) && \
     __cpp_lib_atomic_shared_ptr >= 201711L
@@ -548,13 +620,7 @@ class ProcessMemoryBudget {
   std::shared_ptr<const std::vector<ReleaseListenerEntry>> release_view_;
 #endif
 
-  std::atomic<size_t> op_memory_override_bytes_{0};
-  std::atomic<bool> always_spill_enabled_{false};
-  std::atomic<size_t> temp_limit_bytes_{0};
-  std::atomic<size_t> temp_bytes_used_{0};
-  std::atomic<uint64_t> inject_memory_fail_countdown_{0};
-  std::atomic<uint64_t> inject_spill_io_fail_countdown_{0};
-  OocQueryMetrics telemetry_{};
+  alignas(64) OocQueryMetrics telemetry_{};
 };
 
 class ScopedReclaimHook {

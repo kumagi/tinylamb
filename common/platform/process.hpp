@@ -18,6 +18,7 @@
 #define TINYLAMB_COMMON_PLATFORM_PROCESS_HPP
 
 #include <cerrno>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -40,14 +41,22 @@ char** Environment();
 int GetPid();
 
 // Portable environment mutation (setenv/unsetenv on POSIX, _putenv_s +
-// SetEnvironmentVariableA on Windows).
+// SetEnvironmentVariableA on Windows). Each successful mutation bumps
+// EnvGeneration() so per-thread env caches stay consistent.
 int SetEnv(const char* name, const char* value, int overwrite = 1);
 int UnsetEnv(const char* name);
 
-// Reads the current process environment under the process-environment lock and
-// returns a thread-local copy so concurrent SetEnv/UnsetEnv calls on other
-// threads cannot invalidate the returned pointer. Calling GetEnv again for the
-// same `name` on the same thread overwrites that thread's cached copy.
+// Monotonic counter incremented on every SetEnv/UnsetEnv call (starts at 1).
+// Callers may cache parsed environment flags alongside the observed generation
+// and re-read only when EnvGeneration() changes.
+uint64_t EnvGeneration() noexcept;
+
+// Reads the current process environment (using a generation-stamped
+// thread-local cache that avoids ProcessEnvironmentMutex and environ scans
+// when EnvGeneration() has not changed) and returns a thread-local copy so
+// concurrent SetEnv/UnsetEnv calls on other threads cannot invalidate the
+// returned pointer. Calling GetEnv again for the same `name` on the same
+// thread overwrites that thread's cached copy.
 const char* GetEnv(const char* name);
 
 // Owned-string variant of GetEnv, safe across all subsequent env reads/writes.
