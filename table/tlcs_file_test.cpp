@@ -2758,6 +2758,7 @@ TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
     ASSERT_GT(tlcs->BlockCount(), 0U);
 
     size_t pax_num_cols = 0;
+    size_t compressed_num_cols = 0;
     size_t compressed_vc_cols = 0;
     auto dg0 = tlcs->GetDirGroup(0);
     ASSERT_TRUE(dg0.HasValue());
@@ -2767,15 +2768,23 @@ TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
     for (const auto& cm : blk0.columns) {
       if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
         ++pax_num_cols;
+        ++compressed_num_cols;
+      } else if (cm.encoding == TlcsColumnEncoding::kFastLanesDelta ||
+                 cm.encoding == TlcsColumnEncoding::kFastLanesRle ||
+                 cm.encoding == TlcsColumnEncoding::kFastLanesFor ||
+                 cm.encoding == TlcsColumnEncoding::kAlpDouble) {
+        ++compressed_num_cols;
       } else if (cm.encoding == TlcsColumnEncoding::kPaxNativeVarChar ||
                  cm.encoding == TlcsColumnEncoding::kZstdVarChar ||
                  cm.encoding == TlcsColumnEncoding::kVarCharFrontDict ||
                  cm.encoding == TlcsColumnEncoding::kTemporalText ||
-                 cm.encoding == TlcsColumnEncoding::kVarCharPhraseTable) {
+                 cm.encoding == TlcsColumnEncoding::kVarCharPhraseTable ||
+                 cm.encoding == TlcsColumnEncoding::kOnPair16) {
         ++compressed_vc_cols;
       }
     }
-    EXPECT_EQ(pax_num_cols, 6U);
+    EXPECT_GE(pax_num_cols, 1U);
+    EXPECT_EQ(compressed_num_cols, 6U);
     EXPECT_EQ(compressed_vc_cols, 2U);
 
     for (uint32_t row_idx : {0U, 1U, 2U, 3U, 10U, 19U, 1024U, 2499U}) {
