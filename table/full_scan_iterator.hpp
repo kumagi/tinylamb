@@ -392,6 +392,8 @@ class FullScanIterator : public IteratorBase {
   // Pins `page_id` with a shared latch. On failure records the status, leaves
   // page_ empty, and returns false.
   [[nodiscard]] bool PinPage(page_id_t page_id);
+  void FlushMaterializeTelemetry() const noexcept;
+  void FlushRuntimeFilterRejections() const noexcept;
 
   const Table* table_;
   Transaction* txn_;
@@ -417,12 +419,16 @@ class FullScanIterator : public IteratorBase {
   // key_filter_ when set: a group covers the exact-set, min/max and Bloom
   // shapes uniformly, so the pre-decode peek below is one call either way.
   const RuntimeFilterGroup* runtime_filter_{nullptr};
+  mutable uint64_t pending_rf_rejected_{0};
   std::optional<slot_t> runtime_filter_column_;
   ValueType runtime_filter_type_{ValueType::kNull};
   struct ExtraRuntimeFilter {
     const RuntimeFilterGroup* group{nullptr};
     slot_t column{0};
-    bool operator==(const ExtraRuntimeFilter&) const = default;
+    mutable uint64_t pending_rejected{0};
+    bool operator==(const ExtraRuntimeFilter& rhs) const noexcept {
+      return group == rhs.group && column == rhs.column;
+    }
   };
   std::vector<ExtraRuntimeFilter> extra_runtime_filters_;
   std::vector<ExtraRuntimeFilter> varchar_runtime_filters_;
@@ -430,7 +436,11 @@ class FullScanIterator : public IteratorBase {
     const RuntimeFilterGroup* group{nullptr};
     std::vector<slot_t> columns;
     std::vector<uint8_t> case_insensitive;
-    bool operator==(const CompositeRuntimeFilter&) const = default;
+    mutable uint64_t pending_rejected{0};
+    bool operator==(const CompositeRuntimeFilter& rhs) const noexcept {
+      return group == rhs.group && columns == rhs.columns &&
+             case_insensitive == rhs.case_insensitive;
+    }
   };
   std::vector<CompositeRuntimeFilter> composite_runtime_filters_;
   mutable std::string composite_tuple_scratch_;
@@ -493,6 +503,8 @@ class FullScanIterator : public IteratorBase {
   page_id_t stub_decoded_pid_{0};
   std::shared_ptr<const std::vector<std::string>> stub_decoded_rows_;
   uint64_t advance_steps_{0};
+  mutable uint64_t local_materialized_rows_{0};
+  mutable uint64_t local_materialized_varchar_bytes_{0};
   mutable Status status_{Status::kSuccess};
 };
 

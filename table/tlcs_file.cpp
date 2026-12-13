@@ -165,11 +165,12 @@ void AdviseHugePages(void* ptr, size_t bytes) noexcept {
 #endif
 }
 
-// #1111 instrumentation: one count per block-column decode execution, so a
-// test can prove repeat encoded reads never re-decode.
-std::atomic<uint64_t> g_tlcs_decode_calls{0};
+// #1111 instrumentation: gated by `g_tlcs_telemetry_enabled` (default false)
+// so production parallel scans take zero mutexes and zero shared-atomic writes.
+alignas(64) std::atomic<bool> g_tlcs_telemetry_enabled{false};
+alignas(64) std::atomic<uint64_t> g_tlcs_decode_calls{0};
 
-std::mutex g_tlcs_col_access_mu;
+alignas(64) std::mutex g_tlcs_col_access_mu;
 TlcsFile::ColumnAccessTelemetry g_tlcs_col_access{};
 
 TlcsFile::ColumnAccessCounters& TelemetryBucketLocked(slot_t col) noexcept {
@@ -178,6 +179,9 @@ TlcsFile::ColumnAccessCounters& TelemetryBucketLocked(slot_t col) noexcept {
 }
 
 void RecordTlcsBlockDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
+  if (!g_tlcs_telemetry_enabled.load(std::memory_order_relaxed)) [[likely]] {
+    return;
+  }
   std::scoped_lock lk(g_tlcs_col_access_mu);
   auto& c = TelemetryBucketLocked(col);
   c.block_decode_calls += 1;
@@ -186,6 +190,9 @@ void RecordTlcsBlockDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
 }
 
 void RecordTlcsPointDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
+  if (!g_tlcs_telemetry_enabled.load(std::memory_order_relaxed)) [[likely]] {
+    return;
+  }
   std::scoped_lock lk(g_tlcs_col_access_mu);
   auto& c = TelemetryBucketLocked(col);
   c.point_decode_calls += 1;
@@ -194,10 +201,58 @@ void RecordTlcsPointDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
 }
 
 void RecordTlcsRawRegionRead(slot_t col, uint64_t bytes) noexcept {
+  if (!g_tlcs_telemetry_enabled.load(std::memory_order_relaxed)) [[likely]] {
+    return;
+  }
   std::scoped_lock lk(g_tlcs_col_access_mu);
   auto& c = TelemetryBucketLocked(col);
   c.raw_region_reads += 1;
   c.raw_region_bytes += bytes;
+}
+
+uint64_t CachedPhysicalMemoryBytes() noexcept {
+  static const uint64_t kPhysBytes = platform::PhysicalMemoryBytes();
+  return kPhysBytes;
+}
+
+std::optional<uint64_t> ParseStreamCacheEnvBytes() noexcept {
+  const char* env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_TLCS_STREAM_CACHE_BYTES");
+  if (env == nullptr || *env == '\0') {
+    return std::nullopt;
+  }
+  std::string_view text(env);
+  const size_t start = text.find_first_not_of(" \t\n\r\v\f");
+  if (start == std::string_view::npos) {
+    return std::nullopt;
+  }
+  text.remove_prefix(start);
+  const size_t last = text.find_last_not_of(" \t\n\r\v\f");
+  text = text.substr(0, last + 1);
+  if (text.starts_with('+')) {
+    text.remove_prefix(1);
+  }
+  uint64_t parsed = 0;
+  const auto [end, err] =
+      std::from_chars(text.data(), text.data() + text.size(), parsed);
+  if (err == std::errc{} && end == text.data() + text.size()) {
+    return parsed;
+  }
+  return std::nullopt;
+}
+
+uint64_t ComputeMapOnlyCap(uint64_t budget_limit, uint64_t effective_col_max,
+                           std::optional<uint64_t> env_limit) noexcept {
+  const uint64_t pool_half = effective_col_max / 2;
+  const uint64_t mmap_cap = std::min(
+      pool_half, env_limit.value_or(TlcsFile::kDefaultResidentMmapLimitBytes));
+  if (env_limit.has_value() || budget_limit == 0) {
+    return mmap_cap;
+  }
+  // TLCS-04: do not clamp Tier-2 map-only mmap to kEagerResidentFileBytes
+  // (64 MiB); large files up to max(mmap_cap, budget_limit / 2) may use
+  // read-only mmap while staying paged and reclaimable.
+  return std::max<uint64_t>(mmap_cap, budget_limit / 2);
 }
 
 size_t DirCacheLimitBytes() noexcept {
@@ -3306,7 +3361,16 @@ TlcsFile::~TlcsFile() {
     }
     dir_cache_map_.clear();
     dir_cache_lru_.clear();
-    eager_dir_groups_.clear();
+    eager_dir_evicted_.store(true, std::memory_order_release);
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    eager_dir_groups_.reset();
+#else
+    {
+      std::unique_lock elk(eager_dir_mu_);
+      eager_dir_groups_.clear();
+    }
+#endif
     flat_page_to_block_.clear();
     page_to_block_.clear();
   }
@@ -3355,6 +3419,20 @@ TlcsFile::~TlcsFile() {
   }
 }
 
+void TlcsFile::SubStreamCacheBytes(size_t delta) const noexcept {
+  if (delta == 0) {
+    return;
+  }
+  size_t cur = stream_cache_bytes_.load(std::memory_order_relaxed);
+  while (cur > 0) {
+    const size_t next = cur > delta ? cur - delta : 0;
+    if (stream_cache_bytes_.compare_exchange_weak(
+            cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
 size_t TlcsFile::StreamBlockCacheLimitBytes() noexcept {
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_STREAM_CACHE") !=
       nullptr) {
@@ -3370,35 +3448,42 @@ size_t TlcsFile::StreamBlockCacheLimitBytes() noexcept {
   if (col_limit == 0) {
     return 0;
   }
-  // Default cap: 80% of physical RAM (cgroup-aware), bounded by the active
-  // kColumnar pool limit so OOC tests and explicit memory limits are always
-  // respected.
-  const uint64_t phys = platform::PhysicalMemoryBytes();
+  // Default cap: 80% of physical RAM (cgroup-aware, cached once per process),
+  // bounded by the active kColumnar pool limit so OOC tests and explicit
+  // memory limits are always respected.
+  const uint64_t phys = CachedPhysicalMemoryBytes();
   size_t cap = phys > 0 ? std::min<size_t>(
                               col_limit, static_cast<size_t>((phys / 5U) * 4U))
                         : col_limit;
-  if (const char* env =
-          ::tinylamb::platform::GetEnv("TINYLAMB_TLCS_STREAM_CACHE_BYTES");
-      env != nullptr && *env != '\0') {
-    std::string_view text(env);
-    const size_t start = text.find_first_not_of(" \t\n\r\v\f");
-    if (start != std::string_view::npos) {
-      text.remove_prefix(start);
-      const size_t last = text.find_last_not_of(" \t\n\r\v\f");
-      text = text.substr(0, last + 1);
-      if (text.starts_with('+')) {
-        text.remove_prefix(1);
-      }
-      uint64_t parsed = 0;
-      const auto [end, err] =
-          std::from_chars(text.data(), text.data() + text.size(), parsed);
-      if (err == std::errc{} && end == text.data() + text.size()) {
-        cap = static_cast<size_t>(
-            std::min<uint64_t>(parsed, static_cast<uint64_t>(col_limit)));
-      }
-    }
+  if (const auto parsed = ParseStreamCacheEnvBytes(); parsed.has_value()) {
+    cap = static_cast<size_t>(
+        std::min<uint64_t>(*parsed, static_cast<uint64_t>(col_limit)));
   }
   return cap;
+}
+
+size_t TlcsFile::EffectiveStreamBlockCacheLimitBytes() const noexcept {
+  if (stream_cache_disabled_from_env_) {
+    return 0;
+  }
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.AlwaysSpillEnabled()) {
+    return 0;
+  }
+  const size_t col_limit =
+      std::min(budget.ColumnarPoolLimit(),
+               budget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar));
+  if (col_limit == 0) {
+    return 0;
+  }
+  if (stream_cache_env_bytes_.has_value()) {
+    return static_cast<size_t>(std::min<uint64_t>(
+        *stream_cache_env_bytes_, static_cast<uint64_t>(col_limit)));
+  }
+  const uint64_t phys = CachedPhysicalMemoryBytes();
+  return phys > 0 ? std::min<size_t>(col_limit,
+                                     static_cast<size_t>((phys / 5U) * 4U))
+                  : col_limit;
 }
 
 size_t TlcsFile::EstimateDecodedChunkBytes(
@@ -3491,10 +3576,35 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
             evicted_group.reset();
           }
         }
+        const bool has_eager =
+            eager_dir_group_count_ > 0 &&
+            !eager_dir_evicted_.load(std::memory_order_acquire);
         if (freed + dir_freed < target_bytes &&
-            (!eager_dir_groups_.empty() || !flat_page_to_block_.empty() ||
+            (has_eager || !flat_page_to_block_.empty() ||
              !page_to_block_.empty())) {
-          dropped_eager.swap(eager_dir_groups_);
+          if (has_eager) {
+            eager_dir_evicted_.store(true, std::memory_order_release);
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+            for (size_t i = 0; i < eager_dir_group_count_; ++i) {
+              std::shared_ptr<const DirGroup> evicted =
+                  eager_dir_groups_[i].group.exchange(
+                      nullptr, std::memory_order_acq_rel);
+              if (evicted != nullptr) {
+                try {
+                  dropped_eager.push_back(std::move(evicted));
+                } catch (const std::bad_alloc&) {
+                  evicted.reset();
+                }
+              }
+            }
+#else
+            {
+              std::unique_lock elk(eager_dir_mu_);
+              dropped_eager.swap(eager_dir_groups_);
+            }
+#endif
+          }
           dropped_flat.swap(flat_page_to_block_);
           dropped_map.swap(page_to_block_);
           dir_freed += eager_dir_reserved_bytes_;
@@ -3535,9 +3645,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
           const size_t vb = it->second.bytes;
           stream_freed += vb;
           shard.bytes = shard.bytes > vb ? shard.bytes - vb : 0;
-          stream_cache_bytes_.fetch_sub(
-              std::min(vb, stream_cache_bytes_.load(std::memory_order_relaxed)),
-              std::memory_order_relaxed);
+          SubStreamCacheBytes(vb);
           auto extracted = shard.map.extract(it);
           try {
             dropped.push_back(std::move(extracted.mapped().chunk));
@@ -3646,12 +3754,27 @@ StatusOr<std::shared_ptr<const TlcsFile::DirGroup>> TlcsFile::GetDirGroup(
     return StatusError(StatusCode::kInvalidArgument,
                        "tlcs dir group index out of range");
   }
-  {
-    std::scoped_lock lk(dir_cache_mu_);
+  // Lock-free fast path for eager directory groups (immutable after open
+  // unless evicted once by reclaim).
+  if (group_idx < eager_dir_group_count_ &&
+      !eager_dir_evicted_.load(std::memory_order_acquire)) {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    if (std::shared_ptr<const DirGroup> grp =
+            eager_dir_groups_[group_idx].group.load(std::memory_order_acquire);
+        grp != nullptr) {
+      return grp;
+    }
+#else
+    std::shared_lock elk(eager_dir_mu_);
     if (group_idx < eager_dir_groups_.size() &&
         eager_dir_groups_[group_idx] != nullptr) {
       return eager_dir_groups_[group_idx];
     }
+#endif
+  }
+  {
+    std::scoped_lock lk(dir_cache_mu_);
     auto it = dir_cache_map_.find(group_idx);
     if (it != dir_cache_map_.end()) {
       dir_cache_lru_.splice(dir_cache_lru_.end(), dir_cache_lru_,
@@ -3667,10 +3790,6 @@ StatusOr<std::shared_ptr<const TlcsFile::DirGroup>> TlcsFile::GetDirGroup(
        (sizeof(BlockDirEntry) + column_count_ * sizeof(ColumnMeta)));
   const size_t cache_cap = DirCacheLimitBytes();
   std::scoped_lock lk(dir_cache_mu_);
-  if (group_idx < eager_dir_groups_.size() &&
-      eager_dir_groups_[group_idx] != nullptr) {
-    return eager_dir_groups_[group_idx];
-  }
   if (auto it = dir_cache_map_.find(group_idx); it != dir_cache_map_.end()) {
     dir_cache_lru_.splice(dir_cache_lru_.end(), dir_cache_lru_,
                           it->second.lru_it);
@@ -4584,12 +4703,13 @@ TlcsFile::GetOrComputeIntFrequencies(slot_t col, const Schema& schema,
   if (!narrow) {
     histogram->data.first_value = first;
   }
-  const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(
-             {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-              block_count_, 8}));
+  size_t workers = std::max<size_t>(1, ParallelWorkerCount(block_count_));
   ProcessMemoryCharge partial_charge{MemoryPoolKind::kColumnar};
-  if (!partial_charge.TryAdd(workers * n * sizeof(uint64_t))) {
+  while (workers > 1 &&
+         !partial_charge.TryAdd(workers * n * sizeof(uint64_t))) {
+    workers /= 2;
+  }
+  if (workers == 1 && !partial_charge.TryAdd(n * sizeof(uint64_t))) {
     return nullptr;
   }
   std::vector<std::vector<uint64_t>> partial(workers, std::vector<uint64_t>(n));
@@ -4702,10 +4822,7 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col_idx,
   }
 
   auto bounds = std::make_shared<std::vector<VarcharBlockBound>>(block_count_);
-  const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(
-             {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-              block_count_, size_t{16}}));
+  const size_t workers = std::max<size_t>(1, ParallelWorkerCount(block_count_));
   std::vector<Status> worker_status(workers, Status::kSuccess);
   std::atomic<uint32_t> next_b{0};
   const std::array<slot_t, 1> col_ids = {col_idx};
@@ -5515,7 +5632,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
     return StatusError(StatusCode::kInvalidArgument,
                        "tlcs decode invalid block index");
   }
-  g_tlcs_decode_calls.fetch_add(1, std::memory_order_relaxed);
+  if (g_tlcs_telemetry_enabled.load(std::memory_order_relaxed)) [[unlikely]] {
+    g_tlcs_decode_calls.fetch_add(1, std::memory_order_relaxed);
+  }
   ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, grp,
                    GetDirGroup(block_idx / dir_group_size_));
   const uint32_t lidx = block_idx % dir_group_size_;
@@ -5541,7 +5660,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   const size_t stream_cache_limit =
       (materialize_dict_ints && varchar_lengths_only.empty() &&
        varchar_rows.empty())
-          ? StreamBlockCacheLimitBytes()
+          ? EffectiveStreamBlockCacheLimitBytes()
           : 0;
   const bool use_stream_cache = stream_cache_limit > 0;
   std::vector<uint8_t> col_cache_hit(column_ids.size(), 0);
@@ -5561,6 +5680,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         std::scoped_lock lk(shard.mu);
         auto it = shard.map.find(key);
         if (it != shard.map.end()) {
+          if (std::next(it->second.lru_it) != shard.lru.end()) {
+            shard.lru.splice(shard.lru.end(), shard.lru, it->second.lru_it);
+          }
           hit = it->second.chunk;
         }
       }
@@ -6166,40 +6288,100 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         const bool seen = ((shard.seen_once[w1] & m1) != 0) &&
                           ((shard.seen_once[w2] & m2) != 0);
         if (!seen) {
+          // Periodic aging prevents Bloom filter saturation on large tables.
+          if (shard.seen_once_inserts >= 2048U) {
+            shard.seen_once.fill(0);
+            shard.seen_once_inserts = 0;
+          }
           shard.seen_once[w1] |= m1;
           shard.seen_once[w2] |= m2;
+          ++shard.seen_once_inserts;
         } else if (!shard.map.contains(key)) {
           admit = true;
         }
       }
       if (admit) {
         const size_t cbytes = EstimateDecodedChunkBytes(chunk);
-        if (cbytes > 0 &&
-            stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes <=
-                stream_cache_limit &&
-            ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
-                                                     cbytes)) {
-          auto cached = std::make_shared<DecodedColumnChunk>(chunk);
-          bool inserted = false;
-          {
-            std::scoped_lock lk(shard.mu);
-            if (!shard.map.contains(key) &&
-                stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes <=
-                    stream_cache_limit) {
-              shard.lru.push_back(key);
-              auto lru_it = std::prev(shard.lru.end());
-              shard.map.emplace(key,
-                                StreamCacheEntry{.chunk = std::move(cached),
-                                                 .bytes = cbytes,
-                                                 .lru_it = lru_it});
-              shard.bytes += cbytes;
-              stream_cache_bytes_.fetch_add(cbytes, std::memory_order_relaxed);
-              inserted = true;
+        if (cbytes > 0 && cbytes <= stream_cache_limit) {
+          // Evict cold LRU entries when full so newly hot blocks can enter
+          // instead of freezing the cache until global OOM reclaim.
+          if (stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes >
+              stream_cache_limit) {
+            size_t evicted_bytes = 0;
+            std::vector<std::shared_ptr<const DecodedColumnChunk>> dropped;
+            auto evict_from_shard = [&](StreamCacheShard& s, bool try_only) {
+              std::unique_lock<std::mutex> lk(s.mu, std::defer_lock);
+              if (try_only ? !lk.try_lock() : (lk.lock(), false)) {
+                return;
+              }
+              while (stream_cache_bytes_.load(std::memory_order_relaxed) +
+                             cbytes >
+                         stream_cache_limit &&
+                     !s.lru.empty()) {
+                const uint64_t vkey = s.lru.front();
+                s.lru.pop_front();
+                auto vit = s.map.find(vkey);
+                if (vit == s.map.end()) {
+                  continue;
+                }
+                const size_t vb = vit->second.bytes;
+                s.bytes = s.bytes > vb ? s.bytes - vb : 0;
+                SubStreamCacheBytes(vb);
+                evicted_bytes += vb;
+                auto extracted = s.map.extract(vit);
+                dropped.push_back(std::move(extracted.mapped().chunk));
+              }
+            };
+            evict_from_shard(shard, /*try_only=*/false);
+            for (size_t probe = 1;
+                 probe < kStreamCacheShards &&
+                 stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes >
+                     stream_cache_limit;
+                 ++probe) {
+              evict_from_shard(stream_cache_shards_[(sidx + probe) &
+                                                    (kStreamCacheShards - 1)],
+                               /*try_only=*/true);
+            }
+            dropped.clear();
+            if (evicted_bytes > 0) {
+              ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                                    evicted_bytes);
             }
           }
-          if (!inserted) {
-            ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                                  cbytes);
+          if (stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes <=
+                  stream_cache_limit &&
+              ProcessMemoryBudget::Global().TryReserve(
+                  MemoryPoolKind::kColumnar, cbytes)) {
+            std::shared_ptr<DecodedColumnChunk> cached;
+            if (allow_zero_copy_cache) {
+              cached = std::make_shared<DecodedColumnChunk>(std::move(chunk));
+              out->cached_columns[i] = cached;
+            } else {
+              cached = std::make_shared<DecodedColumnChunk>(chunk);
+            }
+            bool inserted = false;
+            {
+              std::scoped_lock lk(shard.mu);
+              if (!shard.map.contains(key) &&
+                  stream_cache_bytes_.load(std::memory_order_relaxed) +
+                          cbytes <=
+                      stream_cache_limit) {
+                shard.lru.push_back(key);
+                auto lru_it = std::prev(shard.lru.end());
+                shard.map.emplace(key,
+                                  StreamCacheEntry{.chunk = std::move(cached),
+                                                   .bytes = cbytes,
+                                                   .lru_it = lru_it});
+                shard.bytes += cbytes;
+                stream_cache_bytes_.fetch_add(cbytes,
+                                              std::memory_order_relaxed);
+                inserted = true;
+              }
+            }
+            if (!inserted) {
+              ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                                    cbytes);
+            }
           }
         }
       }
@@ -6723,14 +6905,21 @@ Status TlcsFile::ReadRowByPid(page_id_t pid, slot_t slot, const Schema& schema,
 }
 
 void TlcsFile::ResetDecodeCallsForTest() {
+  g_tlcs_telemetry_enabled.store(true, std::memory_order_release);
   g_tlcs_decode_calls.store(0, std::memory_order_relaxed);
 }
 
 uint64_t TlcsFile::DecodeCallsForTest() {
+  g_tlcs_telemetry_enabled.store(true, std::memory_order_release);
   return g_tlcs_decode_calls.load(std::memory_order_relaxed);
 }
 
+void TlcsFile::SetColumnAccessTelemetryEnabled(bool enabled) noexcept {
+  g_tlcs_telemetry_enabled.store(enabled, std::memory_order_release);
+}
+
 void TlcsFile::ResetColumnAccessTelemetry() noexcept {
+  g_tlcs_telemetry_enabled.store(true, std::memory_order_release);
   std::scoped_lock lk(g_tlcs_col_access_mu);
   g_tlcs_col_access = ColumnAccessTelemetry{};
 }
@@ -6738,6 +6927,12 @@ void TlcsFile::ResetColumnAccessTelemetry() noexcept {
 TlcsFile::ColumnAccessTelemetry TlcsFile::GetColumnAccessTelemetry() noexcept {
   std::scoped_lock lk(g_tlcs_col_access_mu);
   return g_tlcs_col_access;
+}
+
+uint64_t TlcsFile::ComputeMapOnlyCapForTest(
+    uint64_t budget_limit, uint64_t effective_col_max,
+    std::optional<uint64_t> env_limit) noexcept {
+  return ComputeMapOnlyCap(budget_limit, effective_col_max, env_limit);
 }
 
 uint64_t TlcsFile::CachedEncodedBlocksForTest() const {
@@ -6920,15 +7115,8 @@ std::shared_ptr<const platform::MemoryMap> TlcsFile::EnsureResidentMmap()
   const auto env_limit = ReadResidentMmapLimitBytes();
   const uint64_t mmap_cap =
       std::min(pool_half, env_limit.value_or(kDefaultResidentMmapLimitBytes));
-  const bool env_override = env_limit.has_value();
   const uint64_t map_only_cap =
-      env_override
-          ? mmap_cap
-          : (budget.Limit() == 0
-                 ? mmap_cap
-                 : std::min<uint64_t>(
-                       kEagerResidentFileBytes,
-                       std::max<uint64_t>(mmap_cap, budget.Limit() / 2)));
+      ComputeMapOnlyCap(budget.Limit(), effective_col_max, env_limit);
   if (mmap_cap == 0 || file_size_ > map_only_cap) {
     return nullptr;
   }
@@ -7204,13 +7392,9 @@ TlcsFile::BuildColumnCacheEntries(
   }
 
   const size_t nblocks = blk_ptrs.size();
-  const size_t workers =
-      (nblocks >= 4 && total_rows_ >= 65536)
-          ? std::min<size_t>(
-                nblocks,
-                std::max<size_t>(1, QueryParallelWorkerLimit(
-                                        std::thread::hardware_concurrency())))
-          : 1;
+  const size_t workers = (nblocks >= 4 && total_rows_ >= 65536)
+                             ? std::max<size_t>(1, ParallelWorkerCount(nblocks))
+                             : 1;
 
   struct WorkerSummary {
     std::vector<int64_t> counts;
@@ -8844,13 +9028,14 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     }
     std::scoped_lock dlk(file->dir_cache_mu_);
     file->eager_dir_reserved_bytes_ = est_eager_bytes;
-    file->eager_dir_groups_ = std::move(loaded_groups);
+    file->eager_dir_group_count_ = loaded_groups.size();
+    file->eager_dir_evicted_.store(false, std::memory_order_release);
     if (max_pid < kMaxFlatPageId) {
       file->flat_page_to_block_.assign(max_pid + 1,
                                        LSTableStore::kInvalidBlockIndex);
     }
     uint32_t bidx = 0;
-    for (const auto& grp : file->eager_dir_groups_) {
+    for (const auto& grp : loaded_groups) {
       for (const page_id_t pid : grp->pids) {
         if (pid < file->flat_page_to_block_.size()) {
           auto& index = file->flat_page_to_block_[pid];
@@ -8863,15 +9048,31 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
         ++bidx;
       }
     }
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+    file->eager_dir_groups_ =
+        std::make_unique<EagerDirSlot[]>(loaded_groups.size());
+    for (size_t i = 0; i < loaded_groups.size(); ++i) {
+      file->eager_dir_groups_[i].group.store(std::move(loaded_groups[i]),
+                                             std::memory_order_release);
+    }
+#else
+    file->eager_dir_groups_ = std::move(loaded_groups);
+#endif
   }
+
+  file->stream_cache_disabled_from_env_ =
+      (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_STREAM_CACHE") !=
+       nullptr);
+  file->stream_cache_env_bytes_ = ParseStreamCacheEnvBytes();
 
   // Decide whether to memory-map and expose a resident LSTableStore or stay
   // paged with bounded Pread I/O. Full resident LSTableStore materialization
   // stays bounded by `resident_cap`. Read-only `resident_mmap_` alone covers
-  // files up to `map_only_cap` (`min(kEagerResidentFileBytes, max(mmap_cap,
-  // budget.Limit() / 2))` without an env override, matching `tlcs_file.hpp`)
-  // and is dropped by `EvictDecodedCacheForReclaim` under memory pressure so
-  // large tables stay paged without faulting past `RssWarnLimit()`. Explicit
+  // files up to `map_only_cap` (`max(mmap_cap, budget.Limit() / 2)` without an
+  // env override, matching `tlcs_file.hpp`) and is dropped by
+  // `EvictDecodedCacheForReclaim` under memory pressure so large tables stay
+  // paged without faulting past `RssWarnLimit()`. Explicit
   // `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` overrides both.
   const uint64_t pool_half = effective_col_max / 2;
   const auto env_limit = ReadResidentMmapLimitBytes();
@@ -8882,13 +9083,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       env_override ? mmap_cap
                    : std::min<uint64_t>(mmap_cap, kEagerResidentFileBytes);
   const uint64_t map_only_cap =
-      env_override
-          ? mmap_cap
-          : (budget.Limit() == 0
-                 ? mmap_cap
-                 : std::min<uint64_t>(
-                       kEagerResidentFileBytes,
-                       std::max<uint64_t>(mmap_cap, budget.Limit() / 2)));
+      ComputeMapOnlyCap(budget.Limit(), effective_col_max, env_limit);
   if (expected_schema != nullptr && !budget.AlwaysSpillEnabled() &&
       mmap_cap > 0 && fsize > 0 && fsize <= map_only_cap) {
     auto mmap = std::make_shared<platform::MemoryMap>();

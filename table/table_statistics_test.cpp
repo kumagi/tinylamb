@@ -1576,4 +1576,49 @@ TEST_F(TableStatisticsTest, OversizedBytesValuesCompactAndSerialize) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(TableStatisticsTest,
+       EstimateSelectivity_SingleColumnRangeAndUsesEstimateRange) {
+  TransactionContext ctx = db_->BeginContext();
+  Schema sc("range_tbl",
+            {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(ctx, sc));
+  for (int64_t i = 0; i < 1000; ++i) {
+    ASSERT_SUCCESS(
+        table.Insert(ctx.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+  }
+  TableStatistics stats(sc);
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+
+  const auto bin = [](const Expression& l, BinaryOperation op,
+                      const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+  const Expression a_ge_100 =
+      bin(ColumnValueExp("a"), BinaryOperation::kGreaterThanEquals,
+          ConstantValueExp(Value(int64_t{100})));
+  const Expression a_lt_200 =
+      bin(ColumnValueExp("a"), BinaryOperation::kLessThan,
+          ConstantValueExp(Value(int64_t{200})));
+  const Expression b_eq_5 = bin(ColumnValueExp("b"), BinaryOperation::kEquals,
+                                ConstantValueExp(Value(int64_t{5})));
+  const Expression contradictory =
+      bin(bin(ColumnValueExp("a"), BinaryOperation::kGreaterThanEquals,
+              ConstantValueExp(Value(int64_t{500}))),
+          BinaryOperation::kAnd,
+          bin(ColumnValueExp("a"), BinaryOperation::kLessThanEquals,
+              ConstantValueExp(Value(int64_t{100}))));
+
+  const double between_sel = stats.EstimateSelectivity(
+      sc, bin(a_ge_100, BinaryOperation::kAnd, a_lt_200));
+  const double nested_and_sel = stats.EstimateSelectivity(
+      sc, bin(bin(b_eq_5, BinaryOperation::kAnd, a_ge_100),
+              BinaryOperation::kAnd, a_lt_200));
+  const double contra_sel = stats.EstimateSelectivity(sc, contradictory);
+
+  EXPECT_NEAR(between_sel, 0.10, 0.03);
+  EXPECT_NEAR(nested_and_sel, 0.01, 0.005);
+  EXPECT_DOUBLE_EQ(contra_sel, 0.0);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

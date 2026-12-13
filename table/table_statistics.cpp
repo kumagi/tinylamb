@@ -1154,63 +1154,268 @@ double EstimatePredicate(const TableStatistics& table,
   }
   const auto& binary = predicate->AsBinaryExpression();
   if (binary.Op() == BinaryOperation::kAnd) {
-    if (binary.Left()->ToString() == binary.Right()->ToString()) {
-      return EstimatePredicate(table, schema, binary.Left());
+    // Flatten nested AND conjuncts so single-column BETWEEN / range bounds
+    // separated by left-associative parsing (e.g. `a >= 1 AND b = 2 AND a <=
+    // 5`) are combined via ColumnStats::EstimateRange instead of min(left,
+    // right) or naive independence.
+    std::vector<Expression> conjuncts;
+    std::vector<Expression> stack;
+    stack.push_back(binary.Right());
+    stack.push_back(binary.Left());
+    while (!stack.empty()) {
+      Expression cur = std::move(stack.back());
+      stack.pop_back();
+      if (cur && cur->Type() == TypeTag::kBinaryExp &&
+          cur->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+        const auto& b = cur->AsBinaryExpression();
+        stack.push_back(b.Right());
+        stack.push_back(b.Left());
+      } else {
+        conjuncts.push_back(std::move(cur));
+      }
     }
-    const double left = EstimatePredicate(table, schema, binary.Left());
-    const double right = EstimatePredicate(table, schema, binary.Right());
-    const auto left_atom = ExtractAtomicPredicate(schema, binary.Left());
-    const auto right_atom = ExtractAtomicPredicate(schema, binary.Right());
-    if (left_atom && right_atom && left_atom->column >= 0 &&
-        left_atom->column == right_atom->column) {
-      if (left_atom->operation == BinaryOperation::kEquals) {
-        return ValueSatisfies(left_atom->value, right_atom->operation,
-                              right_atom->value)
-                   ? left
-                   : 0;
+
+    // Deduplicate identical conjuncts by textual representation.
+    std::vector<Expression> unique_conjuncts;
+    unique_conjuncts.reserve(conjuncts.size());
+    std::vector<std::string> seen_text;
+    seen_text.reserve(conjuncts.size());
+    for (auto& c : conjuncts) {
+      std::string text = c ? c->ToString() : std::string{};
+      if (std::ranges::find(seen_text, text) == seen_text.end()) {
+        seen_text.push_back(std::move(text));
+        unique_conjuncts.push_back(std::move(c));
       }
-      if (right_atom->operation == BinaryOperation::kEquals) {
-        return ValueSatisfies(right_atom->value, left_atom->operation,
-                              left_atom->value)
-                   ? right
-                   : 0;
-      }
-      // Predicates over one ordered column are correlated. The tighter bound
-      // is safer than pretending they are independent.
-      return std::min(left, right);
     }
-    const auto left_cos =
-        ExtractCosineDistanceBound(table, schema, binary.Left());
-    const auto right_cos =
-        ExtractCosineDistanceBound(table, schema, binary.Right());
-    if (left_cos && right_cos && left_cos->column == right_cos->column &&
-        left_cos->query == right_cos->query) {
-      if (std::isnan(left_cos->threshold) || std::isnan(right_cos->threshold)) {
-        return 0.0;
+    if (unique_conjuncts.size() == 1) {
+      return EstimatePredicate(table, schema, unique_conjuncts.front());
+    }
+
+    struct GroupedAtom {
+      AtomicColumnPredicate atom;
+      Expression expr;
+    };
+    std::vector<std::pair<int, std::vector<GroupedAtom>>> col_groups;
+    std::vector<std::pair<CosineDistanceBound, Expression>> cosine_conjuncts;
+    std::vector<Expression> other_conjuncts;
+
+    for (const Expression& conj : unique_conjuncts) {
+      if (auto atom = ExtractAtomicPredicate(schema, conj);
+          atom.has_value() && atom->column >= 0 &&
+          static_cast<size_t>(atom->column) < table.Columns()) {
+        auto it = std::ranges::find_if(
+            col_groups, [&](const auto& g) { return g.first == atom->column; });
+        if (it == col_groups.end()) {
+          col_groups.emplace_back(atom->column, std::vector<GroupedAtom>{});
+          it = std::prev(col_groups.end());
+        }
+        it->second.push_back(
+            GroupedAtom{.atom = std::move(*atom), .expr = conj});
+        continue;
       }
-      if (left_cos->is_upper_bound != right_cos->is_upper_bound) {
-        const CosineDistanceBound& hi =
-            left_cos->is_upper_bound ? *left_cos : *right_cos;
-        const CosineDistanceBound& lo =
-            left_cos->is_upper_bound ? *right_cos : *left_cos;
-        if (hi.threshold < lo.threshold ||
-            (hi.threshold == lo.threshold && (hi.is_strict || lo.is_strict)) ||
-            (hi.is_strict && hi.threshold <= 0.0) ||
-            (lo.is_strict && lo.threshold >= 2.0)) {
+      if (auto cos = ExtractCosineDistanceBound(table, schema, conj);
+          cos.has_value()) {
+        cosine_conjuncts.emplace_back(std::move(*cos), conj);
+        continue;
+      }
+      other_conjuncts.push_back(conj);
+    }
+
+    double total = 1.0;
+
+    for (const auto& [col, atoms] : col_groups) {
+      if (atoms.size() == 1) {
+        total *= EstimatePredicate(table, schema, atoms[0].expr);
+        continue;
+      }
+      // If any conjunct is equality on this column, check consistency against
+      // every other conjunct on the same column.
+      const auto eq_it = std::ranges::find_if(atoms, [](const GroupedAtom& a) {
+        return a.atom.operation == BinaryOperation::kEquals;
+      });
+      if (eq_it != atoms.end()) {
+        bool consistent = true;
+        for (const GroupedAtom& other : atoms) {
+          if (&other == &(*eq_it)) {
+            continue;
+          }
+          if (!ValueSatisfies(eq_it->atom.value, other.atom.operation,
+                              other.atom.value)) {
+            consistent = false;
+            break;
+          }
+        }
+        if (!consistent) {
           return 0.0;
         }
-        const double f_hi =
-            hi.stats->EstimateCosineRangeSelectivity(hi.query, hi.threshold);
-        const double f_lo =
-            lo.stats->EstimateCosineRangeSelectivity(lo.query, lo.threshold);
+        total *= EstimatePredicate(table, schema, eq_it->expr);
+        continue;
+      }
+
+      const ColumnStats& stats = table.Column(static_cast<size_t>(col));
+      std::optional<Value> lower;
+      bool lower_inc = true;
+      std::optional<Value> upper;
+      bool upper_inc = true;
+      bool any_range = false;
+      bool range_impossible = false;
+      std::vector<const GroupedAtom*> non_range_atoms;
+
+      for (const GroupedAtom& a : atoms) {
+        const BinaryOperation op = a.atom.operation;
+        const bool is_lower = op == BinaryOperation::kGreaterThan ||
+                              op == BinaryOperation::kGreaterThanEquals;
+        const bool is_upper = op == BinaryOperation::kLessThan ||
+                              op == BinaryOperation::kLessThanEquals;
+        if (!is_lower && !is_upper) {
+          non_range_atoms.push_back(&a);
+          continue;
+        }
+        any_range = true;
+        if (a.atom.value.IsNull()) {
+          return 0.0;
+        }
+        const std::optional<Value> coerced =
+            CoerceValue(a.atom.value, stats.Type());
+        if (!coerced) {
+          return 0.0;
+        }
+        if (is_lower) {
+          const bool inc = (op == BinaryOperation::kGreaterThanEquals);
+          if (!lower) {
+            lower = *coerced;
+            lower_inc = inc;
+          } else {
+            const int cmp = CompareForOrderBy(*coerced, *lower);
+            if (cmp > 0 || (cmp == 0 && !inc)) {
+              lower = *coerced;
+              lower_inc = inc;
+            }
+          }
+        } else {
+          const bool inc = (op == BinaryOperation::kLessThanEquals);
+          if (!upper) {
+            upper = *coerced;
+            upper_inc = inc;
+          } else {
+            const int cmp = CompareForOrderBy(*coerced, *upper);
+            if (cmp < 0 || (cmp == 0 && !inc)) {
+              upper = *coerced;
+              upper_inc = inc;
+            }
+          }
+        }
+      }
+
+      double col_sel = 1.0;
+      if (any_range) {
+        if (lower && upper) {
+          const int cmp = CompareForOrderBy(*upper, *lower);
+          if (cmp < 0 || (cmp == 0 && (!lower_inc || !upper_inc))) {
+            range_impossible = true;
+          }
+        }
+        if (range_impossible || table.Rows() == 0) {
+          return 0.0;
+        }
+        if (stats.Unmeasured()) {
+          col_sel = 1.0 / 3.0;
+        } else {
+          const double count =
+              stats.EstimateRange(lower, lower_inc, upper, upper_inc);
+          col_sel = ClampProbability(count / static_cast<double>(table.Rows()));
+        }
+      }
+      for (const GroupedAtom* other : non_range_atoms) {
+        col_sel =
+            std::min(col_sel, EstimatePredicate(table, schema, other->expr));
+      }
+      total *= col_sel;
+    }
+
+    // Group cosine distance bounds on the same (column, query).
+    std::vector<bool> cos_used(cosine_conjuncts.size(), false);
+    for (size_t i = 0; i < cosine_conjuncts.size(); ++i) {
+      if (cos_used[i]) {
+        continue;
+      }
+      cos_used[i] = true;
+      const auto& [first_cos, first_expr] = cosine_conjuncts[i];
+      if (std::isnan(first_cos.threshold)) {
+        return 0.0;
+      }
+      std::optional<CosineDistanceBound> lo_cos;
+      std::optional<CosineDistanceBound> hi_cos;
+      if (first_cos.is_upper_bound) {
+        hi_cos = first_cos;
+      } else {
+        lo_cos = first_cos;
+      }
+      size_t group_count = 1;
+      for (size_t j = i + 1; j < cosine_conjuncts.size(); ++j) {
+        if (cos_used[j]) {
+          continue;
+        }
+        const auto& other_cos = cosine_conjuncts[j].first;
+        if (other_cos.column == first_cos.column &&
+            other_cos.query == first_cos.query) {
+          cos_used[j] = true;
+          ++group_count;
+          if (std::isnan(other_cos.threshold)) {
+            return 0.0;
+          }
+          if (other_cos.is_upper_bound) {
+            if (!hi_cos || other_cos.threshold < hi_cos->threshold ||
+                (other_cos.threshold == hi_cos->threshold &&
+                 other_cos.is_strict)) {
+              hi_cos = other_cos;
+            }
+          } else {
+            if (!lo_cos || other_cos.threshold > lo_cos->threshold ||
+                (other_cos.threshold == lo_cos->threshold &&
+                 other_cos.is_strict)) {
+              lo_cos = other_cos;
+            }
+          }
+        }
+      }
+      if (group_count == 1) {
+        total *= EstimatePredicate(table, schema, first_expr);
+      } else if (lo_cos && hi_cos) {
+        if (hi_cos->threshold < lo_cos->threshold ||
+            (hi_cos->threshold == lo_cos->threshold &&
+             (hi_cos->is_strict || lo_cos->is_strict)) ||
+            (hi_cos->is_strict && hi_cos->threshold <= 0.0) ||
+            (lo_cos->is_strict && lo_cos->threshold >= 2.0)) {
+          return 0.0;
+        }
+        const double f_hi = hi_cos->stats->EstimateCosineRangeSelectivity(
+            hi_cos->query, hi_cos->threshold);
+        const double f_lo = lo_cos->stats->EstimateCosineRangeSelectivity(
+            lo_cos->query, lo_cos->threshold);
         if (std::isfinite(f_hi) && std::isfinite(f_lo)) {
-          return std::clamp(f_hi - f_lo, 0.0, 1.0);
+          total *= std::clamp(f_hi - f_lo, 0.0, 1.0);
+        } else {
+          total *= EstimatePredicate(table, schema, first_expr);
         }
       } else {
-        return std::min(left, right);
+        double best = 1.0;
+        for (size_t j = i; j < cosine_conjuncts.size(); ++j) {
+          if (cosine_conjuncts[j].first.column == first_cos.column &&
+              cosine_conjuncts[j].first.query == first_cos.query) {
+            best = std::min(
+                best,
+                EstimatePredicate(table, schema, cosine_conjuncts[j].second));
+          }
+        }
+        total *= best;
       }
     }
-    return ClampProbability(left * right);
+
+    for (const Expression& other : other_conjuncts) {
+      total *= EstimatePredicate(table, schema, other);
+    }
+    return ClampProbability(total);
   }
   if (binary.Op() == BinaryOperation::kOr) {
     const double left = EstimatePredicate(table, schema, binary.Left());

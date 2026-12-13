@@ -2938,5 +2938,63 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
+TEST(FunctionCallTest, RegexCacheEvictionUtf8SubstrOverflowAndLargeSplit) {
+  // Exercise >64 distinct regex patterns (hits + LRU eviction) and byte vs
+  // UTF-8 cache key separation on the same pattern text.
+  for (int i = 0; i < 80; ++i) {
+    const std::string pat = "^item_" + std::to_string(i) + "_[0-9]+$";
+    const std::string text = "item_" + std::to_string(i) + "_42";
+    auto m1 = ExecuteFunction(
+        "regexp_match", {Value(std::string{text}), Value(std::string{pat})});
+    auto m2 = ExecuteFunction(
+        "regexp_match", {Value(std::string{text}), Value(std::string{pat})});
+    ASSERT_TRUE(m1.HasValue()) << m1.GetStatus();
+    ASSERT_TRUE(m2.HasValue()) << m2.GetStatus();
+    EXPECT_EQ(m1.Value(), Value(int64_t{1}));
+    EXPECT_EQ(m2.Value(), Value(int64_t{1}));
+  }
+  auto utf8_ex = ExecuteFunction(
+      "regexp_extract", {Value("a\xC3\xA9z"), Value("."), Value(int64_t{2})});
+  auto byte_ex = ExecuteFunction(
+      "byte_regexp_extract",
+      {Value::Bytes("a\xC3\xA9z"), Value::Bytes("."), Value(int64_t{2})});
+  ASSERT_TRUE(utf8_ex.HasValue()) << utf8_ex.GetStatus();
+  ASSERT_TRUE(byte_ex.HasValue()) << byte_ex.GetStatus();
+  EXPECT_EQ(utf8_ex.Value(), Value("\xC3\xA9"));
+  EXPECT_EQ(byte_ex.Value(), Value::Bytes(std::string(1, '\xC3')));
+
+  // O(1)-space UTF-8 LENGTH and SUBSTR with huge length (no overflow).
+  const std::string utf8_text = "a\xC3\xA9\xE2\x9C\x93z";  // 4 code points
+  auto len_res = ExecuteFunction("length", {Value(std::string{utf8_text})});
+  auto sub_res = ExecuteFunction(
+      "substr", {Value(std::string{utf8_text}), Value(int64_t{2}),
+                 Value(std::numeric_limits<int64_t>::max())});
+  ASSERT_TRUE(len_res.HasValue()) << len_res.GetStatus();
+  ASSERT_TRUE(sub_res.HasValue()) << sub_res.GetStatus();
+  EXPECT_EQ(len_res.Value(), Value(int64_t{4}));
+  EXPECT_EQ(sub_res.Value(), Value("\xC3\xA9\xE2\x9C\x93z"));
+
+  // Large SPLIT & SPLIT_SUBSTR without O(s.size()) Value/string over-reserve.
+  std::string big_csv(131072, 'a');
+  big_csv.push_back(',');
+  big_csv.append(131072, 'b');
+  auto split_res =
+      ExecuteFunction("split", {Value(std::string{big_csv}), Value(",")});
+  auto split_sub_res = ExecuteFunction(
+      "split_substr",
+      {Value(std::string{big_csv}), Value(","), Value(int64_t{2})});
+  auto split_empty_delim =
+      ExecuteFunction("split", {Value(std::string{utf8_text}), Value("")});
+  ASSERT_TRUE(split_res.HasValue()) << split_res.GetStatus();
+  ASSERT_TRUE(split_sub_res.HasValue()) << split_sub_res.GetStatus();
+  ASSERT_TRUE(split_empty_delim.HasValue()) << split_empty_delim.GetStatus();
+  ASSERT_EQ(split_res.Value().ArrayElements().size(), 2U);
+  EXPECT_EQ(split_res.Value().ArrayElements()[0].AsStringView().size(),
+            131072U);
+  EXPECT_EQ(split_sub_res.Value().AsStringView().size(), 131072U);
+  ASSERT_EQ(split_empty_delim.Value().ArrayElements().size(), 4U);
+  EXPECT_EQ(split_empty_delim.Value().ArrayElements()[1], Value("\xC3\xA9"));
+}
+
 }  // namespace
 }  // namespace tinylamb

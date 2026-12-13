@@ -2552,8 +2552,6 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
             use_soa ? std::span<const Row>()
                     : std::span<const Row>(group_rows.data(), group_fill));
         // Encode this row group: for each column, append contiguous array.
-        footer.column_offsets.reserve(footer.column_offsets.size() +
-                                      static_cast<size_t>(footer.column_count));
         // Fused single-pass profile: every encoder input and footer-section
         // accumulator for this row group comes out of one row-major sweep
         // (no later stage re-walks Row objects).

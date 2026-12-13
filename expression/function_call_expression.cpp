@@ -41,6 +41,7 @@
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <list>
 #include <locale>
 #include <optional>
 #include <ostream>
@@ -100,6 +101,93 @@
 namespace tinylamb {
 
 namespace {
+
+// EXPR-02: Thread-local 64-entry LRU cache of compiled std::regex objects so
+// repeated REGEXP_* evaluations do not recompile the NFA on every row.
+class ThreadLocalRegexCache {
+ public:
+  static constexpr size_t kMaxEntries = 64;
+  static constexpr size_t kMaxCachedPatternBytes = 4096;
+
+  StatusOr<const std::regex*> GetOrCompile(
+      std::string_view pattern, bool byte_mode,
+      std::optional<std::regex>* uncached_storage) {
+    if (pattern.size() > kMaxCachedPatternBytes) {
+      ASSIGN_OR_RETURN(std::regex, compiled,
+                       byte_mode
+                           ? CompileCheckedRegex(std::string(pattern))
+                           : CompileCheckedUtf8Regex(std::string(pattern)));
+      uncached_storage->emplace(std::move(compiled));
+      return &(**uncached_storage);
+    }
+    const LookupKey lookup{pattern, byte_mode};
+    if (auto it = index_.find(lookup); it != index_.end()) {
+      if (it->second != lru_.begin()) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+      }
+      return &it->second->regex;
+    }
+    ASSIGN_OR_RETURN(std::regex, compiled,
+                     byte_mode ? CompileCheckedRegex(std::string(pattern))
+                               : CompileCheckedUtf8Regex(std::string(pattern)));
+    if (lru_.size() >= kMaxEntries) {
+      const auto& victim = lru_.back();
+      index_.erase(LookupKey{victim.pattern, victim.byte_mode});
+      lru_.pop_back();
+    }
+    lru_.push_front(Entry{.pattern = std::string(pattern),
+                          .byte_mode = byte_mode,
+                          .regex = std::move(compiled)});
+    auto front = lru_.begin();
+    index_.emplace(LookupKey{front->pattern, front->byte_mode}, front);
+    return &front->regex;
+  }
+
+ private:
+  struct Entry {
+    std::string pattern;
+    bool byte_mode{false};
+    std::regex regex;
+  };
+  struct LookupKey {
+    std::string_view pattern;
+    bool byte_mode{false};
+    bool operator==(const LookupKey&) const noexcept = default;
+  };
+  struct LookupHash {
+    size_t operator()(const LookupKey& k) const noexcept {
+      const size_t h = std::hash<std::string_view>{}(k.pattern);
+      return h ^ (static_cast<size_t>(k.byte_mode) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+
+  std::list<Entry> lru_;
+  std::unordered_map<LookupKey, std::list<Entry>::iterator, LookupHash> index_;
+};
+
+StatusOr<const std::regex*> GetCachedRegex(
+    std::string_view pattern, bool byte_mode,
+    std::optional<std::regex>* uncached_storage) {
+  thread_local ThreadLocalRegexCache cache;
+  return cache.GetOrCompile(pattern, byte_mode, uncached_storage);
+}
+
+std::optional<size_t> Utf8ByteOffsetOfCodePoint(std::string_view s,
+                                                size_t cp_idx) noexcept {
+  size_t cp = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if ((static_cast<unsigned char>(s[i]) & 0xC0U) != 0x80U) {
+      if (cp == cp_idx) {
+        return i;
+      }
+      ++cp;
+    }
+  }
+  if (cp == cp_idx) {
+    return s.size();
+  }
+  return std::nullopt;
+}
 
 std::string TruncateUtf8CodePoints(std::string_view s, size_t max_cps) {
   size_t cps = 0;
@@ -2225,19 +2313,44 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     offsets.push_back(s.size());
     return offsets;
   };
-  auto utf8_len = [&](std::string_view s) -> size_t {
-    return utf8_offsets(s).size() - 1;
-  };
-  auto utf8_substr = [&](std::string_view s, size_t start_cp,
-                         size_t count_cp) -> std::string {
-    const auto offsets = utf8_offsets(s);
-    const size_t total_cps = offsets.size() - 1;
-    if (start_cp >= total_cps) {
-      return "";
+  auto utf8_len = [](std::string_view s) noexcept -> size_t {
+    size_t count = 0;
+    for (const unsigned char c : s) {
+      count += static_cast<size_t>((c & 0xC0U) != 0x80U);
     }
-    const size_t end_cp = std::min(start_cp + count_cp, total_cps);
-    const size_t byte_start = offsets[start_cp];
-    const size_t byte_end = offsets[end_cp];
+    return count;
+  };
+  auto utf8_substr = [](std::string_view s, size_t start_cp,
+                        size_t count_cp) -> std::string {
+    if (count_cp == 0) {
+      return {};
+    }
+    size_t cp = 0;
+    size_t byte_start = s.size();
+    size_t byte_end = s.size();
+    bool found_start = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+      if ((static_cast<unsigned char>(s[i]) & 0xC0U) != 0x80U) {
+        if (!found_start) {
+          if (cp == start_cp) {
+            byte_start = i;
+            found_start = true;
+            cp = 0;
+          } else {
+            ++cp;
+          }
+        } else {
+          ++cp;
+          if (cp == count_cp) {
+            byte_end = i;
+            break;
+          }
+        }
+      }
+    }
+    if (!found_start) {
+      return {};
+    }
     return std::string(s.substr(byte_start, byte_end - byte_start));
   };
   // Proto-field guards emitted by the GoogleSQL frontend: NEW constructors
@@ -5314,17 +5427,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const std::string delim = values.size() == 2 ? raw_str(values[1]) : ",";
     std::vector<Value> elems;
-    elems.reserve(s.size() + 1);
     if (delim.empty()) {
       if (s.empty()) {
         elems.emplace_back(std::string());
         return Value::Array(std::move(elems), "STRING");
       }
-      const auto offsets = utf8_offsets(s);
-      for (size_t i = 1; i < offsets.size(); ++i) {
-        elems.emplace_back(
-            s.substr(offsets[i - 1], offsets[i] - offsets[i - 1]));
+      size_t start = 0;
+      for (size_t i = 1; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0U) != 0x80U) {
+          elems.emplace_back(s.substr(start, i - start));
+          start = i;
+        }
       }
+      elems.emplace_back(s.substr(start));
       return Value::Array(std::move(elems), "STRING");
     }
     if (s.empty()) {
@@ -5359,7 +5474,6 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const int64_t occ = values.size() >= 3 ? to_i64(values[2], 1) : 1;
 
     std::vector<std::string> parts;
-    parts.reserve(str.size() + 1);
     if (delim.empty()) {
       parts.push_back(str);
     } else {
@@ -5456,18 +5570,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "REGEXP_MATCH requires STRING or BYTES arguments");
     }
-    const std::string s = raw_str(values[0]);
-    const std::string pat = raw_str(values[1]);
+    const std::string_view s = values[0].value.varchar_value;
+    const std::string_view pat = values[1].value.varchar_value;
+    const bool byte_mode = (name_view == "byte_regexp_match" ||
+                            values[0].type == ValueType::kBytes);
     try {
-      ASSIGN_OR_RETURN(std::regex, re,
-                       (name_view == "byte_regexp_match" ||
-                        values[0].type == ValueType::kBytes)
-                           ? CompileCheckedRegex(pat)
-                           : CompileCheckedUtf8Regex(pat));
-      return Value(std::regex_match(s, re));
+      std::optional<std::regex> uncached;
+      ASSIGN_OR_RETURN(const std::regex*, re,
+                       GetCachedRegex(pat, byte_mode, &uncached));
+      return Value(std::regex_match(s.data(), s.data() + s.size(), *re));
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory evaluating regular expression");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "invalid regular expression: " + pat);
+                         "invalid regular expression: " + std::string(pat));
     }
   }
 
@@ -5533,43 +5650,40 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           StatusCode::kInvalidArgument,
           "REGEXP_EXTRACT_ALL requires STRING or BYTES arguments");
     }
-    const std::string s = raw_str(values[0]);
-    const std::string pat = raw_str(values[1]);
+    const std::string_view s = values[0].value.varchar_value;
+    const std::string_view pat = values[1].value.varchar_value;
+    const bool is_bytes = (name_view == "byte_regexp_extract_all" ||
+                           values[0].type == ValueType::kBytes);
     try {
-      ASSIGN_OR_RETURN(std::regex, re,
-                       (name_view == "byte_regexp_extract_all" ||
-                        values[0].type == ValueType::kBytes)
-                           ? CompileCheckedRegex(pat)
-                           : CompileCheckedUtf8Regex(pat));
-      if (re.mark_count() > 1) {
+      std::optional<std::regex> uncached;
+      ASSIGN_OR_RETURN(const std::regex*, re,
+                       GetCachedRegex(pat, is_bytes, &uncached));
+      if (re->mark_count() > 1) {
         return StatusError(
             StatusCode::kInvalidArgument,
             "REGEXP_EXTRACT_ALL: regular expression contains more than 1 "
             "capturing group");
       }
       std::vector<Value> results;
-      std::sregex_iterator it(s.begin(), s.end(), re);
-      std::sregex_iterator end;
+      std::cregex_iterator it(s.data(), s.data() + s.size(), *re);
+      std::cregex_iterator end;
       while (it != end) {
         if (it->length(0) == 0 &&
             it->position() == static_cast<ptrdiff_t>(s.size())) {
           break;
         }
-        const bool is_bytes = (name_view == "byte_regexp_extract_all" ||
-                               values[0].type == ValueType::kBytes);
         std::string matched = it->size() > 1 ? it->str(1) : it->str(0);
         results.push_back(is_bytes ? Value::Bytes(std::move(matched))
                                    : Value(std::move(matched)));
         ++it;
       }
-      return Value::Array(std::move(results),
-                          (name_view == "byte_regexp_extract_all" ||
-                           values[0].type == ValueType::kBytes)
-                              ? "BYTES"
-                              : "STRING");
+      return Value::Array(std::move(results), is_bytes ? "BYTES" : "STRING");
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory evaluating regular expression");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "invalid regular expression: " + pat);
+                         "invalid regular expression: " + std::string(pat));
     }
   }
 
@@ -5599,8 +5713,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "REGEXP_EXTRACT requires STRING or BYTES arguments");
     }
-    const std::string s = raw_str(values[0]);
-    const std::string pat = raw_str(values[1]);
+    const std::string_view s = values[0].value.varchar_value;
+    const std::string_view pat = values[1].value.varchar_value;
     const int64_t pos_arg = values.size() >= 3 ? to_i64(values[2], 1) : 1;
     const int64_t occ_arg = values.size() == 4 ? to_i64(values[3], 1) : 1;
     if (pos_arg <= 0 || occ_arg <= 0) {
@@ -5617,28 +5731,25 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       byte_start = static_cast<size_t>(pos_arg - 1);
     } else {
-      const auto offsets = utf8_offsets(s);
-      const size_t total_cps = offsets.size() - 1;
-      if (static_cast<uint64_t>(pos_arg) > total_cps + 1) {
+      const auto off =
+          Utf8ByteOffsetOfCodePoint(s, static_cast<size_t>(pos_arg - 1));
+      if (!off.has_value()) {
         return Value();
       }
-      byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
+      byte_start = *off;
     }
     try {
-      ASSIGN_OR_RETURN(
-          std::regex, re,
-          byte_mode ? CompileCheckedRegex(pat) : CompileCheckedUtf8Regex(pat));
-      if (re.mark_count() > 1) {
+      std::optional<std::regex> uncached;
+      ASSIGN_OR_RETURN(const std::regex*, re,
+                       GetCachedRegex(pat, byte_mode, &uncached));
+      if (re->mark_count() > 1) {
         return StatusError(
             StatusCode::kInvalidArgument,
             "REGEXP_EXTRACT: regular expression contains more than 1 "
             "capturing group");
       }
-      // Iterate the tail in place: s.substr() used to copy the remainder
-      // of the string once per row before the regex scan.
-      std::sregex_iterator it(
-          s.cbegin() + static_cast<std::ptrdiff_t>(byte_start), s.cend(), re);
-      std::sregex_iterator end;
+      std::cregex_iterator it(s.data() + byte_start, s.data() + s.size(), *re);
+      std::cregex_iterator end;
       for (int64_t current_occ = 1; it != end; ++it, ++current_occ) {
         if (current_occ == occ_arg) {
           if (it->size() > 1) {
@@ -5653,9 +5764,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
       }
       return Value();
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory evaluating regular expression");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "invalid regular expression: " + pat);
+                         "invalid regular expression: " + std::string(pat));
     }
   }
 
@@ -5745,17 +5859,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           StatusCode::kInvalidArgument,
           "REGEXP_EXTRACT_GROUPS requires at least one named capture group");
     }
-    const auto offsets = utf8_offsets(s);
-    const size_t total_cps = offsets.size() - 1;
-    if (static_cast<uint64_t>(pos_arg) > total_cps + 1) {
+    const auto byte_start_opt =
+        Utf8ByteOffsetOfCodePoint(s, static_cast<size_t>(pos_arg - 1));
+    if (!byte_start_opt.has_value()) {
       return Value::Array({}, "ARRAY<STRING>");
     }
-    const size_t byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
+    const size_t byte_start = *byte_start_opt;
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedUtf8Regex(plain));
+      std::optional<std::regex> uncached;
+      ASSIGN_OR_RETURN(const std::regex*, re,
+                       GetCachedRegex(plain, /*byte_mode=*/false, &uncached));
       // Iterate the tail in place (see REGEXP_EXTRACT above).
       std::sregex_iterator it(
-          s.cbegin() + static_cast<std::ptrdiff_t>(byte_start), s.cend(), re);
+          s.cbegin() + static_cast<std::ptrdiff_t>(byte_start), s.cend(), *re);
       std::sregex_iterator end;
       std::vector<Value> out;
       int64_t current_occ = 0;
@@ -5779,6 +5895,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
       }
       return Value::Array(std::move(out), "ARRAY<STRING>");
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory evaluating regular expression");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid regular expression: " + pat);
@@ -5829,6 +5948,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           ReplaceCheckedRegex(views[0], views[1], views[2], byte_mode));
       return byte_mode ? Value::Bytes(std::move(replaced))
                        : Value(std::move(replaced));
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory evaluating regular expression");
     } catch (...) {
       return StatusError(
           StatusCode::kInvalidArgument,

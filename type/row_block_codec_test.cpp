@@ -522,5 +522,51 @@ TEST(RowBlockCodecTest, CorruptTagAndDepthPrecedesDecodeBudget) {
   EXPECT_EQ(bad_depth.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
+TEST(RowBlockCodecTest, LargeVarCharAndBytesMoveWithoutRetainedMutableRef) {
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) /
+                                    ("rbc_type04_" + RandomString());
+  std::filesystem::create_directories(dir, ec);
+  struct Guard {
+    explicit Guard(std::filesystem::path dir_path) : d(std::move(dir_path)) {}
+    ~Guard() {
+      std::error_code e;
+      std::filesystem::remove_all(d, e);
+    }
+    std::filesystem::path d;
+  } cleanup{dir};
+
+  SpillStore store(SpillStoreOptions{.temp_dir = dir});
+  const std::string big_text(131072, 'A');
+  const std::string big_bytes(131072, '\x5A');
+  const std::vector<Row> b1{
+      Row({Value(std::string(big_text)), Value::Bytes(big_bytes)})};
+  const std::vector<Row> b2{Row({Value("short-1"), Value::Bytes("b1")}),
+                            Row({Value("short-2"), Value::Bytes("b2")})};
+
+  SpillSegmentWriter writer(&store, 16384);
+  ASSERT_EQ(WriteRowBlock(&writer, b1), Status::kSuccess);
+  ASSERT_EQ(WriteRowBlock(&writer, b2), Status::kSuccess);
+  auto id_or = writer.Finish();
+  ASSERT_TRUE(id_or.HasValue()) << id_or.GetStatus();
+
+  SpillSegmentReader reader(&store, id_or.Value(), 16384);
+  std::vector<Row> out;
+  auto m1 = ReadRowBlock(&reader, &out);
+  ASSERT_TRUE(m1.HasValue() && m1.Value());
+  auto m2 = ReadRowBlock(&reader, &out);
+  ASSERT_TRUE(m2.HasValue() && m2.Value());
+  auto m3 = ReadRowBlock(&reader, &out);
+  ASSERT_TRUE(m3.HasValue() && !m3.Value());
+
+  ASSERT_EQ(out.size(), 3U);
+  EXPECT_EQ(out[0][0].AsStringView(), big_text);
+  EXPECT_EQ(out[0][1].AsBytesView(), big_bytes);
+  EXPECT_FALSE(out[0][0].owned_data.HasRetainedMutableReference());
+  EXPECT_FALSE(out[0][1].owned_data.HasRetainedMutableReference());
+  EXPECT_EQ(out[1], b2[0]);
+  EXPECT_EQ(out[2], b2[1]);
+}
+
 }  // namespace
 }  // namespace tinylamb

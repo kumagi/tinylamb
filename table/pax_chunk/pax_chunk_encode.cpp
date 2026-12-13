@@ -25,6 +25,40 @@
 namespace tinylamb {
 namespace pax_detail {
 
+constexpr size_t kTlsScratchMaxRetainedBytes = size_t{256} << 10;
+
+template <typename Vec>
+void TrimTlsVectorIfLarge(
+    Vec& v, size_t max_bytes = kTlsScratchMaxRetainedBytes) noexcept {
+  if (v.capacity() * sizeof(typename Vec::value_type) > max_bytes) {
+    Vec().swap(v);
+  }
+}
+
+template <typename Vec>
+struct ScopedTlsVectorTrim {
+  Vec& vec;
+  size_t max_bytes{kTlsScratchMaxRetainedBytes};
+  ~ScopedTlsVectorTrim() noexcept { TrimTlsVectorIfLarge(vec, max_bytes); }
+};
+
+template <typename Vec>
+void ReserveGeometric(Vec& v, size_t extra) {
+  const size_t cur = v.size();
+  if (extra > std::numeric_limits<size_t>::max() - cur) {
+    return;
+  }
+  const size_t needed = cur + extra;
+  if (needed <= v.capacity()) {
+    return;
+  }
+  const size_t cap = v.capacity();
+  const size_t doubled = cap <= std::numeric_limits<size_t>::max() / 2
+                             ? cap * 2U
+                             : std::numeric_limits<size_t>::max();
+  v.reserve(std::max(needed, doubled));
+}
+
 // Benchmark A/B hook: presence of TINYLAMB_FORCE_PLAIN bypasses the chooser
 // entirely so the same dataset can be measured with and without lightweight
 // encodings.
@@ -277,6 +311,9 @@ EncodedCol EncStreamVByteI64(const std::vector<int64_t>& vals, size_t budget) {
   // control-plane scratch is thread_local (grown once) instead of paying a
   // malloc pair per attempt.
   thread_local std::vector<uint8_t> ctrl, payload, block_off;
+  const ScopedTlsVectorTrim trim_ctrl{ctrl};
+  const ScopedTlsVectorTrim trim_payload{payload};
+  const ScopedTlsVectorTrim trim_block_off{block_off};
   ctrl.assign(ctrl_len, 0);
   payload.clear();
   payload.reserve(static_cast<size_t>(n) * 2);
@@ -1815,8 +1852,8 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
             uint64_t raw = 0;
             std::memcpy(&raw, p + pos, maxL);
             for (int l = static_cast<int>(maxL); l >= 2; --l) {
-              if ((active_lens_mask &
-                   static_cast<uint8_t>(1U << (l - 2))) == 0) {
+              if ((active_lens_mask & static_cast<uint8_t>(1U << (l - 2))) ==
+                  0) {
                 continue;
               }
               const uint64_t key =
@@ -1856,8 +1893,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
                 const Tok& t2 = toks[i + 2];
                 const uint32_t len123 = len12 + t2.len;
                 if (len123 <= 8) {
-                  const uint64_t key123 =
-                      key12 | (t2.key << (len12 * 8U));
+                  const uint64_t key123 = key12 | (t2.key << (len12 * 8U));
                   ++*freq_by_len[len123 - 2].UpsertSlot(key123);
                 }
               }
@@ -1967,6 +2003,9 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
     thread_local std::vector<uint32_t> dp_cost;
     thread_local std::vector<uint8_t> dp_len;
     thread_local std::vector<uint8_t> dp_code;
+    const ScopedTlsVectorTrim trim_dp_cost{dp_cost};
+    const ScopedTlsVectorTrim trim_dp_len{dp_len};
+    const ScopedTlsVectorTrim trim_dp_code{dp_code};
 
     for (uint32_t i = 0; i < n; ++i) {
       const std::string_view s = sv[i];
@@ -2006,8 +2045,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
           uint64_t raw = 0;
           std::memcpy(&raw, p + pos, maxL);
           for (size_t l = 2; l <= maxL; ++l) {
-            if ((active_lens_mask &
-                 static_cast<uint8_t>(1U << (l - 2))) == 0) {
+            if ((active_lens_mask & static_cast<uint8_t>(1U << (l - 2))) == 0) {
               continue;
             }
             const uint64_t key =
@@ -4304,6 +4342,9 @@ EncodedCol EncAnsForI64(const std::vector<int64_t>& vals, size_t budget) {
   // allocator for nothing whenever another scheme wins the column.
   thread_local std::vector<uint32_t> ck_state, ck_pos;
   thread_local std::vector<uint8_t> stream;
+  const ScopedTlsVectorTrim trim_ck_state{ck_state};
+  const ScopedTlsVectorTrim trim_ck_pos{ck_pos};
+  const ScopedTlsVectorTrim trim_stream{stream};
   if (ck_state.size() < ncp) {
     ck_state.resize(ncp);
   }
@@ -6412,6 +6453,8 @@ EncodedCol EncDeltaVarintI64(const std::vector<int64_t>& vals, size_t budget) {
   // malloc/free pairs would feed the allocator for nothing.
   thread_local std::vector<char> stream;
   thread_local std::vector<uint32_t> offs;
+  const ScopedTlsVectorTrim trim_stream{stream};
+  const ScopedTlsVectorTrim trim_offs{offs};
   stream.clear();
   stream.reserve(n - 1);
   offs.assign(ncp, 0);
@@ -11667,12 +11710,22 @@ bool VarcharRangeFold(const EncodedBlock& block, std::string_view low,
 
 namespace {
 
-std::array<std::atomic<uint64_t>, kPaxSchemeCount> g_pax_native_scheme_counts{};
+struct alignas(64) AlignedSchemeCounter {
+  std::atomic<uint64_t> count{0};
+};
+
+alignas(64) std::atomic<bool> g_pax_native_scheme_hist_enabled{false};
+std::array<AlignedSchemeCounter, kPaxSchemeCount> g_pax_native_scheme_counts{};
 
 void RecordPaxNativeSchemeUse(PaxChunk::Scheme scheme) noexcept {
+  if (!g_pax_native_scheme_hist_enabled.load(std::memory_order_relaxed))
+      [[likely]] {
+    return;
+  }
   const auto idx = static_cast<size_t>(scheme);
   if (idx < kPaxSchemeCount) {
-    g_pax_native_scheme_counts[idx].fetch_add(1, std::memory_order_relaxed);
+    g_pax_native_scheme_counts[idx].count.fetch_add(1,
+                                                    std::memory_order_relaxed);
   }
 }
 
@@ -12032,8 +12085,8 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
     DStreamRegion t;
     if (ParseDStreamRegion(region, n, param, region_end, &t)) {
       if (!lengths_only) {
-        bytes_out->reserve(bytes_out->size() +
-                           (static_cast<size_t>(t.stream_len) * 2U));
+        pax_detail::ReserveGeometric(*bytes_out,
+                                     static_cast<size_t>(t.stream_len) * 2U);
       }
       const char* sp = t.stream;
       const char* const send = t.stream + t.stream_len;
@@ -12123,8 +12176,8 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
         fixed_len += t.lit_len[s] + t.widths[s];
       }
       if (!lengths_only) {
-        bytes_out->reserve(bytes_out->size() +
-                           (static_cast<size_t>(t.nconf) * fixed_len));
+        pax_detail::ReserveGeometric(*bytes_out,
+                                     static_cast<size_t>(t.nconf) * fixed_len);
       }
       const char* ep = t.exc;
       uint32_t conf_rank = 0;
@@ -14045,14 +14098,16 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
 std::array<uint64_t, kPaxSchemeCount> GetPaxNativeSchemeHistogram() noexcept {
   std::array<uint64_t, kPaxSchemeCount> snap{};
   for (size_t i = 0; i < kPaxSchemeCount; ++i) {
-    snap[i] = g_pax_native_scheme_counts[i].load(std::memory_order_relaxed);
+    snap[i] =
+        g_pax_native_scheme_counts[i].count.load(std::memory_order_relaxed);
   }
   return snap;
 }
 
 void ResetPaxNativeSchemeHistogram() noexcept {
+  g_pax_native_scheme_hist_enabled.store(true, std::memory_order_release);
   for (auto& c : g_pax_native_scheme_counts) {
-    c.store(0, std::memory_order_relaxed);
+    c.count.store(0, std::memory_order_relaxed);
   }
 }
 

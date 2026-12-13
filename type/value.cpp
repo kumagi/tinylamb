@@ -155,7 +155,23 @@ OwnedValuePayload& OwnedValuePayload::operator=(
 }
 
 OwnedValuePayload& OwnedValuePayload::operator=(std::string text) {
-  Mutable() = std::move(text);
+  if (text.empty()) {
+    clear();
+    return *this;
+  }
+  if (payload_ != nullptr && payload_->kind == ValuePayload::Kind::kString &&
+      payload_->references.load(std::memory_order_acquire) == 1) {
+    auto* string = static_cast<StringPayload*>(
+        payload_);  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+    string->text = std::move(text);
+    if (string->hash.load(std::memory_order_relaxed) != UINT64_MAX) {
+      string->hash.store(0, std::memory_order_relaxed);
+    }
+    return *this;
+  }
+  auto next = std::make_unique<StringPayload>(std::move(text));
+  clear();
+  payload_ = next.release();
   return *this;
 }
 
@@ -2388,9 +2404,10 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
     }
     case kMemcomparableNumeric: {
       decoded.type = ValueType::kNumeric;
+      Numeric128 num;
       ASSIGN_OR_RETURN(size_t, len,
-                       DecodeMemcomparableFormatNumeric(
-                           cursor, end, &decoded.value.numeric_value));
+                       DecodeMemcomparableFormatNumeric(cursor, end, &num));
+      decoded.value.numeric_value = num;
       return publish(len + 1);
     }
     case static_cast<uint8_t>(ValueType::kArray): {
@@ -3354,13 +3371,13 @@ int CompareForOrderBy(const Value& a, const Value& b) {
       return CompareVarCharForOrderBy(a.value.varchar_value,
                                       b.value.varchar_value,
                                       /*case_insensitive=*/false);
-    case ValueType::kBytes:
+    case ValueType::kBytes: {
       if (a.IsVector() != b.IsVector()) {
         return a.IsVector() ? 1 : -1;
       }
-      return a.value.varchar_value < b.value.varchar_value
-                 ? -1
-                 : (b.value.varchar_value < a.value.varchar_value ? 1 : 0);
+      const int cmp = a.value.varchar_value.compare(b.value.varchar_value);
+      return static_cast<int>(cmp > 0) - static_cast<int>(cmp < 0);
+    }
     case ValueType::kArray: {
       const std::string a_type =
           CanonicalArrayElementType(a.ArrayElementSqlType());

@@ -2731,4 +2731,92 @@ TEST(ValueTest, SetIntervalIgnoresNonVarCharTypes) {
   EXPECT_TRUE(text_val.IsInterval());
 }
 
+TEST(ValueTest, SizeIsCompact32BytesAndNumericStoragePreservesTags) {
+  static_assert(sizeof(Value) <= 32, "TYPE-01: Value must stay <= 32 bytes");
+  EXPECT_LE(sizeof(Value), 32U);
+
+  const Numeric128 num = Numeric128::Parse("123456789012345.6789").MoveValue();
+  Value v_num = Value::Numeric(num);
+  Value v_u = Value(int64_t{42}).WithUnsigned();
+  Value v_ci = Value("AbC").WithCollation(2);
+  Value v_iv = Value("1-0 0 0:0:0").WithInterval();
+  Value v_json = Value("{\"k\":1}").WithJson();
+
+  Value copy_num(v_num);
+  Value moved_num(std::move(copy_num));
+  Value assigned_u;
+  assigned_u = v_u;
+  Value assigned_num = v_ci;
+  assigned_num = v_num;
+  Value overwritten_with_u = v_num;
+  overwritten_with_u = v_u;
+  Value overwritten_with_iv = v_num;
+  overwritten_with_iv = v_iv;
+  Value overwritten_with_json = v_num;
+  overwritten_with_json = v_json;
+
+  EXPECT_EQ(moved_num.type, ValueType::kNumeric);
+  EXPECT_EQ(moved_num.Collation(), 0U);
+  EXPECT_EQ(moved_num.AsNumeric(), num);
+  EXPECT_EQ(moved_num.value.numeric_value.RawHi(), num.RawHi());
+  EXPECT_EQ(moved_num.value.numeric_value.RawLo(), num.RawLo());
+  EXPECT_EQ(moved_num.value.numeric_value.Scale(), num.Scale());
+  EXPECT_EQ(moved_num.value.numeric_value.ToString(), num.ToString());
+  EXPECT_EQ(assigned_num, v_num);
+  EXPECT_TRUE(assigned_u.IsUnsigned());
+  EXPECT_EQ(assigned_u.value.int_value, 42);
+  EXPECT_TRUE(overwritten_with_u.IsUnsigned());
+  EXPECT_EQ(overwritten_with_u.value.int_value, 42);
+  EXPECT_TRUE(overwritten_with_iv.IsInterval());
+  EXPECT_TRUE(overwritten_with_json.IsJson());
+}
+
+TEST(ValueTest, SetStringPreservesHashCacheAndClearsEmptyPayload) {
+  Value v;
+  v.SetString("phase1-hash-cache-string-payload");
+
+  EXPECT_FALSE(v.owned_data.HasRetainedMutableReference());
+  const uint64_t h1 = std::hash<Value>{}(v);
+  EXPECT_EQ(std::hash<Value>{}(v), h1);
+
+  Value shared_copy = v;
+  shared_copy.SetString("replacement-detached-string");
+  EXPECT_EQ(v.AsStringView(), "phase1-hash-cache-string-payload");
+  EXPECT_EQ(shared_copy.AsStringView(), "replacement-detached-string");
+  EXPECT_FALSE(shared_copy.owned_data.HasRetainedMutableReference());
+
+  std::string moved = shared_copy.MoveString();
+  EXPECT_EQ(moved, "replacement-detached-string");
+  EXPECT_TRUE(shared_copy.IsNull());
+  EXPECT_EQ(shared_copy.owned_data.RetainedHeapBytes(), 0U);
+
+  v.SetString("");
+  EXPECT_EQ(v.type, ValueType::kVarChar);
+  EXPECT_EQ(v.AsStringView(), "");
+  EXPECT_EQ(v.owned_data.RetainedHeapBytes(), 0U);
+}
+
+TEST(ValueTest, InlinePlainVarcharOperatorLessMatchesTryLess) {
+  const std::array<std::string, 8> samples = {
+      "",
+      "apple",
+      "banana",
+      "TELEMETRY1",
+      "TESTING12345",
+      "TESTENUMNEGATIVE",
+      "TESTENUM0",
+      "TESTENUM2147483647",
+  };
+
+  for (const auto& a : samples) {
+    for (const auto& b : samples) {
+      const Value va(std::string{a});
+      const Value vb(std::string{b});
+      const auto expected = va.TryLess(vb);
+      ASSERT_TRUE(expected.HasValue());
+      EXPECT_EQ(va < vb, expected.Value()) << a << " vs " << b;
+    }
+  }
+}
+
 }  // namespace tinylamb

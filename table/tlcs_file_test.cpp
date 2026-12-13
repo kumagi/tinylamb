@@ -5736,5 +5736,93 @@ TEST(TlcsFileTest, StructColumnTableCompactionReturnsNotImplemented) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, MapOnlyCapAllowsTier2MmapAbove64MiB) {
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  const uint64_t cap_default =
+      TlcsFile::ComputeMapOnlyCapForTest(16 * kGiB, 8 * kGiB, std::nullopt);
+  const uint64_t cap_env_zero =
+      TlcsFile::ComputeMapOnlyCapForTest(16 * kGiB, 8 * kGiB, uint64_t{0});
+  const uint64_t cap_small_budget = TlcsFile::ComputeMapOnlyCapForTest(
+      uint64_t{16} << 20, uint64_t{8} << 20, std::nullopt);
+
+  EXPECT_GT(cap_default, TlcsFile::kEagerResidentFileBytes);
+  EXPECT_EQ(cap_default, 8 * kGiB);
+  EXPECT_EQ(cap_env_zero, 0U);
+  EXPECT_EQ(cap_small_budget, uint64_t{8} << 20);
+}
+
+TEST(TlcsFileTest, TelemetryDisabledSkipsCountersAndStreamCacheEvictsLru) {
+  TlcsBudgetResetGuard budget_guard;
+  const std::string prefix = "tlcs_p1_cache_" + RandomString();
+  Schema sc("p1_tbl",
+            {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  page_id_t first_pid = 0;
+  constexpr int64_t kRows = 70000;  // 3 blocks (32768 + 32768 + 4464)
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "p1_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db.reset();
+
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  // One decoded 32,768-row int64 chunk is ~262 KiB; set cap to 320 KiB so only
+  // one full block chunk fits and the second admitted block must evict via LRU.
+  ScopedEnvVar tiny_stream_cache("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "327680");
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                        TlcsFile::Open(path, sc));
+  ASSERT_GE(tlcs->BlockCount(), 3U);
+
+  const std::array<slot_t, 1> col0 = {0};
+  TlcsFile::DecodedBlock blk;
+
+  // Verify disabled telemetry does not record counts.
+  TlcsFile::ResetColumnAccessTelemetry();
+  TlcsFile::SetColumnAccessTelemetryEnabled(false);
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      0, col0, sc, &blk, true, nullptr, {}, false, {}, true));
+  EXPECT_EQ(TlcsFile::GetColumnAccessTelemetry().by_col[0].TotalAccesses(), 0U);
+
+  // Re-enable telemetry and admit block 0 on its 2nd hit.
+  TlcsFile::ResetColumnAccessTelemetry();
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      0, col0, sc, &blk, true, nullptr, {}, false, {}, true));
+  EXPECT_GT(tlcs->StreamCacheBytesForTest(), 0U);
+  EXPECT_LE(tlcs->StreamCacheBytesForTest(), 327680U);
+  EXPECT_NE(blk.cached_columns[0], nullptr);
+  EXPECT_EQ(blk.Column(0).int_cells[0], 0);
+
+  // Touch block 1 twice: must evict block 0 via LRU and admit block 1.
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      1, col0, sc, &blk, true, nullptr, {}, false, {}, true));
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      1, col0, sc, &blk, true, nullptr, {}, false, {}, true));
+  EXPECT_LE(tlcs->StreamCacheBytesForTest(), 327680U);
+  EXPECT_NE(blk.cached_columns[0], nullptr);
+
+  // Third read of block 1 must be served directly from stream cache (0
+  // decodes).
+  TlcsFile::ResetColumnAccessTelemetry();
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+      1, col0, sc, &blk, true, nullptr, {}, false, {}, true));
+  EXPECT_EQ(TlcsFile::GetColumnAccessTelemetry().by_col[0].TotalAccesses(), 0U);
+  EXPECT_EQ(blk.Column(0).int_cells[0], 32768);
+
+  std::unique_ptr<Database> cleanup_db = Database::Create(prefix).MoveValue();
+  cleanup_db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

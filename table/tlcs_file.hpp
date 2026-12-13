@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,10 +128,9 @@ enum class TlcsDictKind : uint8_t {
 //      maps the file and exposes a resident `LSTableStore`
 //      (`is_persistent_tlcs = true`).
 //   2. Mmap-only paged (`resident_cap < fsize <= map_only_cap`, where
-//      `map_only_cap = min(kEagerResidentFileBytes, max(mmap_cap,
-//      budget.Limit() / 2))` when no env override is set): maps the file
-//      read-only (`resident_mmap_`) while keeping `IsPaged() == true` and
-//      serving column reads through the paged caches.
+//      `map_only_cap = max(mmap_cap, budget.Limit() / 2)` when no env override
+//      is set): maps the file read-only (`resident_mmap_`) while keeping
+//      `IsPaged() == true` and serving column reads through the paged caches.
 //   3. Pure paged (`fsize > map_only_cap` or `AlwaysSpill` enabled): uses
 //      projected `platform::Pread` calls with bounded LRU caches for directory
 //      groups and point lookups.
@@ -339,9 +339,16 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     // Aggregated counters for columns with index >= kTelemetryMaxColumns.
     ColumnAccessCounters overflow{};
   };
+  static void SetColumnAccessTelemetryEnabled(bool enabled) noexcept;
   static void ResetColumnAccessTelemetry() noexcept;
   [[nodiscard]] static ColumnAccessTelemetry
   GetColumnAccessTelemetry() noexcept;
+  [[nodiscard]] static uint64_t ComputeMapOnlyCapForTest(
+      uint64_t budget_limit, uint64_t effective_col_max,
+      std::optional<uint64_t> env_limit) noexcept;
+  [[nodiscard]] size_t StreamCacheBytesForTest() const noexcept {
+    return stream_cache_bytes_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t CachedEncodedBlocksForTest() const;
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);
@@ -356,8 +363,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     return resident_store_ == nullptr;
   }
   [[nodiscard]] bool IsPagedDirectory() const noexcept {
-    std::scoped_lock lk(dir_cache_mu_);
-    return block_count_ > 0 && eager_dir_groups_.empty();
+    return block_count_ > 0 &&
+           (eager_dir_group_count_ == 0 ||
+            eager_dir_evicted_.load(std::memory_order_acquire));
   }
   [[nodiscard]] std::shared_ptr<const LSTableStore> ResidentStore()
       const noexcept {
@@ -703,10 +711,27 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   std::vector<LSTableColumnDictionary> dicts_;
   std::vector<TlcsDictKind> dict_kinds_;
   std::vector<DirGroupMeta> dir_groups_;
+  // Lock-free per-group eager directory table populated once in OpenInternal
+  // and optionally cleared once by EvictDecodedCacheForReclaim.
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  struct alignas(64) EagerDirSlot {
+    mutable std::atomic<std::shared_ptr<const DirGroup>> group;
+  };
+  mutable std::unique_ptr<EagerDirSlot[]> eager_dir_groups_;
+#else
+  mutable std::shared_mutex eager_dir_mu_;
   mutable std::vector<std::shared_ptr<const DirGroup>> eager_dir_groups_;
+#endif
+  size_t eager_dir_group_count_{0};
+  mutable std::atomic<bool> eager_dir_evicted_{false};
   mutable std::vector<uint32_t> flat_page_to_block_;
   mutable std::unordered_map<page_id_t, uint32_t> page_to_block_;
   mutable size_t eager_dir_reserved_bytes_{0};
+  // Env-derived stream cache settings snapshotted once in OpenInternal so
+  // DecodeBlockColumnsWithOptions never calls GetEnv/PhysicalMemoryBytes.
+  bool stream_cache_disabled_from_env_{false};
+  std::optional<uint64_t> stream_cache_env_bytes_;
   std::string serialized_column_stats_;
   uint64_t stats_file_offset_{0};
   uint64_t stats_file_size_{0};
@@ -768,20 +793,23 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     size_t bytes{0};
     std::list<uint64_t>::iterator lru_it;
   };
-  struct StreamCacheShard {
+  struct alignas(64) StreamCacheShard {
     mutable std::mutex mu;
     mutable std::array<uint64_t, 64> seen_once{};
+    mutable uint32_t seen_once_inserts{0};
     mutable std::list<uint64_t> lru;
     mutable std::unordered_map<uint64_t, StreamCacheEntry> map;
     mutable size_t bytes{0};
   };
   mutable std::array<StreamCacheShard, kStreamCacheShards> stream_cache_shards_;
-  mutable std::atomic<size_t> stream_cache_bytes_{0};
+  alignas(64) mutable std::atomic<size_t> stream_cache_bytes_{0};
 
  public:
   [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
 
  private:
+  [[nodiscard]] size_t EffectiveStreamBlockCacheLimitBytes() const noexcept;
+  void SubStreamCacheBytes(size_t delta) const noexcept;
   [[nodiscard]] static size_t EstimateDecodedChunkBytes(
       const DecodedColumnChunk& chunk) noexcept;
 };
