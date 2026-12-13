@@ -8,6 +8,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
@@ -56,10 +57,7 @@ ExactSetRuntimeFilter::ExactSetRuntimeFilter(
   table_.assign(slots, 0);
   table_mask_ = slots - 1;
   for (size_t i = 0; i < keys_.size(); ++i) {
-    auto z = static_cast<uint64_t>(keys_[i]);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    z ^= z >> 31;
+    const uint64_t z = SplitMix64Finalizer(static_cast<uint64_t>(keys_[i]));
     size_t slot = z & table_mask_;
     while (table_[slot] != 0) {
       slot = (slot + 1) & table_mask_;
@@ -77,10 +75,7 @@ bool ExactSetRuntimeFilter::Reject(int64_t key) const {
   }
   // splitmix64 finalizer: probe keys arrive in data order, so the low bits
   // of the raw key must not decide the slot.
-  auto z = static_cast<uint64_t>(key);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z ^= z >> 31;
+  const uint64_t z = SplitMix64Finalizer(static_cast<uint64_t>(key));
   size_t slot = z & table_mask_;
   while (true) {
     const uint32_t index = table_[slot];
@@ -119,10 +114,7 @@ uint64_t BloomRuntimeFilter::Hash(int64_t key, unsigned probe) {
   // key-dependent odd stride, so keys colliding at the first position need
   // not collide at the second. Reject still pays for a single mix and inlines
   // the formula -- keep the two in sync.
-  auto z = static_cast<uint64_t>(key);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z ^= z >> 31;
+  const uint64_t z = SplitMix64Finalizer(static_cast<uint64_t>(key));
   return z + ((std::rotl(z, 32) | 1U) * probe);
 }
 
@@ -189,10 +181,7 @@ bool BloomRuntimeFilter::Reject(int64_t key) const {
   }
   // Inlined Hash(): both bit addresses derive from one mix, so the two probe
   // loads issue in parallel instead of serializing on a second splitmix.
-  auto z = static_cast<uint64_t>(key);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z ^= z >> 31;
+  const uint64_t z = SplitMix64Finalizer(static_cast<uint64_t>(key));
   const size_t bit0 = static_cast<size_t>(z) & mask_;
   const size_t bit1 = static_cast<size_t>(z + (std::rotl(z, 32) | 1U)) & mask_;
   if ((bits_view_[bit0 >> 6] & (uint64_t{1} << (bit0 & 63))) == 0) {

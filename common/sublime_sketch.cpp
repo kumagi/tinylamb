@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
+
 namespace tinylamb {
 
 namespace {
@@ -59,10 +61,7 @@ size_t CeilPow2(size_t v) noexcept {
 }  // namespace
 
 inline uint64_t CountMinSketch::MixHash(uint64_t key, uint64_t seed) noexcept {
-  uint64_t x = key ^ seed;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
+  return SplitMix64Finalizer(key ^ seed);
 }
 
 CountMinSketch::CountMinSketch(size_t width_pow2, size_t depth)
@@ -100,10 +99,7 @@ void CountMinSketch::Clear() noexcept {
 }
 
 inline uint64_t SublimeSketch::Mix64(uint64_t x) noexcept {
-  x ^= 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
+  return SplitMix64Finalizer(x ^ 0x9e3779b97f4a7c15ULL);
 }
 
 inline size_t SublimeSketch::TailCol(uint64_t hash, size_t row) const noexcept {

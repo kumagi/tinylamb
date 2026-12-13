@@ -24,7 +24,6 @@
 
 #include "common/serdes.hpp"
 #include "constants.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

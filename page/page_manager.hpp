@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
@@ -593,7 +594,7 @@ class PageManager {
 
   struct alignas(64) BlockShard {
     mutable std::mutex mu;
-    std::unordered_map<page_id_t, std::shared_ptr<Page>> blocks;
+    FlatHashMap<page_id_t, std::shared_ptr<Page>> blocks;
     std::deque<page_id_t> eviction_fifo;
   };
 
@@ -796,7 +797,7 @@ class PageManager {
   uint32_t same_page_replay_streak_{0};
   std::shared_ptr<SpillStore> uncommitted_spill_store_;
   mutable std::mutex uncommitted_spill_store_mu_;
-  std::unordered_map<page_id_t, uint64_t> uncommitted_spills_;
+  FlatHashMap<page_id_t, uint64_t> uncommitted_spills_;
   std::atomic<uint64_t> uncommitted_spill_evictions_{0};
   std::atomic<uint64_t> uncommitted_spill_faults_{0};
   std::atomic<size_t> last_checkpoint_disk_fixup_peak_entries_{0};

@@ -25,7 +25,6 @@
 
 #include "common/constants.hpp"
 #include "common/serdes.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 Decoder& Decoder::operator>>(std::string& str) {

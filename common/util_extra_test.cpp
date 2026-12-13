@@ -5,10 +5,15 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <ranges>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "common/digest.hpp"
+#include "common/flat_hash_map.hpp"
+#include "common/hash.hpp"
 #include "common/json_string.hpp"
 
 namespace tinylamb {
@@ -148,6 +153,125 @@ TEST(JsonStringTest, EscapedNulIsPreservedAndRawNulIsRejected) {
   EXPECT_EQ(json_text::EncodeJsonString(*decoded), "\"a\\u0000b\"");
   const std::string raw({'"', 'a', '\0', 'b', '"'});
   EXPECT_FALSE(json_text::DecodeJsonString(raw).has_value());
+}
+
+TEST(HashUtilTest, ProducesExpectedNonDegenerateHashes) {
+  EXPECT_NE(SplitMix64(0), 0ULL);
+  EXPECT_NE(SplitMix64(1), SplitMix64(2));
+  EXPECT_EQ(SplitMix64(42), SplitMix64Finalizer(42ULL + 0x9E3779B97F4A7C15ULL));
+
+  EXPECT_NE(Fmix64(1), Fmix64(2));
+  EXPECT_EQ(Fnv1a64(""), 14695981039346656037ULL);
+  EXPECT_EQ(Fnv1a64("abc"), Fnv1a64("abc", 3));
+  EXPECT_NE(Fnv1a64("abc"), Fnv1a64("abd"));
+  EXPECT_NE(HashCombine64(10, 20), HashCombine64(20, 10));
+}
+
+TEST(FlatHashMapTest, BasicCrudAndOverwrite) {
+  FlatHashMap<uint64_t, std::string> map;
+  EXPECT_TRUE(map.empty());
+  EXPECT_EQ(map.size(), 0U);
+  EXPECT_EQ(map.MemoryBytes(), 0U);
+
+  auto [it1, ins1] = map.emplace(1, "one");
+  EXPECT_TRUE(ins1);
+  EXPECT_EQ(it1->first, 1U);
+  EXPECT_EQ(it1->second, "one");
+  auto [it1_dup, ins1_dup] = map.try_emplace(1, "ignored");
+  EXPECT_FALSE(ins1_dup);
+  EXPECT_EQ(it1_dup->second, "one");
+
+  auto [it2, ins2] = map.insert_or_assign(1, "ONE");
+  EXPECT_FALSE(ins2);
+  EXPECT_EQ(it2->second, "ONE");
+  map[2] = "two";
+  EXPECT_EQ(map.size(), 2U);
+  EXPECT_TRUE(map.contains(1));
+  EXPECT_EQ(map.at(2), "two");
+  EXPECT_THROW((void)map.at(99), std::out_of_range);
+}
+
+TEST(FlatHashMapTest, CollisionsTombstonesAndLoopErase) {
+  struct CollidingHash {
+    uint64_t operator()(int k) const noexcept {
+      return static_cast<uint64_t>(k % 3);
+    }
+  };
+  FlatHashMap<int, int, CollidingHash> map;
+  for (int i = 0; i < 64; ++i) {
+    map.emplace(i, i * 10);
+  }
+  EXPECT_EQ(map.size(), 64U);
+
+  for (int i = 0; i < 64; i += 2) {
+    EXPECT_EQ(map.erase(i), 1U);
+  }
+  EXPECT_EQ(map.size(), 32U);
+  for (int i = 0; i < 64; ++i) {
+    if (i % 2 == 0) {
+      EXPECT_FALSE(map.contains(i));
+    } else {
+      ASSERT_TRUE(map.contains(i));
+      EXPECT_EQ(map.at(i), i * 10);
+    }
+  }
+
+  for (auto it = map.begin(); it != map.end();) {
+    if (it->first % 3 == 0) {
+      it = map.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& [k, v] : map) {
+    EXPECT_NE(k % 3, 0);
+    EXPECT_EQ(v, k * 10);
+  }
+
+  map.shrink_to_fit();
+  EXPECT_GT(map.MemoryBytes(), 0U);
+  map.clear();
+  EXPECT_TRUE(map.empty());
+  map.shrink_to_fit();
+  EXPECT_EQ(map.MemoryBytes(), 0U);
+}
+
+TEST(FlatHashMapTest, CopyMoveUniquePtrAndDifferentialVsStd) {
+  FlatHashMap<uint64_t, std::unique_ptr<int>> ptr_map;
+  for (uint64_t i = 0; i < 200; ++i) {
+    ptr_map.emplace(i, std::make_unique<int>(static_cast<int>(i * 3)));
+  }
+  EXPECT_TRUE(std::ranges::any_of(
+      ptr_map, [](const auto& entry) { return *entry.second == 300; }));
+
+  FlatHashMap<uint64_t, uint64_t> dut;
+  std::unordered_map<uint64_t, uint64_t> ref;
+  uint64_t rng = 0x123456789ABCDEF0ULL;
+  for (int step = 0; step < 5000; ++step) {
+    rng = SplitMix64(rng);
+    const uint64_t key = rng % 256;
+    const uint64_t op = (rng >> 12) % 3;
+    if (op == 0) {
+      dut[key] = rng;
+      ref[key] = rng;
+    } else if (op == 1) {
+      EXPECT_EQ(dut.erase(key), ref.erase(key));
+    } else {
+      const auto it_d = dut.find(key);
+      const auto it_r = ref.find(key);
+      EXPECT_EQ(it_d == dut.end(), it_r == ref.end());
+      if (it_d != dut.end()) {
+        EXPECT_EQ(it_d->second, it_r->second);
+      }
+    }
+    EXPECT_EQ(dut.size(), ref.size());
+  }
+
+  FlatHashMap<uint64_t, uint64_t> copied(dut);
+  EXPECT_EQ(copied, dut);
+  FlatHashMap<uint64_t, uint64_t> moved(std::move(copied));
+  EXPECT_EQ(moved, dut);
+  EXPECT_TRUE(copied.empty());
 }
 
 }  // namespace tinylamb

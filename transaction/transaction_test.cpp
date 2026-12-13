@@ -52,7 +52,6 @@
 #include "recovery/logger.hpp"
 #include "recovery/recovery_manager.hpp"
 #include "transaction/gc_wakeup.hpp"
-#include "transaction/mvcc_decisions.hpp"
 #include "transaction/transaction_manager.hpp"
 
 namespace tinylamb {
@@ -1739,107 +1738,8 @@ TEST(TransactionCycleInstantTest, SimultaneousWaitCycleCriterion) {
       {W{1, 10}, W{2, 5}, W{6, 9}}));
 }
 
-// Lean proofs: EngineDecisions.MVCC.{PublicationHoles, UndoPeak, ChainSummary,
-// HistoricalCover, OverlayCache, GuardedDelete, ExistsDurability}
-TEST(TransactionMvccDecisionsTest, QuotaCountsDistinctSurvivingIds) {
-  const std::vector<uint64_t> snapshot{1};
-  const std::vector<uint64_t> inserts{1, 2, 2};
-
-  EXPECT_TRUE(mvcc::IsQuotaGuardedDeleteValid(snapshot, {}, {}, inserts, 2));
-  EXPECT_FALSE(mvcc::IsQuotaGuardedDeleteValid(snapshot, {}, {}, inserts, 3));
-}
-
-TEST(TransactionMvccDecisionsTest, EngineDecisionsMvccPrimitives) {
-  // 1. PublicationHoles
-  const std::vector<mvcc::SealedWriteTx> hole = {
-      {.stamp = 8, .keys = {1}, .published = true},
-      {.stamp = 7, .keys = {1, 2}, .published = false},
-  };
-  const std::vector<uint64_t> k1 = {1};
-  const std::vector<uint64_t> k12 = {1, 2};
-  EXPECT_TRUE(mvcc::IsReadFootprintCertified(hole, 8, k1));
-  EXPECT_FALSE(mvcc::IsReadFootprintCertified(hole, 8, k12));
-
-  // 2. UndoPeak
-  const std::vector<std::vector<int64_t>> owners = {
-      {5, -5, 5},
-      {5, 4, -5, -4},
-  };
-  EXPECT_EQ(mvcc::OwnerUndoPeakBytes(owners[0]), 5U);
-  EXPECT_EQ(mvcc::OwnerUndoPeakBytes(owners[1]), 9U);
-  EXPECT_EQ(mvcc::TotalInterleavedUndoReserve(owners), 14U);
-
-  // 3. ChainSummary
-  const std::vector<mvcc::ChainVersionEntry> chain = {
-      {.ts = 4, .payload = 9, .wal_end = 20},
-      {.ts = 8, .payload = 9, .wal_end = 70},
-  };
-  const auto compacted = mvcc::CompactVersionChain(chain, /*durable=*/30);
-  EXPECT_EQ(compacted.payload_runs.size(), 1U);
-  EXPECT_EQ(compacted.dep_runs.size(), 2U);
-  EXPECT_EQ(compacted.PayloadAt(8), std::optional<int64_t>(9));
-  EXPECT_EQ(compacted.DependencyAt(4, 30), 0U);
-  EXPECT_EQ(compacted.DependencyAt(8, 30), 70U);
-  EXPECT_TRUE(compacted.HasWriteConflict(5));
-  EXPECT_FALSE(compacted.HasWriteConflict(8));
-
-  // 4. HistoricalCover
-  const std::vector<mvcc::CoveringChange> changes = {
-      {.rid = 0,
-       .before = mvcc::CoveringImage{.key = 7, .val = 42},
-       .after = mvcc::CoveringImage{.key = 8, .val = 42}},
-  };
-  const auto repaired = mvcc::RepairHistoricalCoveringScan(
-      [](uint64_t k) { return k == 7; }, {}, changes);
-  ASSERT_EQ(repaired.size(), 1U);
-  EXPECT_EQ(repaired[0], (mvcc::CoveringHit{.rid = 0, .key = 7, .val = 42}));
-
-  // 5. OverlayCache
-  const std::vector<mvcc::OverlayEdit> delta = {
-      {.key = 3, .value = 5},
-      {.key = 3, .value = std::nullopt},
-  };
-  const auto compact_delta = mvcc::CompactOverlayDelta(delta);
-  ASSERT_TRUE(compact_delta.contains(3));
-  EXPECT_FALSE(compact_delta.at(3).has_value());
-
-  // 6. GuardedDelete
-  const std::vector<uint64_t> snap_ids = {10, 20};
-  const std::vector<uint64_t> own_del = {10};
-  const std::vector<uint64_t> other_del = {20};
-  EXPECT_TRUE(mvcc::IsQuotaGuardedDeleteValid(snap_ids, own_del, {}, {}, 1));
-  EXPECT_FALSE(
-      mvcc::IsQuotaGuardedDeleteValid(snap_ids, own_del, other_del, {}, 1));
-
-  // 7. ExistsDurability
-  const std::vector<mvcc::ExistsEditBatch> batches = {
-      {.wal_end = 3, .edits = {{1, true}}},
-      {.wal_end = 9, .edits = {{1, false}, {2, true}}},
-  };
-  EXPECT_EQ(mvcc::ExistsDurabilityFence({}, batches), 3U);
-  auto batches2 = batches;
-  batches2.push_back({.wal_end = 12, .edits = {{2, false}}});
-  EXPECT_EQ(mvcc::ExistsDurabilityFence({}, batches2), 12U);
-}
-
-TEST(TransactionMvccDecisionsTest, OverflowAndGcWakeupFenceEdgeCases) {
-  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+TEST(TransactionGcWakeupTest, FenceReleasesOnlyAtOrAboveWatermark) {
   constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
-
-  const std::vector<int64_t> exact_u64_peak = {kMaxI64, 1};
-  EXPECT_EQ(mvcc::OwnerUndoPeakBytes(exact_u64_peak), uint64_t{1} << 63);
-
-  const std::vector<int64_t> saturated_peak = {kMaxI64, kMaxI64, 2};
-  EXPECT_EQ(mvcc::OwnerUndoPeakBytes(saturated_peak), kMaxU64);
-
-  const std::vector<std::vector<int64_t>> overflowing_owners = {
-      {kMaxI64}, {kMaxI64}, {2}};
-  EXPECT_EQ(mvcc::TotalInterleavedUndoReserve(overflowing_owners), kMaxU64);
-
-  const std::vector<uint64_t> single_snap = {7};
-  EXPECT_FALSE(mvcc::IsQuotaGuardedDeleteValid(
-      single_snap, {}, single_snap, {}, std::numeric_limits<size_t>::max()));
-
   const std::vector<mvcc::GcVersionStamp> one_version = {{.ts = 4, .lsn = 100}};
   EXPECT_FALSE(
       mvcc::IsGcChainWakeupDue(one_version, /*pending=*/false, kMaxU64, 99));

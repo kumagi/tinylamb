@@ -37,6 +37,7 @@
 
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -1457,10 +1458,8 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
     };
     struct DestroyOwnerPageHash {
       size_t operator()(const DestroyOwnerPageKey& key) const noexcept {
-        const uint64_t h1 = std::hash<txn_id_t>{}(key.owner);
-        const uint64_t h2 = std::hash<page_id_t>{}(key.pid);
-        return static_cast<size_t>(
-            h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U)));
+        return static_cast<size_t>(HashCombine64(
+            std::hash<txn_id_t>{}(key.owner), std::hash<page_id_t>{}(key.pid)));
       }
     };
     enum class SegmentStopReason : uint8_t {
