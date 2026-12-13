@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "common/container_util.hpp"
 #include "common/parallel_work.hpp"
 #include "common/query_parallelism.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -753,7 +754,7 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
     return first_error;
   }
   if (!any_spilled && !out->HasSpill() && total_in_memory > 0) {
-    out->rows.reserve(out->rows.size() + total_in_memory);
+    ::tinylamb::ReserveGeometric(out->rows, total_in_memory);
   }
   for (Relation& shard : shards) {
     if (shard.HasSpill()) {

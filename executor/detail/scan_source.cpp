@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/exception_status.hpp"
 #include "common/fulltext_analyzer.hpp"
 #include "common/parallel_work.hpp"
@@ -2058,11 +2059,8 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
         // first so build order does not split equivalent probes.
         std::vector<int64_t> sorted_keys(exact_keys);
         std::sort(sorted_keys.begin(), sorted_keys.end());
-        keyed_cache_key.reserve(
-            keyed_cache_key.size() +
-            (sorted_keys
-                 .size() *       // NOLINT(readability-math-missing-parentheses)
-             sizeof(int64_t)));  // NOLINT(readability-math-missing-parentheses)
+        ::tinylamb::ReserveGeometric(keyed_cache_key,
+                                     sorted_keys.size() * sizeof(int64_t));
         for (int64_t k : sorted_keys) {
           // Copy the object representation explicitly instead of treating the
           // int64 object as a char array: a cache key only needs stable bytes

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/hash.hpp"
@@ -376,7 +377,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
               Row& mut_left = left.rows[chunk + j];
               auto& values = mut_left.values_;
               if (stream_is_left) {
-                values.reserve(values.size() + build_row->values_.size());
+                ::tinylamb::ReserveGeometric(values, build_row->values_.size());
                 values.insert(values.end(), build_row->values_.begin(),
                               build_row->values_.end());
                 emit_local_row(local, std::move(mut_left));

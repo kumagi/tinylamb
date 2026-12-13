@@ -58,7 +58,6 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "index/index_scan_iterator.hpp"
-#include "query/statement.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
@@ -9122,7 +9121,7 @@ bool TryParallelTableScan(
         const size_t reserve_count =
             has_ample_memory_budget ? total_in_memory
                                     : std::min<size_t>(total_in_memory, 65536);
-        result->rows.reserve(result->rows.size() + reserve_count);
+        ReserveGeometric(result->rows, reserve_count);
       }
       // Workers decided every row except the deferred ones; move results and
       // re-check the deferred rows with the contextual evaluator.

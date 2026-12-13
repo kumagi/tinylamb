@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,7 +45,6 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/engine_decisions.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/hash_join_mode.hpp"
 #include "executor/query_memory.hpp"
@@ -61,6 +61,99 @@ namespace tinylamb {
 namespace {
 
 using PositionedRow = std::pair<Row, RowPosition>;
+
+struct ValueKeyHash {
+  size_t operator()(const Value& v) const noexcept {
+    return std::hash<Value>{}(v);
+  }
+};
+
+struct ValueKeyEqual {
+  bool operator()(const Value& a, const Value& b) const noexcept {
+    if (a.IsNull() || b.IsNull()) {
+      return a.IsNull() && b.IsNull();
+    }
+    return a == b;
+  }
+};
+
+struct ValuePairHash {
+  size_t operator()(const std::pair<Value, Value>& p) const noexcept {
+    const size_t h1 = std::hash<Value>{}(p.first);
+    const size_t h2 = std::hash<Value>{}(p.second);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+  }
+};
+
+struct ValuePairEqual {
+  bool operator()(const std::pair<Value, Value>& a,
+                  const std::pair<Value, Value>& b) const noexcept {
+    const ValueKeyEqual eq;
+    return eq(a.first, b.first) && eq(a.second, b.second);
+  }
+};
+
+// Lowers 2-column `(x, y) NOT IN (...)` (3-valued SQL null-aware anti)
+// into O(1) presence probes partitioned by NULL pattern.
+class TupleAntiIndex {
+ public:
+  void Insert(const Value& a, const Value& b) {
+    nonempty_ = true;
+    const bool a_null = a.IsNull();
+    const bool b_null = b.IsNull();
+    if (a_null && b_null) {
+      both_null_ = true;
+      missing_left_ = true;
+      missing_right_ = true;
+      return;
+    }
+    if (a_null) {
+      missing_left_ = true;
+      right_only_.insert(b);
+      rights_.insert(b);
+      return;
+    }
+    if (b_null) {
+      missing_right_ = true;
+      left_only_.insert(a);
+      lefts_.insert(a);
+      return;
+    }
+    lefts_.insert(a);
+    rights_.insert(b);
+    complete_.emplace(a, b);
+  }
+
+  [[nodiscard]] bool Keep(const Value& a, const Value& b) const {
+    const bool a_null = a.IsNull();
+    const bool b_null = b.IsNull();
+    if (a_null && b_null) {
+      return !nonempty_;
+    }
+    if (!a_null && b_null) {
+      return !missing_left_ && !lefts_.contains(a);
+    }
+    if (a_null && !b_null) {
+      return !missing_right_ && !rights_.contains(b);
+    }
+    return !both_null_ && !left_only_.contains(a) && !right_only_.contains(b) &&
+           !complete_.contains(std::make_pair(a, b));
+  }
+
+  [[nodiscard]] bool Empty() const noexcept { return !nonempty_; }
+
+ private:
+  bool nonempty_{false};
+  bool both_null_{false};
+  bool missing_left_{false};
+  bool missing_right_{false};
+  std::unordered_set<Value, ValueKeyHash, ValueKeyEqual> left_only_;
+  std::unordered_set<Value, ValueKeyHash, ValueKeyEqual> right_only_;
+  std::unordered_set<Value, ValueKeyHash, ValueKeyEqual> lefts_;
+  std::unordered_set<Value, ValueKeyHash, ValueKeyEqual> rights_;
+  std::unordered_set<std::pair<Value, Value>, ValuePairHash, ValuePairEqual>
+      complete_;
+};
 
 constexpr size_t kReactiveSpillPartitions = 16;
 constexpr size_t kParallelBuildMinRows = 4096;
@@ -2019,7 +2112,7 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     const slot_t lc1 = left_cols_[1];
     bool tuple_anti_fit = true;
     {
-      engine_decisions::TupleAntiIndex tuple_anti;
+      TupleAntiIndex tuple_anti;
       QueryMemoryCharge tuple_anti_charge;
       for (const PositionedRow& br : s.right.rows) {
         const Value& v0 = br.first[rc0];

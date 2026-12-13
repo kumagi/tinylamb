@@ -58,7 +58,6 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/date.hpp"

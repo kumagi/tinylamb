@@ -14,11 +14,11 @@
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
-#include "query/statement.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
+class SelectStatement;
 class TransactionContext;
 
 class ApplyExecutor final : public ExecutorBase {

@@ -974,9 +974,6 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
               if (all_minmax && g_min <= g_max && g_diff < 2500000ULL) {
                 const size_t span = static_cast<size_t>(g_diff) + 1;
                 std::vector<std::atomic<uint8_t>> seen(span);
-                for (auto& a : seen) {
-                  a.store(0, std::memory_order_relaxed);
-                }
                 df.bits.assign(span, 0);
                 std::atomic<bool> dup_pk{false};
                 std::atomic<size_t> match_cnt{0};

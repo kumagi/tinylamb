@@ -3148,18 +3148,19 @@ StatusOr<Relation> RunGeneralColumnarWindows(
       std::atomic<bool> fused_timed_out{false};
       const int64_t fused_deadline_ns =
           Transaction::ThreadStatementDeadlineNs();
+      alignas(64) std::atomic<size_t> next_p{0};
       RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(
             fused_deadline_ns);
         auto& local_types = worker_types[worker];
-        for (size_t p = worker; p < built_layout.partitions.size();
-             p += fused_workers) {
-          if (fused_timed_out.load(std::memory_order_relaxed)) {
-            return;
-          }
+        while (!fused_timed_out.load(std::memory_order_relaxed)) {
           if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
             fused_timed_out.store(true, std::memory_order_relaxed);
             return;
+          }
+          const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
+          if (p >= built_layout.partitions.size()) {
+            break;
           }
           const auto& partition = built_layout.partitions[p];
           std::span<const size_t> ordered = built_layout.Ordered(partition);
@@ -3170,7 +3171,7 @@ StatusOr<Relation> RunGeneralColumnarWindows(
                 partition.peer_end, eval_schema, input.uniform_cell_types,
                 computed[w], summary);
             if (!res.HasValue()) {
-              if (errors[w][worker].ok()) {
+              if (p < error_partitions[w][worker]) {
                 errors[w][worker] = res.GetStatus();
                 error_partitions[w][worker] = p;
               }

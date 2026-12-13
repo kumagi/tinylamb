@@ -1343,9 +1343,6 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
                                                 static_cast<uint64_t>(gmin)) +
                             1;
         std::vector<std::atomic<uint32_t>> cnt(span);
-        for (auto& a : cnt) {
-          a.store(0, std::memory_order_relaxed);
-        }
         std::atomic<size_t> matched{0};
         std::atomic<bool> c_timed_out{false};
         const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
@@ -1498,9 +1495,6 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
                                     static_cast<uint64_t>(gmin)) +
                 1;
             std::vector<std::atomic<uint32_t>> cnt(span);
-            for (auto& a : cnt) {
-              a.store(0, std::memory_order_relaxed);
-            }
             std::atomic<size_t> matched{0};
             const size_t nb = st->blocks.size();
             const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));

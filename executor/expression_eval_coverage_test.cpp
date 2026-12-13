@@ -602,4 +602,13 @@ TEST_F(ExpressionEvalSqlTest, ArrayConcatAndAggElementTypes) {
       "(SELECT ['hello'] AS arr UNION ALL SELECT ['x'] AS arr)");
 }
 
+TEST_F(ExpressionEvalSqlTest, NumericDivPrecisionConcatAndRegexpCapture) {
+  ExpectScalar("SELECT DIV(NUMERIC '3.999999999', NUMERIC '2') = NUMERIC '1'",
+               Value(true));
+  ExpectScalar("SELECT CONCAT()", Value(""));
+  ExpectScalar("SELECT CONCAT('a', 1)", Value("a1"));
+  ExpectScalar("SELECT REGEXP_EXTRACT('a1b2', '[a-z]([0-9])')", Value("1"));
+  ExpectScalar("SELECT REGEXP_EXTRACT('a', '(b)|a') IS NULL", Value(true));
+}
+
 }  // namespace tinylamb

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -1868,7 +1869,7 @@ std::shared_ptr<SelectStatement> PushSingleUseCtePredicates(
     return found;
   };
   std::vector<Expression> predicates = SplitConjuncts(body.WhereClause());
-  predicates.reserve(predicates.size() + outputs.size());
+  ::tinylamb::ReserveGeometric(predicates, outputs.size());
   const size_t original = predicates.size();
   for (size_t i = 0; i < outputs.size(); ++i) {
     const auto& output = outputs[i];
@@ -6036,7 +6037,8 @@ void CollectStatementTableRefs(const SelectStatement& statement,
                                const std::unordered_set<std::string>& shadowed,
                                std::unordered_set<std::string>* names) {
   std::unordered_set<std::string> local = shadowed;
-  local.reserve(local.size() + statement.WithQueries().size());
+  const size_t base_local = local.size();
+  local.reserve(base_local + statement.WithQueries().size());
   for (const auto& [cte_name, body] : statement.WithQueries()) {
     (void)body;
     local.insert(cte_name);

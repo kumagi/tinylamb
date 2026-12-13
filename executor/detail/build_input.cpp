@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
@@ -2382,7 +2383,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
   };
   const auto append_rel_nonnull_ints = [](const Relation& rel, slot_t col,
                                           std::vector<int64_t>* out) {
-    out->reserve(out->size() + rel.TotalRows());
+    ::tinylamb::ReserveGeometric(*out, rel.TotalRows());
     if (rel.HasColumnarOnly()) {
       for (const ColumnarChunk& chunk : rel.columnar->chunks) {
         if (chunk.rows == 0 || col >= chunk.columns.size()) {
