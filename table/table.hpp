@@ -403,10 +403,11 @@ class Table {
                                          RowPosition pos) const;
   [[nodiscard]] StatusOr<Row> ReadFromStub(Transaction& txn,
                                            RowPosition pos) const;
-  // |hint_leaf| threads a BPlusTree landing-leaf cursor so consecutive index
-  // operations on the same tree (e.g. the delete+insert pair of one UPDATE)
-  // skip the root-to-leaf walk when the remembered leaf still covers the
-  // key. nullptr keeps the plain always-descend behavior.
+  // |hint_leaf| threads a legacy cursor parameter through consecutive index
+  // operations (e.g. the delete+insert pair of one UPDATE). LsmIndex records
+  // the index root on Read/Insert/Update and ignores it on Delete; single-value
+  // deletes preserve the incoming hint rather than resetting it to 0. nullptr
+  // disables hint threading.
   Status IndexInsert(Transaction& txn, const Index& idx, const Row& new_row,
                      const RowPosition& pos,
                      page_id_t* hint_leaf = nullptr) const;

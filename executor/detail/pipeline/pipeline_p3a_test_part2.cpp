@@ -1387,5 +1387,120 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(out[0][0].AsInt64(), 42);
 }
 
+TEST(PipelineP3aTest, OocHashJoinMatchesArrayKeysContainingNaN) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value arr_nan = Value::Array({Value(nan)}, "FLOAT64");
+  const Value arr_one = Value::Array({Value(1.0)}, "FLOAT64");
+  const Value nested_nan = Value::Array({arr_nan}, "ARRAY<FLOAT64>");
+  const Schema arr_schema(
+      "arr", {Column("id", ValueType::kInt64), Column("k", ValueType::kArray)});
+  const std::vector<Row> left_arr = {
+      Row({Value(int64_t{1}), arr_nan}),
+      Row({Value(int64_t{2}), arr_one}),
+      Row({Value(int64_t{3}), nested_nan}),
+  };
+  const std::vector<Row> right_arr = {
+      Row({Value(int64_t{10}), arr_nan}),
+      Row({Value(int64_t{20}), arr_one}),
+      Row({Value(int64_t{30}), nested_nan}),
+  };
+
+  for (const bool always_spill : {false, true}) {
+    OpBudgetOverrideGuard guard(always_spill ? (64ULL << 10) : (16ULL << 20));
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+
+    OocHashJoinSpec spec;
+    spec.left_cols = {1};
+    spec.right_cols = {1};
+    spec.left_schema = arr_schema;
+    spec.right_schema = arr_schema;
+    spec.kind = JoinKind::kInner;
+    auto join_ctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+    PipelineGraph g;
+    g.output_schema = arr_schema + arr_schema;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Build",
+        .source = std::make_shared<RowVectorSource>(right_arr),
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(join_ctx),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Probe",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            join_ctx, std::make_shared<RowVectorSource>(left_arr),
+            std::vector<std::shared_ptr<PipelineOperator>>{}),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    std::vector<Row> out = DrainExecutor(&exec);
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+
+    std::vector<std::pair<int64_t, int64_t>> pairs;
+    pairs.reserve(out.size());
+    for (const Row& r : out) {
+      pairs.emplace_back(r[0].AsInt64(), r[2].AsInt64());
+    }
+    std::sort(pairs.begin(), pairs.end());
+    const std::vector<std::pair<int64_t, int64_t>> expected = {
+        {1, 10}, {2, 20}, {3, 30}};
+    EXPECT_EQ(pairs, expected) << "always_spill=" << always_spill;
+  }
+
+  const Schema dbl_schema("dbl", {Column("id", ValueType::kInt64),
+                                  Column("k", ValueType::kDouble)});
+  const std::vector<Row> left_dbl = {
+      Row({Value(int64_t{1}), Value(nan)}),
+      Row({Value(int64_t{2}), Value(1.0)}),
+  };
+  const std::vector<Row> right_dbl = {
+      Row({Value(int64_t{10}), Value(nan)}),
+      Row({Value(int64_t{20}), Value(1.0)}),
+  };
+  OocHashJoinSpec scalar_spec;
+  scalar_spec.left_cols = {1};
+  scalar_spec.right_cols = {1};
+  scalar_spec.left_schema = dbl_schema;
+  scalar_spec.right_schema = dbl_schema;
+  scalar_spec.kind = JoinKind::kInner;
+  auto scalar_ctx =
+      std::make_shared<OocHashJoinContext>(std::move(scalar_spec));
+  PipelineGraph scalar_g;
+  scalar_g.output_schema = dbl_schema + dbl_schema;
+  scalar_g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "BuildScalar",
+      .source = std::make_shared<RowVectorSource>(right_dbl),
+      .operators = {},
+      .sink = std::make_shared<OocHashBuildSink>(scalar_ctx),
+      .output_binding = nullptr,
+  });
+  scalar_g.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "ProbeScalar",
+      .source = std::make_shared<OocAdaptiveHashProbeSource>(
+          scalar_ctx, std::make_shared<RowVectorSource>(left_dbl),
+          std::vector<std::shared_ptr<PipelineOperator>>{}),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+
+  PipelineExecutor scalar_exec(nullptr, std::move(scalar_g));
+  const std::vector<Row> scalar_out = DrainExecutor(&scalar_exec);
+
+  ASSERT_EQ(scalar_exec.GetStatus(), Status::kSuccess)
+      << scalar_exec.GetStatus();
+  ASSERT_EQ(scalar_out.size(), 1U);
+  EXPECT_EQ(scalar_out[0][0].AsInt64(), 2);
+  EXPECT_EQ(scalar_out[0][2].AsInt64(), 20);
+}
+
 }  // namespace
 }  // namespace tinylamb

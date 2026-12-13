@@ -286,6 +286,16 @@ int main(int argc, char** argv) try {
     return 1;
   }
   std::unique_ptr<tinylamb::Database> database = database_or.MoveValue();
+  struct DbCleanupGuard {
+    tinylamb::Database* db = nullptr;
+    bool keep = false;
+    ~DbCleanupGuard() {
+      if (db != nullptr && !keep) {
+        db->DeleteAll();
+      }
+    }
+  };
+  const DbCleanupGuard db_cleanup{database.get(), options.keep};
   tinylamb::SqlEngine engine(*database);
   {
     tinylamb::TransactionContext ctx = database->BeginContext();
@@ -507,9 +517,6 @@ int main(int argc, char** argv) try {
               << field(explain, "search_index_posting_ms") << "\t"
               << field(explain, "search_index_fetch_ms") << "\t" << query.text
               << "\n";
-  }
-  if (!options.keep) {
-    database->DeleteAll();
   }
   if (!options.only.empty() && executed_queries == 0) {
     std::cerr << "no queries matched --only " << options.only << "\n";

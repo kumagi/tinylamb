@@ -123,7 +123,7 @@ const char* FusedRawAggregates::Classify(const FusedAggregateInputs& input) {
     }
     count_nonnull_only = all_count_nonnull && any_nonnull;
   }
-  static const bool count_fusion_disabled =
+  const bool count_fusion_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COUNT_STAR_FUSION") !=
       nullptr;
   raw_count_fusion =

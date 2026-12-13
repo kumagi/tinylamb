@@ -556,6 +556,9 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
         return SchemaBoundExprType{
             .type = c.Type(),
             .is_unsigned = c.IsUnsigned(),
+            .collation = c.Type() == ValueType::kVarChar
+                             ? CollationOf(c.GetCollation())
+                             : Collation::kNone,
         };
       }
       return std::nullopt;
@@ -912,8 +915,38 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
       }
       return std::nullopt;
     }
-    case TypeTag::kArrayExp:
+    case TypeTag::kArrayExp: {
+      const auto& arr = expr->AsArrayExpression();
+      if (arr.Elements().empty()) {
+        return SchemaBoundExprType{.type = ValueType::kArray};
+      }
+      if (!arr.ElementSqlType().empty()) {
+        return std::nullopt;
+      }
+      std::optional<ValueType> elem_type;
+      bool elem_unsigned = false;
+      for (const Expression& elem : arr.Elements()) {
+        const auto et =
+            TryResolveSchemaBoundNonThrowingType(elem, schema, depth + 1);
+        if (!et.has_value() || et->is_interval) {
+          return std::nullopt;
+        }
+        if (et->type == ValueType::kNull) {
+          continue;
+        }
+        if (et->type != ValueType::kInt64 && et->type != ValueType::kDouble &&
+            et->type != ValueType::kDate && et->type != ValueType::kVarChar) {
+          return std::nullopt;
+        }
+        if (!elem_type.has_value()) {
+          elem_type = et->type;
+          elem_unsigned = et->is_unsigned;
+        } else if (*elem_type != et->type || elem_unsigned != et->is_unsigned) {
+          return std::nullopt;
+        }
+      }
       return SchemaBoundExprType{.type = ValueType::kArray};
+    }
     default:
       return std::nullopt;
   }
@@ -5909,6 +5942,38 @@ std::optional<Expression> ExtractWindowCallsIn(
     }
     if (window.ignore_nulls) {
       key += " IGNORE NULLS";
+    }
+    // Disambiguate constant metadata that ToString() intentionally elides
+    // (text_domain, value type, unsigned/interval flags, collation) so window
+    // calls differing only in literal domain or collation never share a $winN.
+    {
+      std::vector<Expression> stack = ExpressionChildren(expression);
+      std::reverse(stack.begin(), stack.end());
+      while (!stack.empty()) {
+        Expression cur = std::move(stack.back());
+        stack.pop_back();
+        if (!cur) {
+          continue;
+        }
+        if (cur->Type() == TypeTag::kConstantValue) {
+          const auto& cv = cur->AsConstantValue();
+          const Value& v = cv.GetValue();
+          key += "|C:";
+          key += std::to_string(static_cast<int>(cv.GetTextDomain()));
+          key.push_back(',');
+          key += std::to_string(static_cast<int>(v.type));
+          key.push_back(',');
+          key.push_back(v.IsUnsigned() ? 'U' : 'S');
+          key.push_back(v.IsInterval() ? 'I' : 'N');
+          key.push_back(',');
+          key += std::to_string(static_cast<int>(v.Collation()));
+        } else if (cur->Type() != TypeTag::kQueryExp) {
+          std::vector<Expression> kids = ExpressionChildren(cur);
+          for (auto it = kids.rbegin(); it != kids.rend(); ++it) {
+            stack.push_back(*it);
+          }
+        }
+      }
     }
     const bool safe_to_dedup =
         !ContainsParameterSlot(expression) &&

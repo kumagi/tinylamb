@@ -54,8 +54,9 @@ ParachuteBinSpec ParachuteBinSpec::EquiDepth(std::vector<int64_t> sample,
 }
 
 uint16_t ParachuteBinSpec::ValueToBit(int64_t value) const noexcept {
+  const size_t max_bins = std::clamp<size_t>(static_cast<size_t>(width), 1, 16);
+  const size_t n = std::min(boundaries.size(), max_bins - 1);
   size_t bin = 0;
-  const size_t n = boundaries.size();
   while (bin < n && value > boundaries[bin]) {
     ++bin;
   }
@@ -67,7 +68,8 @@ uint16_t ParachuteBinSpec::TranslateRange(
   if (lo.has_value() && hi.has_value() && *lo > *hi) {
     return 0;
   }
-  const size_t n = boundaries.size();
+  const size_t max_bins = std::clamp<size_t>(static_cast<size_t>(width), 1, 16);
+  const size_t n = std::min(boundaries.size(), max_bins - 1);
   size_t first_bin = 0;
   if (lo.has_value()) {
     while (first_bin < n && *lo > boundaries[first_bin]) {
@@ -83,7 +85,8 @@ uint16_t ParachuteBinSpec::TranslateRange(
   }
   uint16_t mask = 0;
   for (size_t b = first_bin; b <= last_bin; ++b) {
-    mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(uint16_t{1} << b));
+    mask =
+        static_cast<uint16_t>(mask | static_cast<uint16_t>(uint16_t{1} << b));
   }
   return mask;
 }
@@ -208,19 +211,19 @@ void ParachuteFingerprintColumn::FilterRows(
   }
 }
 
-void ParachuteFilterPairSinglePass(
-    const ParachuteFingerprintColumn& col_a, uint16_t mask_a,
-    const ParachuteFingerprintColumn& col_b, uint16_t mask_b,
-    std::vector<uint32_t>* out_selection,
-    std::span<const int64_t> backward_key_col,
-    RuntimeFilterBuilder* backward_rf) {
+void ParachuteFilterPairSinglePass(const ParachuteFingerprintColumn& col_a,
+                                   uint16_t mask_a,
+                                   const ParachuteFingerprintColumn& col_b,
+                                   uint16_t mask_b,
+                                   std::vector<uint32_t>* out_selection,
+                                   std::span<const int64_t> backward_key_col,
+                                   RuntimeFilterBuilder* backward_rf) {
   out_selection->clear();
   const size_t n = std::min(col_a.RowCount(), col_b.RowCount());
   if (n == 0 || mask_a == 0 || mask_b == 0) {
     return;
   }
-  const bool emit_rf =
-      backward_rf != nullptr && backward_key_col.size() >= n;
+  const bool emit_rf = backward_rf != nullptr && backward_key_col.size() >= n;
 
   if (col_a.Width() == ParachuteBitWidth::kBits16 &&
       col_b.Width() == ParachuteBitWidth::kBits16) {

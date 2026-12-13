@@ -80,9 +80,11 @@ bool TryClassifyAggregate(const AggregateExpression* agg,
   // Recognize optional `CAST(BYTE_LENGTH(col) AS FLOAT64)` or
   // `BYTE_LENGTH(col)`.
   Expression inner = child;
+  bool cast_to_double = false;
   if (inner->Type() == TypeTag::kCastExp &&
       inner->AsCastExpression().TargetValueType() == ValueType::kDouble) {
     inner = inner->AsCastExpression().Child();
+    cast_to_double = true;
   }
   if (!distinct && inner && inner->Type() == TypeTag::kFunctionCallExp) {
     const auto& fn = inner->AsFunctionCallExpression();
@@ -103,15 +105,24 @@ bool TryClassifyAggregate(const AggregateExpression* agg,
             out->kind = ColAggKind::kCountByteLen;
             return true;
           case AggregationType::kSum:
+            if (cast_to_double) {
+              return false;
+            }
             out->kind = ColAggKind::kSumByteLen;
             return true;
           case AggregationType::kAvg:
             out->kind = ColAggKind::kAvgByteLen;
             return true;
           case AggregationType::kMin:
+            if (cast_to_double) {
+              return false;
+            }
             out->kind = ColAggKind::kMinByteLen;
             return true;
           case AggregationType::kMax:
+            if (cast_to_double) {
+              return false;
+            }
             out->kind = ColAggKind::kMaxByteLen;
             return true;
           default:

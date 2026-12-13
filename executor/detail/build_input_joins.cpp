@@ -193,202 +193,219 @@ StatusOr<Relation> LateralExpandRelation(TransactionContext& context,
   }
   RETURN_IF_FAIL(prefix.FinishSpill());
   Status elements_status = Status::kSuccess;
-  const Status prefix_status = prefix.ForEachRow([&](const Row& row) -> void {
-    if (elements_status != Status::kSuccess) {
-      return;
-    }
-    any_prefix_row = true;
-    Scope scope{.row = &row, .schema = &prefix.schema, .outer = outer};
-    Relation elements(context.execution_runtime());
-    const Relation* elements_view = nullptr;
-    const Schema* elements_schema = nullptr;
-    if (source.unnest) {
-      StatusOr<Value> array_or =
-          TryEvaluate(source.unnest, scope, nullptr, context, ctes);
-      if (!array_or.HasValue()) {
-        if (elements_status == Status::kSuccess) {
-          elements_status = array_or.GetStatus();
+  const Status prefix_status = prefix.ForEachRowBounded(
+      std::numeric_limits<size_t>::max(), [&](const Row& row) -> bool {
+        if (elements_status != Status::kSuccess) {
+          return false;
         }
-        return;
-      }
-      const Value array_val = array_or.MoveValue();
-      elements = element_schema_of(array_val);
-      elements_view = &elements;
-      elements_schema = &elements.schema;
-    } else if (source.query) {
-      if (shared_elements != nullptr) {
-        elements_view = shared_elements;
-        elements_schema = &shared_elements_schema;
-      } else {
-        StatusOr<Relation> elements_query =
-            ExecuteQuery(context, *source.query, &scope, ctes);
-        if (!elements_query.HasValue()) {
-          elements_status = elements_query.GetStatus();
-          return;
+        if (const Status timeout_st = context.txn_.CheckStatementTimeout();
+            !timeout_st.ok()) {
+          elements_status = timeout_st;
+          return false;
         }
-        elements = elements_query.MoveValue();
-        if (!source.alias.empty()) {
-          elements.schema = QualifySchema(elements.schema, source.alias);
+        if (const Status timeout_st =
+                Transaction::CheckThreadStatementTimeout();
+            !timeout_st.ok()) {
+          elements_status = timeout_st;
+          return false;
         }
-        elements_view = &elements;
-        elements_schema = &elements.schema;
-      }
-    }
-    if (elements_view == nullptr) {
-      elements_view = &elements;
-      elements_schema = &elements.schema;
-    }
-    // The element relation's shape is derived from the array value at hand,
-    // so a later prefix row can in principle expand to fewer columns than
-    // the row that initialized output.schema.  NULL-fill (or trim) back to
-    // the initialized arity so every emitted row matches output.schema
-    // exactly; Lookup and projection index rows by schema offsets.
-    elements_status = const_cast<Relation*>(elements_view)->FinishSpill();
-    if (elements_status != Status::kSuccess) {
-      return;
-    }
-    if (!schema_from_nonempty) {
-      if (elements_view->TotalRows() == 0) {
-        if (!fallback_elements_schema.has_value()) {
-          fallback_elements_schema = *elements_schema;
-        }
-        if (left_outer) {
-          pending_left_nulls.AddRow(row);
-        }
-        return;
-      }
-      output.schema = prefix.schema + *elements_schema;
-      schema_initialized = true;
-      schema_from_nonempty = true;
-      elements_status = flush_pending_left_nulls();
-      if (elements_status != Status::kSuccess) {
-        return;
-      }
-    }
-    std::vector<size_t> element_columns;
-    if (elements_view->TotalRows() != 0) {
-      element_columns.reserve(using_equalities.size());
-      for (const auto& key : using_equalities) {
-        const auto column =
-            LocalColumnOffset(*elements_schema, key.element_name);
-        if (!column) {
-          elements_status = StatusError(
-              StatusCode::kInvalidArgument,
-              "unresolved LATERAL USING column: " + key.element_name.name);
-          return;
-        }
-        element_columns.push_back(*column);
-      }
-    }
-    // For a shared (uncorrelated) element relation the matched flags
-    // accumulate across every prefix row: an element row is preserved by
-    // RIGHT/FULL only when no prefix row matched it.
-    std::vector<char> row_element_matched(
-        want_right_nulls && elements_view != shared_elements
-            ? elements_view->TotalRows()
-            : 0,
-        0);
-    std::vector<char>& element_matched = elements_view == shared_elements
-                                             ? shared_element_matched
-                                             : row_element_matched;
-    size_t element_index = 0;
-    bool matched = false;
-    const Status iteration =
-        elements_view->ForEachRow([&](const Row& element_row) {
-          const size_t this_element = element_index++;
-          Row combined = row + element_row;
-          if (combined.values_.size() > output.schema.ColumnCount()) {
-            // A later element row expanded to more columns than the schema
-            // initialized from the first row; truncating would silently drop
-            // data.
-            elements_status =
-                StatusError(StatusCode::kInvalidArgument,
-                            "LATERAL element row is wider than output schema");
-            return;
+        any_prefix_row = true;
+        Scope scope{.row = &row, .schema = &prefix.schema, .outer = outer};
+        Relation elements(context.execution_runtime());
+        const Relation* elements_view = nullptr;
+        const Schema* elements_schema = nullptr;
+        if (source.unnest) {
+          StatusOr<Value> array_or =
+              TryEvaluate(source.unnest, scope, nullptr, context, ctes);
+          if (!array_or.HasValue()) {
+            if (elements_status == Status::kSuccess) {
+              elements_status = array_or.GetStatus();
+            }
+            return false;
           }
-          combined.values_.resize(output.schema.ColumnCount());
-          if (condition) {
-            Scope combined_scope{
-                .row = &combined, .schema = &output.schema, .outer = outer};
-            if (!source.using_columns.empty()) {
-              combined_scope.using_columns = &source.using_columns;
+          const Value array_val = array_or.MoveValue();
+          elements = element_schema_of(array_val);
+          elements_view = &elements;
+          elements_schema = &elements.schema;
+        } else if (source.query) {
+          if (shared_elements != nullptr) {
+            elements_view = shared_elements;
+            elements_schema = &shared_elements_schema;
+          } else {
+            StatusOr<Relation> elements_query =
+                ExecuteQuery(context, *source.query, &scope, ctes);
+            if (!elements_query.HasValue()) {
+              elements_status = elements_query.GetStatus();
+              return false;
             }
-            bool all_match = true;
-            for (size_t k = 0; k < element_columns.size(); ++k) {
-              const size_t left = using_equalities[k].prefix_column;
-              const size_t right = element_columns[k];
-              if (left >= row.values_.size() ||
-                  right >= element_row.values_.size()) {
-                all_match = false;
-                break;
-              }
-              const Value& left_value = row[left];
-              const Value& right_value = element_row[right];
-              if (!Truthy(EvaluateBinary(BinaryOperation::kEquals, left_value,
-                                         right_value))) {
-                all_match = false;
-                break;
-              }
+            elements = elements_query.MoveValue();
+            if (!source.alias.empty()) {
+              elements.schema = QualifySchema(elements.schema, source.alias);
             }
-            if (all_match) {
-              for (const Expression& conjunct : residual_condition) {
-                StatusOr<Value> conjunct_value = TryEvaluate(
-                    conjunct, combined_scope, nullptr, context, ctes);
-                if (!conjunct_value.HasValue()) {
-                  if (elements_status == Status::kSuccess) {
-                    elements_status = conjunct_value.GetStatus();
+            elements_view = &elements;
+            elements_schema = &elements.schema;
+          }
+        }
+        if (elements_view == nullptr) {
+          elements_view = &elements;
+          elements_schema = &elements.schema;
+        }
+        // The element relation's shape is derived from the array value at hand,
+        // so a later prefix row can in principle expand to fewer columns than
+        // the row that initialized output.schema.  NULL-fill (or trim) back to
+        // the initialized arity so every emitted row matches output.schema
+        // exactly; Lookup and projection index rows by schema offsets.
+        elements_status = const_cast<Relation*>(elements_view)->FinishSpill();
+        if (elements_status != Status::kSuccess) {
+          return false;
+        }
+        if (!schema_from_nonempty) {
+          if (elements_view->TotalRows() == 0) {
+            if (!fallback_elements_schema.has_value()) {
+              fallback_elements_schema = *elements_schema;
+            }
+            if (left_outer) {
+              pending_left_nulls.AddRow(row);
+            }
+            return true;
+          }
+          output.schema = prefix.schema + *elements_schema;
+          schema_initialized = true;
+          schema_from_nonempty = true;
+          elements_status = flush_pending_left_nulls();
+          if (elements_status != Status::kSuccess) {
+            return false;
+          }
+        }
+        std::vector<size_t> element_columns;
+        if (elements_view->TotalRows() != 0) {
+          element_columns.reserve(using_equalities.size());
+          for (const auto& key : using_equalities) {
+            const auto column =
+                LocalColumnOffset(*elements_schema, key.element_name);
+            if (!column) {
+              elements_status = StatusError(
+                  StatusCode::kInvalidArgument,
+                  "unresolved LATERAL USING column: " + key.element_name.name);
+              return false;
+            }
+            element_columns.push_back(*column);
+          }
+        }
+        // For a shared (uncorrelated) element relation the matched flags
+        // accumulate across every prefix row: an element row is preserved by
+        // RIGHT/FULL only when no prefix row matched it.
+        std::vector<char> row_element_matched(
+            want_right_nulls && elements_view != shared_elements
+                ? elements_view->TotalRows()
+                : 0,
+            0);
+        std::vector<char>& element_matched = elements_view == shared_elements
+                                                 ? shared_element_matched
+                                                 : row_element_matched;
+        size_t element_index = 0;
+        bool matched = false;
+        const Status iteration =
+            elements_view->ForEachRow([&](const Row& element_row) {
+              const size_t this_element = element_index++;
+              Row combined = row + element_row;
+              if (combined.values_.size() > output.schema.ColumnCount()) {
+                // A later element row expanded to more columns than the schema
+                // initialized from the first row; truncating would silently
+                // drop data.
+                elements_status = StatusError(
+                    StatusCode::kInvalidArgument,
+                    "LATERAL element row is wider than output schema");
+                return;
+              }
+              combined.values_.resize(output.schema.ColumnCount());
+              if (condition) {
+                Scope combined_scope{
+                    .row = &combined, .schema = &output.schema, .outer = outer};
+                if (!source.using_columns.empty()) {
+                  combined_scope.using_columns = &source.using_columns;
+                }
+                bool all_match = true;
+                for (size_t k = 0; k < element_columns.size(); ++k) {
+                  const size_t left = using_equalities[k].prefix_column;
+                  const size_t right = element_columns[k];
+                  if (left >= row.values_.size() ||
+                      right >= element_row.values_.size()) {
+                    all_match = false;
+                    break;
                   }
+                  const Value& left_value = row[left];
+                  const Value& right_value = element_row[right];
+                  if (!Truthy(EvaluateBinary(BinaryOperation::kEquals,
+                                             left_value, right_value))) {
+                    all_match = false;
+                    break;
+                  }
+                }
+                if (all_match) {
+                  for (const Expression& conjunct : residual_condition) {
+                    StatusOr<Value> conjunct_value = TryEvaluate(
+                        conjunct, combined_scope, nullptr, context, ctes);
+                    if (!conjunct_value.HasValue()) {
+                      if (elements_status == Status::kSuccess) {
+                        elements_status = conjunct_value.GetStatus();
+                      }
+                      return;
+                    }
+                    if (!Truthy(conjunct_value.Value())) {
+                      all_match = false;
+                      break;
+                    }
+                  }
+                }
+                if (!all_match) {
                   return;
                 }
-                if (!Truthy(conjunct_value.Value())) {
-                  all_match = false;
-                  break;
-                }
               }
-            }
-            if (!all_match) {
-              return;
-            }
-          }
-          if (want_right_nulls && this_element < element_matched.size()) {
-            element_matched[this_element] = 1;
-          }
-          matched = true;
-          output.AddRow(std::move(combined));
-        });
-    if (iteration != Status::kSuccess) {
-      elements_status = iteration;
-    }
-    if (elements_status != Status::kSuccess) {
-      return;
-    }
-    if (!matched && left_outer &&
-        (condition != nullptr || elements_view->TotalRows() == 0)) {
-      std::vector<Value> nulls(output.schema.ColumnCount() - row.values_.size(),
-                               Value());
-      output.AddRow(ConcatRows(row, Row(std::move(nulls))));
-    }
-    // RIGHT / FULL OUTER: within this prefix row's expansion, element rows
-    // that matched nothing emit once, null-extended on the prefix side. A
-    // shared (uncorrelated) element set is replayed once after the prefix
-    // loop instead — see shared_element_matched above.
-    if (want_right_nulls && elements_view != shared_elements &&
-        !element_matched.empty()) {
-      size_t replay_index = 0;
-      elements_status = elements_view->ForEachRow([&](const Row& element_row) {
-        const size_t index = replay_index++;
-        if (index < element_matched.size() && element_matched[index] == 0) {
-          std::vector<Value> nulls(prefix.schema.ColumnCount(), Value());
-          Row unmatched = Row(std::move(nulls)) + element_row;
-          // Later prefix rows can expand to fewer columns; normalize the
-          // unmatched RIGHT/FULL row to the declared output arity just like
-          // the matched-row path above.
-          unmatched.values_.resize(output.schema.ColumnCount(), Value());
-          output.AddRow(std::move(unmatched));
+              if (want_right_nulls && this_element < element_matched.size()) {
+                element_matched[this_element] = 1;
+              }
+              matched = true;
+              output.AddRow(std::move(combined));
+            });
+        if (iteration != Status::kSuccess) {
+          elements_status = iteration;
         }
+        if (elements_status != Status::kSuccess) {
+          return false;
+        }
+        if (!matched && left_outer &&
+            (condition != nullptr || elements_view->TotalRows() == 0)) {
+          std::vector<Value> nulls(
+              output.schema.ColumnCount() - row.values_.size(), Value());
+          output.AddRow(ConcatRows(row, Row(std::move(nulls))));
+        }
+        // RIGHT / FULL OUTER: within this prefix row's expansion, element rows
+        // that matched nothing emit once, null-extended on the prefix side. A
+        // shared (uncorrelated) element set is replayed once after the prefix
+        // loop instead — see shared_element_matched above.
+        if (want_right_nulls && elements_view != shared_elements &&
+            !element_matched.empty()) {
+          size_t replay_index = 0;
+          elements_status =
+              elements_view->ForEachRow([&](const Row& element_row) {
+                const size_t index = replay_index++;
+                if (index < element_matched.size() &&
+                    element_matched[index] == 0) {
+                  std::vector<Value> nulls(prefix.schema.ColumnCount(),
+                                           Value());
+                  Row unmatched = Row(std::move(nulls)) + element_row;
+                  // Later prefix rows can expand to fewer columns; normalize
+                  // the unmatched RIGHT/FULL row to the declared output arity
+                  // just like the matched-row path above.
+                  unmatched.values_.resize(output.schema.ColumnCount(),
+                                           Value());
+                  output.AddRow(std::move(unmatched));
+                }
+              });
+        }
+        return elements_status == Status::kSuccess;
       });
-    }
-  });
   RETURN_IF_FAIL(prefix_status);
   RETURN_IF_FAIL(elements_status);
   if (!schema_initialized && fallback_elements_schema.has_value()) {
@@ -710,12 +727,15 @@ std::shared_ptr<SelectStatement> RestrictUnionInput(
       continue;
     }
     std::optional<int64_t> minimum, maximum;
-    for (const auto& row : selected.Value().InMemoryRows()) {
+    const Status scan_status = selected.Value().ForEachRow([&](const Row& row) {
       if (!row[0].IsNull()) {
         const auto value = row[0].value.int_value;
         minimum = minimum ? std::min(*minimum, value) : value;
         maximum = maximum ? std::max(*maximum, value) : value;
       }
+    });
+    if (!scan_status.ok()) {
+      continue;
     }
     const auto restrict = [&](const SelectStatement& part) {
       auto result = std::make_shared<SelectStatement>(part);

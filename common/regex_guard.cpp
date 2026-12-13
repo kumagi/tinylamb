@@ -1837,6 +1837,63 @@ char ToggleAsciiCase(char c) {
   return c;
 }
 
+bool TryParseHexDigit(char c, unsigned* out) {
+  if (c >= '0' && c <= '9') {
+    *out = static_cast<unsigned>(c - '0');
+    return true;
+  }
+  if (c >= 'a' && c <= 'f') {
+    *out = static_cast<unsigned>(c - 'a' + 10);
+    return true;
+  }
+  if (c >= 'A' && c <= 'F') {
+    *out = static_cast<unsigned>(c - 'A' + 10);
+    return true;
+  }
+  return false;
+}
+
+bool TryParseAsciiHexEscape(std::string_view pattern, size_t pos,
+                            char* out_char, size_t* out_len) {
+  if (pos + 1 >= pattern.size() || pattern[pos] != '\\') {
+    return false;
+  }
+  const char kind = pattern[pos + 1];
+  if (kind == 'x' && pos + 3 < pattern.size()) {
+    unsigned d0 = 0;
+    unsigned d1 = 0;
+    if (TryParseHexDigit(pattern[pos + 2], &d0) &&
+        TryParseHexDigit(pattern[pos + 3], &d1)) {
+      const unsigned val = (d0 << 4U) | d1;
+      if (val <= 0x7FU) {
+        *out_char = static_cast<char>(val);
+        *out_len = 4;
+        return true;
+      }
+    }
+    return false;
+  }
+  if (kind == 'u' && pos + 5 < pattern.size()) {
+    unsigned d0 = 0;
+    unsigned d1 = 0;
+    unsigned d2 = 0;
+    unsigned d3 = 0;
+    if (TryParseHexDigit(pattern[pos + 2], &d0) &&
+        TryParseHexDigit(pattern[pos + 3], &d1) &&
+        TryParseHexDigit(pattern[pos + 4], &d2) &&
+        TryParseHexDigit(pattern[pos + 5], &d3)) {
+      const unsigned val = (d0 << 12U) | (d1 << 8U) | (d2 << 4U) | d3;
+      if (val <= 0x7FU) {
+        *out_char = static_cast<char>(val);
+        *out_len = 6;
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
 // Parses an RE2 inline flag prefix starting at `pattern[pos]` (right after
 // "(?"). Returns true if it is a valid `(?flags)` or `(?flags:` header,
 // updating `state`, setting `*scoped` (true for ':', false for ')'), and
@@ -1951,7 +2008,7 @@ std::string RewriteRe2InlineFlags(
   out.reserve(pattern.size() * 2);
   std::vector<Re2FlagState> stack;
   stack.push_back(Re2FlagState{});
-  bool any_multiline = false;
+  bool need_global_multiline = false;
   bool in_class = false;
   bool class_start = false;
 
@@ -1960,6 +2017,29 @@ std::string RewriteRe2InlineFlags(
     const char ch = pattern[i];
 
     if (ch == '\\' && i + 1 < pattern.size()) {
+      char decoded_hex = '\0';
+      size_t hex_len = 0;
+      if (cur.ignore_case &&
+          TryParseAsciiHexEscape(pattern, i, &decoded_hex, &hex_len) &&
+          IsAsciiAlpha(decoded_hex)) {
+        if (!in_class) {
+          out.push_back('[');
+          out.push_back(decoded_hex);
+          out.push_back(ToggleAsciiCase(decoded_hex));
+          out.push_back(']');
+        } else {
+          out.append(pattern.substr(i, hex_len));
+          const bool starts_range = i + hex_len + 1 < pattern.size() &&
+                                    pattern[i + hex_len] == '-' &&
+                                    pattern[i + hex_len + 1] != ']';
+          if (!starts_range) {
+            out.push_back(ToggleAsciiCase(decoded_hex));
+          }
+        }
+        i += hex_len - 1;
+        class_start = false;
+        continue;
+      }
       const char next = pattern[i + 1];
       if (next == 'x' && i + 3 < pattern.size()) {
         out.append(pattern.substr(i, 4));
@@ -2024,9 +2104,6 @@ std::string RewriteRe2InlineFlags(
         bool scoped = false;
         size_t end_pos = 0;
         if (TryParseRe2FlagHeader(pattern, i + 2, &next, &scoped, &end_pos)) {
-          if (next.multiline) {
-            any_multiline = true;
-          }
           if (scoped) {
             stack.push_back(next);
             out.append("(?:");
@@ -2036,6 +2113,53 @@ std::string RewriteRe2InlineFlags(
           i = end_pos;
           continue;
         }
+        if (i + 2 < pattern.size()) {
+          const char kind = pattern[i + 2];
+          if (kind == ':' || kind == '=' || kind == '!') {
+            stack.push_back(cur);
+            out.append(pattern.substr(i, 3));
+            i += 2;
+            continue;
+          }
+          if (kind == '<') {
+            if (i + 3 < pattern.size() &&
+                (pattern[i + 3] == '=' || pattern[i + 3] == '!')) {
+              stack.push_back(cur);
+              out.append(pattern.substr(i, 4));
+              i += 3;
+              continue;
+            }
+            const size_t gt = pattern.find('>', i + 3);
+            if (gt != std::string_view::npos) {
+              stack.push_back(cur);
+              out.append(pattern.substr(i, gt - i + 1));
+              i = gt;
+              continue;
+            }
+          }
+          if (kind == 'P' && i + 3 < pattern.size()) {
+            if (pattern[i + 3] == '<') {
+              const size_t gt = pattern.find('>', i + 4);
+              if (gt != std::string_view::npos) {
+                stack.push_back(cur);
+                out.append(pattern.substr(i, gt - i + 1));
+                i = gt;
+                continue;
+              }
+            } else if (pattern[i + 3] == '=') {
+              const size_t close = pattern.find(')', i + 4);
+              if (close != std::string_view::npos) {
+                out.append(pattern.substr(i, close - i + 1));
+                i = close;
+                continue;
+              }
+            }
+          }
+        }
+        stack.push_back(cur);
+        out.append("(?");
+        ++i;
+        continue;
       }
       stack.push_back(cur);
       out.push_back(ch);
@@ -2047,6 +2171,23 @@ std::string RewriteRe2InlineFlags(
         stack.pop_back();
       }
       out.push_back(ch);
+      continue;
+    }
+
+    if (ch == '^') {
+      if (cur.multiline) {
+        need_global_multiline = true;
+      }
+      out.push_back('^');
+      continue;
+    }
+
+    if (ch == '$') {
+      if (cur.multiline) {
+        out.append("(?:(?=\\n)|$)");
+      } else {
+        out.append("(?![\\s\\S])");
+      }
       continue;
     }
 
@@ -2096,7 +2237,7 @@ std::string RewriteRe2InlineFlags(
     out.push_back(ch);
   }
 
-  if (out_flags != nullptr && any_multiline) {
+  if (out_flags != nullptr && need_global_multiline) {
     *out_flags |= std::regex_constants::multiline;
   }
   return out;

@@ -1695,6 +1695,11 @@ TEST(DateTest, ParseDateDays_InvalidDateStrings_ThrowsRuntimeError) {
 }
 
 TEST(DateTest, SetDefaultTimeZone_CustomAndEmpty_UpdatesOrResetsTimeZone) {
+  struct TimeZoneGuard {
+    std::string saved = GetDefaultTimeZone();
+    ~TimeZoneGuard() { SetDefaultTimeZone(saved); }
+  } guard;
+
   SetDefaultTimeZone("UTC");
   std::string utc_tz = GetDefaultTimeZone();
 
@@ -1707,6 +1712,10 @@ TEST(DateTest, SetDefaultTimeZone_CustomAndEmpty_UpdatesOrResetsTimeZone) {
 
 TEST(ValueIntervalTest,
      ParseAndJustify_VariousIntervalFormats_ComputesExpectedValues) {
+  struct SessionConstantGuard {
+    ~SessionConstantGuard() { ClearSessionConstants(); }
+  } guard;
+
   IntervalValue iv = IntervalValue::Parse("  P1Y");
   SetSessionConstant("foo_cov", "bar_cov");
 
@@ -2646,6 +2655,36 @@ TEST(ValueTest, DoubleTryArithmeticChecksFiniteOverflow) {
   EXPECT_TRUE(std::isinf(inf_add.Value().value.double_value));
   ASSERT_TRUE(inf_mul.HasValue());
   EXPECT_TRUE(std::isinf(inf_mul.Value().value.double_value));
+}
+
+TEST(ValueTest, StructMemcomparableFormatIsFieldNameBlind) {
+  const Value s_x = Value::Struct({{"x", Value(int64_t{5})}, {"n", Value{}}});
+  const Value s_y = Value::Struct({{"y", Value(int64_t{5})}, {"m", Value{}}});
+  const Value s_bigger =
+      Value::Struct({{"a", Value(int64_t{6})}, {"b", Value{}}});
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, enc_x, s_x.TryEncodeMemcomparableFormat());
+  ASSIGN_OR_ASSERT_FAIL(std::string, enc_y, s_y.TryEncodeMemcomparableFormat());
+  ASSIGN_OR_ASSERT_FAIL(std::string, enc_bigger,
+                        s_bigger.TryEncodeMemcomparableFormat());
+  std::string enc_x_to(enc_x.size(), '\0');
+  const size_t written_x = s_x.EncodeMemcomparableFormatTo(enc_x_to.data());
+  std::string enc_y_to(enc_y.size(), '\0');
+  const size_t written_y = s_y.EncodeMemcomparableFormatTo(enc_y_to.data());
+  Value decoded;
+  ASSIGN_OR_ASSERT_FAIL(size_t, consumed,
+                        decoded.TryDecodeMemcomparableFormat(enc_x));
+
+  EXPECT_EQ(s_x, s_y);
+  EXPECT_EQ(enc_x, enc_y);
+  EXPECT_EQ(written_x, enc_x.size());
+  EXPECT_EQ(written_y, enc_y.size());
+  EXPECT_EQ(enc_x_to, enc_x);
+  EXPECT_EQ(enc_y_to, enc_y);
+  EXPECT_LT(enc_x, enc_bigger);
+  EXPECT_EQ(consumed, enc_x.size());
+  EXPECT_EQ(decoded, s_x);
+  EXPECT_EQ(decoded, s_y);
 }
 
 }  // namespace tinylamb

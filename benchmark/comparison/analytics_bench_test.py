@@ -363,5 +363,85 @@ class CliTest(unittest.TestCase):
             self.assertTrue((out / "dataset" / "h2o" / "x.csv").is_file())
 
 
+class TinylambPortGuardTest(unittest.TestCase):
+    def test_refuses_when_port_already_occupied(self):
+        import socket
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest import mock
+
+        fake_pg = ModuleType("psycopg2")
+        fake_pg.Error = Exception
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                args = SimpleNamespace(
+                    server="/bin/false",
+                    tinylamb_dsn=None,
+                    tinylamb_port=port,
+                    read_workers=1,
+                    timeout=5,
+                )
+                engine = ab.TinylambEngine(args, Path(directory))
+                with mock.patch.dict(sys.modules, {"psycopg2": fake_pg}):
+                    with self.assertRaisesRegex(ab.EngineUnavailable, "already in use"):
+                        engine._connect()
+        finally:
+            blocker.close()
+
+    def test_rejects_foreign_server_when_spawned_process_exits(self):
+        import socket
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest import mock
+
+        closed = []
+
+        class FakeConn:
+            autocommit = False
+
+            def close(self):
+                closed.append(True)
+
+        class ExitedProc:
+            def __init__(self):
+                self._polls = 0
+
+            def poll(self):
+                self._polls += 1
+                # Alive before connect, exited by the time connect returns.
+                return None if self._polls == 1 else 1
+
+        fake_pg = ModuleType("psycopg2")
+        fake_pg.Error = Exception
+        fake_pg.connect = lambda **kw: FakeConn()
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                server="/bin/false",
+                tinylamb_dsn=None,
+                tinylamb_port=port,
+                read_workers=1,
+                timeout=5,
+            )
+            engine = ab.TinylambEngine(args, Path(directory))
+            with mock.patch.dict(sys.modules, {"psycopg2": fake_pg}), \
+                 mock.patch.object(ab.subprocess, "Popen", return_value=ExitedProc()):
+                with self.assertRaisesRegex(ab.EngineUnavailable, "exited during startup"):
+                    engine._connect()
+            self.assertEqual(closed, [True])
+            self.assertIsNone(engine.conn)
+            if engine.log is not None:
+                engine.log.close()
+
+
 if __name__ == "__main__":
     unittest.main()

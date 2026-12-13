@@ -337,7 +337,17 @@ bool LateMaterializationJoin::LoadNextIdentity() {
   if (initial_status_ != Status::kSuccess) {
     return FailWith(initial_status_);
   }
+  uint64_t poll_steps = 0;
   for (;;) {
+    if ((poll_steps++ & 255U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        hold_left_.Clear();
+        hold_left_position_ = RowPosition();
+        have_left_ = false;
+        return FailWith(st);
+      }
+    }
     if (left_batch_offset_ >= left_batch_.Size()) {
       left_batch_offset_ = 0;
       if (left_->NextBatch(&left_batch_, kDefaultVectorSize) == 0) {
@@ -406,7 +416,14 @@ bool LateMaterializationJoin::NextRow(Row* destination, RowPosition* position) {
   if (initial_status_ != Status::kSuccess) {
     return FailWith(initial_status_);
   }
+  uint64_t poll_steps = 0;
   for (;;) {
+    if ((poll_steps++ & 255U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        return FailWith(st);
+      }
+    }
     if (!have_left_) {
       if (!LoadNextIdentity()) {
         return false;

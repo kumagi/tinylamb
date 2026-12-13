@@ -803,6 +803,7 @@ void ExternalSorter::Reset() noexcept {
   next_chunk_pushback_.clear();
   std::vector<Row>().swap(next_chunk_pushback_);
   next_chunk_pushback_idx_ = 0;
+  next_chunk_pushback_tail_.reset();
   DropRunSegments();
   run_rows_.clear();
   // T3462: Reset is noexcept; shrink_to_fit's realloc could throw (and
@@ -1427,6 +1428,18 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
   if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
     *row_out = std::move(next_chunk_pushback_[next_chunk_pushback_idx_++]);
     ++emitted_rows_;
+    if (next_chunk_pushback_idx_ == next_chunk_pushback_.size() &&
+        !next_chunk_pushback_tail_.has_value()) {
+      next_chunk_pushback_.clear();
+      std::vector<Row>().swap(next_chunk_pushback_);
+      next_chunk_pushback_idx_ = 0;
+    }
+    return true;
+  }
+  if (next_chunk_pushback_tail_.has_value()) {
+    *row_out = std::move(*next_chunk_pushback_tail_);
+    next_chunk_pushback_tail_.reset();
+    ++emitted_rows_;
     if (next_chunk_pushback_idx_ == next_chunk_pushback_.size()) {
       next_chunk_pushback_.clear();
       std::vector<Row>().swap(next_chunk_pushback_);
@@ -1531,61 +1544,72 @@ StatusOr<bool> ExternalSorter::NextChunk(DataChunk* chunk_out,
                        "invalid arguments in ExternalSorter::NextChunk");
   }
   chunk_out->Reset();
+  const size_t initial_pushback_idx = next_chunk_pushback_idx_;
+  auto restore_staged = [&](std::vector<Row>& staged_rows,
+                            Row* extra_row) noexcept {
+    const size_t extra_count = extra_row != nullptr ? 1 : 0;
+    const size_t restored = staged_rows.size() + extra_count;
+    if (restored == 0) {
+      return;
+    }
+    if (!next_chunk_pushback_.empty()) {
+      // Every row pulled in this call came from
+      // next_chunk_pushback_[initial_pushback_idx .. next_chunk_pushback_idx_).
+      // Move them back into their original slots without allocating.
+      size_t pos = initial_pushback_idx;
+      for (Row& r : staged_rows) {
+        next_chunk_pushback_[pos++] = std::move(r);
+      }
+      if (extra_row != nullptr) {
+        next_chunk_pushback_[pos++] = std::move(*extra_row);
+      }
+      next_chunk_pushback_idx_ = initial_pushback_idx;
+    } else {
+      // Both next_chunk_pushback_ and next_chunk_pushback_tail_ were drained.
+      next_chunk_pushback_ = std::move(staged_rows);
+      next_chunk_pushback_idx_ = 0;
+      if (extra_row != nullptr) {
+        next_chunk_pushback_tail_.emplace(std::move(*extra_row));
+      }
+    }
+    emitted_rows_ -= restored;
+  };
   std::vector<Row> staged;
   Row row;
   while (staged.size() < max_rows) {
     StatusOr<bool> next = NextRow(&row);
     if (!next.HasValue()) {
-      if (!staged.empty()) {
-        // Restore already-pulled rows so a retry after a transient read error
-        // does not drop them.
-        const size_t restored = staged.size();
-        if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-          for (size_t i = next_chunk_pushback_idx_;
-               i < next_chunk_pushback_.size(); ++i) {
-            staged.push_back(std::move(next_chunk_pushback_[i]));
-          }
-        }
-        next_chunk_pushback_ = std::move(staged);
-        next_chunk_pushback_idx_ = 0;
-        emitted_rows_ -= restored;
-      }
+      // Restore already-pulled rows so a retry after a transient read error
+      // does not drop them.
+      restore_staged(staged, nullptr);
       chunk_out->Reset();
       return next.GetStatus();
     }
     if (!next.Value()) {
       break;
     }
-    staged.push_back(std::move(row));
+    try {
+      staged.push_back(std::move(row));
+    } catch (const std::length_error&) {
+      restore_staged(staged, &row);
+      chunk_out->Reset();
+      return Status::kTooBigData;
+    } catch (const std::bad_alloc&) {
+      restore_staged(staged, &row);
+      chunk_out->Reset();
+      return Status::kMemoryLimitExceeded;
+    }
   }
   for (size_t i = 0; i < staged.size(); ++i) {
     try {
       chunk_out->Append(staged[i]);
     } catch (const std::length_error&) {
       // Preserve all un-returned rows for retry.
-      const size_t restored = staged.size();
-      if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-        for (size_t j = next_chunk_pushback_idx_;
-             j < next_chunk_pushback_.size(); ++j) {
-          staged.push_back(std::move(next_chunk_pushback_[j]));
-        }
-      }
-      next_chunk_pushback_ = std::move(staged);
-      next_chunk_pushback_idx_ = 0;
-      emitted_rows_ -= restored;
+      restore_staged(staged, nullptr);
       chunk_out->Reset();
       return Status::kTooBigData;
     } catch (const std::bad_alloc&) {
-      const size_t restored = staged.size();
-      if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-        for (size_t j = next_chunk_pushback_idx_;
-             j < next_chunk_pushback_.size(); ++j) {
-          staged.push_back(std::move(next_chunk_pushback_[j]));
-        }
-      }
-      next_chunk_pushback_ = std::move(staged);
-      next_chunk_pushback_idx_ = 0;
-      emitted_rows_ -= restored;
+      restore_staged(staged, nullptr);
       chunk_out->Reset();
       return Status::kMemoryLimitExceeded;
     }

@@ -14,6 +14,7 @@
 #include "expression/rewrite.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -83,7 +84,15 @@ size_t BitmapHeapScan::NextBatch(DataChunk* destination, size_t max_rows) {
   if (!ok() || max_rows == 0) {
     return 0;
   }
+  uint64_t poll_steps = 0;
   while (destination->Size() < max_rows && offset_ < positions_.size()) {
+    if ((poll_steps++ & 255U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return destination->Size();
+      }
+    }
     const RowPosition pos = positions_[offset_++];
     StatusOr<Row> row_or = table_->Read(*txn_, pos);
     if (row_or.GetStatus() == Status::kNotExists) {

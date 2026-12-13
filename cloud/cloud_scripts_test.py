@@ -189,5 +189,90 @@ class InstallShSyntaxTest(unittest.TestCase):
         self.assertIn("optional_libs", text)
 
 
+class SqlGatewayWaitTest(unittest.TestCase):
+    def _import_gateway(self):
+        import types
+
+        fake_control = types.ModuleType("control")
+        fake_pglast = types.ModuleType("pglast")
+        fake_pglast.ast = types.SimpleNamespace()
+        fake_pglast.parse_sql = lambda s: ()
+        fake_psycopg = types.ModuleType("psycopg")
+        fake_psycopg.pq = types.SimpleNamespace()
+
+        sys.path.insert(0, str(CLOUD_DIR))
+        try:
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "control": fake_control,
+                    "pglast": fake_pglast,
+                    "psycopg": fake_psycopg,
+                },
+            ):
+                sys.modules.pop("sql_gateway", None)
+                import sql_gateway
+
+                return sql_gateway
+        finally:
+            if str(CLOUD_DIR) in sys.path:
+                sys.path.remove(str(CLOUD_DIR))
+
+    def test_wait_for_result_times_out_on_silent_backend(self):
+        import socket
+        import time
+
+        gw = self._import_gateway()
+        backend_r, backend_w = socket.socketpair()
+        try:
+            class HungConn:
+                socket = backend_r.fileno()
+
+                def consume_input(self):
+                    pass
+
+                def is_busy(self):
+                    return True
+
+            sess = gw.Session("b1", "r1")
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                sess._wait_for_result(HungConn(), deadline=t0 + 0.15)
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            backend_r.close()
+            backend_w.close()
+
+    def test_wait_for_result_aborts_when_client_disconnects(self):
+        import socket
+        import time
+
+        gw = self._import_gateway()
+        backend_r, backend_w = socket.socketpair()
+        client_srv, client_cli = socket.socketpair()
+        try:
+            class HungConn:
+                socket = backend_r.fileno()
+
+                def consume_input(self):
+                    pass
+
+                def is_busy(self):
+                    return True
+
+            client_cli.close()
+            sess = gw.Session("b1", "r1")
+            t0 = time.monotonic()
+            with self.assertRaises(EOFError):
+                sess._wait_for_result(
+                    HungConn(), deadline=t0 + 10.0, client_sock=client_srv
+                )
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            backend_r.close()
+            backend_w.close()
+            client_srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()

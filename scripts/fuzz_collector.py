@@ -810,11 +810,26 @@ def _seed_sort_key(seed: Any) -> tuple[int, Any]:
   return (0, str(seed))
 
 
-def merge_ooc_summary(incoming: dict[str, Any],
-                      local: dict[str, Any]) -> dict[str, Any]:
+def _ooc_slug_fn():
+  sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+  try:
+    import ooc_fuzz  # pylint: disable=import-outside-toplevel
+    return ooc_fuzz.slug
+  except Exception:  # pylint: disable=broad-except
+    return None
+  finally:
+    sys.path.pop(0)
+
+
+def merge_ooc_summary(
+    incoming: dict[str, Any],
+    local: dict[str, Any],
+    retired_ooc: dict[str, Any] | set[str] | None = None,
+) -> dict[str, Any]:
   """Union of signature buckets: a bucket the remote no longer reports (it
   was drained or the campaign restarted) stays in the local summary. Missing
-  incoming fields retain their local values; cumulative totals never rewind."""
+  incoming fields retain their local values; cumulative totals never rewind.
+  Signatures whose bucket slug is in `retired_ooc` are excluded."""
   merged = dict(local)
   merged.update(incoming)
   for key in ("sessions", "seconds"):
@@ -824,10 +839,15 @@ def merge_ooc_summary(incoming: dict[str, Any],
            if seed is not None]
   if seeds:
     merged["last_seed"] = max(seeds, key=_seed_sort_key)
+  retired_set = set(retired_ooc) if retired_ooc else set()
+  slug_fn = _ooc_slug_fn() if retired_set else None
   for key in ("buckets", "counts", "known"):
     union: dict[str, Any] = {}
     for src in (local.get(key) or {}, incoming.get(key) or {}):
       for sig, value in src.items():
+        if retired_set and (sig in retired_set or
+                            (slug_fn is not None and slug_fn(sig) in retired_set)):
+          continue
         if key == "buckets":
           seeds = list(union.get(sig, []))
           seeds += [x for x in value if x not in seeds]
@@ -836,7 +856,7 @@ def merge_ooc_summary(incoming: dict[str, Any],
           union[sig] = max(int(union.get(sig, 0)), int(value))
         else:
           union.setdefault(sig, value)
-    if union:
+    if union or key in merged:
       merged[key] = union
   return merged
 
@@ -931,7 +951,8 @@ def _merge_into_locked(incoming_dir: pathlib.Path,
       except (OSError, ValueError):
         return {}
     write_text_atomic(local_ooc, json.dumps(
-        merge_ooc_summary(load(incoming_ooc), load(local_ooc)), indent=1))
+        merge_ooc_summary(load(incoming_ooc), load(local_ooc),
+                          retired_ooc=retired_ooc), indent=1))
 
   stats = write_index(findings_dir, records)
   stats.update({"files_added": added, "files_kept": kept,

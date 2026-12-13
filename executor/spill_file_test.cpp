@@ -588,4 +588,43 @@ TEST(SpillFileTest, OpenForWriteFailureLeavesSpillRetryableAfterRecovery) {
   EXPECT_EQ(rows[0], Row({Value(1), Value("retry")}));
 }
 
+#ifndef _WIN32
+TEST(SpillFileTest, OpenForWriteAvoidsPrePlantedSymlinkViaExclusiveCreate) {
+  const std::filesystem::path tmp = std::filesystem::temp_directory_path() /
+                                    ("tinylamb_spill_excl_" + RandomString());
+  std::error_code ec;
+  std::filesystem::create_directories(tmp, ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  const ScopeExit cleanup([&] {
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(tmp, cleanup_ec);
+  });
+  const std::filesystem::path victim = tmp / "victim.txt";
+  {
+    std::ofstream out(victim, std::ios::binary | std::ios::trunc);
+    out << "do-not-clobber";
+  }
+  const ScopedEnvVar temp_dir("TINYLAMB_TEMP", tmp.c_str());
+  SpillFile spill;
+  const std::filesystem::path original_path = spill.Path();
+  ASSERT_FALSE(original_path.empty());
+  std::filesystem::create_symlink(victim, original_path, ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  ASSERT_SUCCESS(spill.Append(Row({Value(7), Value("safe")})));
+  ASSERT_SUCCESS(spill.FinishWriting());
+
+  EXPECT_NE(spill.Path(), original_path);
+  EXPECT_TRUE(std::filesystem::is_symlink(original_path));
+  std::ifstream in(victim, std::ios::binary);
+  std::string victim_contents((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+  EXPECT_EQ(victim_contents, "do-not-clobber");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, spill.ReadAllRows());
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], Row({Value(7), Value("safe")}));
+}
+#endif
+
 }  // namespace tinylamb

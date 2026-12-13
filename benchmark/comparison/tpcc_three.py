@@ -243,7 +243,11 @@ def main():
             if a.cases and not any(f'{e}:{trial}' in a.cases for e in ENGINES):
                 continue
             stack.process.terminate()
-            stack.process.wait(timeout=30)
+            try:
+                stack.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                stack.process.kill()
+                stack.process.wait()
             db = stack.work / f'database-{trial}'
             clone(a.fixture, db)
             env = {k:v for k,v in os.environ.items() if not k.startswith('TINYLAMB_')}

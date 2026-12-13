@@ -117,12 +117,14 @@ def validate_coverage_inputs(
         return
     now = time.time() if now is None else now
     mtimes = {p: p.stat().st_mtime for p in paths}
-    skew = abs(mtimes[paths[0]] - mtimes[paths[1]])
+    oldest_p, oldest_mt = min(mtimes.items(), key=lambda kv: kv[1])
+    newest_p, newest_mt = max(mtimes.items(), key=lambda kv: kv[1])
+    skew = newest_mt - oldest_mt
     if skew > max_skew_sec:
         raise ValueError(
-            f"Inconsistent coverage inputs: {paths[0]} and {paths[1]} mtime skew "
-            f"is {skew:.0f}s (> {max_skew_sec}s). Regenerate both together with "
-            "build_tracker_coverage.py (or pass --allow-stale)."
+            f"Inconsistent coverage inputs: {oldest_p} and {newest_p} mtime skew "
+            f"is {skew:.0f}s (> {max_skew_sec}s). Regenerate coverage inputs together "
+            "with build_tracker_coverage.py and dump_source_decls.py (or pass --allow-stale)."
         )
     for p, mt in mtimes.items():
         age = now - mt
@@ -133,10 +135,22 @@ def validate_coverage_inputs(
             )
     if index_path is not None and Path(index_path).is_file():
         idx_mt = Path(index_path).stat().st_mtime
+        idx_age = now - idx_mt
+        if idx_age > max_age_sec:
+            raise ValueError(
+                f"Stale lemma index {index_path} (age {idx_age/3600:.1f}h > {max_age_sec/3600:.1f}h). "
+                "Rebuild with rebuild_lemma_index.sh or pass --allow-stale."
+            )
         if mtimes[paths[2]] + max_skew_sec < idx_mt:
             raise ValueError(
                 f"Stale source index {paths[2]} (older than {index_path}). "
                 "Regenerate with dump_source_decls.py or pass --allow-stale."
+            )
+        if idx_mt + max_skew_sec < mtimes[paths[2]]:
+            raise ValueError(
+                f"Stale lemma index {index_path} (older than {paths[2]} by "
+                f"{mtimes[paths[2]] - idx_mt:.0f}s > {max_skew_sec}s). "
+                "Rebuild with rebuild_lemma_index.sh or pass --allow-stale."
             )
 
 

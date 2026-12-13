@@ -2667,6 +2667,8 @@ StatusOr<std::unique_ptr<Statement>> VisitAlterTable(
         "GoogleSQL AST: bad ALTER TABLE");
   }
   ASSIGN_OR_RETURN(std::string, table_name, Path(*path));
+  const bool table_if_exists =
+      root.detail.find("is_if_exists") != std::string::npos;
   size_t action_count = 0;
   AlterTableAction parsed;
   for (const auto& action_holder : actions->children) {
@@ -2686,6 +2688,7 @@ StatusOr<std::unique_ptr<Statement>> VisitAlterTable(
             "GoogleSQL AST: bad RENAME TO");
       }
       ASSIGN_OR_RETURN(std::string, new_name, Path(*new_path));
+      parsed.if_exists = table_if_exists;
       parsed.kind = AlterTableAction::Kind::kRenameTo;
       parsed.new_name = std::move(new_name);
       continue;
@@ -2699,6 +2702,7 @@ StatusOr<std::unique_ptr<Statement>> VisitAlterTable(
       ASSIGN_OR_RETURN(std::string, old_name, Identifier(*identifiers[0]));
       ASSIGN_OR_RETURN(std::string, new_name, Identifier(*identifiers[1]));
       parsed.if_exists =
+          table_if_exists ||
           action->detail.find("is_if_exists") != std::string::npos;
       parsed.kind = AlterTableAction::Kind::kRenameColumn;
       parsed.old_column = std::move(old_name);

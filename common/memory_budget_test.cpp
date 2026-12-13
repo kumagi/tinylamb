@@ -15,6 +15,7 @@
 
 #include "common/incarnation.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "gtest/gtest.h"
 
@@ -356,34 +357,40 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
     GTEST_SKIP() << "no process RSS sampling on this platform";
   }
 #ifdef TINYLAMB_MEMORY_TEST_CAN_MALLOPT
-  // These process-wide allocator knobs are changed by this single-threaded
-  // test before it allocates the reclaim workload.
-  const int saved_mmap =
-      mallopt(M_MMAP_THRESHOLD, 1 << 30);  // NOLINT(concurrency-mt-unsafe)
-  const int saved_trim =
-      mallopt(M_TRIM_THRESHOLD, 1 << 30);  // NOLINT(concurrency-mt-unsafe)
-#endif
+  // glibc's mallopt() returns 1 on success / 0 on failure (not the prior
+  // threshold) and exposes no getter for the previous values, so restore
+  // glibc's documented 128 KiB defaults on exit and trim retained heap.
+  constexpr int kGlibcDefaultMmapThreshold = 128 * 1024;
+  constexpr int kGlibcDefaultTrimThreshold = 128 * 1024;
   struct MalloptRestoreGuard {
-#ifdef TINYLAMB_MEMORY_TEST_CAN_MALLOPT
-    int saved_mmap;
-    int saved_trim;
-    MalloptRestoreGuard(int mmap_val, int trim_val)
-        : saved_mmap(mmap_val), saved_trim(trim_val) {}
+    bool mmap_changed = false;
+    bool trim_changed = false;
+    MalloptRestoreGuard() = default;
     MalloptRestoreGuard(const MalloptRestoreGuard&) = delete;
     MalloptRestoreGuard& operator=(const MalloptRestoreGuard&) = delete;
     MalloptRestoreGuard(MalloptRestoreGuard&&) = delete;
     MalloptRestoreGuard& operator=(MalloptRestoreGuard&&) = delete;
     ~MalloptRestoreGuard() {
-      mallopt(M_MMAP_THRESHOLD, saved_mmap);  // NOLINT(concurrency-mt-unsafe)
-      mallopt(M_TRIM_THRESHOLD, saved_trim);  // NOLINT(concurrency-mt-unsafe)
+      if (mmap_changed) {
+        (void)mallopt(
+            M_MMAP_THRESHOLD,
+            kGlibcDefaultMmapThreshold);  // NOLINT(concurrency-mt-unsafe)
+      }
+      if (trim_changed) {
+        (void)mallopt(
+            M_TRIM_THRESHOLD,
+            kGlibcDefaultTrimThreshold);  // NOLINT(concurrency-mt-unsafe)
+      }
+      (void)platform::ReleaseFreeHeapToOs();
     }
-#endif
   };
-#ifdef TINYLAMB_MEMORY_TEST_CAN_MALLOPT
-  MalloptRestoreGuard mallopt_guard(saved_mmap, saved_trim);
-#else
-  MalloptRestoreGuard mallopt_guard{};
-  (void)mallopt_guard;
+  MalloptRestoreGuard mallopt_guard;
+  // These process-wide allocator knobs are changed by this single-threaded
+  // test before it allocates the reclaim workload.
+  mallopt_guard.mmap_changed =
+      mallopt(M_MMAP_THRESHOLD, 1 << 30) != 0;  // NOLINT(concurrency-mt-unsafe)
+  mallopt_guard.trim_changed =
+      mallopt(M_TRIM_THRESHOLD, 1 << 30) != 0;  // NOLINT(concurrency-mt-unsafe)
 #endif
   constexpr size_t kChunk = size_t{384} << 20;
   std::vector<char> retained(kChunk);
@@ -578,6 +585,7 @@ TEST(MemoryBudgetTest, UnderMemoryPressureTracksSoftLineNotWarnLine) {
 // pressure there; the RssWarnLimit-based check does not.
 TEST(MemoryBudgetTest, UnderMemoryPressureUsesRssWarnLine) {
   auto& b = ProcessMemoryBudget::Global();
+  const ScopeExit reset_budget([&] { b.ResetForTest(0); });
   b.ResetForTest(/*limit_bytes=*/0, 0, 0, /*check_rss_pressure=*/false);
   // Pin RSS with a 64 MiB touched buffer so live RSS is large and stable
   // against the ±4.4% band margins (small test binaries sit near page-cache
@@ -593,12 +601,14 @@ TEST(MemoryBudgetTest, UnderMemoryPressureUsesRssWarnLine) {
   b.ResetForTest(/*limit_bytes=*/limit, 0, 0,
                  /*check_rss_pressure=*/true);
   const uint64_t rss_now = platform::CurrentProcessRssBytes();
-  if (rss_now >= b.SoftLimit() && rss_now < b.RssWarnLimit()) {
-    EXPECT_FALSE(b.UnderMemoryPressure())
-        << "rss=" << rss_now << " soft=" << b.SoftLimit()
-        << " warn=" << b.RssWarnLimit();
+  if (rss_now < b.SoftLimit() || rss_now >= b.RssWarnLimit()) {
+    GTEST_SKIP() << "live RSS drifted outside [SoftLimit, RssWarnLimit): rss="
+                 << rss_now << " soft=" << b.SoftLimit()
+                 << " warn=" << b.RssWarnLimit();
   }
-  b.ResetForTest(0);
+  EXPECT_FALSE(b.UnderMemoryPressure())
+      << "rss=" << rss_now << " soft=" << b.SoftLimit()
+      << " warn=" << b.RssWarnLimit();
 }
 
 // T1835: ReserveEmergency enforces EmergencyLimit() centrally on the

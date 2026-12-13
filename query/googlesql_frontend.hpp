@@ -21,7 +21,8 @@ namespace frontend_detail {
 // whose dump span starts there (a derived table, CTE body or set-operation
 // branch), and the call fails if no such node exists.
 bool InjectDistinctOnKeys(std::string& ast, const std::string& keys_ast,
-                          std::optional<size_t> select_offset = std::nullopt);
+                          std::optional<size_t> select_offset = std::nullopt,
+                          std::string_view distinct_keys_sql = {});
 }  // namespace frontend_detail
 
 struct GoogleSqlParseResult {

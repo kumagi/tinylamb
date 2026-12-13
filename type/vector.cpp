@@ -85,6 +85,76 @@ void WriteU32BE(char* p, uint32_t v) noexcept {
   p[3] = static_cast<char>(v & 0xFFU);
 }
 
+bool HexFloatUnderflowsToZero(std::string_view hex_body) {
+  double d = 0.0;
+  const char* end = hex_body.data() + hex_body.size();
+  const auto [dptr, dec] =
+      std::from_chars(hex_body.data(), end, d, std::chars_format::hex);
+  if (dptr != end) {
+    return false;
+  }
+  if (dec == std::errc{}) {
+    return std::isfinite(d) &&
+           std::abs(d) <=
+               static_cast<double>(std::numeric_limits<float>::max());
+  }
+  if (dec != std::errc::result_out_of_range) {
+    return false;
+  }
+  const size_t p_pos = hex_body.find_first_of("pP");
+  const std::string_view mantissa = hex_body.substr(0, p_pos);
+  int64_t msd_bit = 0;
+  bool found_nz = false;
+  bool seen_dot = false;
+  int64_t int_digits_after_nz = 0;
+  int64_t frac_zeros_before_nz = 0;
+  for (char c : mantissa) {
+    if (c == '.') {
+      seen_dot = true;
+      continue;
+    }
+    if (!found_nz) {
+      if (c != '0') {
+        found_nz = true;
+        if (seen_dot) {
+          msd_bit = -(frac_zeros_before_nz + 1) * 4;
+        }
+      } else if (seen_dot) {
+        ++frac_zeros_before_nz;
+      }
+    } else if (!seen_dot) {
+      ++int_digits_after_nz;
+    }
+  }
+  if (!found_nz) {
+    return true;
+  }
+  msd_bit += int_digits_after_nz * 4;
+  int64_t p_exp = 0;
+  if (p_pos != std::string_view::npos) {
+    std::string_view exp_sv = hex_body.substr(p_pos + 1);
+    bool exp_neg = false;
+    if (exp_sv.starts_with('-')) {
+      exp_neg = true;
+      exp_sv.remove_prefix(1);
+    } else if (exp_sv.starts_with('+')) {
+      exp_sv.remove_prefix(1);
+    }
+    constexpr int64_t kClamp = std::numeric_limits<int64_t>::max() / 4;
+    int64_t mag = 0;
+    for (char c : exp_sv) {
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      if (mag < kClamp) {
+        mag = std::min(kClamp, mag * 10 + (c - '0'));
+      }
+    }
+    p_exp = exp_neg ? -mag : mag;
+  }
+  return (msd_bit + p_exp) < 0;
+}
+
 // Preserve the signed decimal and hexadecimal forms accepted by strtof,
 // independently of the host's decimal separator.
 bool ParseVectorElement(std::string_view number, float* out) {
@@ -107,13 +177,20 @@ bool ParseVectorElement(std::string_view number, float* out) {
   if (ptr != end) {
     return false;
   }
-  if (ec == std::errc::result_out_of_range && !hex) {
-    // from_chars reports both overflow and rounding to zero as out of range.
-    // The classic stream accepts the latter, matching strtof.
-    std::istringstream stream{std::string(number)};
-    stream.imbue(std::locale::classic());
-    if (!(stream >> value) || !stream.eof()) {
-      return false;
+  if (ec == std::errc::result_out_of_range) {
+    if (hex) {
+      if (!HexFloatUnderflowsToZero(number)) {
+        return false;
+      }
+      value = 0.0f;
+    } else {
+      // from_chars reports both overflow and rounding to zero as out of range.
+      // The classic stream accepts the latter, matching strtof.
+      std::istringstream stream{std::string(number)};
+      stream.imbue(std::locale::classic());
+      if (!(stream >> value) || !stream.eof()) {
+        return false;
+      }
     }
   } else if (ec != std::errc{}) {
     return false;

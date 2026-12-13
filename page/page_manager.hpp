@@ -524,6 +524,7 @@ class PageManager {
   void FlushLsmBuffersForTest(page_id_t hint_tree_id) {
     MaybeFlushLsmWriteBuffers(hint_tree_id);
   }
+  void FreezeLsmCommittedToImmutableForTest(page_id_t tree_id);
   // Historical alias that returns this PageManager (PagePool is retired).
   PageManager* GetPool() { return this; }
   void CloseDatabaseFile();
@@ -720,7 +721,11 @@ class PageManager {
   static constexpr size_t kPredictedFrameSlots = 8192;
   struct PredictedFrameSlot {
     page_id_t pid{0};
-    std::shared_ptr<Page> page;
+    // Weak reference so the cache never inflates blocks_[pid].use_count(),
+    // which LoadFuzzyCheckpoint and kSystemAllocPage abort use to detect
+    // live external PageRefs.
+    std::weak_ptr<Page> page;
+    Page* raw_page{nullptr};
   };
   mutable std::unique_ptr<std::array<PredictedFrameSlot, kPredictedFrameSlots>>
       predicted_frames_;
@@ -736,12 +741,13 @@ class PageManager {
       return;
     }
     if (predicted_frames_ == nullptr) {
-      predicted_frames_ =
-          std::make_unique<std::array<PredictedFrameSlot, kPredictedFrameSlots>>();
+      predicted_frames_ = std::make_unique<
+          std::array<PredictedFrameSlot, kPredictedFrameSlots>>();
     }
     auto& slot = (*predicted_frames_)[PredictFrameIndex(pid)];
     slot.pid = pid;
     slot.page = page;
+    slot.raw_page = page.get();
   }
   void InvalidatePredictedFrameLocked(page_id_t pid) const noexcept {
     if (predicted_frames_ == nullptr || pid == 0) {
@@ -751,6 +757,7 @@ class PageManager {
     if (slot.pid == pid) {
       slot.pid = 0;
       slot.page.reset();
+      slot.raw_page = nullptr;
     }
   }
   void ClearPredictedFramesLocked() const noexcept {

@@ -491,11 +491,13 @@ int main(int argc, char** argv) {
   // kAbort WAL append) as a Status. Check it at every failure exit so a failed
   // rollback is not silently misreported as just the original SQL error.
   const auto abort_with_diagnostic = [](tinylamb::TransactionContext& txn,
-                                        const char* phase) {
+                                        const char* phase) -> bool {
     const tinylamb::Status status = txn.Abort();
     if (status != tinylamb::Status::kSuccess) {
       std::cerr << "rollback after " << phase << " failed: " << status << '\n';
+      return false;
     }
+    return true;
   };
   const auto flush_pending_output = [&]() -> bool {
     if (pending_output.empty()) {
@@ -570,8 +572,9 @@ int main(int argc, char** argv) {
                       : database.BeginContext();
         has_statements_in_txn = false;
       } else if (txn_ctrl == TxnControlKind::kBeginReadOnly) {
-        const tinylamb::Status abort_status = context.Abort();
-        static_cast<void>(abort_status);
+        if (!abort_with_diagnostic(context, "BEGIN READ ONLY")) {
+          return 1;
+        }
         context = database.BeginReadOnlyContext();
       }
       in_explicit_txn = true;
@@ -670,8 +673,9 @@ int main(int argc, char** argv) {
       return 1;
     }
   } else {
-    const tinylamb::Status abort_status = context.Abort();
-    static_cast<void>(abort_status);
+    if (!abort_with_diagnostic(context, "end of input")) {
+      return 1;
+    }
   }
   // A SIGINT delivered while PreCommit was blocked on the durability barrier
   // (or while the buffered result was being written) cannot undo the commit

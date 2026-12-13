@@ -281,8 +281,8 @@ class RenameOp final : public PipelineOperator {
   std::string relation_;
 };
 
-// Stateless pass-through LIMIT + OFFSET tracker that signals `*exhausted =
-// true` as soon as the limit is satisfied so scans short-circuit cleanly.
+// Stateful LIMIT + OFFSET operator that signals `*exhausted = true` as soon as
+// the limit is satisfied so scans short-circuit cleanly.
 class LimitOp final : public PipelineOperator {
  public:
   LimitOp(size_t limit, size_t offset = 0, bool has_limit = true)

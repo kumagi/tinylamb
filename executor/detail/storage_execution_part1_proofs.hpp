@@ -5,9 +5,12 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
+
+#include "common/platform/int128_conversion.hpp"
 
 namespace tinylamb::benchmark_rematch {
 
@@ -583,11 +586,32 @@ namespace tinylamb::benchmark_rematch {
 // BagKernels: run-length multiplicity folding `sum(val * mult)`.
 [[nodiscard]] inline int64_t FoldMultiplicityRunSum(
     std::span<const std::pair<int64_t, uint64_t>> val_mult_runs) noexcept {
-  int64_t acc = 0;
+  constexpr platform::Int128 kMax128 =
+      static_cast<platform::Int128>((~static_cast<platform::UInt128>(0)) >> 1);
+  constexpr platform::Int128 kMin128 = -kMax128 - 1;
+  platform::Int128 acc = 0;
   for (const auto& [v, m] : val_mult_runs) {
-    acc += v * static_cast<int64_t>(m);
+    const platform::Int128 term =
+        static_cast<platform::Int128>(v) * static_cast<platform::Int128>(m);
+    if (term > 0 && acc > kMax128 - term) {
+      acc = kMax128;
+    } else if (term < 0 && acc < kMin128 - term) {
+      acc = kMin128;
+    } else {
+      acc += term;
+    }
   }
-  return acc;
+  constexpr auto kMin64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr auto kMax64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  if (acc > kMax64) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (acc < kMin64) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return static_cast<int64_t>(acc);
 }
 
 // ClusterOrder (GrayPair): Gray-code encode/decode for locality-preserving

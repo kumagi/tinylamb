@@ -657,6 +657,16 @@ TEST(RowTest, VectorTextKeepsSignedHexAndTinyDecimalInputs) {
   EXPECT_EQ(text.Value(), "[3,-0.5,0]");
   EXPECT_EQ(ParseVectorText("[0x-1]", 1, &payload), Status::kInvalidArgument);
   EXPECT_EQ(ParseVectorText("[1e60]", 1, &payload), Status::kInvalidArgument);
+  EXPECT_EQ(ParseVectorText("[0x1p200]", 1, &payload),
+            Status::kInvalidArgument);
+  EXPECT_EQ(ParseVectorText("[0x1p2000]", 1, &payload),
+            Status::kInvalidArgument);
+
+  ASSERT_EQ(ParseVectorText("[0x1p-150,0x1p-200,0x1p-2000]", 3, &payload),
+            Status::kSuccess);
+  const auto hex_underflow = FormatVectorText(payload);
+  ASSERT_TRUE(hex_underflow.HasValue());
+  EXPECT_EQ(hex_underflow.Value(), "[0,0,0]");
 }
 
 TEST(RowTest, VectorTextKeepsDecimalPointUnderCommaLocale) {
@@ -679,6 +689,10 @@ TEST(RowTest, VectorTextKeepsDecimalPointUnderCommaLocale) {
 TEST(RowTest, SplitVectorFileReaderRejectsCorruptRowCountBeforeResize) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_corrupt_" + RandomString());
+  const ScopeExit cleanup_path([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
   SplitVectorBlock block;
   block.dim = 16000;
   block.row_count = 0;
@@ -722,14 +736,15 @@ TEST(RowTest, SplitVectorFileReaderRejectsCorruptRowCountBeforeResize) {
 
   EXPECT_FALSE(truncated_or.HasValue());
   EXPECT_EQ(truncated_or.GetStatus().GetCode(), StatusCode::kCorrupt);
-
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
 }
 
 TEST(RowTest, SplitVectorFileReaderRejectsCorruptNormAndErrBounds) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_bounds_" + RandomString());
+  const ScopeExit cleanup_path([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
   const std::array<float, 2> vec = {1.0F, 0.1F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
@@ -787,9 +802,6 @@ TEST(RowTest, SplitVectorFileReaderRejectsCorruptNormAndErrBounds) {
   const auto inflated = patch_and_open(100.0, 100.0, 0.0);
   EXPECT_FALSE(inflated.HasValue());
   EXPECT_EQ(inflated.GetStatus().GetCode(), StatusCode::kCorrupt);
-
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
 }
 
 TEST(RowTest, DeserializeBoundedRejectsDeeplyNestedStruct) {
@@ -827,6 +839,10 @@ TEST(RowTest, DeserializeBoundedRejectsDeeplyNestedStruct) {
 TEST(RowTest, SplitVectorOpenRejectsSpoofedLoAllZeroAndTruncatedLoStream) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_lo_size_" + RandomString());
+  const ScopeExit cleanup_path([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
   const std::array<float, 2> vec = {1.0F, 0.1F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
@@ -868,14 +884,15 @@ TEST(RowTest, SplitVectorOpenRejectsSpoofedLoAllZeroAndTruncatedLoStream) {
     EXPECT_FALSE(opened.HasValue());
     EXPECT_EQ(opened.GetStatus().GetCode(), StatusCode::kCorrupt);
   }
-
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
 }
 
 TEST(RowTest, SplitVectorFileReaderMovedFromResetsBlockDimensions) {
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      ("split_vec_move_" + RandomString());
+  const ScopeExit cleanup_path([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
   const std::array<float, 2> vec = {1.0F, 0.1F};
   std::string payload;
   ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
@@ -897,9 +914,6 @@ TEST(RowTest, SplitVectorFileReaderMovedFromResetsBlockDimensions) {
   EXPECT_EQ(reader.RowCount(), 0U);
   EXPECT_EQ(reader.CheckpointLSN(), 0U);
   // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
-
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
 }
 
 TEST(RowTest, DateRowDecodeRejectsOutOfRangeDays) {
@@ -996,6 +1010,75 @@ TEST(RowTest, StructMixedIntDoubleTryLessAndTryGreaterAreExact) {
   EXPECT_FALSE(nan_gt);
   EXPECT_FALSE(int_lt);
   EXPECT_TRUE(int_gt);
+}
+
+TEST(RowTest, TryPeekIntegerRejectsCorruptOutOfLineRefs) {
+  Schema sc("t",
+            {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar),
+             Column("c", ValueType::kVarChar), Column("d", ValueType::kInt64)});
+
+  OutOfLineValueId id1;
+  id1.bytes[0] = 1;
+  OutOfLineValueId id2;
+  id2.bytes[0] = 2;
+
+  auto build_image = [&](slot_t ref_col0, slot_t ref_col1,
+                         OutOfLineValueId ref_id0, uint64_t ref_len0) {
+    std::string buf;
+    auto append_slot = [&](slot_t v) {
+      char tmp[sizeof(slot_t)];
+      SerializeSlot(tmp, v);
+      buf.append(tmp, sizeof(slot_t));
+    };
+    auto append_u64 = [&](uint64_t v) {
+      char tmp[sizeof(uint64_t)];
+      SerializeU64(tmp, v);
+      buf.append(tmp, sizeof(uint64_t));
+    };
+    append_slot(kRowExtHeaderSentinel);
+    buf.push_back(static_cast<char>(kRowOutOfLineFormatVersion));
+    append_slot(4);  // col_count = 4, no null bitmap
+    append_slot(2);  // ref_count = 2
+
+    append_slot(ref_col0);
+    buf.append(reinterpret_cast<const char*>(ref_id0.bytes.data()),
+               OutOfLineValueId::kByteSize);
+    append_u64(ref_len0);
+
+    append_slot(ref_col1);
+    buf.append(reinterpret_cast<const char*>(id2.bytes.data()),
+               OutOfLineValueId::kByteSize);
+    append_u64(100);
+
+    char vbuf[16];
+    size_t n0 = Value(int64_t{111}).Serialize(vbuf);
+    buf.append(vbuf, n0);
+    size_t n3 = Value(int64_t{222}).Serialize(vbuf);
+    buf.append(vbuf, n3);
+    return buf;
+  };
+
+  const std::string valid_img = build_image(1, 2, id1, 100);
+  const auto valid_peek = Row::TryPeekInteger(valid_img.data(), sc, 3);
+  ASSERT_TRUE(valid_peek.HasValue());
+  EXPECT_EQ(valid_peek.Value(), std::optional<int64_t>{222});
+
+  const std::string descending_img = build_image(2, 1, id1, 100);
+  EXPECT_EQ(Row::TryPeekInteger(descending_img.data(), sc, 3).GetStatus(),
+            Status::kCorrupt);
+
+  const std::string non_eligible_img = build_image(0, 2, id1, 100);
+  EXPECT_EQ(Row::TryPeekInteger(non_eligible_img.data(), sc, 3).GetStatus(),
+            Status::kCorrupt);
+
+  OutOfLineValueId zero_id;
+  const std::string zero_id_img = build_image(1, 2, zero_id, 100);
+  EXPECT_EQ(Row::TryPeekInteger(zero_id_img.data(), sc, 3).GetStatus(),
+            Status::kCorrupt);
+
+  const std::string zero_len_img = build_image(1, 2, id1, 0);
+  EXPECT_EQ(Row::TryPeekInteger(zero_len_img.data(), sc, 3).GetStatus(),
+            Status::kCorrupt);
 }
 
 }  // namespace tinylamb

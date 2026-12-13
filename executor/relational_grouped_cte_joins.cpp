@@ -1171,10 +1171,17 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
         // signed result domain.
         const bool input_uint = v.IsUnsigned();
         if (slot.has_double) {
-          slot.double_sum += input_uint
-                                 ? static_cast<double>(
-                                       static_cast<uint64_t>(v.value.int_value))
-                                 : static_cast<double>(v.value.int_value);
+          const double addend =
+              input_uint ? static_cast<double>(
+                               static_cast<uint64_t>(v.value.int_value))
+                         : static_cast<double>(v.value.int_value);
+          StatusOr<double> next =
+              relational_detail::CheckedDoubleSumAdd(slot.double_sum, addend);
+          if (!next.HasValue()) {
+            *err = next.GetStatus();
+            return;
+          }
+          slot.double_sum = next.Value();
         } else if (input_uint || slot.has_uint) {
           const platform::Int128 prior =
               slot.has_uint ? static_cast<platform::Int128>(slot.uint_sum)
@@ -1213,7 +1220,13 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
           slot.has_int = false;
           slot.has_uint = false;
         }
-        slot.double_sum += v.value.double_value;
+        StatusOr<double> next = relational_detail::CheckedDoubleSumAdd(
+            slot.double_sum, v.value.double_value);
+        if (!next.HasValue()) {
+          *err = next.GetStatus();
+          return;
+        }
+        slot.double_sum = next.Value();
       } else {
         *err = StatusError(StatusCode::kInvalidArgument,
                            "SUM requires signed INT64 or DOUBLE input");
@@ -1856,10 +1869,17 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
               any_int = false;
               any_uint = false;
             }
-            double_sum += slot.double_sum;
+            ASSIGN_OR_RETURN(double, next,
+                             relational_detail::CheckedDoubleSumAdd(
+                                 double_sum, slot.double_sum));
+            double_sum = next;
           } else if (slot.has_uint) {
             if (any_double) {
-              double_sum += static_cast<double>(slot.uint_sum);
+              ASSIGN_OR_RETURN(
+                  double, next,
+                  relational_detail::CheckedDoubleSumAdd(
+                      double_sum, static_cast<double>(slot.uint_sum)));
+              double_sum = next;
             } else {
               const platform::Int128 prior =
                   any_uint  ? static_cast<platform::Int128>(uint_sum)
@@ -1878,7 +1898,11 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
             }
           } else if (slot.has_int) {
             if (any_double) {
-              double_sum += static_cast<double>(slot.int_sum);
+              ASSIGN_OR_RETURN(
+                  double, next,
+                  relational_detail::CheckedDoubleSumAdd(
+                      double_sum, static_cast<double>(slot.int_sum)));
+              double_sum = next;
             } else if (any_uint) {
               const platform::Int128 next =
                   static_cast<platform::Int128>(uint_sum) +
@@ -2311,10 +2335,16 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           if (op == BinaryOperation::kGreaterThanEquals) {
             cte_yr_lo = cte_yr_lo ? std::max(*cte_yr_lo, *cv) : *cv;
           } else if (op == BinaryOperation::kGreaterThan) {
+            if (*cv == std::numeric_limits<int64_t>::max()) {
+              return std::optional<Relation>{};
+            }
             cte_yr_lo = cte_yr_lo ? std::max(*cte_yr_lo, *cv + 1) : (*cv + 1);
           } else if (op == BinaryOperation::kLessThanEquals) {
             cte_yr_hi = cte_yr_hi ? std::min(*cte_yr_hi, *cv) : *cv;
           } else if (op == BinaryOperation::kLessThan) {
+            if (*cv == std::numeric_limits<int64_t>::min()) {
+              return std::optional<Relation>{};
+            }
             cte_yr_hi = cte_yr_hi ? std::min(*cte_yr_hi, *cv - 1) : (*cv - 1);
           }
           continue;

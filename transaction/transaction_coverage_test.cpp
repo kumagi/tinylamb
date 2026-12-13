@@ -1291,38 +1291,28 @@ TEST_F(TransactionCoverageTest, DeadlockDetectGrantsAfterHolderMovesOn) {
   std::atomic<bool> bystander_acquired{false};
   std::thread waiter([&] {
     Transaction t2 = tm_->Begin();
-    // Registers a wait-for edge and waits. The holder's abort arms
-    // IsAbortStarted, which lets the waiter give up instead of riding the
-    // wait limit -- but a clean abort that releases the intent within one
-    // poll tick still hands the row over, so BOTH outcomes are correct
-    // here; only the latency is bounded. (The deterministic give-up path
-    // has its own test in transaction_extra_test.)
     const auto start = std::chrono::steady_clock::now();
     acquired = t2.AddWriteSet(rp);
     EXPECT_LT(std::chrono::steady_clock::now() - start,
               std::chrono::seconds(10));
-    if (!acquired.load()) {
-      EXPECT_EQ(t2.LastIntentWaitFailure(),
-                Transaction::IntentWaitFailure::kHolderAborting);
-    }
     ASSERT_EQ(tm_->Abort(t2), Status::kSuccess);
   });
   std::thread bystander_waiter([&] {
     Transaction t3 = tm_->Begin();
-    // A second edge whose holder is NOT the aborted transaction: it must
+    // A second edge whose holder is NOT the committed transaction: it must
     // survive the holder's edge cleanup and be served when the bystander
     // releases its own row.
     bystander_acquired = t3.AddWriteSet(other);
     ASSERT_EQ(tm_->Abort(t3), Status::kSuccess);
   });
-  // Aborting |holder| ends the waiter's wait (via the abort flag, or the
-  // intent release winning the race) while walking past the unrelated
-  // bystander edge.
-  ASSERT_EQ(tm_->Abort(holder), Status::kSuccess);
+  // Committing |holder| releases rp cleanly without setting IsAbortStarted, so
+  // the waiter must be granted rp rather than taking the holder-abort give-up
+  // path.
+  ASSERT_EQ(tm_->PreCommit(holder), Status::kSuccess);
   waiter.join();
-  // Either outcome is valid; see the waiter thread's contract above.
-  // The bystander edge is still pending here; release it now.
-  ASSERT_EQ(tm_->Abort(bystander), Status::kSuccess);
+  EXPECT_TRUE(acquired.load());
+
+  ASSERT_EQ(tm_->PreCommit(bystander), Status::kSuccess);
   bystander_waiter.join();
   EXPECT_TRUE(bystander_acquired.load());
 }

@@ -63,7 +63,8 @@ bool FlattenDerivedSources(SelectStatement* outer, TransactionContext& ctx,
 // CTE predicate pushdown: narrows a CTE body with the sound weakening of
 // outer WHERE bounds across all reference sites.
 bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
-                      const std::vector<std::string>& site_aliases);
+                      const std::vector<std::string>& site_aliases,
+                      TransactionContext* ctx = nullptr);
 
 // Functional-dependency GROUP BY reduction: drops non-PK grouping columns
 // when the relation's primary key is already in the GROUP BY list.

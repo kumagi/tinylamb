@@ -590,4 +590,68 @@ TEST(RegexGuardTest, Re2InlineFlagGroupsSupported) {
   EXPECT_EQ(sm[1].str(), "123");
 }
 
+TEST(RegexGuardTest, Re2IgnoreCaseAppliesToHexAndUnicodeEscapes) {
+  const std::string lower_a = "a";
+  const std::string upper_a = "A";
+
+  ASSIGN_OR_ASSERT_FAIL(bool, hex_lower,
+                        CheckedRegexContains(lower_a, R"((?i)\x41)"));
+  ASSIGN_OR_ASSERT_FAIL(bool, hex_upper,
+                        CheckedRegexContains(upper_a, R"((?i)\x41)"));
+  ASSIGN_OR_ASSERT_FAIL(bool, uni_lower,
+                        CheckedRegexContains(lower_a, R"((?i)\u0041)"));
+  ASSIGN_OR_ASSERT_FAIL(bool, class_lower,
+                        CheckedRegexContains(lower_a, R"((?i)[\x41])"));
+  ASSIGN_OR_ASSERT_FAIL(bool, sensitive_lower,
+                        CheckedRegexContains(lower_a, R"((?-i)\x41)"));
+
+  EXPECT_TRUE(hex_lower);
+  EXPECT_TRUE(hex_upper);
+  EXPECT_TRUE(uni_lower);
+  EXPECT_TRUE(class_lower);
+  EXPECT_FALSE(sensitive_lower);
+}
+
+TEST(RegexGuardTest, Re2FlagsPreserveGroupHeadersAndNamedGroups) {
+  std::regex_constants::syntax_option_type flags =
+      std::regex_constants::ECMAScript;
+
+  ASSIGN_OR_ASSERT_FAIL(bool, ungreedy_noncap,
+                        CheckedRegexContains("abc", "(?U)(?:abc)+"));
+  ASSIGN_OR_ASSERT_FAIL(bool, ungreedy_lookahead,
+                        CheckedRegexContains("abc", "(?U)(?=abc)abc"));
+  const std::string rewritten_named = regex_guard_detail::RewriteRe2InlineFlags(
+      "(?i)(?<word>abc)", /*utf8_dot=*/false, &flags);
+  const std::string rewritten_py_named =
+      regex_guard_detail::RewriteRe2InlineFlags("(?U)(?P<word>abc)+",
+                                                /*utf8_dot=*/false, &flags);
+
+  EXPECT_TRUE(ungreedy_noncap);
+  EXPECT_TRUE(ungreedy_lookahead);
+  EXPECT_EQ(rewritten_named, "(?<word>[aA][bB][cC])");
+  EXPECT_EQ(rewritten_py_named, "(?P<word>abc)+?");
+}
+
+TEST(RegexGuardTest, Re2ScopedMultilineDoesNotLeakToOuterEndAnchor) {
+  const std::string multi_line = "bar\nbaz\nqux";
+  const std::string ends_with_baz = "bar\nbaz";
+  const std::string mid_a = "x\na\ny";
+  const std::string end_a = "x\na";
+
+  ASSIGN_OR_ASSERT_FAIL(bool, scoped_false_pos,
+                        CheckedRegexContains(multi_line, "(?m:^bar$)\nbaz$"));
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, scoped_true_end,
+      CheckedRegexContains(ends_with_baz, "(?m:^bar$)\nbaz$"));
+  ASSIGN_OR_ASSERT_FAIL(bool, disabled_mid,
+                        CheckedRegexContains(mid_a, "(?m)^a(?-m)$"));
+  ASSIGN_OR_ASSERT_FAIL(bool, disabled_end,
+                        CheckedRegexContains(end_a, "(?m)^a(?-m)$"));
+
+  EXPECT_FALSE(scoped_false_pos);
+  EXPECT_TRUE(scoped_true_end);
+  EXPECT_FALSE(disabled_mid);
+  EXPECT_TRUE(disabled_end);
+}
+
 }  // namespace tinylamb

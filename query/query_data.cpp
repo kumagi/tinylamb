@@ -33,6 +33,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "expression/lambda_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "type/value.hpp"
 
 namespace {
@@ -565,26 +567,70 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
     // instead of binding to the first matching column at run time.
     case TypeTag::kCastExp:
     case TypeTag::kArrayExp:
+    case TypeTag::kQueryExp:
       break;
-    case TypeTag::kAggregateExp: {
-      Expression child = exp->AsAggregateExpression().Child();
-      if (!child) {
+    case TypeTag::kWindowFunctionExp: {
+      const auto& window = exp->AsWindowFunctionCallExpression();
+      std::vector<Expression> children = ExpressionChildren(exp);
+      bool changed = false;
+      for (size_t i = 0; i < children.size(); ++i) {
+        Expression& child = children[i];
+        if (i < window.args.size() && child &&
+            child->Type() == TypeTag::kColumnValue &&
+            child->AsColumnValue().GetColumnName().schema.empty() &&
+            child->AsColumnValue().GetColumnName().name == "*") {
+          continue;
+        }
+        const Expression before = child;
+        RETURN_IF_FAIL(ResolveExpression(
+            child, col_table_map, ambiguous_column_name, relations, all_cols,
+            expand_proto_value_table, ambiguous_column));
+        changed |= before != child;
+      }
+      if (changed) {
+        exp = WithExpressionChildren(exp, std::move(children));
+      }
+      return Status::kSuccess;
+    }
+    case TypeTag::kLambdaExp: {
+      const auto& lambda = exp->AsLambdaExpression();
+      if (!lambda.Body()) {
         return Status::kSuccess;
       }
-      if (child->Type() == TypeTag::kColumnValue &&
-          child->AsColumnValue().GetColumnName().name == "*") {
-        return Status::kSuccess;
+      std::unordered_map<std::string, std::string> scoped_map = col_table_map;
+      std::unordered_set<std::string> scoped_ambiguous = ambiguous_column_name;
+      for (const std::string& param : lambda.Parameters()) {
+        const std::string lowered = ToLowerCopy(param);
+        scoped_ambiguous.erase(lowered);
+        scoped_map[lowered] = std::string();
       }
+      Expression body = lambda.Body();
+      const Expression before = body;
       RETURN_IF_FAIL(ResolveExpression(
-          child, col_table_map, ambiguous_column_name, relations, all_cols,
+          body, scoped_map, scoped_ambiguous, relations, all_cols,
           expand_proto_value_table, ambiguous_column));
+      if (body != before) {
+        exp = std::make_shared<LambdaExpression>(lambda.Parameters(),
+                                                 std::move(body));
+      }
+      return Status::kSuccess;
+    }
+    case TypeTag::kAggregateExp: {
+      const AggregateExpression& src = exp->AsAggregateExpression();
+      Expression child = src.Child();
+      const bool is_star_child =
+          child && child->Type() == TypeTag::kColumnValue &&
+          child->AsColumnValue().GetColumnName().name == "*";
+      if (child && !is_star_child) {
+        RETURN_IF_FAIL(ResolveExpression(
+            child, col_table_map, ambiguous_column_name, relations, all_cols,
+            expand_proto_value_table, ambiguous_column));
+      }
       // FILTER / HAVING / inner ORDER BY etc. are not in ExpressionChildren;
       // resolve them too so they get the same qualification checks as Child.
-      const AggregateExpression& src = exp->AsAggregateExpression();
       auto agg = std::make_shared<AggregateExpression>(src.GetType(), child,
                                                        src.Distinct());
       agg->SetNullHandling(src.GetNullHandling());
-      agg->SetHaving(src.Having(), src.HavingCondition());
       agg->SetInnerLimit(src.InnerLimit());
       agg->SetArrayElementSqlType(src.ArrayElementSqlType());
       const auto resolve = [&](const Expression& in) -> StatusOr<Expression> {
@@ -597,6 +643,12 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
             expand_proto_value_table, ambiguous_column));
         return out;
       };
+      if (src.HavingCondition()) {
+        ASSIGN_OR_RETURN(Expression, resolved, resolve(src.HavingCondition()));
+        agg->SetHaving(src.Having(), std::move(resolved));
+      } else {
+        agg->SetHaving(src.Having(), nullptr);
+      }
       if (src.WhereFilter()) {
         ASSIGN_OR_RETURN(Expression, resolved, resolve(src.WhereFilter()));
         agg->SetWhereFilter(std::move(resolved));
@@ -629,8 +681,8 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
       return Status::kSuccess;
     }
     default:
-      // Other node kinds carry no bare-column references this pass
-      // resolves; CAST/ARRAY/subquery tests are handled in their cases above.
+      // Remaining leaf node kinds (constants, parameters) carry no column
+      // references for this pass.
       return Status::kSuccess;
   }
   std::vector<Expression> children = ExpressionChildren(exp);

@@ -162,7 +162,7 @@ FullScanIterator::FullScanIterator(
     ValueType runtime_filter_type, bool typed_batches_only)
     : table_(table),
       txn_(txn),
-      pos_(table_->first_pid_, 0),
+      pos_(table_ != nullptr ? table_->first_pid_ : ~0ULL, 0),
       projection_(std::move(projection)),
       key_filter_(key_filter),
       key_column_(key_column),
@@ -174,6 +174,12 @@ FullScanIterator::FullScanIterator(
       runtime_filter_type_(runtime_filter_type),
       lock_rows_(lock_rows),
       wait_for_write_intent_(wait_for_write_intent) {
+  if (table_ == nullptr || txn_ == nullptr) {
+    status_ = StatusError(StatusCode::kInvalidArgument,
+                          "FullScanIterator requires non-null table and txn");
+    pos_.page_id = ~0ULL;
+    return;
+  }
   StatusOr<TableLease> lease = table_->AcquireLease(txn_->ID());
   if (!lease.HasValue()) {
     status_ = lease.GetStatus();
@@ -224,6 +230,12 @@ FullScanIterator::FullScanIterator(
       runtime_filter_column_(runtime_filter != nullptr ? key_column
                                                        : std::nullopt),
       runtime_filter_type_(runtime_filter_type) {
+  if (table_ == nullptr || txn_ == nullptr) {
+    status_ = StatusError(StatusCode::kInvalidArgument,
+                          "FullScanIterator requires non-null table and txn");
+    pos_.page_id = ~0ULL;
+    return;
+  }
   StatusOr<TableLease> lease = table_->AcquireLease(txn_->ID());
   if (!lease.HasValue()) {
     status_ = lease.GetStatus();
@@ -1677,7 +1689,7 @@ void FullScanIterator::DropPageLatch() {
 const RuntimeFilterGroup* FullScanIterator::AcceptsColumn(
     const RuntimeFilterGroup* group, std::optional<slot_t> column,
     ValueType type) const {
-  if (group == nullptr || !column.has_value()) {
+  if (table_ == nullptr || group == nullptr || !column.has_value()) {
     return nullptr;
   }
   const Schema& schema = table_->GetSchema();
@@ -1735,7 +1747,8 @@ FullScanIterator::GetMaterializeTelemetry() noexcept {
 
 void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
                                                slot_t column) {
-  if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
+  if (table_ == nullptr || group == nullptr ||
+      (!group->HasStringFilter() && !group->RejectsAll()) ||
       varchar_runtime_filters_.size() >= 7) {
     return;
   }
@@ -1759,7 +1772,8 @@ bool FullScanIterator::EnforcesVarcharRuntimeFilters() const noexcept {
 void FullScanIterator::AddCompositeRuntimeFilter(
     const RuntimeFilterGroup* group, const std::vector<slot_t>& columns,
     const std::vector<uint8_t>& case_insensitive) {
-  if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
+  if (table_ == nullptr || group == nullptr ||
+      (!group->HasStringFilter() && !group->RejectsAll()) ||
       columns.size() < 2 || columns.size() != case_insensitive.size() ||
       composite_runtime_filters_.size() >= 7) {
     return;
@@ -3723,7 +3737,7 @@ Row& FullScanIterator::operator*() {
 }
 
 void FullScanIterator::Dump(std::ostream& o, int /*indent*/) const {
-  o << "FullScan: " << table_->schema_.Name();
+  o << "FullScan: " << (table_ != nullptr ? table_->schema_.Name() : "<null>");
   if (runtime_filter_ != nullptr && runtime_filter_column_.has_value()) {
     o << " (runtime filter: " << runtime_filter_->Describe() << " on column "
       << *runtime_filter_column_ << ")";

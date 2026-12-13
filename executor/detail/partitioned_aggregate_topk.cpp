@@ -109,7 +109,6 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
   bool fiber_has_null = false;
   int64_t fiber_min = std::numeric_limits<int64_t>::max();
   int64_t fiber_max = std::numeric_limits<int64_t>::min();
-  bool exhausted_all_blocks = true;
 
   auto fiber_contains_nonnull = [&](int64_t v) noexcept -> bool {
     if (v < fiber_min || v > fiber_max) {
@@ -172,7 +171,6 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
           (void)fiber_insert_nonnull(fch->int_cells[r]);
         }
         if (fiber_count >= target_fiber_keys) {
-          exhausted_all_blocks = false;
           break;
         }
       }
@@ -180,15 +178,12 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
         break;
       }
     }
-    if (bi < req.candidate_blocks.size()) {
-      exhausted_all_blocks = false;
-    }
   }
 
   if (fiber_count == 0) {
     return std::optional<Relation>{};
   }
-  if (!exhausted_all_blocks && fiber_count < std::min<size_t>(4, topk_cap)) {
+  if (fiber_count < std::min<size_t>(4, topk_cap)) {
     return std::optional<Relation>{};
   }
 
@@ -473,7 +468,7 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
     }
   }
 
-  if (out_vec.size() < topk_cap && !exhausted_all_blocks) {
+  if (out_vec.size() < topk_cap) {
     return std::optional<Relation>{};
   }
 
@@ -1584,9 +1579,9 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
   if (!is_count && !is_sum) {
     return std::optional<Relation>{};
   }
-  if (is_sum && (req.order_bindings[0].order.NullsFirst() ||
-                 req.table_schema.GetColumn(req.agg_specs[0].full_col)
-                     .IsUnsigned())) {
+  if (is_sum &&
+      (req.order_bindings[0].order.NullsFirst() ||
+       req.table_schema.GetColumn(req.agg_specs[0].full_col).IsUnsigned())) {
     return std::optional<Relation>{};
   }
   if (req.stmt.Offset() >
@@ -1725,10 +1720,9 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
     }
     row.emit_vals.reserve(req.emit_bindings.size());
     for (const auto& eb : req.emit_bindings) {
-      ASSIGN_OR_RETURN(
-          Value, ev,
-          EvaluateBindingValue(eb, req.key_specs, full_keys.data(),
-                               finished_aggs, &cached_keys));
+      ASSIGN_OR_RETURN(Value, ev,
+                       EvaluateBindingValue(eb, req.key_specs, full_keys.data(),
+                                            finished_aggs, &cached_keys));
       row.emit_vals.push_back(std::move(ev));
     }
     PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));

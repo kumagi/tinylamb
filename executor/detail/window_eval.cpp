@@ -616,6 +616,16 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                                   "GROUPS offset must be numeric");
         return 0;
       }
+      if (val.type == ValueType::kInt64) {
+        if (!val.IsUnsigned() && val.value.int_value < 0) {
+          frame_error = StatusError(StatusCode::kInvalidArgument,
+                                    "Window frame offset for PRECEDING or "
+                                    "FOLLOWING must be non-negative");
+          return 0;
+        }
+        return static_cast<size_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(val.value.int_value), group_count));
+      }
       const double value = NumericOf(val);
       // NaN and negativity are reported before integrality: NaN is not an
       // integer either, and "-1.5" is primarily a negative offset.
@@ -630,10 +640,6 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                                   "Window frame offset for PRECEDING or "
                                   "FOLLOWING must be non-negative");
         return 0;
-      }
-      if (val.type == ValueType::kInt64) {
-        return static_cast<size_t>(std::min<uint64_t>(
-            static_cast<uint64_t>(val.value.int_value), group_count));
       }
       if (!std::isfinite(value) || value != std::floor(value)) {
         frame_error = StatusError(StatusCode::kInvalidArgument,
@@ -2497,21 +2503,39 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
 std::string WindowLayoutKey(const WindowFunctionCallExpression& window) {
   std::string key;
   key.reserve(128);
-  key.append("P:");
+  key.append("P");
+  key.append(std::to_string(window.partition_by.size()));
+  key.push_back(':');
   for (const Expression& expression : window.partition_by) {
-    key.append(expression ? expression->ToString() : "(null)");
-    key.push_back('|');
+    if (expression) {
+      const std::string s = expression->ToString();
+      key.append(std::to_string(s.size()));
+      key.push_back(':');
+      key.append(s);
+    } else {
+      key.push_back('N');
+    }
+    key.push_back(';');
   }
-  key.append("O:");
+  key.append("O");
+  key.append(std::to_string(window.order_by.size()));
+  key.push_back(':');
   for (const WindowOrderTerm& term : window.order_by) {
-    key.append(term.expression ? term.expression->ToString() : "(null)");
+    if (term.expression) {
+      const std::string s = term.expression->ToString();
+      key.append(std::to_string(s.size()));
+      key.push_back(':');
+      key.append(s);
+    } else {
+      key.push_back('N');
+    }
     key.push_back(term.ascending ? 'A' : 'D');
     if (term.nulls_first.has_value()) {
       key.push_back(*term.nulls_first ? 'F' : 'L');
     } else {
       key.push_back('D');
     }
-    key.push_back('|');
+    key.push_back(';');
   }
   return key;
 }
@@ -6047,9 +6071,9 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
         st.dbl_acc = cur;
         st.best_nan = cur_nan;
       } else if (!st.best_nan &&
-                 (cur_nan || (task.kind == CoEvalKind::kMinDouble
-                                  ? (cur < st.dbl_acc)
-                                  : (cur > st.dbl_acc)))) {
+                 (cur_nan ||
+                  (task.kind == CoEvalKind::kMinDouble ? (cur < st.dbl_acc)
+                                                       : (cur > st.dbl_acc)))) {
         st.dbl_acc = cur;
         st.best_nan = cur_nan;
       }
@@ -6069,9 +6093,8 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
       return st.count == 0 ? Value() : Value(st.int_acc);
     case CoEvalKind::kAvgInt64:
     case CoEvalKind::kAvgDouble:
-      return st.count == 0
-                 ? Value()
-                 : Value(st.dbl_acc / static_cast<double>(st.count));
+      return st.count == 0 ? Value()
+                           : Value(st.dbl_acc / static_cast<double>(st.count));
     case CoEvalKind::kSumDouble:
       return st.count == 0 ? Value() : Value(st.dbl_acc);
     case CoEvalKind::kMinInt64:
@@ -6117,8 +6140,7 @@ Status ComputeWindowColumns(
     for (const WindowFunctionCallExpression* window : windows) {
       Requirement& req = requirements[cache_key(*window)];
       bool need_peer_end = true;
-      req.order_values |=
-          WindowLayoutNeedsOrderValues(*window, &need_peer_end);
+      req.order_values |= WindowLayoutNeedsOrderValues(*window, &need_peer_end);
       req.peer_end |= need_peer_end;
     }
     WindowRuntime runtime{.context = context,
@@ -6197,7 +6219,8 @@ Status ComputeWindowColumns(
       continue;
     }
     if (IsFoldableWholePartitionAgg(*w)) {
-      const auto pit = part_key_to_ordered_group.find(WindowPartitionOnlyKey(*w));
+      const auto pit =
+          part_key_to_ordered_group.find(WindowPartitionOnlyKey(*w));
       if (pit != part_key_to_ordered_group.end()) {
         CoEvalGroup& grp = groups[pit->second];
         grp.member_indices.push_back(i);
@@ -6229,11 +6252,10 @@ Status ComputeWindowColumns(
   // 3. Build one layout per co-evaluation group and run a single fused
   //    partition-parallel pass over all co-evaluable tasks in that group.
   for (const CoEvalGroup& grp : groups) {
-    ASSIGN_OR_RETURN(
-        WindowOrderLayout, layout,
-        (BuildWindowOrderLayout(*grp.representative, rows, runtime,
-                                std::nullopt, grp.need_order_values,
-                                grp.need_peer_end)));
+    ASSIGN_OR_RETURN(WindowOrderLayout, layout,
+                     (BuildWindowOrderLayout(
+                         *grp.representative, rows, runtime, std::nullopt,
+                         grp.need_order_values, grp.need_peer_end)));
 
     std::vector<CoEvalTask> tasks;
     std::vector<size_t> fallback_indices;

@@ -54,6 +54,7 @@
 #include "common/platform/time_format.hpp"
 #include "common/platform/time_zone.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "gtest/gtest.h"
 
 #ifndef TINYLAMB_OS_WINDOWS
@@ -1057,15 +1058,17 @@ TEST(PlatformFileIoTest, UnlinkedTempFdIsCloseOnExec) {
        std::to_string(
            std::chrono::steady_clock::now().time_since_epoch().count()));
   ASSERT_TRUE(std::filesystem::create_directories(dir, ec)) << ec.message();
+  const ScopeExit remove_dir([&] {
+    std::error_code clean_ec;
+    std::filesystem::remove_all(dir, clean_ec);
+    EXPECT_FALSE(clean_ec) << clean_ec.message();
+  });
   const int fd = OpenUnlinkedTempFile(dir);
   ASSERT_GE(fd, 0) << "errno=" << errno;
+  const ScopeExit close_fd([fd] { (void)::close(fd); });
   const int flags = ::fcntl(fd, F_GETFD);
   ASSERT_GE(flags, 0);
   EXPECT_NE(flags & FD_CLOEXEC, 0);
-  (void)::close(fd);
-  std::error_code clean_ec;
-  std::filesystem::remove_all(dir, clean_ec);
-  EXPECT_FALSE(clean_ec) << clean_ec.message();
 }
 #endif
 
@@ -1086,12 +1089,17 @@ TEST(PlatformTimeFormatTest, FormatTimeIsIndependentOfAmbientLcTime) {
     }
   } restore{saved};
 
+  bool applied = false;
   for (const char* loc : {"ja_JP.utf8", "ja_JP.UTF-8", "fr_FR.utf8",
                           "fr_FR.UTF-8", "de_DE.utf8", "de_DE.UTF-8"}) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (std::setlocale(LC_TIME, loc) != nullptr) {
+      applied = true;
       break;
     }
+  }
+  if (!applied) {
+    GTEST_SKIP() << "no non-English LC_TIME locale installed";
   }
   struct tm tm{};
   GmTime(0, &tm);
@@ -1237,6 +1245,11 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
       std::filesystem::temp_directory_path() / ("tl_mmap_empty_" + tag);
   const std::filesystem::path data_path =
       std::filesystem::temp_directory_path() / ("tl_mmap_data_" + tag);
+  const ScopeExit cleanup_files([&] {
+    std::error_code ec;
+    std::filesystem::remove(empty_path, ec);
+    std::filesystem::remove(data_path, ec);
+  });
   const int empty_fd = OpenFile(
       empty_path,
       {.mode = OpenMode::kReadWrite, .create = true, .truncate = true});
@@ -1246,8 +1259,12 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
       data_path,
       {.mode = OpenMode::kReadWrite, .create = true, .truncate = true});
   ASSERT_GE(data_fd, 0);
-  ASSERT_EQ(Write(data_fd, "hello", 5), 5);
-  EXPECT_EQ(CloseFile(data_fd), 0);
+  {
+    ScopeExit close_data_fd([data_fd] { (void)CloseFile(data_fd); });
+    ASSERT_EQ(Write(data_fd, "hello", 5), 5);
+    close_data_fd.Release();
+    EXPECT_EQ(CloseFile(data_fd), 0);
+  }
 
   MemoryMap m_missing;
   EXPECT_NE(m_missing.Open(std::filesystem::temp_directory_path() /
@@ -1274,18 +1291,18 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
   EXPECT_EQ(FdOpenStream(-1, "r"), nullptr);
   const int tmp_fd = OpenUnlinkedTempFile("");
   ASSERT_GE(tmp_fd, 0);
+  ScopeExit release_tmp([tmp_fd] { ReleaseFile(tmp_fd); });
   const int dup_fd = Dup(tmp_fd);
   ASSERT_GE(dup_fd, 0);
+  ScopeExit close_dup([dup_fd] { (void)CloseFile(dup_fd); });
   std::FILE* stream = FdOpenStream(dup_fd, "r+");
   ASSERT_NE(stream, nullptr);
+  close_dup.Release();
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   EXPECT_EQ(std::fclose(stream), 0);
+  release_tmp.Release();
   ReleaseFile(tmp_fd);
   ReleaseFile(-1);
-
-  std::error_code ec;
-  std::filesystem::remove(empty_path, ec);
-  std::filesystem::remove(data_path, ec);
 }
 
 TEST(PlatformEnvTest, GetEnvPointerSurvivesConcurrentSetEnv) {

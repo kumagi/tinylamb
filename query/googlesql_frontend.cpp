@@ -1745,70 +1745,209 @@ size_t FindOuterKeyword(std::string_view mask, std::string_view keyword,
   return FindOuterKeywordSpan(mask, keyword, from).first;
 }
 
-bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
-                          bool* out_with_ties) {
-  // Keyword positions come from the literal/comment mask so that a "with
-  // ties" / "fetch first" inside a string literal or comment is ignored.
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
-  std::string lower = ToLowerCopy(sql);
-  // The numeric argument scan below runs over the original text; skip block
-  // and line comments together with whitespace so a comment between the
-  // keyword and the number does not collapse LIMIT to its "1" fallback.
-  const auto skip_space_and_comments = [&](size_t cur, size_t end) {
-    while (cur < end) {
-      if (std::isspace(static_cast<unsigned char>(lower[cur])) != 0) {
+// Like FindOuterKeywordSpan, but matches at any parenthesis depth.
+std::pair<size_t, size_t> FindAnyKeywordSpan(std::string_view mask,
+                                             std::string_view keyword,
+                                             size_t from = 0) {
+  const auto identifier = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+           c == '$';
+  };
+  const auto is_space = [](char c) {
+    return std::isspace(static_cast<unsigned char>(c)) != 0;
+  };
+  std::vector<std::string_view> words;
+  for (size_t pos = 0; pos < keyword.size();) {
+    while (pos < keyword.size() && is_space(keyword[pos])) {
+      ++pos;
+    }
+    const size_t start = pos;
+    while (pos < keyword.size() && !is_space(keyword[pos])) {
+      ++pos;
+    }
+    if (pos > start) {
+      words.push_back(keyword.substr(start, pos - start));
+    }
+  }
+  if (words.empty()) {
+    return {std::string_view::npos, 0};
+  }
+  for (size_t i = from; i < mask.size(); ++i) {
+    if (i != 0 && identifier(mask[i - 1])) {
+      continue;
+    }
+    if (!mask.substr(i).starts_with(words[0])) {
+      continue;
+    }
+    size_t cur = i + words[0].size();
+    if (cur < mask.size() && identifier(mask[cur])) {
+      continue;
+    }
+    bool matched = true;
+    for (size_t w = 1; w < words.size(); ++w) {
+      const size_t ws_start = cur;
+      while (cur < mask.size() && is_space(mask[cur])) {
         ++cur;
-      } else if (lower.compare(cur, 2, "/*") == 0) {
-        const size_t close = lower.find("*/", cur + 2);
-        cur = close == std::string::npos ? end : close + 2;
-      } else if (lower.compare(cur, 2, "--") == 0) {
-        const size_t eol = lower.find('\n', cur + 2);
-        cur = eol == std::string::npos ? end : eol + 1;
-      } else {
+      }
+      if (cur == ws_start || !mask.substr(cur).starts_with(words[w])) {
+        matched = false;
+        break;
+      }
+      cur += words[w].size();
+      if (cur < mask.size() && identifier(mask[cur])) {
+        matched = false;
         break;
       }
     }
-    return cur;
-  };
-  *out_with_ties = false;
-  const size_t limit_pos = FindOuterKeyword(mask, "limit");
-  auto [fetch_pos, fetch_kw_len] = FindOuterKeywordSpan(mask, "fetch first");
-  if (fetch_pos == std::string::npos) {
-    std::tie(fetch_pos, fetch_kw_len) =
-        FindOuterKeywordSpan(mask, "fetch next");
+    if (matched) {
+      return {i, cur - i};
+    }
   }
+  return {std::string_view::npos, 0};
+}
 
-  // WITH ties AS (...) names a CTE, not a row-limit modifier. A ties
-  // marker must follow the clause whose behavior it changes.
-  const size_t bound_pos =
-      fetch_pos != std::string::npos ? fetch_pos : limit_pos;
-  const auto [ties_pos, ties_len] =
-      bound_pos == std::string::npos
-          ? std::pair<size_t, size_t>{std::string::npos, 0}
-          : FindOuterKeywordSpan(mask, "with ties", bound_pos);
-  const bool with_ties = ties_pos != std::string::npos;
-  *out_with_ties = with_ties;
+bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
+                          std::vector<size_t>* out_with_ties_limit_offsets,
+                          bool* out_outer_fetch_with_ties) {
+  out_with_ties_limit_offsets->clear();
+  *out_outer_fetch_with_ties = false;
 
-  if (fetch_pos != std::string::npos) {
-    // LIMIT/OFFSET operands are constant expressions and the engine folds
-    // them (OFFSET 5-1 == 4, FETCH FIRST 2+1 == 3). Keeping only leading
-    // digits silently dropped the tail and returned the wrong rows.
-    const auto is_ident = [](char c) {
-      return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-             c == '$';
+  std::string working_sql(sql);
+  bool rewritten = false;
+
+  // Rewrite `[OFFSET <expr> [ROW|ROWS]] FETCH {FIRST|NEXT} [<expr>] {ROW|ROWS}
+  // [ONLY | WITH TIES]` at any parenthesis depth (top-level queries, derived
+  // tables, CTEs, subqueries). When `WITH TIES` is present, it is preserved
+  // right after the rewritten `LIMIT ... [OFFSET ...]` so the depth-aware
+  // `LIMIT ... WITH TIES` pass below strips it and records the exact owning
+  // `LimitOffset` byte offset.
+  const auto is_ident = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+           c == '$';
+  };
+  size_t search_from = 0;
+  while (search_from < working_sql.size()) {
+    const std::string mask = ToLowerCopy(MaskLiteralsAndComments(working_sql));
+    const std::string lower = ToLowerCopy(working_sql);
+    const auto first_span =
+        FindAnyKeywordSpan(mask, "fetch first", search_from);
+    const auto next_span = FindAnyKeywordSpan(mask, "fetch next", search_from);
+    size_t fetch_pos = std::string::npos;
+    size_t fetch_kw_len = 0;
+    if (first_span.first != std::string::npos &&
+        (next_span.first == std::string::npos ||
+         first_span.first < next_span.first)) {
+      std::tie(fetch_pos, fetch_kw_len) = first_span;
+    } else if (next_span.first != std::string::npos) {
+      std::tie(fetch_pos, fetch_kw_len) = next_span;
+    } else {
+      break;
+    }
+
+    // Compute parenthesis depth at `fetch_pos` and locate the enclosing query
+    // segment `[scope_start, scope_end)` at that depth.
+    size_t fetch_depth = 0;
+    for (size_t i = 0; i < fetch_pos; ++i) {
+      if (mask[i] == '(') {
+        ++fetch_depth;
+      } else if (mask[i] == ')' && fetch_depth > 0) {
+        --fetch_depth;
+      }
+    }
+    size_t scope_start = 0;
+    {
+      size_t rel_depth = 0;
+      for (size_t p = fetch_pos; p > 0; --p) {
+        const char ch = mask[p - 1];
+        if (ch == ')') {
+          ++rel_depth;
+        } else if (ch == '(') {
+          if (rel_depth == 0) {
+            scope_start = p;
+            break;
+          }
+          --rel_depth;
+        } else if (ch == ';' && rel_depth == 0) {
+          scope_start = p;
+          break;
+        }
+      }
+    }
+    size_t scope_end = mask.size();
+    {
+      size_t rel_depth = 0;
+      for (size_t p = fetch_pos + fetch_kw_len; p < mask.size(); ++p) {
+        const char ch = mask[p];
+        if (ch == '(') {
+          ++rel_depth;
+        } else if (ch == ')') {
+          if (rel_depth == 0) {
+            scope_end = p;
+            break;
+          }
+          --rel_depth;
+        } else if (ch == ';' && rel_depth == 0) {
+          scope_end = p;
+          break;
+        }
+      }
+    }
+
+    // The numeric argument scan runs over the original text; skip block and
+    // line comments together with whitespace so a comment between the keyword
+    // and the number does not collapse LIMIT to its "1" fallback.
+    const auto skip_space_and_comments = [&](size_t cur, size_t end) {
+      while (cur < end) {
+        if (std::isspace(static_cast<unsigned char>(lower[cur])) != 0) {
+          ++cur;
+        } else if (lower.compare(cur, 2, "/*") == 0) {
+          const size_t close = lower.find("*/", cur + 2);
+          cur = close == std::string::npos ? end : std::min(end, close + 2);
+        } else if (lower.compare(cur, 2, "--") == 0) {
+          const size_t eol = lower.find('\n', cur + 2);
+          cur = eol == std::string::npos ? end : std::min(end, eol + 1);
+        } else if (lower[cur] == '#') {
+          const size_t eol = lower.find('\n', cur + 1);
+          cur = eol == std::string::npos ? end : std::min(end, eol + 1);
+        } else {
+          break;
+        }
+      }
+      return cur;
     };
-    // ROW/ROWS terminates the argument. Search the masked text so a keyword
-    // inside a literal or comment cannot end the expression early.
+
+    // ROW/ROWS terminates the argument. Search the masked text so a keyword or
+    // semicolon inside a literal or comment cannot end the expression early.
     const auto argument_end = [&](size_t from, size_t end) {
       size_t cur = from;
-      while (cur < end && lower[cur] != ';') {
-        const bool word_start = cur == 0 || !is_ident(mask[cur - 1]);
-        if (word_start &&
-            ((mask.compare(cur, 4, "rows") == 0 &&
-              (cur + 4 >= mask.size() || !is_ident(mask[cur + 4]))) ||
-             (mask.compare(cur, 3, "row") == 0 &&
-              (cur + 3 >= mask.size() || !is_ident(mask[cur + 3]))))) {
-          break;
+      size_t rel_depth = 0;
+      while (cur < end) {
+        const char mch = mask[cur];
+        if (mch == '(') {
+          ++rel_depth;
+          ++cur;
+          continue;
+        }
+        if (mch == ')') {
+          if (rel_depth == 0) {
+            break;
+          }
+          --rel_depth;
+          ++cur;
+          continue;
+        }
+        if (rel_depth == 0) {
+          if (mch == ';') {
+            break;
+          }
+          const bool word_start = cur == 0 || !is_ident(mask[cur - 1]);
+          if (word_start &&
+              ((mask.compare(cur, 4, "rows") == 0 &&
+                (cur + 4 >= mask.size() || !is_ident(mask[cur + 4]))) ||
+               (mask.compare(cur, 3, "row") == 0 &&
+                (cur + 3 >= mask.size() || !is_ident(mask[cur + 3]))))) {
+            break;
+          }
         }
         ++cur;
       }
@@ -1823,22 +1962,18 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
              std::isspace(static_cast<unsigned char>(lower[end - 1])) != 0) {
         --end;
       }
-      return std::string(sql.substr(from, end - from));
+      return working_sql.substr(from, end - from);
     };
 
-    // An OFFSET clause preceding FETCH must be the clause immediately before
-    // FETCH (not an identifier like `SELECT offset FROM t` or `t.offset`).
-    // Scan all outer `offset` tokens before `fetch_pos` and keep the last one
-    // that parses as a valid `OFFSET <expr> [ROW|ROWS]` directly before FETCH.
+    // An OFFSET clause preceding FETCH must be at the same parenthesis depth
+    // directly before FETCH (not an identifier like `SELECT offset FROM t`).
     auto is_offset_clause = [&](size_t pos, std::string* out_val) {
-      // Reject member access (`t.offset`) and clause-introducer predecessors
-      // (`SELECT offset`, `WHERE offset = 1`, `ORDER BY offset DESC`, etc.).
       size_t prev = pos;
-      while (prev > 0 &&
+      while (prev > scope_start &&
              std::isspace(static_cast<unsigned char>(mask[prev - 1])) != 0) {
         --prev;
       }
-      if (prev > 0) {
+      if (prev > scope_start) {
         const char prev_ch = mask[prev - 1];
         if (prev_ch == '.' || prev_ch == ',' || prev_ch == '(' ||
             prev_ch == '=' || prev_ch == '<' || prev_ch == '>' ||
@@ -1848,7 +1983,7 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
         }
         if (is_ident(prev_ch)) {
           size_t word_start = prev;
-          while (word_start > 0 && is_ident(mask[word_start - 1])) {
+          while (word_start > scope_start && is_ident(mask[word_start - 1])) {
             --word_start;
           }
           const std::string_view prev_word =
@@ -1869,8 +2004,6 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
         return false;
       }
       if (arg_end < fetch_pos) {
-        // Must be followed by ROW or ROWS and then only whitespace/comments
-        // until fetch_pos.
         size_t after_row = arg_end;
         if (mask.compare(after_row, 4, "rows") == 0 &&
             (after_row + 4 >= mask.size() || !is_ident(mask[after_row + 4]))) {
@@ -1886,9 +2019,6 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
           return false;
         }
       } else {
-        // Bare `OFFSET <expr> FETCH ...` (no ROW/ROWS): reject if the span
-        // starts with an operator or contains a depth-0 SQL clause keyword
-        // (such as `FROM`, `DESC`, `WHERE`).
         if (cur < mask.size()) {
           const char first = mask[cur];
           if (first == '=' || first == '!' || first == '<' || first == '>' ||
@@ -1914,31 +2044,36 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
 
     size_t offset_pos = std::string::npos;
     std::string offset_val;
-    for (size_t search_from = 0; search_from < fetch_pos;) {
-      const size_t cand = FindOuterKeyword(mask, "offset", search_from);
-      if (cand == std::string::npos || cand >= fetch_pos) {
+    const std::string_view scope_before_fetch =
+        std::string_view(mask).substr(scope_start, fetch_pos - scope_start);
+    for (size_t rel_from = 0; rel_from < scope_before_fetch.size();) {
+      const size_t rel_cand =
+          FindOuterKeyword(scope_before_fetch, "offset", rel_from);
+      if (rel_cand == std::string::npos) {
         break;
       }
+      const size_t cand = scope_start + rel_cand;
       std::string cand_val;
       if (is_offset_clause(cand, &cand_val)) {
         offset_pos = cand;
         offset_val = std::move(cand_val);
       }
-      search_from = cand + 6;
+      rel_from = rel_cand + 6;
     }
 
     const size_t count_start =
-        skip_space_and_comments(fetch_pos + fetch_kw_len, lower.size());
-    const size_t count_end = argument_end(count_start, lower.size());
+        skip_space_and_comments(fetch_pos + fetch_kw_len, scope_end);
+    const size_t count_end = argument_end(count_start, scope_end);
     std::string count_val = argument(count_start, count_end);
     if (count_val.empty()) {
       count_val = "1";
     }
 
-    // Advance past ROW/ROWS and trailing ONLY / WITH TIES so any subsequent
-    // clauses (e.g. FOR UPDATE or trailing comments/semicolon) are preserved.
+    // Advance past ROW/ROWS and trailing ONLY so any subsequent clauses (e.g.
+    // FOR UPDATE, closing `)`, or trailing comments/semicolon) are preserved.
+    // Leave `WITH TIES` intact for the depth-aware LIMIT ... WITH TIES pass.
     size_t tail_pos = count_end;
-    if (tail_pos < mask.size()) {
+    if (tail_pos < scope_end) {
       if (mask.compare(tail_pos, 4, "rows") == 0 &&
           (tail_pos + 4 >= mask.size() || !is_ident(mask[tail_pos + 4]))) {
         tail_pos += 4;
@@ -1947,37 +2082,155 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
                   !is_ident(mask[tail_pos + 3]))) {
         tail_pos += 3;
       }
-      const size_t after_row = skip_space_and_comments(tail_pos, lower.size());
-      if (after_row < mask.size() && mask.compare(after_row, 4, "only") == 0 &&
+      const size_t after_row = skip_space_and_comments(tail_pos, scope_end);
+      if (after_row < scope_end && mask.compare(after_row, 4, "only") == 0 &&
           (after_row + 4 >= mask.size() || !is_ident(mask[after_row + 4]))) {
         tail_pos = after_row + 4;
-      } else if (with_ties && ties_pos >= tail_pos) {
-        tail_pos = ties_pos + ties_len;
+      } else if (fetch_depth == 0 && after_row < scope_end &&
+                 mask.compare(after_row, 4, "with") == 0 &&
+                 (after_row + 4 >= mask.size() ||
+                  !is_ident(mask[after_row + 4]))) {
+        const size_t after_with =
+            skip_space_and_comments(after_row + 4, scope_end);
+        if (after_with < scope_end &&
+            mask.compare(after_with, 4, "ties") == 0 &&
+            (after_with + 4 >= mask.size() ||
+             !is_ident(mask[after_with + 4]))) {
+          *out_outer_fetch_with_ties = true;
+        }
       }
     }
 
-    size_t cut_pos = (offset_pos != std::string::npos && offset_pos < fetch_pos)
-                         ? offset_pos
-                         : fetch_pos;
-    std::string base = std::string(sql.substr(0, cut_pos));
-    base += "LIMIT " + count_val;
+    const size_t cut_pos =
+        (offset_pos != std::string::npos && offset_pos < fetch_pos) ? offset_pos
+                                                                    : fetch_pos;
+    std::string replacement = "LIMIT " + count_val;
     if (!offset_val.empty()) {
-      base += " OFFSET " + offset_val;
+      replacement += " OFFSET " + offset_val;
     }
-    if (tail_pos < sql.size()) {
-      base += sql.substr(tail_pos);
+    std::string base = working_sql.substr(0, cut_pos);
+    base += replacement;
+    if (tail_pos < working_sql.size()) {
+      base += working_sql.substr(tail_pos);
     }
-    *out_rewritten = base;
+    working_sql = std::move(base);
+    rewritten = true;
+    search_from = cut_pos + replacement.size();
+  }
+
+  // Strip `LIMIT ... WITH TIES` at any parenthesis depth (top-level queries,
+  // derived tables, CTEs, subqueries, and pipe LIMITs) and record the exact
+  // owning `LIMIT` byte offset so WithTies is injected onto the matching
+  // LimitOffset node rather than an unrelated outer or sibling LIMIT.
+  struct LimitWithTiesSpan {
+    size_t limit_pos;
+    size_t ties_pos;
+    size_t ties_len;
+  };
+  std::vector<LimitWithTiesSpan> limit_ties_spans;
+  {
+    const std::string work_mask =
+        ToLowerCopy(MaskLiteralsAndComments(working_sql));
+    const auto is_ident = [](char c) {
+      return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+             c == '$';
+    };
+    const auto is_space = [](char c) {
+      return std::isspace(static_cast<unsigned char>(c)) != 0;
+    };
+    std::vector<std::optional<size_t>> limit_stack(1, std::nullopt);
+    for (size_t i = 0; i < work_mask.size();) {
+      const char ch = work_mask[i];
+      if (ch == '(') {
+        limit_stack.push_back(std::nullopt);
+        ++i;
+        continue;
+      }
+      if (ch == ')') {
+        if (limit_stack.size() > 1) {
+          limit_stack.pop_back();
+        }
+        ++i;
+        continue;
+      }
+      if (ch == ';') {
+        limit_stack.back().reset();
+        ++i;
+        continue;
+      }
+      if (!is_ident(ch)) {
+        ++i;
+        continue;
+      }
+      const size_t word_start = i;
+      while (i < work_mask.size() && is_ident(work_mask[i])) {
+        ++i;
+      }
+      const std::string_view word(work_mask.data() + word_start,
+                                  i - word_start);
+      if (word == "limit") {
+        limit_stack.back() = word_start;
+      } else if (word == "with" && limit_stack.back().has_value()) {
+        size_t cur = i;
+        while (cur < work_mask.size() && is_space(work_mask[cur])) {
+          ++cur;
+        }
+        if (cur + 4 <= work_mask.size() &&
+            work_mask.compare(cur, 4, "ties") == 0 &&
+            (cur + 4 == work_mask.size() || !is_ident(work_mask[cur + 4]))) {
+          const size_t ties_end = cur + 4;
+          size_t after = ties_end;
+          while (after < work_mask.size() && is_space(work_mask[after])) {
+            ++after;
+          }
+          const bool followed_by_as = after + 2 <= work_mask.size() &&
+                                      work_mask.compare(after, 2, "as") == 0 &&
+                                      (after + 2 == work_mask.size() ||
+                                       !is_ident(work_mask[after + 2]));
+          if (!followed_by_as) {
+            limit_ties_spans.push_back({.limit_pos = *limit_stack.back(),
+                                        .ties_pos = word_start,
+                                        .ties_len = ties_end - word_start});
+            limit_stack.back().reset();
+            i = ties_end;
+          }
+        }
+      } else if (word == "union" || word == "intersect" || word == "except" ||
+                 word == "select" || word == "from" || word == "where") {
+        limit_stack.back().reset();
+      }
+    }
+  }
+
+  if (!limit_ties_spans.empty()) {
+    std::string final_sql;
+    final_sql.reserve(working_sql.size());
+    size_t copied = 0;
+    for (const auto& span : limit_ties_spans) {
+      final_sql.append(working_sql, copied, span.ties_pos - copied);
+      copied = span.ties_pos + span.ties_len;
+    }
+    final_sql.append(working_sql, copied, working_sql.size() - copied);
+
+    auto adjust_offset = [&](size_t orig_pos) {
+      size_t shift = 0;
+      for (const auto& span : limit_ties_spans) {
+        if (span.ties_pos < orig_pos) {
+          shift += span.ties_len;
+        }
+      }
+      return orig_pos - shift;
+    };
+    for (const auto& span : limit_ties_spans) {
+      out_with_ties_limit_offsets->push_back(adjust_offset(span.limit_pos));
+    }
+    *out_rewritten = std::move(final_sql);
     return true;
   }
 
-  if (with_ties) {
-    std::string modified = std::string(sql);
-    if (ties_pos != std::string::npos) {
-      modified.erase(ties_pos, ties_len);
-      *out_rewritten = modified;
-      return true;
-    }
+  if (rewritten) {
+    *out_rewritten = std::move(working_sql);
+    return true;
   }
 
   return false;
@@ -2130,10 +2383,38 @@ size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
         return std::string::npos;
       }
       compound_atom = true;
-      j = open;
-      while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
-        --j;
+      atom_begin = open;
+      size_t prev = open;
+      while (prev > 0 && IsSqlSpace(comment_mask[prev - 1])) {
+        --prev;
       }
+      bool can_subscript_prev = false;
+      if (prev > 0) {
+        const char pc = sql[prev - 1];
+        if (((pc == ']' || pc == ')') && mask[prev - 1] == pc) || pc == '`') {
+          can_subscript_prev = true;
+        } else if (IsIdentChar(pc) && mask[prev - 1] == pc) {
+          size_t w_begin = prev;
+          while (w_begin > 0 && IsIdentChar(sql[w_begin - 1])) {
+            --w_begin;
+          }
+          std::string upper(sql.substr(w_begin, prev - w_begin));
+          for (char& ch : upper) {
+            ch =
+                static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+          }
+          if (!BoundaryKeywordBeforeOperand(upper) && upper != "VALUES" &&
+              upper != "RETURN" && upper != "BETWEEN" && upper != "IN" &&
+              upper != "LIKE" && upper != "ILIKE" && upper != "IS" &&
+              upper != "AS" && upper != "SET") {
+            can_subscript_prev = true;
+          }
+        }
+      }
+      if (!can_subscript_prev) {
+        break;
+      }
+      j = prev;
       continue;
     }
     if (sql[j - 1] == '\'' || sql[j - 1] == '"' || sql[j - 1] == '`') {
@@ -2211,10 +2492,53 @@ size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
       }
       compound_atom = true;
       atom_begin = open;
-      // Function-call tail: absorb the callee name and its dotted path.
-      while (atom_begin > 0 &&
-             (IsIdentChar(sql[atom_begin - 1]) || sql[atom_begin - 1] == '.')) {
-        --atom_begin;
+      // Function-call tail: absorb the callee name (allowing whitespace or
+      // comments between callee and `(`) and its dotted path, unless the
+      // preceding word is a clause/operator keyword introducing a
+      // parenthesized expression (`SELECT (s)`, `WHERE (s)`, `NOT (s)`).
+      size_t callee_end = open;
+      while (callee_end > 0 && IsSqlSpace(comment_mask[callee_end - 1])) {
+        --callee_end;
+      }
+      if (callee_end > 0 && IsIdentChar(sql[callee_end - 1]) &&
+          mask[callee_end - 1] == sql[callee_end - 1]) {
+        size_t word_begin = callee_end;
+        while (word_begin > 0 && IsIdentChar(sql[word_begin - 1])) {
+          --word_begin;
+        }
+        std::string upper(sql.substr(word_begin, callee_end - word_begin));
+        for (char& ch : upper) {
+          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        if (!BoundaryKeywordBeforeOperand(upper) && upper != "VALUES" &&
+            upper != "RETURN" && upper != "BETWEEN" && upper != "IN" &&
+            upper != "LIKE" && upper != "ILIKE" && upper != "IS" &&
+            upper != "AS") {
+          atom_begin = word_begin;
+          while (atom_begin > 0) {
+            size_t seg_dot = atom_begin;
+            while (seg_dot > 0 && IsSqlSpace(comment_mask[seg_dot - 1])) {
+              --seg_dot;
+            }
+            if (seg_dot > 0 && sql[seg_dot - 1] == '.' &&
+                mask[seg_dot - 1] == '.') {
+              size_t seg_end = seg_dot - 1;
+              while (seg_end > 0 && IsSqlSpace(comment_mask[seg_end - 1])) {
+                --seg_end;
+              }
+              if (seg_end > 0 && IsIdentChar(sql[seg_end - 1]) &&
+                  mask[seg_end - 1] == sql[seg_end - 1]) {
+                size_t seg_begin = seg_end;
+                while (seg_begin > 0 && IsIdentChar(sql[seg_begin - 1])) {
+                  --seg_begin;
+                }
+                atom_begin = seg_begin;
+                continue;
+              }
+            }
+            break;
+          }
+        }
       }
       size_t dot_probe = atom_begin;
       while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
@@ -2390,8 +2714,8 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
         } else {
           break;
         }
-      } else if (sql[end] == '(' && mask[end] == '(') {
-        end = scan_balanced(end, '(', ')');
+      } else if (next < size && sql[next] == '(' && mask[next] == '(') {
+        end = scan_balanced(next, '(', ')');
         if (end == std::string::npos) {
           return std::string::npos;
         }
@@ -2420,7 +2744,7 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
       if (!triple && sql[j] == quote) {
         return quote == '`' ? consume_postfix(j + 1) : j + 1;
       }
-      if (!raw && sql[j] == '\\' && j + 1 < size) {
+      if ((!raw || !triple) && sql[j] == '\\' && j + 1 < size) {
         ++j;
       }
       ++j;
@@ -2429,6 +2753,10 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
   }
   if (c == '(') {
     const size_t end = scan_balanced(j, '(', ')');
+    return end == std::string::npos ? std::string::npos : consume_postfix(end);
+  }
+  if (c == '[' && mask[j] == '[') {
+    const size_t end = scan_balanced(j, '[', ']');
     return end == std::string::npos ? std::string::npos : consume_postfix(end);
   }
   if (IsIdentChar(c)) {
@@ -2615,10 +2943,13 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
         while (word_end < result.size() && IsIdentChar(result[word_end])) {
           ++word_end;
         }
-        static constexpr std::array<std::string_view, 18> kFollowers = {
-            "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
-            "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
-            "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS"};
+        static constexpr std::array<std::string_view, 31> kFollowers = {
+            "AND",       "OR",     "NOT",   "FROM",   "WHERE", "JOIN",
+            "INNER",     "LEFT",   "RIGHT", "FULL",   "CROSS", "GROUP",
+            "ORDER",     "HAVING", "LIMIT", "OFFSET", "FETCH", "QUALIFY",
+            "WINDOW",    "THEN",   "ELSE",  "END",    "WHEN",  "UNION",
+            "INTERSECT", "EXCEPT", "AS",    "ASC",    "DESC",  "NULLS",
+            "FOR"};
         std::string word(result.substr(after, word_end - after));
         for (char& c : word) {
           c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -2982,23 +3313,83 @@ std::string NormalizeCreateTableEngine(std::string_view sql) {
     if (p >= n) {
       return false;
     }
-    if (sql[p] == '\'' || sql[p] == '"') {
-      const char quote = sql[p];
-      const size_t val_start = p + 1;
-      ++p;
-      while (p < n && sql[p] != quote) {
-        if (sql[p] == '\\' && p + 1 < n) {
-          p += 2;
-          continue;
-        }
-        ++p;
-      }
-      if (p >= n) {
+    auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
+    auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
+    size_t quote_pos = p;
+    bool is_raw = false;
+    bool is_bytes = false;
+    if (p + 2 < n &&
+        ((is_r(sql[p]) && is_b(sql[p + 1])) ||
+         (is_b(sql[p]) && is_r(sql[p + 1]))) &&
+        (sql[p + 2] == '\'' || sql[p + 2] == '"')) {
+      quote_pos = p + 2;
+      is_raw = true;
+      is_bytes = true;
+    } else if (p + 1 < n && (is_r(sql[p]) || is_b(sql[p])) &&
+               (sql[p + 1] == '\'' || sql[p + 1] == '"')) {
+      quote_pos = p + 1;
+      is_raw = is_r(sql[p]);
+      is_bytes = is_b(sql[p]);
+    }
+    if (sql[quote_pos] == '\'' || sql[quote_pos] == '"') {
+      if (is_bytes) {
         return false;
       }
-      *out_val = std::string(sql.substr(val_start, p - val_start));
-      *out_end = p + 1;
-      return true;
+      const char quote = sql[quote_pos];
+      const bool triple = quote_pos + 2 < n && sql[quote_pos + 1] == quote &&
+                          sql[quote_pos + 2] == quote;
+      const size_t val_start = quote_pos + (triple ? 3 : 1);
+      size_t cur = val_start;
+      while (cur < n) {
+        if (triple) {
+          if (sql[cur] == quote && cur + 2 < n && sql[cur + 1] == quote &&
+              sql[cur + 2] == quote) {
+            std::string raw_val(sql.substr(val_start, cur - val_start));
+            std::string escaped;
+            escaped.reserve(raw_val.size());
+            for (const char ch : raw_val) {
+              if (ch == '\'' || (is_raw && ch == '\\')) {
+                escaped.push_back('\\');
+              }
+              escaped.push_back(ch);
+            }
+            *out_val = std::move(escaped);
+            *out_end = cur + 3;
+            return true;
+          }
+          if (!is_raw && sql[cur] == '\\' && cur + 1 < n) {
+            cur += 2;
+            continue;
+          }
+        } else {
+          if (sql[cur] == quote) {
+            std::string raw_val(sql.substr(val_start, cur - val_start));
+            std::string escaped;
+            escaped.reserve(raw_val.size());
+            for (size_t k = 0; k < raw_val.size(); ++k) {
+              const char ch = raw_val[k];
+              if (is_raw && ch == '\\') {
+                escaped.push_back('\\');
+                escaped.push_back('\\');
+              } else if (ch == '\'' && (k == 0 || raw_val[k - 1] != '\\')) {
+                escaped.push_back('\\');
+                escaped.push_back('\'');
+              } else {
+                escaped.push_back(ch);
+              }
+            }
+            *out_val = std::move(escaped);
+            *out_end = cur + 1;
+            return true;
+          }
+          if (sql[cur] == '\\' && cur + 1 < n) {
+            cur += 2;
+            continue;
+          }
+        }
+        ++cur;
+      }
+      return false;
     }
     if (IsIdentChar(sql[p])) {
       const size_t val_start = p;
@@ -3212,6 +3603,49 @@ bool ExtractWindowFrameExclusions(std::string_view sql,
   return true;
 }
 
+bool AstLiteralContinues(std::string_view label) {
+  const size_t first = label.find_first_not_of(' ');
+  if (first == std::string_view::npos) {
+    return false;
+  }
+  label.remove_prefix(first);
+  if (!label.starts_with("StringLiteral(") &&
+      !label.starts_with("StringLiteralComponent(") &&
+      !label.starts_with("BytesLiteral(") &&
+      !label.starts_with("BytesLiteralComponent(")) {
+    return false;
+  }
+  size_t cursor = label.find('(') + 1;
+  bool raw_prefix = false;
+  while (cursor < label.size() &&
+         (label[cursor] == 'r' || label[cursor] == 'R' ||
+          label[cursor] == 'b' || label[cursor] == 'B')) {
+    raw_prefix = raw_prefix || label[cursor] == 'r' || label[cursor] == 'R';
+    ++cursor;
+  }
+  if (cursor >= label.size()) {
+    return true;
+  }
+  const char quote = label[cursor];
+  if (quote != '\'' && quote != '"') {
+    return false;
+  }
+  const bool triple = cursor + 2 < label.size() && label[cursor + 1] == quote &&
+                      label[cursor + 2] == quote;
+  cursor += triple ? 3 : 1;
+  for (; cursor < label.size(); ++cursor) {
+    if ((!raw_prefix || !triple) && label[cursor] == '\\') {
+      ++cursor;
+    } else if (label[cursor] == quote &&
+               (!triple ||
+                (cursor + 2 < label.size() && label[cursor + 1] == quote &&
+                 label[cursor + 2] == quote))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool InjectWindowFrameExclusions(
     std::string& ast, std::string_view mask,
     const std::vector<WindowFrameExcludeSite>& sites) {
@@ -3226,6 +3660,22 @@ bool InjectWindowFrameExclusions(
   while (line_start < ast.size()) {
     const size_t line_end = ast.find('\n', line_start);
     const size_t end = line_end == std::string::npos ? ast.size() : line_end;
+    const std::string_view raw_line(ast.data() + line_start, end - line_start);
+    if (AstLiteralContinues(raw_line)) {
+      std::string logical(raw_line);
+      size_t next_start =
+          line_end == std::string::npos ? ast.size() : line_end + 1;
+      while (AstLiteralContinues(logical) && next_start < ast.size()) {
+        const size_t next_end = ast.find('\n', next_start);
+        const size_t seg_end =
+            next_end == std::string::npos ? ast.size() : next_end;
+        logical.push_back('\n');
+        logical.append(ast.data() + next_start, seg_end - next_start);
+        next_start = next_end == std::string::npos ? ast.size() : next_end + 1;
+      }
+      line_start = next_start;
+      continue;
+    }
     const size_t indent_pos = ast.find_first_not_of(' ', line_start);
     if (indent_pos < end) {
       const std::string_view line(ast.data() + indent_pos, end - indent_pos);
@@ -3361,7 +3811,7 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
       }
     }
     if (!frontend_detail::InjectDistinctOnKeys(main_res.ast, keys_res.ast,
-                                               owner_select)) {
+                                               owner_select, distinct_keys)) {
       main_res.ok = false;
       main_res.ast.clear();
       main_res.error = "cannot preserve DISTINCT ON: unrecognized parser AST";
@@ -3370,77 +3820,35 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
   }
 
   std::string rewritten_fetch;
-  bool with_ties = false;
-  if (ExtractFetchWithTies(current_sql, &rewritten_fetch, &with_ties)) {
+  std::vector<size_t> with_ties_limit_offsets;
+  bool outer_fetch_with_ties = false;
+  if (ExtractFetchWithTies(current_sql, &rewritten_fetch,
+                           &with_ties_limit_offsets, &outer_fetch_with_ties)) {
     GoogleSqlParseResult res =
         ParseRawSubprocessWithWindowExclude(rewritten_fetch);
     if (!res.ok) {
       return res;
     }
-    if (with_ties) {
-      // The FETCH prepass rewrites only the outer clause. The AST dump is
-      // depth-first, so its last LimitOffset can belong to a nested query.
-      // Choose the shallowest real LimitOffset node, skipping continuation
-      // lines of multiline string/bytes literals so literal text like a
-      // column-0 `LimitOffset` line cannot impersonate an AST node.
-      auto ast_literal_continues = [](std::string_view label) {
-        const size_t first = label.find_first_not_of(' ');
-        if (first == std::string_view::npos) {
-          return false;
-        }
-        label.remove_prefix(first);
-        if (!label.starts_with("StringLiteral(") &&
-            !label.starts_with("StringLiteralComponent(") &&
-            !label.starts_with("BytesLiteral(") &&
-            !label.starts_with("BytesLiteralComponent(")) {
-          return false;
-        }
-        size_t cursor = label.find('(') + 1;
-        bool raw_prefix = false;
-        while (cursor < label.size() &&
-               (label[cursor] == 'r' || label[cursor] == 'R' ||
-                label[cursor] == 'b' || label[cursor] == 'B')) {
-          raw_prefix =
-              raw_prefix || label[cursor] == 'r' || label[cursor] == 'R';
-          ++cursor;
-        }
-        if (cursor >= label.size()) {
-          return true;
-        }
-        const char quote = label[cursor];
-        if (quote != '\'' && quote != '"') {
-          return false;
-        }
-        const bool triple = cursor + 2 < label.size() &&
-                            label[cursor + 1] == quote &&
-                            label[cursor + 2] == quote;
-        cursor += triple ? 3 : 1;
-        for (; cursor < label.size(); ++cursor) {
-          if (!raw_prefix && label[cursor] == '\\') {
-            ++cursor;
-          } else if (label[cursor] == quote &&
-                     (!triple || (cursor + 2 < label.size() &&
-                                  label[cursor + 1] == quote &&
-                                  label[cursor + 2] == quote))) {
-            return false;
-          }
-        }
-        return true;
-      };
-      size_t limit_pos = std::string::npos;
-      size_t limit_indent = std::numeric_limits<size_t>::max();
+    if (!with_ties_limit_offsets.empty()) {
+      // Match every `LimitOffset [<start>-<end>]` node whose start offset
+      // corresponds to a `LIMIT ... WITH TIES` or rewritten `FETCH ... WITH
+      // TIES`, skipping continuation lines of multiline string/bytes literals
+      // so literal text like a column-0 `LimitOffset` line cannot impersonate
+      // an AST node.
+      std::vector<std::pair<size_t, size_t>> insertions;
+      size_t shallowest_pos = std::string::npos;
+      size_t shallowest_indent = std::numeric_limits<size_t>::max();
       size_t line_start = 0;
       while (line_start < res.ast.size()) {
         const size_t line_end = res.ast.find('\n', line_start);
         const size_t end =
             line_end == std::string::npos ? res.ast.size() : line_end;
         std::string_view line(res.ast.data() + line_start, end - line_start);
-        if (ast_literal_continues(line)) {
+        if (AstLiteralContinues(line)) {
           std::string logical(line);
           size_t next_start =
               line_end == std::string::npos ? res.ast.size() : line_end + 1;
-          while (ast_literal_continues(logical) &&
-                 next_start < res.ast.size()) {
+          while (AstLiteralContinues(logical) && next_start < res.ast.size()) {
             const size_t next_end = res.ast.find('\n', next_start);
             const size_t seg_end =
                 next_end == std::string::npos ? res.ast.size() : next_end;
@@ -3457,21 +3865,43 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
             indent < end && indent > line_start &&
             res.ast.compare(indent, 11, "LimitOffset") == 0 &&
             (indent + 11 == end || res.ast[indent + 11] == ' ');
-        if (is_limit_offset && indent - line_start < limit_indent) {
-          limit_pos = indent;
-          limit_indent = indent - line_start;
+        if (is_limit_offset) {
+          const size_t open_bracket = res.ast.find(" [", indent + 11);
+          if (open_bracket != std::string::npos && open_bracket < end) {
+            const size_t dash = res.ast.find('-', open_bracket + 2);
+            if (dash != std::string::npos && dash < end) {
+              size_t parsed_start = 0;
+              const auto conv =
+                  std::from_chars(res.ast.data() + open_bracket + 2,
+                                  res.ast.data() + dash, parsed_start);
+              if (conv.ec == std::errc() && conv.ptr == res.ast.data() + dash &&
+                  std::ranges::find(with_ties_limit_offsets, parsed_start) !=
+                      with_ties_limit_offsets.end() &&
+                  line_end != std::string::npos) {
+                insertions.emplace_back(line_end, indent - line_start);
+              }
+            }
+          }
+          if (indent - line_start < shallowest_indent) {
+            shallowest_pos = indent;
+            shallowest_indent = indent - line_start;
+          }
         }
         if (line_end == std::string::npos) {
           break;
         }
         line_start = line_end + 1;
       }
-      if (limit_pos != std::string::npos) {
-        size_t limit_line_end = res.ast.find('\n', limit_pos);
+      if (insertions.empty() && outer_fetch_with_ties &&
+          shallowest_pos != std::string::npos) {
+        size_t limit_line_end = res.ast.find('\n', shallowest_pos);
         if (limit_line_end != std::string::npos) {
-          res.ast.insert(limit_line_end + 1,
-                         std::string(limit_indent + 2, ' ') + "WithTies\n");
+          insertions.emplace_back(limit_line_end, shallowest_indent);
         }
+      }
+      for (auto it = insertions.rbegin(); it != insertions.rend(); ++it) {
+        res.ast.insert(it->first + 1,
+                       std::string(it->second + 2, ' ') + "WithTies\n");
       }
     }
     res.source_sql = std::move(rewritten_fetch);
@@ -3513,9 +3943,10 @@ size_t GoogleSqlFrontend::ParseCachePerShardLimitForTest(const char* env) {
 #endif
 }
 
-bool frontend_detail::InjectDistinctOnKeys(
-    std::string& ast, const std::string& keys_ast,
-    std::optional<size_t> select_offset) {
+bool frontend_detail::InjectDistinctOnKeys(std::string& ast,
+                                           const std::string& keys_ast,
+                                           std::optional<size_t> select_offset,
+                                           std::string_view distinct_keys_sql) {
   size_t select_pos = std::string::npos;
   if (select_offset.has_value()) {
     // Nested DISTINCT ON (derived table, CTE body, UNION branch): attach the
@@ -3600,6 +4031,19 @@ bool frontend_detail::InjectDistinctOnKeys(
           next_line = cur_end + 1;
         }
       }
+    }
+
+    if (has_key && !distinct_keys_sql.empty()) {
+      static constexpr char kHex[] = "0123456789abcdef";
+      std::string encoded;
+      encoded.reserve(distinct_keys_sql.size() * 2);
+      for (const char ch : distinct_keys_sql) {
+        const auto byte = static_cast<unsigned char>(ch);
+        encoded.push_back(kHex[byte >> 4]);
+        encoded.push_back(kHex[byte & 0x0f]);
+      }
+      distinct_on_block += std::string(select_indent + 4, ' ') +
+                           "DistinctOnSource(" + encoded + ")\n";
     }
 
     size_t select_line_end = ast.find('\n', select_pos);

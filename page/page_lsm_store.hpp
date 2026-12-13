@@ -134,6 +134,9 @@ struct LsmRunEntry {
 class DivaRangeFilter;
 
 struct LsmRunBlockMeta {
+  static constexpr uint32_t kMaxEntries = 1024;
+  static constexpr size_t kMaxDecodedBytes = 64U << 20;
+
   std::string last_key;
   uint64_t offset{0};
   uint32_t length{0};

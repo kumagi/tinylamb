@@ -1387,7 +1387,8 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     const uint32_t full_tiles = n / fastlanes::kTileSize;
     const uint32_t rem_rows = n % fastlanes::kTileSize;
     const size_t tile_bytes = fastlanes::TileByteSize(bw);
-    const size_t tiles_total_bytes = static_cast<size_t>(full_tiles) * tile_bytes;
+    const size_t tiles_total_bytes =
+        static_cast<size_t>(full_tiles) * tile_bytes;
     const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
     if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
       return false;
@@ -1473,7 +1474,8 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     const uint32_t tiled_rows = full_tiles * fastlanes::kTileSize;
     const uint32_t rem_rows = n - tiled_rows;
     const size_t tile_bytes = fastlanes::TileByteSize(bw);
-    const size_t tiles_total_bytes = static_cast<size_t>(full_tiles) * tile_bytes;
+    const size_t tiles_total_bytes =
+        static_cast<size_t>(full_tiles) * tile_bytes;
     const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
     if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
       return false;
@@ -2171,6 +2173,7 @@ bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
   frame_out->payload = {};
   frame_out->owned_buf.reset();
   frame_out->memory_charge.ReleaseAll();
+  frame_out->scratch_lease.Release();
 #ifdef TINYLAMB_HAS_ZSTD
   uint8_t inner_tag = 0;
   uint8_t inner_subtag = 0;
@@ -2182,17 +2185,31 @@ bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
   }
   uint8_t* dst = nullptr;
   if (orig_len <= kMaxRetainedZstdScratchBytes) {
-    thread_local RawByteScratch tl_small_buf;
-    tl_small_buf.Ensure(orig_len, kMaxRetainedZstdScratchBytes);
-    dst = tl_small_buf.data.get();
-  } else {
+    struct ThreadLocalScratchSlot {
+      RawByteScratch buf;
+      std::atomic<bool> in_use{false};
+    };
+    thread_local auto tl_small_slot =
+        std::make_shared<ThreadLocalScratchSlot>();
+    bool expected = false;
+    if (tl_small_slot->in_use.compare_exchange_strong(
+            expected, true, std::memory_order_acquire,
+            std::memory_order_relaxed)) {
+      tl_small_slot->buf.Ensure(orig_len, kMaxRetainedZstdScratchBytes);
+      dst = tl_small_slot->buf.data.get();
+      frame_out->scratch_lease.owner = tl_small_slot;
+      frame_out->scratch_lease.in_use = &tl_small_slot->in_use;
+    }
+  }
+  if (dst == nullptr) {
     if (!frame_out->memory_charge.TryAddWithReclaim(orig_len)) {
       return false;
     }
     try {
       // The buffer is dynamically sized and the decompressor overwrites it.
       // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-      frame_out->owned_buf = std::make_unique_for_overwrite<uint8_t[]>(orig_len);
+      frame_out->owned_buf =
+          std::make_unique_for_overwrite<uint8_t[]>(orig_len);
     } catch (...) {
       frame_out->memory_charge.ReleaseAll();
       return false;
@@ -2202,6 +2219,7 @@ bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
   if (!DecompressZstdPayloadInto(encoded, orig_len, expected_crc, dst)) {
     frame_out->owned_buf.reset();
     frame_out->memory_charge.ReleaseAll();
+    frame_out->scratch_lease.Release();
     return false;
   }
   if (inner_tag_out != nullptr) {

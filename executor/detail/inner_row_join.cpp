@@ -268,7 +268,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     // Choose the build before deciding whether to partition. A spilled
     // probe does not require repartitioning when the smaller build still fits:
     // ForEachRow streams its resident prefix and spill files exactly once.
-    static const bool flip_disabled =
+    const bool flip_disabled =
         ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_FLIP") != nullptr;
     const bool flip = !flip_disabled && !has_null_safe_key &&
                       right.TotalRows() >= kFlipMinBuildRows &&

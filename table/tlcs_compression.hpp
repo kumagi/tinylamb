@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_TABLE_TLCS_COMPRESSION_HPP
 #define TINYLAMB_TABLE_TLCS_COMPRESSION_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -203,20 +205,53 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
 // kColumnar-budgeted buffer instead of retaining a thread-local scratch.
 inline constexpr size_t kMaxRetainedZstdScratchBytes = 1U << 20U;
 
-// Owns the backing buffer (and its kColumnar memory charge) when a decoded
-// Zstd frame exceeds kMaxRetainedZstdScratchBytes, or borrows a bounded
-// thread-local scratch for smaller frames.
+// Owns exclusive access to the decoded Zstd payload until destroyed or
+// overwritten: either via an owned kColumnar-charged buffer or via an
+// exclusive lease on the thread-local scratch (when uncontested and
+// <= kMaxRetainedZstdScratchBytes). Holding two live frames on the same thread
+// falls back to an owned buffer for the second frame so the first frame's
+// payload is never overwritten.
 struct ZstdDecodedFrame {
   std::span<const uint8_t> payload;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninitialized buf.
   std::unique_ptr<uint8_t[]> owned_buf;
   ProcessMemoryCharge memory_charge{MemoryPoolKind::kColumnar};
+
+  struct BorrowedLease {
+    std::shared_ptr<void> owner;
+    std::atomic<bool>* in_use{nullptr};
+
+    BorrowedLease() = default;
+    BorrowedLease(const BorrowedLease&) = delete;
+    BorrowedLease& operator=(const BorrowedLease&) = delete;
+    BorrowedLease(BorrowedLease&& other) noexcept
+        : owner(std::move(other.owner)),
+          in_use(std::exchange(other.in_use, nullptr)) {}
+    BorrowedLease& operator=(BorrowedLease&& other) noexcept {
+      if (this != &other) {
+        Release();
+        owner = std::move(other.owner);
+        in_use = std::exchange(other.in_use, nullptr);
+      }
+      return *this;
+    }
+    ~BorrowedLease() { Release(); }
+
+    void Release() noexcept {
+      if (in_use != nullptr) {
+        in_use->store(false, std::memory_order_release);
+        in_use = nullptr;
+      }
+      owner.reset();
+    }
+  };
+  BorrowedLease scratch_lease;
 };
 
 // Scoped zero-copy variant: small frames (<= kMaxRetainedZstdScratchBytes)
-// reuse a bounded thread-local scratch, while larger frames reserve from
-// kColumnar and free their buffer and charge as soon as `frame_out` is
-// destroyed.
+// lease the bounded thread-local scratch exclusively when uncontested, while
+// concurrent frames on the same thread and larger frames allocate a kColumnar-
+// charged owned buffer that is freed as soon as `frame_out` is destroyed.
 [[nodiscard]] bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
                                              uint8_t* inner_tag_out,
                                              uint8_t* inner_subtag_out,

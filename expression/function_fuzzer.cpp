@@ -202,7 +202,7 @@ Value MakeArg(Cursor& c, bool bounded_sequence = false) {
         }
         return Value(int64_t{1} << (b % 10));
       }
-      return Value(int64_t{1} << (c.Next() % 64));
+      return Value(static_cast<int64_t>(uint64_t{1} << (c.Next() % 64)));
     }
     case 3:
       if (bounded_sequence) {

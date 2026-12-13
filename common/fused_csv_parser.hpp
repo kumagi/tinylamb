@@ -57,11 +57,13 @@ class CsvRowView {
 // (init_state, consume_row, merge_states) in a single parallel pass over the
 // input buffer without materializing intermediate row vectors.
 //
-// Parallel chunks speculatively start in the outside-quote state, track exact
-// quote parity across each chunk in the same pass, and reconcile via an O(T)
-// prefix-XOR. Any chunk whose true starting state was inside a multi-line
-// quoted field is deterministically re-parsed with exact quote state so the
-// result is bit-for-bit identical to sequential RFC-4180 parsing.
+// Parallel chunks speculatively parse from the first candidate record boundary
+// in each chunk and record their exact start and end byte offsets. An O(T)
+// sequential reconciliation pass verifies each chunk's starting offset against
+// the preceding chunk's exact ending offset, discarding or deterministically
+// re-parsing any chunk whose speculative start differed so the result is
+// bit-for-bit identical to sequential parsing (even for inputs with stray
+// quotes in unquoted fields or multi-line quoted records).
 class FusedCsvParser {
  public:
   // Runtime kill-switch (TINYLAMB_DISABLE_FUSED_PARALLEL_CSV=1) or test toggle.
@@ -73,13 +75,24 @@ class FusedCsvParser {
       std::string_view data, const CsvParseOptions& options,
       const std::function<void(const CsvRowView&)>& on_row);
 
-  // Parse a single chunk [chunk_begin, chunk_end) given its exact starting
-  // quote state, invoking on_row for every record whose first byte lies in
-  // [chunk_begin, chunk_end). Returns the quote parity (xor of '"' bytes)
-  // over [chunk_begin, chunk_end).
-  static bool ParseChunk(
-      std::string_view data, std::size_t chunk_begin, std::size_t chunk_end,
-      bool is_first_chunk, bool start_in_quote, const CsvParseOptions& options,
+  // Parse a single chunk [chunk_begin, chunk_end) given its starting quote
+  // state, invoking on_row for every record whose first byte lies in
+  // [chunk_begin, chunk_end). Optionally writes the first record offset parsed
+  // in this chunk (or chunk_end if none) and the byte offset past the last
+  // parsed record (or chunk_end if none).
+  static bool ParseChunk(std::string_view data, std::size_t chunk_begin,
+                         std::size_t chunk_end, bool is_first_chunk,
+                         bool start_in_quote, const CsvParseOptions& options,
+                         const std::function<void(const CsvRowView&)>& on_row,
+                         std::size_t* out_first_record = nullptr,
+                         std::size_t* out_end_pos = nullptr);
+
+  // Parse records whose first byte lies in [exact_start, chunk_end), where
+  // `exact_start` is a known exact record boundary. Returns the byte offset
+  // past the last parsed record.
+  static std::size_t ParseChunkExact(
+      std::string_view data, std::size_t exact_start, std::size_t chunk_end,
+      const CsvParseOptions& options,
       const std::function<void(const CsvRowView&)>& on_row);
 
   // Fused parallel single-pass parse + reduce.
@@ -106,18 +119,16 @@ class FusedCsvParser {
     if (IsParallelDisabled() || threads <= 1 ||
         data.size() < options.min_parallel_bytes) {
       State state = init_state();
-      ParseSequential(data, options, [&](const CsvRowView& row) {
-        consume_row(state, row);
-      });
+      ParseSequential(data, options,
+                      [&](const CsvRowView& row) { consume_row(state, row); });
       return state;
     }
 
     const std::size_t max_chunks = data.size() / 4096;
     if (max_chunks <= 1) {
       State state = init_state();
-      ParseSequential(data, options, [&](const CsvRowView& row) {
-        consume_row(state, row);
-      });
+      ParseSequential(data, options,
+                      [&](const CsvRowView& row) { consume_row(state, row); });
       return state;
     }
     const std::size_t num_chunks = threads < max_chunks ? threads : max_chunks;
@@ -133,20 +144,22 @@ class FusedCsvParser {
     for (std::size_t i = 0; i < num_chunks; ++i) {
       chunk_states.push_back(init_state());
     }
-    std::vector<uint8_t> chunk_parity(num_chunks, 0);
+    std::vector<std::size_t> chunk_first_record(num_chunks, 0);
+    std::vector<std::size_t> chunk_end_pos(num_chunks, 0);
 
     // Phase 1: Speculative single-pass parallel parse assuming start_in_quote
-    // == false for every chunk, while computing each chunk's quote parity.
+    // == false for every chunk, recording each chunk's first record offset and
+    // end offset.
     {
       std::vector<std::thread> workers;
       workers.reserve(num_chunks - 1);
       auto run_chunk = [&](std::size_t idx) {
         State& st = chunk_states[idx];
-        const bool parity = ParseChunk(
+        (void)ParseChunk(
             data, boundaries[idx], boundaries[idx + 1], idx == 0,
             /*start_in_quote=*/false, options,
-            [&](const CsvRowView& row) { consume_row(st, row); });
-        chunk_parity[idx] = parity ? 1 : 0;
+            [&](const CsvRowView& row) { consume_row(st, row); },
+            &chunk_first_record[idx], &chunk_end_pos[idx]);
       };
       for (std::size_t i = 1; i < num_chunks; ++i) {
         workers.emplace_back(run_chunk, i);
@@ -157,25 +170,28 @@ class FusedCsvParser {
       }
     }
 
-    // Phase 2: O(T) prefix-XOR reconciliation of true starting quote states.
-    // Re-parse only chunks whose speculative start_in_quote == false was wrong.
-    bool running_in_quote = false;
-    std::vector<std::size_t> mispredicted_chunks;
-    for (std::size_t i = 0; i < num_chunks; ++i) {
-      if (i > 0 && running_in_quote) {
-        mispredicted_chunks.push_back(i);
-      }
-      running_in_quote = (running_in_quote != (chunk_parity[i] != 0));
-    }
-
-    if (!mispredicted_chunks.empty()) {
-      for (std::size_t idx : mispredicted_chunks) {
-        chunk_states[idx] = init_state();
-        State& st = chunk_states[idx];
-        (void)ParseChunk(data, boundaries[idx], boundaries[idx + 1],
-                         /*is_first_chunk=*/false,
-                         /*start_in_quote=*/true, options,
-                         [&](const CsvRowView& row) { consume_row(st, row); });
+    // Phase 2: O(T) exact record-boundary reconciliation. Chunk 0 is always
+    // exact; each subsequent chunk is verified against the true byte offset
+    // produced by the preceding chunk.
+    if (!options.raw_fields) {
+      std::size_t true_pos = chunk_end_pos[0];
+      for (std::size_t i = 1; i < num_chunks; ++i) {
+        if (true_pos >= boundaries[i + 1]) {
+          // A record from an earlier chunk spans all of chunk i.
+          if (chunk_first_record[i] < boundaries[i + 1]) {
+            chunk_states[i] = init_state();
+          }
+          continue;
+        }
+        if (chunk_first_record[i] == true_pos) {
+          true_pos = chunk_end_pos[i];
+          continue;
+        }
+        chunk_states[i] = init_state();
+        State& st = chunk_states[i];
+        true_pos = ParseChunkExact(
+            data, true_pos, boundaries[i + 1], options,
+            [&](const CsvRowView& row) { consume_row(st, row); });
       }
     }
 

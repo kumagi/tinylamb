@@ -1185,12 +1185,14 @@ TEST_F(TableStatisticsTest, EstimateCount_InvalidColumnIndex_Aborts) {
   // intermittently loses the CHECK message (gtest: "died but not with
   // expected error"). The threadsafe style re-executes the binary in a
   // single-threaded child, making the message capture deterministic.
+  const std::string saved_death_test_style =
+      testing::FLAGS_gtest_death_test_style;
   testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(std::ignore = statistics.EstimateCount(3, Value(0), Value(1)),
                "statistics column index");
   EXPECT_DEATH(std::ignore = statistics.EstimateCount(-1, Value(0), Value(1)),
                "statistics column index");
-  testing::FLAGS_gtest_death_test_style = "fast";
+  testing::FLAGS_gtest_death_test_style = saved_death_test_style;
   ASSERT_SUCCESS(context.PreCommit());
 }
 
@@ -1574,6 +1576,67 @@ TEST_F(TableStatisticsTest, OversizedBytesValuesCompactAndSerialize) {
       32U);
   EXPECT_EQ(decoded.Column(1).LowestValues()[0].value.type, ValueType::kBytes);
   ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(VectorColumnStatisticsStandaloneTest,
+     SerializeRejectsMismatchedCenterDim) {
+  VectorColumnStatistics stats;
+  stats.dim = 4;
+  stats.total_rows = 1;
+  VectorCentroidStats centroid;
+  centroid.center = {1.0F, 2.0F};
+  centroid.count = 1;
+  stats.centroids.push_back(std::move(centroid));
+  std::string out;
+
+  const Status status = stats.Serialize(&out);
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_TRUE(out.empty());
+}
+
+TEST(TableStatisticsStandaloneTest, DegreeNormsRemainAccurateAboveSampleSize) {
+  const Schema schema("large_unique", {Column("id", ValueType::kInt64)});
+  StreamingStatsCollector collector(schema);
+  constexpr int64_t kRows = 20000;
+  for (int64_t i = 0; i < kRows; ++i) {
+    collector.BeginRow();
+    collector.AddInt(0, i);
+  }
+
+  const std::vector<ColumnStats> stats = collector.FinishStats();
+
+  ASSERT_EQ(stats.size(), 1U);
+  EXPECT_NEAR(stats[0].DegreeLinfNorm(), 1.0, 0.5);
+  EXPECT_NEAR(stats[0].DegreeL2Norm(), std::sqrt(static_cast<double>(kRows)),
+              10.0);
+}
+
+TEST(TableStatisticsStandaloneTest,
+     TlcsColumnStatsRoundTripPreservesVectorStats) {
+  ColumnStats vec_col = ColumnStats::FromRawParts(ValueType::kVarChar, 1, 0, 1,
+                                                  {}, {}, {}, {}, 1.0);
+  VectorColumnStatistics vs;
+  vs.dim = 2;
+  vs.total_rows = 1;
+  vs.sample_count = 1;
+  VectorCentroidStats centroid;
+  centroid.center = {1.0F, 0.0F};
+  centroid.count = 1;
+  centroid.max_euclid_dist = 0.0;
+  centroid.hist_bins[0] = 1;
+  vs.centroids.push_back(std::move(centroid));
+  vec_col.SetVectorStats(vs);
+
+  const std::string encoded = EncodeTlcsColumnStats({vec_col});
+  const std::optional<std::vector<ColumnStats>> decoded =
+      DecodeTlcsColumnStats(encoded, 1);
+
+  ASSERT_TRUE(decoded.has_value());
+  ASSERT_EQ(decoded->size(), 1U);
+  ASSERT_TRUE((*decoded)[0].VectorStats().has_value());
+  EXPECT_EQ((*decoded)[0].VectorStats()->dim, 2U);
+  EXPECT_EQ((*decoded)[0].VectorStats()->centroids.size(), 1U);
 }
 
 }  // namespace tinylamb

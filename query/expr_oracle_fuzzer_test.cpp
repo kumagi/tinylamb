@@ -359,6 +359,9 @@ TEST(ExprOracleFuzzer, ReplayPinnedReassociateAddOverflowRegression) {
 TEST(ExprOracleFuzzer, SeededIterationsHoldOracles) {
   int ran = 0;
   int engine_ran = 0;
+  // Keep unit-test overrides within the 60s add_simple_test budget; longer
+  // campaigns belong in the standalone expr_oracle_fuzzer_libfuzzer binary.
+  constexpr int kMaxUnitExprOracleFuzzIters = 128;
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
   int kIterations = 64;
   if (scale != nullptr) {
@@ -367,7 +370,8 @@ TEST(ExprOracleFuzzer, SeededIterationsHoldOracles) {
     const long parsed = std::strtol(scale, &end, 10);
     if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
         parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
+      kIterations =
+          std::min(static_cast<int>(parsed), kMaxUnitExprOracleFuzzIters);
     }
   }
   for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
@@ -402,6 +406,7 @@ constexpr uint32_t kExtendedOpsShards = 12;
 TEST_P(ExprOracleExtendedTest, SeededExtendedOpsHoldOracles) {
   int ran = 0;
   int engine_ran = 0;
+  constexpr int kMaxUnitExtendedExprOracleFuzzIters = 256;
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
   int kIterations = 200;
   if (scale != nullptr) {
@@ -410,7 +415,8 @@ TEST_P(ExprOracleExtendedTest, SeededExtendedOpsHoldOracles) {
     const long parsed = std::strtol(scale, &end, 10);
     if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
         parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
+      kIterations = std::min(static_cast<int>(parsed),
+                             kMaxUnitExtendedExprOracleFuzzIters);
     }
   }
   ExprGenConfig config;
@@ -479,6 +485,9 @@ TEST(ExprOracleFuzzer, TestFileRoundTripAndReplay) {
 }
 
 TEST(ExprOracleFuzzer, RowAwareNullRejectAndDifferentialEquivalence) {
+  // Keep unit-test overrides within the 60s add_simple_test budget; longer
+  // campaigns belong in the standalone expr_oracle_fuzzer_libfuzzer binary.
+  constexpr int kMaxUnitExprOracleFuzzIters = 128;
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
   int kIterations = 64;
   if (scale != nullptr) {
@@ -487,7 +496,8 @@ TEST(ExprOracleFuzzer, RowAwareNullRejectAndDifferentialEquivalence) {
     const long parsed = std::strtol(scale, &end, 10);
     if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
         parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
+      kIterations =
+          std::min(static_cast<int>(parsed), kMaxUnitExprOracleFuzzIters);
     }
   }
   int null_reject_verified_count = 0;

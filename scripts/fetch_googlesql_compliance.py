@@ -35,6 +35,29 @@ LOCAL_PREFIXES = ("optimizer_",)
 # the upstream listing; keep it when pruning stale upstream files.
 LOCAL_FILES = ("README.md",)
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+MAX_FILE_BYTES = 32 * 1024 * 1024
+MAX_LISTING_BYTES = 16 * 1024 * 1024
+
+
+def validate_filename(name: object) -> str:
+    if (not isinstance(name, str) or not name or "/" in name or "\\" in name
+            or "\0" in name or name in (".", "..") or Path(name).name != name):
+        raise ValueError(f"unsafe upstream filename: {name!r}")
+    return name
+
+
+def read_bounded(response, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{label}: payload exceeds {max_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def git_blob_sha1(payload: bytes) -> str:
@@ -111,12 +134,15 @@ def main() -> None:
         repo, headers=HEADERS
     )
     with urllib.request.urlopen(request, timeout=60) as response:
-        listing = json.load(response)
+        listing = json.loads(read_bounded(response, MAX_LISTING_BYTES, repo))
     files: list[tuple[str, str]] = []
     for item in listing:
         if item.get("type") != "file":
             continue
-        name = item["name"]
+        try:
+            name = validate_filename(item.get("name"))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         if not name.endswith(".test"):
             continue
         low = name.lower()
@@ -145,7 +171,7 @@ def main() -> None:
             try:
                 request = urllib.request.Request(raw + name, headers=HEADERS)
                 with urllib.request.urlopen(request, timeout=60) as response:
-                    payload = response.read()
+                    payload = read_bounded(response, MAX_FILE_BYTES, name)
                 verify_blob_sha(name, payload, expected_sha)
                 tmp = dest.with_name(
                     dest.name + f".part.{os.getpid()}.{threading.get_ident()}")

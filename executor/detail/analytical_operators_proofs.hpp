@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,6 +14,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "common/platform/int128_conversion.hpp"
 
 namespace tinylamb::benchmark_rematch {
 
@@ -27,7 +30,28 @@ struct NullableTotals {
 
 [[nodiscard]] inline NullableTotals AddTotals(NullableTotals a,
                                               NullableTotals b) noexcept {
-  return {.cnt = a.cnt + b.cnt, .nn = a.nn + b.nn, .sum = a.sum + b.sum};
+  auto sat_add_u64 = [](uint64_t x, uint64_t y) noexcept -> uint64_t {
+    return y > std::numeric_limits<uint64_t>::max() - x
+               ? std::numeric_limits<uint64_t>::max()
+               : (x + y);
+  };
+  const platform::Int128 sum = static_cast<platform::Int128>(a.sum) +
+                               static_cast<platform::Int128>(b.sum);
+  constexpr auto kMin64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr auto kMax64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  int64_t clamped_sum = 0;
+  if (sum > kMax64) {
+    clamped_sum = std::numeric_limits<int64_t>::max();
+  } else if (sum < kMin64) {
+    clamped_sum = std::numeric_limits<int64_t>::min();
+  } else {
+    clamped_sum = static_cast<int64_t>(sum);
+  }
+  return {.cnt = sat_add_u64(a.cnt, b.cnt),
+          .nn = sat_add_u64(a.nn, b.nn),
+          .sum = clamped_sum};
 }
 
 [[nodiscard]] inline NullableTotals WeightedTotal(
@@ -38,9 +62,21 @@ struct NullableTotals {
   if (!val.has_value()) {
     return {.cnt = weight, .nn = 0, .sum = 0};
   }
-  return {.cnt = weight,
-          .nn = weight,
-          .sum = static_cast<int64_t>(weight) * (*val)};
+  const platform::Int128 prod = static_cast<platform::Int128>(weight) *
+                                static_cast<platform::Int128>(*val);
+  constexpr auto kMin64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr auto kMax64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  int64_t clamped_sum = 0;
+  if (prod > kMax64) {
+    clamped_sum = std::numeric_limits<int64_t>::max();
+  } else if (prod < kMin64) {
+    clamped_sum = std::numeric_limits<int64_t>::min();
+  } else {
+    clamped_sum = static_cast<int64_t>(prod);
+  }
+  return {.cnt = weight, .nn = weight, .sum = clamped_sum};
 }
 
 // ============================================================================
@@ -89,14 +125,38 @@ inline void ApplyInsertSideState(BatchSymGroups* groups,
 [[nodiscard]] inline std::optional<NullableTotals> ReplaceSymbolState(
     NullableTotals previous, NullableTotals removed,
     NullableTotals added) noexcept {
-  const uint64_t n = previous.cnt - removed.cnt + added.cnt;
+  const uint64_t base_cnt =
+      previous.cnt > removed.cnt ? (previous.cnt - removed.cnt) : 0;
+  const uint64_t n = added.cnt > std::numeric_limits<uint64_t>::max() - base_cnt
+                         ? std::numeric_limits<uint64_t>::max()
+                         : (base_cnt + added.cnt);
   if (n == 0) {
     return std::nullopt;
   }
+  const uint64_t base_nn =
+      previous.nn > removed.nn ? (previous.nn - removed.nn) : 0;
+  const uint64_t nn = added.nn > std::numeric_limits<uint64_t>::max() - base_nn
+                          ? std::numeric_limits<uint64_t>::max()
+                          : (base_nn + added.nn);
+  const platform::Int128 sum = static_cast<platform::Int128>(previous.sum) -
+                               static_cast<platform::Int128>(removed.sum) +
+                               static_cast<platform::Int128>(added.sum);
+  constexpr auto kMin64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr auto kMax64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  int64_t clamped_sum = 0;
+  if (sum > kMax64) {
+    clamped_sum = std::numeric_limits<int64_t>::max();
+  } else if (sum < kMin64) {
+    clamped_sum = std::numeric_limits<int64_t>::min();
+  } else {
+    clamped_sum = static_cast<int64_t>(sum);
+  }
   return NullableTotals{
       .cnt = n,
-      .nn = previous.nn - removed.nn + added.nn,
-      .sum = previous.sum - removed.sum + added.sum,
+      .nn = nn,
+      .sum = clamped_sum,
   };
 }
 

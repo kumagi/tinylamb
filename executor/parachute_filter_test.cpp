@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/detail/parachute_filter.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
@@ -199,6 +200,40 @@ TEST(ParachuteFilterTest, MicrobenchmarkStarJoinSinglePassVsBaseline) {
             << " ms, speedup=" << (baseline_ms / parachute_ms)
             << "x, survivors=" << candidates.size() << "\n";
   EXPECT_LT(parachute_ms, baseline_ms);
+}
+
+TEST(ParachuteFilterTest, ExcessBoundariesFoldIntoTopBitWithoutFalseNegatives) {
+  for (const ParachuteBitWidth width :
+       {ParachuteBitWidth::kBits8, ParachuteBitWidth::kBits16}) {
+    ParachuteBinSpec spec;
+    spec.width = width;
+    for (int64_t b = 10; b <= 200; b += 10) {
+      spec.boundaries.push_back(b);
+    }
+
+    const size_t max_bits = static_cast<size_t>(width);
+    EXPECT_EQ(spec.NumBins(), max_bits);
+
+    const std::vector<int64_t> fk_keys = {1, 2, 3, 4};
+    const std::unordered_map<int64_t, int64_t> pk_to_attr = {
+        {1, 5}, {2, 100}, {3, 190}, {4, 500}};
+    ParachuteFingerprintColumn fp(spec);
+    fp.BuildFromForeignKeys(fk_keys, {}, pk_to_attr);
+
+    for (const auto& [fk, attr] : pk_to_attr) {
+      const uint16_t bit = spec.ValueToBit(attr);
+      EXPECT_NE(bit, 0U) << "attr=" << attr;
+      EXPECT_EQ(bit & ~static_cast<uint16_t>((uint32_t{1} << max_bits) - 1U),
+                0U);
+      const uint16_t range_mask = spec.TranslateRange(attr, attr);
+      EXPECT_NE(bit & range_mask, 0U) << "attr=" << attr;
+    }
+
+    std::vector<uint32_t> survivors;
+    fp.FilterRows(spec.TranslateRange(180, 600), &survivors);
+    EXPECT_NE(std::ranges::find(survivors, 2U), survivors.end());
+    EXPECT_NE(std::ranges::find(survivors, 3U), survivors.end());
+  }
 }
 
 }  // namespace

@@ -227,13 +227,12 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
     return z;
   }
   static uint64_t WordMask(uint64_t z) noexcept {
-    return (uint64_t{1} << (z & 63U)) |
-           (uint64_t{1} << ((z >> 6U) & 63U)) |
+    return (uint64_t{1} << (z & 63U)) | (uint64_t{1} << ((z >> 6U) & 63U)) |
            (uint64_t{1} << ((z >> 12U) & 63U));
   }
   static size_t WordsForKeys(size_t distinct_keys);
-  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter>
-  BuildFromKeys(std::span<const int64_t> keys, size_t distinct_keys);
+  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter> BuildFromKeys(
+      std::span<const int64_t> keys, size_t distinct_keys);
 
  private:
   std::vector<uint64_t> blocks_;
@@ -315,27 +314,36 @@ class RuntimeFilterGroup final {
   // pass rate. If pass_rate > adaptive_max_pass_permille_/1000, the filter
   // transitions to kBypassed and subsequent Reject() calls return false
   // immediately (zero false negatives; exact join still verifies equality).
+  // Block-boundary hysteresis dynamic adaptation (overfit.md §6.2):
+  // Evaluates per-block pass rate and remaining net benefit with a dead-band
+  // (`reengage_pass_permille < max_pass_permille`) and cooldown window so
+  // non-stationary / clustered data can both bypass an unselective region and
+  // re-engage on a selective tail without thrashing in the intermediate band.
   enum class AdaptiveMode : uint8_t {
     kDisabled = 0,
     kSampling = 1,
     kActive = 2,
     kBypassed = 3,
+    kResampling = 4,
   };
 
   void EnableDynamicBypass(uint32_t sample_window = 2048,
-                           double max_useful_pass_rate = 0.80) const noexcept {
-    if (reject_all_) {
-      return;
-    }
-    adaptive_sample_window_.store(sample_window, std::memory_order_relaxed);
-    adaptive_max_pass_permille_.store(
-        static_cast<uint32_t>(max_useful_pass_rate * 1000.0),
-        std::memory_order_relaxed);
-    adaptive_probed_.store(0, std::memory_order_relaxed);
-    adaptive_passed_.store(0, std::memory_order_relaxed);
-    adaptive_bypass_saved_.store(0, std::memory_order_relaxed);
-    adaptive_mode_.store(static_cast<uint8_t>(AdaptiveMode::kSampling),
-                         std::memory_order_release);
+                           double max_useful_pass_rate = 0.80,
+                           double reengage_pass_rate = 0.60,
+                           uint32_t cooldown_blocks = 4) const noexcept;
+
+  // Explicit block-boundary feedback for PAX/TLCS block scans and adaptive
+  // control loops. When `CurrentAdaptiveMode() == kBypassed`, `block_probed`
+  // denotes the skipped block's row count (`block_passed` ignored) to advance
+  // cooldown toward a 1-block re-sample.
+  AdaptiveMode ObserveBlockBoundary(
+      size_t block_probed, size_t block_passed, size_t remaining_rows = 0,
+      double saved_per_reject = 2.0,
+      double check_cost_per_row = 0.35) const noexcept;
+
+  [[nodiscard]] AdaptiveMode CurrentAdaptiveMode() const noexcept {
+    return static_cast<AdaptiveMode>(
+        adaptive_mode_.load(std::memory_order_relaxed));
   }
   [[nodiscard]] bool IsDynamicallyBypassed() const noexcept {
     return adaptive_mode_.load(std::memory_order_relaxed) ==
@@ -343,6 +351,9 @@ class RuntimeFilterGroup final {
   }
   [[nodiscard]] uint64_t DynamicBypassSavedProbes() const noexcept {
     return adaptive_bypass_saved_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t AdaptiveTransitionCount() const noexcept {
+    return adaptive_transitions_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] double ObservedPassRate() const noexcept {
     const uint64_t p = adaptive_probed_.load(std::memory_order_relaxed);
@@ -360,7 +371,13 @@ class RuntimeFilterGroup final {
     }
     const uint8_t amode = adaptive_mode_.load(std::memory_order_relaxed);
     if (amode == static_cast<uint8_t>(AdaptiveMode::kBypassed)) [[unlikely]] {
-      adaptive_bypass_saved_.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t saved =
+          adaptive_bypass_saved_.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t next_resample =
+          adaptive_next_resample_at_.load(std::memory_order_relaxed);
+      if (next_resample != 0 && saved == next_resample) [[unlikely]] {
+        BeginAdaptiveResampleWindow();
+      }
       return false;
     }
     bool rejected = false;
@@ -385,23 +402,18 @@ class RuntimeFilterGroup final {
         }
       }
     }
-    if (amode == static_cast<uint8_t>(AdaptiveMode::kSampling)) [[unlikely]] {
-      const uint64_t probed =
-          adaptive_probed_.fetch_add(1, std::memory_order_relaxed) + 1;
-      const uint64_t passed =
-          rejected ? adaptive_passed_.load(std::memory_order_relaxed)
-                   : (adaptive_passed_.fetch_add(1, std::memory_order_relaxed) +
-                      1);
+    if (amode != static_cast<uint8_t>(AdaptiveMode::kDisabled)) [[unlikely]] {
+      adaptive_probed_.fetch_add(1, std::memory_order_relaxed);
+      if (!rejected) {
+        adaptive_passed_.fetch_add(1, std::memory_order_relaxed);
+        adaptive_window_passed_.fetch_add(1, std::memory_order_relaxed);
+      }
+      const uint64_t win_probed =
+          adaptive_window_probed_.fetch_add(1, std::memory_order_relaxed) + 1;
       const uint32_t window =
           adaptive_sample_window_.load(std::memory_order_relaxed);
-      if (probed >= window) {
-        const uint32_t max_permille =
-            adaptive_max_pass_permille_.load(std::memory_order_relaxed);
-        const bool unselective = (passed * 1000ULL) > (probed * max_permille);
-        adaptive_mode_.store(
-            static_cast<uint8_t>(unselective ? AdaptiveMode::kBypassed
-                                             : AdaptiveMode::kActive),
-            std::memory_order_relaxed);
+      if (window > 0 && win_probed == window) [[unlikely]] {
+        FinishAdaptiveBlockWindow(amode, win_probed);
       }
     }
     return rejected;
@@ -565,13 +577,24 @@ class RuntimeFilterGroup final {
   std::vector<uint64_t> string_bloom_bits_;
   size_t string_bloom_mask_{0};
   size_t string_distinct_keys_{0};
+  void BeginAdaptiveResampleWindow() const noexcept;
+  void FinishAdaptiveBlockWindow(uint8_t observed_mode,
+                                 uint64_t win_probed) const noexcept;
+
   mutable std::atomic<uint64_t> rejected_rows_{0};
   mutable std::atomic<uint8_t> adaptive_mode_{0};
   mutable std::atomic<uint32_t> adaptive_sample_window_{2048};
   mutable std::atomic<uint32_t> adaptive_max_pass_permille_{800};
+  mutable std::atomic<uint32_t> adaptive_reengage_pass_permille_{600};
+  mutable std::atomic<uint32_t> adaptive_cooldown_blocks_{4};
+  mutable std::atomic<uint32_t> adaptive_cooldown_elapsed_{0};
   mutable std::atomic<uint64_t> adaptive_probed_{0};
   mutable std::atomic<uint64_t> adaptive_passed_{0};
+  mutable std::atomic<uint64_t> adaptive_window_probed_{0};
+  mutable std::atomic<uint64_t> adaptive_window_passed_{0};
   mutable std::atomic<uint64_t> adaptive_bypass_saved_{0};
+  mutable std::atomic<uint64_t> adaptive_next_resample_at_{0};
+  mutable std::atomic<uint64_t> adaptive_transitions_{0};
 };
 
 // Collation- and NULL-aware string (or canonical composite-tuple byte) runtime

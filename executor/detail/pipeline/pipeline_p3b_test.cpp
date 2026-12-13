@@ -679,5 +679,89 @@ TEST(PipelineP3bTest, OocGroupAggSinkNonCombinableFinalizeReleasesGrant) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, OocWindowSkewStringAggBytesPreservesRawBytesAndType) {
+  TestKnobsGuard guard(64ULL << 10, /*always_spill=*/true);
+  Schema in_schema(
+      "sb", {Column("k", ValueType::kInt64), Column("b", ValueType::kBytes)});
+  std::vector<Row> input = {
+      Row({Value(int64_t{1}), Value::Bytes("a")}),
+      Row({Value(int64_t{2}), Value()}),
+      Row({Value(int64_t{3}), Value::Bytes("b")}),
+      Row({Value(int64_t{4}), Value::Bytes("a")}),
+      Row({Value(int64_t{5}), Value::Bytes("c")}),
+  };
+
+  auto make_string_agg = [](Expression delim, bool distinct,
+                            std::vector<WindowOrderTerm> inner_order,
+                            std::optional<size_t> inner_limit) -> Expression {
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "STRING_AGG";
+    call->args = {ColumnValueExp("b"), std::move(delim)};
+    call->distinct = distinct;
+    call->inner_order_by = std::move(inner_order);
+    call->inner_limit = inner_limit;
+    return call;
+  };
+  std::vector<WindowOrderTerm> desc_k{
+      WindowOrderTerm{.expression = ColumnValueExp("k"), .ascending = false}};
+
+  std::vector<NamedExpression> outputs;
+  outputs.emplace_back(
+      "direct_csv",
+      make_string_agg(ConstantValueExp(Value(",")), false, {}, std::nullopt));
+  outputs.emplace_back("direct_bytes_delim",
+                       make_string_agg(ConstantValueExp(Value::Bytes("|")),
+                                       false, {}, std::nullopt));
+  outputs.emplace_back(
+      "limited_bytes",
+      make_string_agg(ConstantValueExp(Value::Bytes("|")), false, {}, 2));
+  outputs.emplace_back("ordered_bytes",
+                       make_string_agg(ConstantValueExp(Value::Bytes("|")),
+                                       false, desc_k, std::nullopt));
+  outputs.emplace_back("distinct_ordered_bytes",
+                       make_string_agg(ConstantValueExp(Value::Bytes("|")),
+                                       true, desc_k, std::nullopt));
+  outputs.emplace_back("distinct_unordered_bytes",
+                       make_string_agg(ConstantValueExp(Value::Bytes("|")),
+                                       true, {}, std::nullopt));
+  Schema out_schema =
+      in_schema +
+      Schema("sb_out", {Column("direct_csv", ValueType::kBytes),
+                        Column("direct_bytes_delim", ValueType::kBytes),
+                        Column("limited_bytes", ValueType::kBytes),
+                        Column("ordered_bytes", ValueType::kBytes),
+                        Column("distinct_ordered_bytes", ValueType::kBytes),
+                        Column("distinct_unordered_bytes", ValueType::kBytes)});
+  auto sink = std::make_shared<OocWindowSink>(in_schema, out_schema, outputs,
+                                              /*preserve_input_order=*/false,
+                                              /*spill_capable_plan=*/true);
+
+  auto db_or = Database::Create("p3b_win_sb_" + RandomString());
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+  TransactionContext txn = db->BeginContext();
+
+  Status st;
+  const std::vector<Row> out =
+      ExecuteSink(out_schema, std::move(input), sink, &st, nullptr, &txn);
+
+  ASSERT_EQ(st, Status::kSuccess) << st;
+  ASSERT_EQ(out.size(), 5U);
+  for (const Row& r : out) {
+    EXPECT_EQ(r[2].type, ValueType::kBytes);
+    EXPECT_EQ(r[2].value.varchar_value, "a,b,a,c");
+    EXPECT_EQ(r[3].type, ValueType::kBytes);
+    EXPECT_EQ(r[3].value.varchar_value, "a|b|a|c");
+    EXPECT_EQ(r[4].type, ValueType::kBytes);
+    EXPECT_EQ(r[4].value.varchar_value, "a|b");
+    EXPECT_EQ(r[5].type, ValueType::kBytes);
+    EXPECT_EQ(r[5].value.varchar_value, "c|a|b|a");
+    EXPECT_EQ(r[6].type, ValueType::kBytes);
+    EXPECT_EQ(r[6].value.varchar_value, "c|a|b");
+    EXPECT_EQ(r[7].type, ValueType::kBytes);
+    EXPECT_EQ(r[7].value.varchar_value, "a|b|c");
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

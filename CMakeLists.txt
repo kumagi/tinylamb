@@ -428,6 +428,7 @@ tinylamb_add_layer(tinylamb_common
         common/encoder.cpp
         common/decoder.cpp
         common/runtime_filter.cpp
+        common/decision_trace.cpp
         common/parallel_work.cpp
         common/diva_range_filter.cpp
         common/fused_csv_parser.cpp
@@ -624,6 +625,14 @@ target_link_libraries(tinylamb_expression PUBLIC ICU::uc ICU::i18n)
 
 if(LLVM_FOUND AND TINYLAMB_ENABLE_LLVM_JIT)
     target_compile_definitions(tinylamb_expression PRIVATE TINYLAMB_HAS_LLVM=1)
+    # LLVM ORC JIT code pages do not carry Clang's -fsanitize=function type-hash
+    # prefix at (fn - 8), so indirect calls into JIT kernels from pax_jit.cpp
+    # SEGV on the unmapped guard page under UBSan unless function-pointer
+    # sanitization is disabled for this TU (all other UBSan checks remain on).
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(expression/pax_jit.cpp PROPERTIES
+                COMPILE_OPTIONS "-fno-sanitize=function")
+    endif()
     target_include_directories(tinylamb_expression SYSTEM PRIVATE
             ${LLVM_INCLUDE_DIRS})
     if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
@@ -717,6 +726,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/split_join.cpp
         executor/detail/ordered_join_input.cpp
         executor/detail/build_input_joins.cpp
+        executor/detail/modular_agg_joins.cpp
         executor/detail/analytics_factorized_join.cpp
         executor/detail/linear_chained_hash_table.cpp
         executor/detail/execution_strategies.cpp
@@ -788,6 +798,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
         executor/detail/rpt_transfer_graph.cpp
+        executor/detail/runtime_filter_cost_model.cpp
         executor/detail/factorized_ftree.cpp
         executor/detail/vectorized_chunk_compactor.cpp
         plan/rpt_transfer_pass.cpp
@@ -1175,6 +1186,11 @@ add_executable(tinylamb_ooc_baseline_measure EXCLUDE_FROM_ALL
         benchmark/ooc_baseline_measure.cpp)
 tinylamb_apply_options(tinylamb_ooc_baseline_measure)
 target_link_libraries(tinylamb_ooc_baseline_measure PRIVATE tinylamb::sql)
+
+add_executable(plan_quality_fuzz EXCLUDE_FROM_ALL
+        plan/plan_quality_fuzz_main.cpp plan/plan_quality_fuzzer.cpp)
+tinylamb_apply_options(plan_quality_fuzz)
+target_link_libraries(plan_quality_fuzz PRIVATE tinylamb::core)
 
 # One-session-per-process driver of the OOC session fuzzer (crash / hang
 # capture, trace minimization); scripts/ooc_fuzz.py runs campaigns of it.
@@ -1568,6 +1584,9 @@ add_simple_test(plan/sort_shape_test.cpp)
 add_simple_test(plan/aggregate_shape_test.cpp)
 add_simple_test(plan/window_shape_test.cpp)
 add_simple_test(plan/phase0_contract_test.cpp)
+add_simple_test(plan/decision_trace_test.cpp)
+add_simple_test(executor/detail/runtime_filter_cost_model_test.cpp)
+add_simple_test(plan/plan_quality_fuzzer_test.cpp SOURCES plan/plan_quality_fuzzer.cpp)
 add_simple_test(plan/rpt_transfer_pass_test.cpp)
 add_simple_test(executor/rpt_dynamic_execution_test.cpp)
 add_simple_test(plan/full_scan_plan_test.cpp)
@@ -1603,6 +1622,7 @@ add_simple_test(query/table_sample_test.cpp)
 add_simple_test(query/googlesql_frontend_test.cpp)
 add_simple_test(query/googlesql_ast_test.cpp)
 add_simple_test(query/sql_template_test.cpp)
+add_simple_test(query/sql_overfit_guard_test.cpp)
 add_simple_test(query/sql_engine_tpcc_test.cpp)
 add_simple_test(query/sql_engine_tpch_test.cpp)
 add_simple_test(query/googlesql_compliance_test.cpp)
@@ -1775,7 +1795,7 @@ if(TINYLAMB_ENABLE_FUZZ)
 # sanitizer nor the runtime, and no PC-guard coverage instrumentation to
 # feed it. Fuzz targets are clang-only by design (see fuzzer-nightly.yml
 # which pins CC=clang); fail at configure time with this explanation
-# instead of 25 cryptic compile errors.
+# instead of dozens of cryptic compile errors across every fuzzer target.
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         message(FATAL_ERROR
                 "TINYLAMB_ENABLE_FUZZ requires clang (libFuzzer is clang-only); "
@@ -1848,6 +1868,8 @@ add_fuzzer_test(query/sql_ooc_fuzzer_libfuzzer.cpp tinylamb::sql)
 add_fuzzer_test(query/expr_oracle_fuzzer_libfuzzer.cpp tinylamb::sql)
 add_fuzzer_test(query/griffin_fuzzer_libfuzzer.cpp tinylamb::sql)
 add_fuzzer_test(query/sql_diff_oracle_fuzzer_libfuzzer.cpp tinylamb::sql)
+add_fuzzer_test(plan/plan_quality_fuzzer_libfuzzer.cpp)
+target_sources(plan_quality_fuzzer_libfuzzer PRIVATE plan/plan_quality_fuzzer.cpp)
 add_fuzzer_test(query/sql_fastpath_diff_fuzzer.cpp tinylamb::sql)
 endif()
 

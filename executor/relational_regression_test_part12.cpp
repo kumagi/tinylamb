@@ -1685,7 +1685,6 @@ TEST_F(RelationalRegressionTest,
     ASSERT_SUCCESS(setup.PreCommit());
   }
 
-
   const std::vector<std::string> queries{
       "SELECT id, v / w FROM NumericSortTbl WHERE w != 0 ORDER BY id;",
       "SELECT id, CAST(v AS NUMERIC) FROM NumericSortTbl ORDER BY id LIMIT 2;",
@@ -2186,6 +2185,128 @@ TEST_F(RelationalRegressionTest,
       std::vector<Row>({Row({Value(1), Value(2)}), Row({Value(2), Value(2)}),
                         Row({Value(3), Value(2)}), Row({Value(4), Value(2)}),
                         Row({Value(5), Value(1)})}));
+}
+
+TEST_F(RelationalRegressionTest, ParallelTableScanPaxJitPropagatesTimeout) {
+  RelationalRun(*rs_, "CREATE TABLE pscan_jit_to (k INT64, v INT64);");
+  {
+    auto setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          setup.GetTable("pscan_jit_to"));
+    for (int64_t i = 0; i < 16384; ++i) {
+      ASSERT_SUCCESS(
+          tbl->Insert(setup.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto ctx = rs_->BeginReadOnlyContext();
+  SqlEngine eng(*rs_);
+  const ScopedEnvVar legacy_mode("TINYLAMB_EXEC_ENGINE", "legacy");
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  auto prepared = eng.Prepare(
+      ctx, "SELECT k, v FROM pscan_jit_to WHERE v = 42 ORDER BY k;");
+  Status status = prepared.HasValue() ? Status::kSuccess : prepared.GetStatus();
+  if (prepared.HasValue()) {
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+    }
+    status = prepared.Value()->GetStatus();
+  }
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST_F(RelationalRegressionTest,
+       ParallelTableScanMergeTransfersPendingChargeExactly) {
+  RelationalRun(*rs_, "CREATE TABLE pscan_pend_chg (k INT64, v INT64);");
+  {
+    auto setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          setup.GetTable("pscan_pend_chg"));
+    for (int64_t i = 0; i < 20000; ++i) {
+      ASSERT_SUCCESS(
+          tbl->Insert(setup.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto& qmb = QueryMemoryBudget::Global();
+  const size_t prev_limit = qmb.Limit();
+  const ScopeExit restore_qmb([&] { qmb.ResetForTest(prev_limit); });
+  qmb.ResetForTest(size_t{128} << 20, /*isolate_from_process=*/true);
+  QueryMemoryCharge bystander_charge;
+  ASSERT_TRUE(bystander_charge.TryAdd(size_t{4} << 20));
+  const size_t baseline_used = qmb.Used();
+
+  const auto rows =
+      RelationalRun(*rs_, "SELECT k, v FROM pscan_pend_chg WHERE k >= 0;",
+                    /*force_relational=*/true);
+
+  EXPECT_EQ(rows.size(), 20000U);
+  EXPECT_EQ(qmb.Used(), baseline_used);
+  bystander_charge.Release(size_t{4} << 20);
+}
+
+TEST_F(RelationalRegressionTest,
+       RestrictUnionInputHandlesColumnarDomainResult) {
+  RelationalRun(*rs_, "CREATE TABLE ru_dim (k INT64, flag INT64);");
+  RelationalRun(*rs_, "CREATE TABLE ru_a (k INT64, v INT64);");
+  RelationalRun(*rs_, "CREATE TABLE ru_b (k INT64, v INT64);");
+  RelationalRun(*rs_,
+                "INSERT INTO ru_dim VALUES (1, 1), (2, 0), (3, 1), (4, 0);");
+  RelationalRun(*rs_, "INSERT INTO ru_a VALUES (1, 10), (2, 20), (3, 30);");
+  RelationalRun(*rs_, "INSERT INTO ru_b VALUES (1, 100), (3, 300), (4, 400);");
+
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT u.k, SUM(u.v) "
+      "FROM ru_dim d "
+      "JOIN (SELECT k, v FROM ru_a UNION ALL SELECT k, v FROM ru_b) u "
+      "  ON d.k = u.k "
+      "WHERE d.flag = 1 "
+      "GROUP BY u.k ORDER BY u.k;",
+      /*force_relational=*/true);
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{110})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{3}), Value(int64_t{330})}));
+}
+
+TEST_F(RelationalRegressionTest, LateralExpandRelationPollsStatementTimeout) {
+  RelationalRun(*rs_, "CREATE TABLE lat_o (id INT64);");
+  RelationalRun(*rs_, "CREATE TABLE lat_u (id INT64);");
+  {
+    auto setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, to, setup.GetTable("lat_o"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tu, setup.GetTable("lat_u"));
+    for (int64_t i = 0; i < 4096; ++i) {
+      ASSERT_SUCCESS(to->Insert(setup.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        tu->Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto ctx = rs_->BeginReadOnlyContext();
+  SqlEngine eng(*rs_);
+  const ScopedEnvVar legacy_mode("TINYLAMB_EXEC_ENGINE", "legacy");
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  auto prepared =
+      eng.Prepare(ctx,
+                  "SELECT COUNT(*) FROM lat_o o "
+                  "LEFT JOIN LATERAL ("
+                  "  SELECT 1 AS x FROM lat_u u WHERE u.id = o.id GROUP BY u.id"
+                  ") d ON TRUE;");
+  Status status = prepared.HasValue() ? Status::kSuccess : prepared.GetStatus();
+  if (prepared.HasValue()) {
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+    }
+    status = prepared.Value()->GetStatus();
+  }
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kQueryCanceled);
 }
 
 }  // namespace

@@ -7298,5 +7298,203 @@ TEST(ColumnarTlcsFastPathTest,
   db->DeleteAll();
 }
 
+TEST_F(TlcsRowsTest, TryRunColumnarTlcsAggregatePollsStatementTimeout) {
+  const Schema schema("timeout_tlcs", {Column("k", ValueType::kInt64),
+                                       Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(4096);
+  for (int64_t i = 0; i < 4096; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(i % 16), Value(i)});
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto key = ColumnValueExp("k");
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+  SelectStatement statement({{"k", key}, {"s", sum}}, {"timeout_tlcs"},
+                            nullptr);
+  statement.SetGroupBy({key});
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+
+  auto result = RunTlcsFold(context, statement, *table.Value(), schema,
+                            {&sum->AsAggregateExpression()});
+
+  ASSERT_FALSE(result.HasValue());
+  EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST_F(TlcsRowsTest, DenseIntKeyAvgInt64ColumnDoesNotBitCastToDouble) {
+  const Schema schema("dense_avg_int64", {Column("g", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    const int64_t g = i % 4;
+    const Value v = (i % 8 == 0) ? Value() : Value((g + 1) * 100 + i);
+    rows.emplace_back(std::vector<Value>{Value(g), v});
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto g = ColumnValueExp("g");
+  const auto avg =
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v"));
+  const auto cnt = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  SelectStatement statement({{"g", g}, {"avg_v", avg}, {"cnt", cnt}},
+                            {"dense_avg_int64"}, nullptr);
+  statement.SetGroupBy({g});
+  statement.SetOrderBy({{g, true, false}});
+
+  auto result = RunTlcsFold(
+      context, statement, *table.Value(), schema,
+      {&avg->AsAggregateExpression(), &cnt->AsAggregateExpression()});
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  auto& relation = result.Value();
+  ASSERT_TRUE(relation.has_value());
+  ASSERT_SUCCESS(relation->EnsureRowsMaterialized());
+  ASSERT_EQ(relation->rows.size(), 4U);
+  for (int64_t group = 0; group < 4; ++group) {
+    double sum = 0.0;
+    int64_t non_null = 0;
+    int64_t total = 0;
+    for (int64_t i = 0; i < 64; ++i) {
+      if (i % 4 != group) {
+        continue;
+      }
+      ++total;
+      if (i % 8 != 0) {
+        sum += static_cast<double>((group + 1) * 100 + i);
+        ++non_null;
+      }
+    }
+    EXPECT_EQ(relation->rows[group],
+              Row({Value(group), Value(sum / static_cast<double>(non_null)),
+                   Value(total)}));
+  }
+}
+
+TEST(ColumnarTlcsFastPathTest, ProofHelpersOverflowAndCycleGuards) {
+  namespace bm = tinylamb::benchmark_rematch;
+  namespace ed = tinylamb::engine_decisions;
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+
+  const std::array<std::pair<int64_t, uint64_t>, 1> mult_runs{{{1, kMaxU64}}};
+  const std::array<std::pair<std::optional<uint64_t>, std::optional<int64_t>>,
+                   2>
+      leaf_ov{{{std::nullopt, kMaxI64}, {std::nullopt, 1}}};
+  const std::unordered_map<uint64_t, uint64_t> forum_mult{{1, kMaxU64}};
+  const std::array<std::pair<uint64_t, std::optional<int64_t>>, 1> forum_msgs{
+      {{1, kMaxI64}}};
+  const std::array<bm::DictAdmissionNode, 3> ov_tree{{
+      {.is_frame = false, .activation_fee = 0, .left = 1, .right = 2},
+      {.is_frame = true, .frame_saved = kMaxI64},
+      {.is_frame = true, .frame_saved = kMaxI64},
+  }};
+  const std::array<bm::DictAdmissionNode, 1> cyclic_tree{{
+      {.is_frame = false, .activation_fee = 0, .left = 0, .right = -1},
+  }};
+
+  const int64_t folded = bm::FoldMultiplicityRunSum(mult_runs);
+  const auto rolled = bm::RollupNullableLeafPartitions(leaf_ov);
+  const auto forum_res = bm::ApplyLateForumMembership(forum_mult, forum_msgs);
+  const size_t tile_cnt = ed::HotRunTileCount((kMaxSize / 2) + 1, 4, 16);
+  const auto tile_pairs = ed::HotRunTilePairs((kMaxSize / 2) + 1, 4, 16, 0);
+  const auto flush_plan = ed::SelectFlushSubset({}, kMaxSize);
+  const auto min_flush = bm::MinFlushCostToReclaim({}, kMaxSize);
+  const auto proof_tiles =
+      bm::EnumerateHotKeyTilePairs((kMaxSize / 2) + 1, 4, 16, 0);
+  const auto weighted = bm::WeightedTotal(3, kMaxI64);
+  const auto added = bm::AddTotals({.cnt = kMaxU64, .nn = 1, .sum = kMaxI64},
+                                   {.cnt = 1, .nn = 1, .sum = 1});
+  const auto replaced = bm::ReplaceSymbolState(
+      {.cnt = 1, .nn = 1, .sum = 10}, {.cnt = 10, .nn = 10, .sum = 10}, {});
+  const size_t dense_ov = bm::EncodeThreeKeyDense(kMaxSize / 2, 4, 0, 4, 4);
+  const auto bilat_ov = bm::CombineBilateralNullableSums(1, kMaxI64, 3, 5);
+  const int64_t dict_ov = bm::BestDictionaryAdmissionSavings(ov_tree, 0);
+  const int64_t dict_cyc = bm::BestDictionaryAdmissionSavings(cyclic_tree, 0);
+
+  EXPECT_EQ(folded, kMaxI64);
+  EXPECT_EQ(rolled, std::optional<int64_t>{kMaxI64});
+  ASSERT_TRUE(forum_res.contains(1));
+  EXPECT_EQ(forum_res.at(1).cnt, kMaxU64);
+  EXPECT_EQ(forum_res.at(1).nn, kMaxU64);
+  EXPECT_EQ(forum_res.at(1).sum, kMaxI64);
+  EXPECT_GT(tile_cnt, 0U);
+  EXPECT_EQ(tile_pairs.size(), 16U);
+  EXPECT_FALSE(flush_plan.has_value());
+  EXPECT_FALSE(min_flush.has_value());
+  EXPECT_EQ(proof_tiles.size(), 16U);
+  EXPECT_EQ(weighted.sum, kMaxI64);
+  EXPECT_EQ(added.cnt, kMaxU64);
+  EXPECT_EQ(added.sum, kMaxI64);
+  EXPECT_FALSE(replaced.has_value());
+  EXPECT_EQ(dense_ov, kMaxSize);
+  EXPECT_EQ(bilat_ov.left_sum, std::optional<int64_t>{kMaxI64});
+  EXPECT_EQ(bilat_ov.right_sum, std::optional<int64_t>{5});
+  EXPECT_EQ(dict_ov, kMaxI64);
+  EXPECT_EQ(dict_cyc, 0);
+}
+
+TEST(ColumnarTlcsBindingsTest, CastByteLengthToFloat64RejectsSumMinMax) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const std::array<slot_t, 1> proj_to_full{0};
+  const Expression byte_len =
+      FunctionCallExp("byte_length", {ColumnValueExp(ColumnName("s"))});
+  const Expression cast_byte_len = CastExpressionExp(byte_len, "FLOAT64");
+  const Expression count_cast =
+      AggregateExpressionExp(AggregationType::kCount, cast_byte_len);
+  const Expression avg_cast =
+      AggregateExpressionExp(AggregationType::kAvg, cast_byte_len);
+  const Expression sum_cast =
+      AggregateExpressionExp(AggregationType::kSum, cast_byte_len);
+  const Expression min_cast =
+      AggregateExpressionExp(AggregationType::kMin, cast_byte_len);
+  const Expression max_cast =
+      AggregateExpressionExp(AggregationType::kMax, cast_byte_len);
+  const Expression sum_plain =
+      AggregateExpressionExp(AggregationType::kSum, byte_len);
+
+  relational_detail::ColAggSpec count_spec;
+  relational_detail::ColAggSpec avg_spec;
+  relational_detail::ColAggSpec sum_cast_spec;
+  relational_detail::ColAggSpec min_cast_spec;
+  relational_detail::ColAggSpec max_cast_spec;
+  relational_detail::ColAggSpec sum_plain_spec;
+  const bool count_ok = relational_detail::TryClassifyAggregate(
+      &count_cast->AsAggregateExpression(), schema, proj_to_full, schema,
+      &count_spec);
+  const bool avg_ok = relational_detail::TryClassifyAggregate(
+      &avg_cast->AsAggregateExpression(), schema, proj_to_full, schema,
+      &avg_spec);
+  const bool sum_cast_ok = relational_detail::TryClassifyAggregate(
+      &sum_cast->AsAggregateExpression(), schema, proj_to_full, schema,
+      &sum_cast_spec);
+  const bool min_cast_ok = relational_detail::TryClassifyAggregate(
+      &min_cast->AsAggregateExpression(), schema, proj_to_full, schema,
+      &min_cast_spec);
+  const bool max_cast_ok = relational_detail::TryClassifyAggregate(
+      &max_cast->AsAggregateExpression(), schema, proj_to_full, schema,
+      &max_cast_spec);
+  const bool sum_plain_ok = relational_detail::TryClassifyAggregate(
+      &sum_plain->AsAggregateExpression(), schema, proj_to_full, schema,
+      &sum_plain_spec);
+
+  EXPECT_TRUE(count_ok);
+  EXPECT_EQ(count_spec.kind, relational_detail::ColAggKind::kCountByteLen);
+  EXPECT_TRUE(avg_ok);
+  EXPECT_EQ(avg_spec.kind, relational_detail::ColAggKind::kAvgByteLen);
+  EXPECT_FALSE(sum_cast_ok);
+  EXPECT_FALSE(min_cast_ok);
+  EXPECT_FALSE(max_cast_ok);
+  EXPECT_TRUE(sum_plain_ok);
+  EXPECT_EQ(sum_plain_spec.kind, relational_detail::ColAggKind::kSumByteLen);
+}
+
 }  // namespace
 }  // namespace tinylamb

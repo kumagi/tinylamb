@@ -20,12 +20,27 @@
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
 #include "executor/relational_regression_test.hpp"
+#include "plan/decision_trace.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 
 namespace tinylamb {
 namespace {
+TEST_F(RelationalRegressionTest, DecisionTraceRecordsRelationalFallback) {
+  PlanDecisionTrace trace;
+
+  const auto rows = RelationalRun(*rs_, "SELECT k FROM SmallKeys", true);
+
+  ASSERT_EQ(rows.size(), 4U);
+  ASSERT_FALSE(trace.Routes().empty());
+  EXPECT_EQ(trace.Routes().front().outcome, "declined");
+  EXPECT_EQ(trace.Routes().back().path, "relational_fallback");
+  EXPECT_EQ(trace.Routes().back().outcome, "selected");
+  EXPECT_EQ(trace.Routes().front().invocation,
+            trace.Routes().back().invocation);
+}
+
 TEST_F(RelationalRegressionTest, CorrelatedLocalFilterAvoidsBuildSpill) {
   auto setup = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(
@@ -971,12 +986,22 @@ TEST_F(RelationalRegressionTest, PromoReturnThresholdCountsMatchesCanonical) {
       "GROUP BY i_item_desc, w_warehouse_name, d1.d_week_seq "
       "ORDER BY total_cnt DESC, i_item_desc, w_warehouse_name, d1.d_week_seq";
 
+  ScopedEnvVar override_path("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD",
+                             nullptr);
+  PlanDecisionTrace trace;
+
   const auto fast_rows = RelationalRun(*rs_, sql);
-  std::vector<Row> canonical_rows;
-  {
-    ScopedEnvVar disable("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD", "1");
-    canonical_rows = RelationalRun(*rs_, sql);
-  }
+  const size_t split = trace.Routes().size();
+  override_path.Set("1");
+  const auto canonical_rows = RelationalRun(*rs_, sql);
+
+  ASSERT_GT(split, 0U);
+  EXPECT_EQ(trace.Routes()[split - 1].path,
+            "TryExecutePromoReturnThresholdCounts");
+  EXPECT_EQ(trace.Routes()[split - 1].outcome, "selected");
+  ASSERT_GT(trace.Routes().size(), split);
+  EXPECT_EQ(trace.Routes().back().path, "relational_fallback");
+  EXPECT_EQ(trace.Routes().back().outcome, "selected");
   EXPECT_EQ(fast_rows, canonical_rows);
   ASSERT_EQ(fast_rows.size(), 1U);
   // inv_qoh=4: no_promo=1, promo=4, total=5

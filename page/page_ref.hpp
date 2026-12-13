@@ -30,6 +30,12 @@ class Page;
 class RowPage;
 class PageManager;
 
+// Move-only RAII page latch and ownership guard.
+// Thread-affinity contract: a latched PageRef (shared or exclusive) MUST be
+// unlocked/destroyed on the same thread that acquired its latch. Shared latches
+// are reference-counted in thread-local storage to support re-entrant shared
+// PageRefs on the same thread, and std::shared_mutex requires unlocking on the
+// acquiring thread. Do not transfer a latched PageRef across threads.
 class PageRef final {
  private:
   PageRef(Page* page, std::shared_mutex* page_lock, bool shared);

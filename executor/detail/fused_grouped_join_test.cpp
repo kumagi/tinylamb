@@ -5444,5 +5444,115 @@ TEST(FusedGroupedJoinTest, ClassifyProgramAndEvaluateProgramValueShapes) {
   EXPECT_EQ(touched.size(), 4U);
 }
 
+TEST(FusedGroupedJoinTest, LeftPackedKey64BitSpanNoShiftUbAndUnpacksExactly) {
+  const Schema left_schema("p", {JoinColumn("p", "k", ValueType::kInt64),
+                                 JoinColumn("p", "g1", ValueType::kInt64),
+                                 JoinColumn("p", "g2", ValueType::kVarChar)});
+  const Schema right_schema("d", {JoinColumn("d", "k", ValueType::kInt64),
+                                  JoinColumn("d", "v", ValueType::kInt64)});
+  const std::array<Value, 4> key_values{
+      Value(std::numeric_limits<int64_t>::min()),
+      Value(int64_t{0}),
+      Value(int64_t{1}),
+      Value(),
+  };
+  relational_detail::Relation right;
+  right.schema = right_schema;
+  right.rows.emplace_back(
+      std::vector<Value>{Value(int64_t{1}), Value(int64_t{3})});
+  auto database = Database::Create("left-pack-64bit-" + RandomString());
+  ASSERT_TRUE(database.HasValue()) << database.GetStatus();
+  auto context = database.Value()->BeginReadOnlyContext();
+  const auto equality = BinaryExpressionExp(
+      JoinCell("p", "k"), BinaryOperation::kEquals, JoinCell("d", "k"));
+  const auto g1 = JoinCell("p", "g1");
+  const auto g2 = JoinCell("p", "g2");
+  const auto cnt = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  SelectStatement statement({{"g1", g1}, {"g2", g2}, {"cnt", cnt}}, {"p", "d"},
+                            nullptr);
+  statement.SetGroupBy({g1, g2});
+  auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
+
+  for (const bool columnar : {false, true}) {
+    SCOPED_TRACE(columnar ? "columnar" : "rows");
+    relational_detail::Relation left;
+    left.schema = left_schema;
+    left.rows.reserve(8192);
+    for (size_t i = 0; i < 8192; ++i) {
+      left.rows.emplace_back(
+          std::vector<Value>{Value(int64_t{1}), key_values[i % 4], Value("x")});
+    }
+    if (columnar) {
+      ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&left));
+    }
+
+    auto result = relational_detail::TryFusedGroupedJoin(
+        context, left, right, {equality}, JoinType::kInner, nullptr, {},
+        &fusion);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    auto& relation = *result.Value();
+    ASSERT_SUCCESS(relation.EnsureRowsMaterialized());
+    ASSERT_EQ(relation.rows.size(), 4U);
+    for (const Value& expected_key : key_values) {
+      const Row expected({expected_key, Value("x"), Value(int64_t{2048})});
+      EXPECT_NE(std::ranges::find(relation.rows, expected),
+                relation.rows.end());
+    }
+  }
+}
+
+TEST(FusedGroupedJoinTest, SplitRightDictCacheRetainsRightColumnarOwner) {
+  const Schema left_schema("p", {JoinColumn("p", "k", ValueType::kInt64),
+                                 JoinColumn("p", "lg", ValueType::kInt64)});
+  const Schema right_schema("d", {JoinColumn("d", "k", ValueType::kInt64),
+                                  JoinColumn("d", "rg", ValueType::kVarChar)});
+  relational_detail::Relation left;
+  left.schema = left_schema;
+  for (int64_t i = 0; i < 4096; ++i) {
+    left.rows.emplace_back(std::vector<Value>{Value(i % 4), Value(i % 8)});
+  }
+  ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&left));
+
+  relational_detail::Relation right;
+  right.schema = right_schema;
+  for (int64_t i = 0; i < 64; ++i) {
+    right.rows.push_back(
+        Row({Value(i), Value("grp_" + std::to_string(i % 16))}));
+  }
+  ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
+  std::weak_ptr<const relational_detail::ColumnarTable> right_weak =
+      right.columnar;
+  ASSERT_FALSE(right_weak.expired());
+
+  auto cache = std::make_shared<relational_detail::SharedBaseRelationCache>();
+  const std::string key =
+      "R:" + std::to_string(reinterpret_cast<uintptr_t>(right.columnar.get())) +
+      ":64:1:1";
+  std::shared_ptr<const relational_detail::SharedBaseRelationCache::
+                      CachedSplitRightDict>
+      hit;
+  ASSERT_TRUE(cache->AcquireSplitRightDictSlot(key, &hit));
+  auto entry = std::make_shared<
+      relational_detail::SharedBaseRelationCache::CachedSplitRightDict>();
+  entry->right_owner = right.columnar;
+  entry->subgid_count = 16;
+  cache->PublishSplitRightDict(key, entry);
+  entry.reset();
+  right.columnar.reset();
+
+  EXPECT_FALSE(right_weak.expired());
+  std::shared_ptr<const relational_detail::SharedBaseRelationCache::
+                      CachedSplitRightDict>
+      second_hit;
+  EXPECT_FALSE(cache->AcquireSplitRightDictSlot(key, &second_hit));
+  ASSERT_NE(second_hit, nullptr);
+  EXPECT_NE(second_hit->right_owner, nullptr);
+  second_hit.reset();
+  cache.reset();
+  EXPECT_TRUE(right_weak.expired());
+}
+
 }  // namespace
 }  // namespace tinylamb

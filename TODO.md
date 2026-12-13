@@ -38,7 +38,7 @@
 | [#38592](http://127.0.0.1:3000/#38592) lazy DML の部分書込み | 多行 INSERT 等で途中失敗した際に `MarkFailed` されず接頭辞が commit されうる。 | 部分書込み時のトランザクション失敗マークまたはステートメントロールバック規約を定め、fault injection で検証する。 |
 | [#38623](http://127.0.0.1:3000/#38623) クエリキャンセル | キャンセルが executor に届かず、コミット済み文にも `57014` を返す。 | キャンセルフラグの executor 伝播とコミット確定後のキャンセル応答規約を決める。 |
 | [#38506](http://127.0.0.1:3000/#38506)、[#38569](http://127.0.0.1:3000/#38569) 一時表の命名とキャッシュ | 一時表キャッシュキー（論理名 vs 物理名）の不整合、予約済み temp prefix 名の `CreateTable`/`RenameTable` 受理。 | 予約 prefix を DDL で拒否し、キャッシュ消去キーを統一する。 |
-| [#38536](http://127.0.0.1:3000/#38536)、[#38586](http://127.0.0.1:3000/#38586)、[#38589](http://127.0.0.1:3000/#38589)、[#38771](http://127.0.0.1:3000/#38771) サーバ・CLI 境界 | Extended Query `Parse`/`Describe` での集合演算実行、pre-auth 絶対デッドライン欠如、未知 startup GUC の黙殺、CLI 未閉鎖 `BEGIN` の EOF 時黙殺 exit 0。 | 各境界でのエラー応答・タイムアウト・終了コード規約を決める。 |
+| [#38536](http://127.0.0.1:3000/#38536)、[#38586](http://127.0.0.1:3000/#38586)、[#38589](http://127.0.0.1:3000/#38589) サーバ境界 | Extended Query `Parse`/`Describe` での集合演算実行、pre-auth 絶対デッドライン欠如、未知 startup GUC の黙殺。 | 各境界でのエラー応答・タイムアウト規約を決める（CLI 未閉鎖 `BEGIN` の [#38771](http://127.0.0.1:3000/#38771) は rollback + exit 1 で実装済み）。 |
 | [#38617](http://127.0.0.1:3000/#38617)、[#38619](http://127.0.0.1:3000/#38619)、[#38620](http://127.0.0.1:3000/#38620) EXPLAIN 計測整合 | derived-boundary ミラーと実行の乖離、`Planning Time` に parse 時間を含めない点、set-op/materialized-CTE の eager 実行が `Planning Time` に計上される点。 | `Planning Time` / `Execution Time` の定義と EXPLAIN パスの単一化方針を決める。 |
 
 ## 並列実行・性能アーキテクチャ
@@ -47,11 +47,9 @@
 
 | 票 | 設計の選択と検証 |
 | --- | --- |
-| [#1847](http://127.0.0.1:3000/#1847) OOC sink の並列度 | `effective_dop` を計算しながら全 OOC sink が `worker_count=1` で動作。worker ごとの状態・grant・spill partition の分離と Combine 導入対象を決め、DOP 1 vs 複数で実働 worker 数・ピークメモリ・spill 量を比較する。 |
 | [#38374](http://127.0.0.1:3000/#38374)、[#38376](http://127.0.0.1:3000/#38376) 中間結果の materialize / コピー | 既定 grouped 経路の `LegacySource` 全件 materialize からの脱却と、`MaterializeRelation` の cache/replay hit ごとの行 deep-copy 削減（列専用源との所有権・変更規約の統一）。 |
-| [#38382](http://127.0.0.1:3000/#38382) BandJoin / Cross / BNL の右側保持 | BandJoin の右側全 drain + pair-sorter と Cross/BNL の右側無条件 materialize について、再読可能性と順序要件からストリーミング可能範囲を決める。 |
-| [#38352](http://127.0.0.1:3000/#38352)、[#38389](http://127.0.0.1:3000/#38389)、[#38390](http://127.0.0.1:3000/#38390) 圧縮列 JIT・stage 融合・join+agg 融合 | 一般式 JIT の圧縮列直接消費、stage を跨ぐ ORC 融合モジュール、pipeline レーンの `ProductPlan+Aggregation` 融合について、コンパイル費込みの損益と保守性から投資順を選ぶ。 |
-| [#38401](http://127.0.0.1:3000/#38401) スキャン列刈り込み既定 ON | `TINYLAMB_SCAN_PROJECTION` が既定 OFF の理由となった TPC-H Q19 の回帰を同一 plan feedback 条件で切り分け、既定 ON にできる条件を確定する。 |
+
+> 2026-12-07 スナップショット以降に着地済みの項目: [#1847](http://127.0.0.1:3000/#1847)（`SupportsParallelConsume` による並列 OOC sink）、[#38382](http://127.0.0.1:3000/#38382)（BandJoin pair-sorter 排除と `OocLazyCrossJoinSource`）、[#38352](http://127.0.0.1:3000/#38352)/[#38389](http://127.0.0.1:3000/#38389)/[#38390](http://127.0.0.1:3000/#38390)（`JitBranchlessProgram`/`JitStageProgram`・`OocFusedHashProbeAggSink`）、[#38401](http://127.0.0.1:3000/#38401)（`TINYLAMB_SCAN_PROJECTION` 既定 ON）。
 
 ## ベンチマーク・ファザー・テスト・運用基盤
 

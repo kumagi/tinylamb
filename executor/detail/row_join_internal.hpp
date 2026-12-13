@@ -124,7 +124,7 @@ inline bool IsDeclaredUsingEquality(
 
 inline std::optional<std::vector<BytecodeProgram>> CompileProbeResiduals(
     const std::vector<Expression>& predicates, const Schema& schema) {
-  static const bool disabled =
+  const bool disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL") !=
       nullptr;
   if (predicates.empty() || disabled || !BytecodeEnabled()) {
@@ -161,7 +161,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
   const std::span<const Row> left_rows = left.InMemoryRows();
   const bool can_move_left = !left.HasSharedRowsOnly();
   const size_t total = left_rows.size();
-  static const bool release_disabled =
+  const bool release_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE") !=
       nullptr;
   const size_t num_chunks =

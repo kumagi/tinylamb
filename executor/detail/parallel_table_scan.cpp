@@ -996,6 +996,7 @@ bool TryBuildCompressedJitFromLSTableBlock(const LSTableColumnBlock& col,
         }
       }
     }
+    return false;
   }
   if (col.for_width == 0) {
     *out_spec = {.encoding = JitColumnEncoding::kConstant,
@@ -2310,11 +2311,11 @@ bool TryParallelTableScan(
               }
             };
 
+            Status par_st = Status::kSuccess;
             if (nmat_workers == 1) {
               mat_worker(0);
             } else {
-              const Status par_st = RunParallelTasks(nmat_workers, mat_worker);
-              (void)par_st;
+              par_st = RunParallelTasks(nmat_workers, mat_worker);
             }
 
             for (size_t w = 0; w < nmat_workers; ++w) {
@@ -2324,6 +2325,12 @@ bool TryParallelTableScan(
                 }
                 return true;
               }
+            }
+            if (!par_st.ok()) {
+              if (error != nullptr) {
+                *error = par_st;
+              }
+              return true;
             }
             size_t total_out = 0;
             if (use_columnar_gather) {
@@ -2602,7 +2609,7 @@ bool TryParallelTableScan(
   // Simple-only filters keep the original tight inline loop: the generic
   // worker evaluator adds measurable per-row overhead on multi-million-row
   // scans with nothing non-simple to evaluate.
-  static const bool worker_filter_disabled =
+  const bool worker_filter_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WORKER_FILTER") != nullptr;
   const bool has_post_simple_filter =
       filter_during_scan && scan_filter != nullptr &&
@@ -9029,16 +9036,11 @@ bool TryParallelTableScan(
         shard_offsets[w + 1] = shard_offsets[w] + shards[w].rows.size();
       }
       result->rows.resize(total_in_memory);
-      std::vector<size_t> transferred_charges(workers, 0);
       {
         const auto move_shard = [&](size_t w) {
           std::move(shards[w].rows.begin(), shards[w].rows.end(),
                     result->rows.begin() +
                         static_cast<std::ptrdiff_t>(shard_offsets[w]));
-          // The bytes live in result now; hand over the budget charge
-          // instead of losing it when the shard is destroyed.
-          transferred_charges[w] = shards[w].charged_bytes_;
-          shards[w].charged_bytes_ = 0;
           shards[w].rows.clear();
           shards[w].rows.shrink_to_fit();
         };
@@ -9048,8 +9050,10 @@ bool TryParallelTableScan(
           return false;
         }
       }
-      for (size_t charge : transferred_charges) {
-        result->charged_bytes_ += charge;
+      // The bytes live in result now; hand over both charged_bytes_ and
+      // pending_charge_ so budget accounting stays exact on destruction.
+      for (size_t w = 0; w < workers; ++w) {
+        result->TransferChargeFrom(shards[w]);
       }
 
       result->peak_intermediate_rows =

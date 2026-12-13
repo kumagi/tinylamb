@@ -2101,13 +2101,7 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
       encoded.append(reinterpret_cast<const char*>(&be_count),
                      sizeof(be_count));
       for (const auto& [name, field] : fields) {
-        if (name.size() > std::numeric_limits<bin_size_t>::max()) {
-          return StatusError(StatusCode::kTooBigData,
-                             "struct field name too long to encode");
-        }
-        const uint16_t be_len = htobe16(static_cast<uint16_t>(name.size()));
-        encoded.append(reinterpret_cast<const char*>(&be_len), sizeof(be_len));
-        encoded.append(name);
+        (void)name;
         if (field.IsNull()) {
           encoded.push_back(0);
           continue;
@@ -2242,13 +2236,7 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
       std::memcpy(cursor, &be_count, sizeof(be_count));
       cursor += sizeof(be_count);
       for (const auto& [name, field] : fields) {
-        if (name.size() > std::numeric_limits<bin_size_t>::max()) {
-          throw std::runtime_error("struct field name too long to encode");
-        }
-        const uint16_t be_len = htobe16(static_cast<uint16_t>(name.size()));
-        std::memcpy(cursor, &be_len, sizeof(be_len));
-        cursor += sizeof(be_len);
-        cursor = std::ranges::copy(name, cursor).out;
+        (void)name;
         *cursor++ = field.IsNull() ? 0 : 1;
         if (!field.IsNull()) {
           cursor += field.EncodeMemcomparableFormatTo(cursor);
@@ -2494,23 +2482,13 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       std::vector<std::pair<std::string, Value>> fields;
       fields.reserve(count);
       for (uint32_t i = 0; i < count; ++i) {
-        uint16_t be_len = 0;
-        if (static_cast<size_t>(end - p) < sizeof(be_len)) {
+        if (p >= end) {
           return StatusError(StatusCode::kCorrupt,
                              "corrupt memcomparable struct: truncated");
         }
-        std::memcpy(&be_len, p, sizeof(be_len));
-        p += sizeof(be_len);
-        const uint16_t name_len = be16toh(be_len);
-        if (static_cast<size_t>(end - p) < (size_t{name_len} + 1)) {
-          return StatusError(StatusCode::kCorrupt,
-                             "corrupt memcomparable struct: truncated");
-        }
-        std::string name(p, name_len);
-        p += name_len;
         const auto present = static_cast<uint8_t>(*p++);
         if (present == 0) {
-          fields.emplace_back(std::move(name), Value{});
+          fields.emplace_back(std::string{}, Value{});
           continue;
         }
         if (present != 1) {
@@ -2527,7 +2505,7 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
               "corrupt memcomparable struct non-null field is null");
         }
         p += advanced;
-        fields.emplace_back(std::move(name), std::move(field_val));
+        fields.emplace_back(std::string{}, std::move(field_val));
       }
       decoded.owned_data.SetStruct(std::make_unique<StructPayload>());
       decoded.owned_data.Struct()->fields = std::move(fields);

@@ -59,7 +59,7 @@ struct SqlUdf {
   bool is_aggregate{false};
   std::shared_ptr<GoogleSqlAstNode> root;  // owns the AST copy
   const GoogleSqlAstNode* body{nullptr};
-  std::string table_function_source;
+  std::string source_sql;
   // Body analysis: how often each parameter occurs, and whether the body is
   // too complex (subqueries, aggregates) for argument-once binding.
   std::vector<size_t> parameter_counts;
@@ -140,6 +140,25 @@ void CollectFromBoundNames(const GoogleSqlAstNode& node,
                            std::unordered_set<std::string>* names);
 
 extern thread_local const std::string* t_visit_source;
+
+class VisitSourceScope {
+ public:
+  explicit VisitSourceScope(std::string source)
+      : previous_(t_visit_source), owned_source_(std::move(source)) {
+    t_visit_source = &owned_source_;
+  }
+  ~VisitSourceScope() { t_visit_source = previous_; }
+
+  VisitSourceScope(const VisitSourceScope&) = delete;
+  VisitSourceScope& operator=(const VisitSourceScope&) = delete;
+  VisitSourceScope(VisitSourceScope&&) = delete;
+  VisitSourceScope& operator=(VisitSourceScope&&) = delete;
+
+ private:
+  const std::string* previous_;
+  std::string owned_source_;
+};
+
 void SkipSqlTrivia(std::string_view text, size_t* position);
 inline bool IsLateralIdentifierChar(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||

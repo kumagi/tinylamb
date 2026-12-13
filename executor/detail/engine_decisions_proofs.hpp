@@ -72,15 +72,20 @@ EnumerateHotKeyTilePairs(size_t left_count, size_t right_count,
   if (left_count == 0 || right_count == 0 || tile_width == 0) {
     return pairs;
   }
-  const size_t total = left_count * right_count;
-  const size_t start = tile_idx * tile_width;
+  const platform::UInt128 total = static_cast<platform::UInt128>(left_count) *
+                                  static_cast<platform::UInt128>(right_count);
+  const platform::UInt128 start = static_cast<platform::UInt128>(tile_idx) *
+                                  static_cast<platform::UInt128>(tile_width);
   if (start >= total) {
     return pairs;
   }
-  const size_t end = std::min(total, start + tile_width);
-  pairs.reserve(end - start);
-  for (size_t ord = start; ord < end; ++ord) {
-    pairs.emplace_back(ord / right_count, ord % right_count);
+  const platform::UInt128 rem = total - start;
+  const size_t count = rem < tile_width ? static_cast<size_t>(rem) : tile_width;
+  pairs.reserve(count);
+  for (size_t j = 0; j < count; ++j) {
+    const platform::UInt128 ord = start + j;
+    pairs.emplace_back(static_cast<size_t>(ord / right_count),
+                       static_cast<size_t>(ord % right_count));
   }
   return pairs;
 }
@@ -148,7 +153,14 @@ struct FlushBufferCandidate {
   if (need == 0) {
     return uint64_t{0};
   }
-  constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max() / 4;
+  platform::UInt128 total_avail = 0;
+  for (const auto& b : buffers) {
+    total_avail += b.bytes;
+  }
+  if (total_avail < need || need == std::numeric_limits<size_t>::max()) {
+    return std::nullopt;
+  }
+  constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
   std::vector<uint64_t> dp(need + 1, kInf);
   dp[0] = 0;
   for (const auto& b : buffers) {
@@ -156,8 +168,9 @@ struct FlushBufferCandidate {
       if (dp[r] == kInf) {
         continue;
       }
-      const size_t nr = std::min(need, r + b.bytes);
-      dp[nr] = std::min(dp[nr], dp[r] + b.cost);
+      const size_t nr = (b.bytes >= need - r) ? need : (r + b.bytes);
+      const uint64_t cand = (b.cost >= kInf - dp[r]) ? kInf : (dp[r] + b.cost);
+      dp[nr] = std::min(dp[nr], cand);
     }
   }
   if (dp[need] == kInf) {

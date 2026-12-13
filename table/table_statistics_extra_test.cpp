@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -329,7 +331,8 @@ TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
   // sides have moderate max degree but concentrated mass.
   Schema m2m_schema("m2m", {Column("k", ValueType::kInt64)});
   StreamingStatsCollector m2m_col(m2m_schema);
-  // 200 distinct keys each appearing 5 times: L1 = 1000, Linf = 5, L2 = sqrt(5000) ~= 70.71.
+  // 200 distinct keys each appearing 5 times: L1 = 1000, Linf = 5, L2 =
+  // sqrt(5000) ~= 70.71.
   for (int i = 0; i < 200; ++i) {
     for (int j = 0; j < 5; ++j) {
       m2m_col.BeginRow();
@@ -340,6 +343,81 @@ TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
   // L1*Linf = 1000*5 = 5000, L2*L2 = 5000 (exact!), cross = 1,000,000.
   EXPECT_NEAR(m2m_stats[0].EstimateLpJoinUpperBound(m2m_stats[0]), 5000.0,
               1e-6);
+}
+
+TEST(LpBoundStatisticsTest,
+     FallbackL2IsUpperBoundAndDegreeNormsPersistAcrossSerialization) {
+  // 6 heavy keys of count 1000 + 10000 singletons (N=16000, NDV=10006).
+  // Only 5 MCVs are stored; true self-join size = 6 * 1000^2 + 10000 = 6010000.
+  const auto unmeasured =
+      ColumnStats::FromRawParts(ValueType::kInt64, 16000, 0, 10006, {}, {}, {},
+                                {{Value(1), 1000},
+                                 {Value(2), 1000},
+                                 {Value(3), 1000},
+                                 {Value(4), 1000},
+                                 {Value(5), 1000}},
+                                0.0);
+
+  EXPECT_GE(unmeasured.EstimateLpJoinUpperBound(unmeasured), 6010000.0);
+
+  const Schema schema("lp_persist", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector collector(schema);
+  for (int k = 1; k <= 6; ++k) {
+    for (int i = 0; i < 50; ++i) {
+      collector.BeginRow();
+      collector.AddInt(0, k);
+    }
+  }
+  for (int k = 100; k < 200; ++k) {
+    collector.BeginRow();
+    collector.AddInt(0, k);
+  }
+  TableStatistics orig(schema);
+  orig.Assign(collector.RowCount(), collector.FinishStats());
+  const double expected_l2 = orig.Column(0).DegreeL2Norm();
+  const double expected_linf = orig.Column(0).DegreeLinfNorm();
+
+  std::stringstream stream;
+  Encoder encoder(stream);
+  encoder << orig;
+  TableStatistics decoded(schema);
+  Decoder decoder(stream);
+  decoder >> decoded;
+
+  ASSERT_FALSE(decoder.Failed());
+  EXPECT_DOUBLE_EQ(decoded.Column(0).DegreeL2Norm(), expected_l2);
+  EXPECT_DOUBLE_EQ(decoded.Column(0).DegreeLinfNorm(), expected_linf);
+  EXPECT_GE(decoded.Column(0).EstimateLpJoinUpperBound(decoded.Column(0)),
+            static_cast<double>(6 * 50 * 50 + 100));
+}
+
+TEST(LpBoundStatisticsTest,
+     SelectiveScalingPreservesConservativeLpJoinUpperBound) {
+  const Schema schema("skew_scale", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector collector(schema);
+  // Value 1 appears 100 times + 990 singletons (N=1090, Linf=100, L2~=104.83).
+  for (int i = 0; i < 100; ++i) {
+    collector.BeginRow();
+    collector.AddInt(0, 1);
+  }
+  for (int i = 2; i <= 991; ++i) {
+    collector.BeginRow();
+    collector.AddInt(0, i);
+  }
+  TableStatistics base(schema);
+  base.Assign(collector.RowCount(), collector.FinishStats());
+
+  const TableStatistics scaled_rows = base.ScaleToRows(100);
+  const TableStatistics scaled_card = base.ScaleCardinality(100);
+
+  // If a selective filter keeps the 100 copies of value 1, the true self-join
+  // size is 100 * 100 = 10000. The Holder upper bound must not fall below it.
+  EXPECT_GE(
+      scaled_rows.Column(0).EstimateLpJoinUpperBound(scaled_rows.Column(0)),
+      10000.0);
+  EXPECT_GE(
+      scaled_card.Column(0).EstimateLpJoinUpperBound(scaled_card.Column(0)),
+      10000.0);
 }
 
 }  // namespace tinylamb

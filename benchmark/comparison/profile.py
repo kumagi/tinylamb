@@ -69,7 +69,11 @@ def main():
                     break
                 if process.poll() is None:
                     process.terminate()
-                    process.wait()
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
                     raise RuntimeError("profile server did not start")
                 exit_code = process.returncode
                 if attempt == 2 or not early_exit:

@@ -828,24 +828,42 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         text.remove_suffix(1);
       }
       if (text.size() < 19 || text[4] != '-' || text[7] != '-' ||
-          (text[10] != ' ' && text[10] != 'T' && text[10] != 't')) {
+          (text[10] != ' ' && text[10] != 'T' && text[10] != 't') ||
+          text[13] != ':' || text[16] != ':') {
         return std::nullopt;
       }
-      int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-      // All six fields are required and rejected on mismatch.  The 'T'/'t'
-      // separator accepted by the shape check is normalized to ' ' because
-      // the format string below matches a literal space only; field ranges
-      // are validated explicitly below because std::tm/TimeGm would
-      // otherwise normalize impossible values into a real instant.
-      std::string head(text.substr(0, 19));
-      if (head[10] == 'T' || head[10] == 't') {
-        head[10] = ' ';
-      }
-      // NOLINTNEXTLINE(cert-err34-c)
-      if (sscanf(head.c_str(), "%d-%d-%d %d:%d:%d", &year, &month, &day, &hour,
-                 &minute, &second) != 6) {
+      // Mirror CAST's ParseCivilTime strictness: every civil field must be
+      // fixed-width ASCII digits (no leading signs or embedded whitespace).
+      // Field ranges are validated explicitly below because std::tm/TimeGm
+      // would otherwise normalize impossible values into a real instant.
+      auto parse_digits = [](std::string_view sv, size_t offset,
+                             size_t count) -> std::optional<int> {
+        int val = 0;
+        for (size_t i = 0; i < count; ++i) {
+          const auto ch = static_cast<unsigned char>(sv[offset + i]);
+          if (ch < '0' || ch > '9') {
+            return std::nullopt;
+          }
+          val = (val * 10) + (ch - '0');
+        }
+        return val;
+      };
+      const auto year_opt = parse_digits(text, 0, 4);
+      const auto month_opt = parse_digits(text, 5, 2);
+      const auto day_opt = parse_digits(text, 8, 2);
+      const auto hour_opt = parse_digits(text, 11, 2);
+      const auto minute_opt = parse_digits(text, 14, 2);
+      const auto second_opt = parse_digits(text, 17, 2);
+      if (!year_opt || !month_opt || !day_opt || !hour_opt || !minute_opt ||
+          !second_opt) {
         return std::nullopt;
       }
+      const int year = *year_opt;
+      const int month = *month_opt;
+      const int day = *day_opt;
+      const int hour = *hour_opt;
+      const int minute = *minute_opt;
+      const int second = *second_opt;
       // Mirror the CAST-side ParseCivilTime bounds: an out-of-range or
       // nonexistent calendar value is not a timestamp spelling. second == 60
       // is a leap second: both CAST (which normalizes it to the next

@@ -5641,5 +5641,179 @@ TEST(TlcsFileTest, OnPair16EncodingCompactsScansSelectedRowsAndPointReads) {
   reopened->DeleteAll();
 }
 
+TEST(TlcsFileTest, AssembleLSTableStoreViewHonorsProjection) {
+  auto layout = std::make_shared<LSTableBlockLayout>();
+  layout->first_pid = 1;
+  layout->total_rows = 2;
+  layout->page_ids = {1};
+  layout->block_row_counts = {2};
+  layout->block_identity_slots = {1};
+  layout->page_to_block = {{1, 0}};
+
+  auto col0 = std::make_shared<LSTableColumnCacheEntry>();
+  col0->type = ValueType::kInt64;
+  col0->integer_column = {10, 20};
+  col0->blocks.resize(1);
+  col0->blocks[0].type = ValueType::kInt64;
+  col0->blocks[0].int_cells = std::span<const int64_t>(col0->integer_column);
+
+  auto col1 = std::make_shared<LSTableColumnCacheEntry>();
+  col1->type = ValueType::kInt64;
+  col1->integer_column = {30, 40};
+  col1->blocks.resize(1);
+  col1->blocks[0].type = ValueType::kInt64;
+  col1->blocks[0].int_cells = std::span<const int64_t>(col1->integer_column);
+
+  const std::vector<slot_t> proj = {0};
+  const std::vector<slot_t> oob_proj = {2};
+
+  std::shared_ptr<const LSTableStore> projected = AssembleLSTableStoreView(
+      /*generation=*/1, /*col_count=*/2, layout, {col0, col1}, &proj);
+  std::shared_ptr<const LSTableStore> invalid = AssembleLSTableStoreView(
+      /*generation=*/1, /*col_count=*/2, layout, {col0, col1}, &oob_proj);
+
+  ASSERT_NE(projected, nullptr);
+  EXPECT_TRUE(projected->HasColumn(0));
+  EXPECT_FALSE(projected->HasColumn(1));
+  EXPECT_EQ(invalid, nullptr);
+}
+
+TEST(TlcsFileTest, DecompressZstdFrameScopedConcurrentSmallFramesDoNotAlias) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is disabled";
+  }
+  const std::vector<uint8_t> raw_a(1024, 0x41);
+  const std::vector<uint8_t> raw_b(1024, 0x42);
+  std::vector<uint8_t> enc_a;
+  std::vector<uint8_t> enc_b;
+  ASSERT_TRUE(tlcs_compression::TryCompressZstdFrame(raw_a, 1, 0, 1, &enc_a));
+  ASSERT_TRUE(tlcs_compression::TryCompressZstdFrame(raw_b, 2, 0, 1, &enc_b));
+
+  tlcs_compression::ZstdDecodedFrame frame_a;
+  tlcs_compression::ZstdDecodedFrame frame_b;
+  uint8_t tag_a = 0;
+  uint8_t tag_b = 0;
+  ASSERT_TRUE(tlcs_compression::DecompressZstdFrameScoped(enc_a, &tag_a,
+                                                          nullptr, &frame_a));
+  ASSERT_TRUE(tlcs_compression::DecompressZstdFrameScoped(enc_b, &tag_b,
+                                                          nullptr, &frame_b));
+
+  EXPECT_EQ(tag_a, 1U);
+  EXPECT_EQ(tag_b, 2U);
+  ASSERT_EQ(frame_a.payload.size(), raw_a.size());
+  ASSERT_EQ(frame_b.payload.size(), raw_b.size());
+  EXPECT_TRUE(std::equal(frame_a.payload.begin(), frame_a.payload.end(),
+                         raw_a.begin()));
+  EXPECT_TRUE(std::equal(frame_b.payload.begin(), frame_b.payload.end(),
+                         raw_b.begin()));
+}
+
+TEST(TlcsFileTest, EnsureResidentMmapRejectsReplacedPathAndFallsBackToFd) {
+  const std::string db_name = "tlcs_mmap_toctou_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  Schema schema("t_mmap_toctou", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_mmap_toctou"));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "t_mmap_toctou"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  std::shared_ptr<const TlcsFile> tlcs;
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_mmap_toctou"));
+    tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+  }
+  tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+  ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+  const std::string tlcs_path = tlcs->Path();
+  const std::string tmp_path = tlcs_path + ".replacement";
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    const std::string bogus = "replaced_short_file";
+    out.write(bogus.data(), static_cast<std::streamsize>(bogus.size()));
+    ASSERT_TRUE(out.good());
+  }
+  std::filesystem::rename(tmp_path, tlcs_path);
+
+  TlcsFile::DecodedBlock decoded;
+  const std::array<slot_t, 1> proj = {0};
+  const Status st = tlcs->DecodeBlockColumns(0, proj, schema, &decoded);
+
+  EXPECT_EQ(st, Status::kSuccess);
+  EXPECT_FALSE(tlcs->HasResidentMmapForTest());
+  ASSERT_EQ(decoded.columns.size(), 1U);
+  ASSERT_EQ(decoded.columns[0].int_cells.size(), 64U);
+  EXPECT_EQ(decoded.columns[0].int_cells[0], 0);
+  EXPECT_EQ(decoded.columns[0].int_cells[63], 63);
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest, VarcharBlockBoundsNonemptyMinSkipsAbsentDictCode) {
+  const std::string db_name = "tlcs_nonempty_min_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  Schema schema("t_ne_min", {Column("id", ValueType::kInt64),
+                             Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_ne_min"));
+    // Fill block 0 (RowPage::kMaxColumnarRows rows) with "" and "a", and block
+    // 1 with "" and "c..." (no "a"), so the encounter-ordered narrow dictionary
+    // ["", "a", "c..."] stays in string order while block 1 omits code 1 ("a").
+    constexpr int64_t kBlock0Rows =
+        static_cast<int64_t>(RowPage::kMaxColumnarRows);
+    const std::string c_val(32, 'c');
+    for (int64_t i = 0; i < kBlock0Rows; ++i) {
+      const std::string val = (i == 0) ? "" : "a";
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(val))}))
+              .GetStatus());
+    }
+    for (int64_t i = kBlock0Rows; i < kBlock0Rows + 64; ++i) {
+      const std::string val = (i % 2 == 0) ? "" : c_val;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(val))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "t_ne_min"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_ne_min"));
+  std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_GT(tlcs->BlockCount(), 1U);
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<const std::vector<TlcsFile::VarcharBlockBound>>, bounds,
+      tlcs->GetOrComputeVarcharBlockBounds(1, schema));
+
+  ASSERT_NE(bounds, nullptr);
+  ASSERT_GE(bounds->size(), 2U);
+  const TlcsFile::VarcharBlockBound& b1 = (*bounds)[1];
+  ASSERT_TRUE(b1.has_nonempty_min);
+  const std::string_view ne(b1.nonempty_min_prefix.data(), b1.nonempty_min_len);
+  EXPECT_EQ(ne, std::string(24, 'c'));
+  EXPECT_TRUE(b1.nonempty_min_truncated);
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

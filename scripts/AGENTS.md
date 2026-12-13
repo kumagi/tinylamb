@@ -19,6 +19,13 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   forced memory reservations (`ReserveForced`/`AddForced`), full result
   materialization (`Collect`), and eager row reads (`ReadAllRows` /
   `ReadAllPositioned`); `python3 scripts/check_ooc_invariants.py` must exit 0.
+- `check_overfit_invariants.py` — overfit ratchet lint (`overfit.md` §8.4).
+  Freezes per-file upper bounds across `plan/`, `executor/`, and `query/` on
+  sequential `TryExecute*` fast paths, benchmark vocabulary/magic prefixes in
+  string literals (`__tpcds_`, `store_sales`, `lineitem`, …), exact whole-query
+  shape arity checks (`Sources().size() == 11`, …), and inline row-count magic
+  thresholds (`>= 10000`); `python3 scripts/check_overfit_invariants.py` must
+  exit 0.
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory

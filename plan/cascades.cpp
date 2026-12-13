@@ -889,7 +889,7 @@ bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
   }
   const Column& lcol = lf->second.GetColumn(static_cast<size_t>(lo));
   const Column& rcol = rf->second.GetColumn(static_cast<size_t>(ro));
-  return lcol.Type() != rcol.Type() ||
+  return lcol.Type() != rcol.Type() || lcol.IsInterval() != rcol.IsInterval() ||
          lcol.GetCollation() != rcol.GetCollation();
 }
 
@@ -3478,17 +3478,21 @@ bool PlannerComparisonTypesCompatible(const Memo& memo, const ColumnName& col,
   if (!col_type.has_value()) {
     return true;
   }
-  if (*col_type == constant.type) {
-    if (constant.IsInterval()) {
-      const auto& schemas = memo.GetTableSchemas();
-      const auto it = schemas.find(col.schema);
-      if (it != schemas.end()) {
-        const int off = it->second.Offset(ColumnName("", col.name));
-        if (off >= 0) {
-          return it->second.GetColumn(static_cast<size_t>(off)).IsInterval();
-        }
+  bool col_is_interval = false;
+  if (!col.schema.empty()) {
+    const auto& schemas = memo.GetTableSchemas();
+    if (const auto it = schemas.find(col.schema); it != schemas.end()) {
+      const int off = it->second.Offset(ColumnName("", col.name));
+      if (off >= 0) {
+        col_is_interval =
+            it->second.GetColumn(static_cast<size_t>(off)).IsInterval();
       }
     }
+  }
+  if (col_is_interval != constant.IsInterval()) {
+    return false;
+  }
+  if (*col_type == constant.type) {
     return true;
   }
   const bool col_num =
@@ -3499,14 +3503,22 @@ bool PlannerComparisonTypesCompatible(const Memo& memo, const ColumnName& col,
 }
 
 bool SchemaFreePlannerExprSafe(  // NOLINT(misc-no-recursion)
-    const Memo& memo, const Expression& expression) {
+    const Memo& memo, const Expression& expression,
+    bool require_boolean = false) {
   if (!expression) {
     return false;
   }
   switch (expression->Type()) {
-    case TypeTag::kConstantValue:
+    case TypeTag::kConstantValue: {
+      if (!require_boolean) {
+        return true;
+      }
+      const Value& v = expression->AsConstantValue().GetValue();
+      return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                            (v.value.int_value == 0 || v.value.int_value == 1));
+    }
     case TypeTag::kColumnValue:
-      return true;
+      return !require_boolean;
     case TypeTag::kUnaryExp: {
       const auto& unary = expression->AsUnaryExpression();
       if (unary.Op() == UnaryOperation::kIsNull ||
@@ -3537,8 +3549,10 @@ bool SchemaFreePlannerExprSafe(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
         case BinaryOperation::kXor:
-          return SchemaFreePlannerExprSafe(memo, bin.Left()) &&
-                 SchemaFreePlannerExprSafe(memo, bin.Right());
+          return SchemaFreePlannerExprSafe(memo, bin.Left(),
+                                           /*require_boolean=*/true) &&
+                 SchemaFreePlannerExprSafe(memo, bin.Right(),
+                                           /*require_boolean=*/true);
         case BinaryOperation::kEquals:
         case BinaryOperation::kNotEquals:
         case BinaryOperation::kLessThan:
@@ -3918,7 +3932,8 @@ const RuleSet& RuleSet::Default() {
                         pos = i;
                       }
                     }
-                    if (!pos.has_value() || !(*bo)[*pos].expression) {
+                    if (!pos.has_value() || !(*bo)[*pos].expression ||
+                        !SafeToReduceEvaluationCount((*bo)[*pos].expression)) {
                       ok = false;
                       return node;
                     }
@@ -4154,7 +4169,8 @@ const RuleSet& RuleSet::Default() {
                         pos = i;
                       }
                     }
-                    if (!pos.has_value() || !(*bo)[*pos].expression) {
+                    if (!pos.has_value() || !(*bo)[*pos].expression ||
+                        !SafeToReduceEvaluationCount((*bo)[*pos].expression)) {
                       ok = false;
                       return node;
                     }
@@ -4409,7 +4425,7 @@ const RuleSet& RuleSet::Default() {
             const GroupId filtered = memo.EnsureDerivedGroup(
                 memo.Get(input).relations,
                 "sel-below-proj:" + GroupIdsTag({input}) +
-                    rewritten_predicate->ToString());
+                    ExpressionIdentity(rewritten_predicate));
             if (filtered == group || filtered == input) {
               continue;
             }
@@ -5363,7 +5379,7 @@ const RuleSet& RuleSet::Default() {
           const GroupId filtered_left = memo.EnsureDerivedGroup(
               memo.Get(bindings.at("left")).relations,
               "left-join-filter:" + GroupIdsTag({bindings.at("left")}) +
-                  pred->ToString());
+                  ExpressionIdentity(pred));
           if (filtered_left == bindings.at("left") || filtered_left == group) {
             return;
           }
@@ -5383,7 +5399,7 @@ const RuleSet& RuleSet::Default() {
               memo.Get(bindings.at("join")).relations,
               "left-join-filtered-join:" +
                   GroupIdsTag({bindings.at("join"), filtered_left}) +
-                  pred->ToString());
+                  ExpressionIdentity(pred));
           if (filtered_join == bindings.at("join") || filtered_join == group) {
             return;
           }
@@ -5989,7 +6005,7 @@ const RuleSet& RuleSet::Default() {
             const GroupId filtered = memo.EnsureDerivedGroup(
                 memo.Get(input_id).relations,
                 "filter-before-sort:" + GroupIdsTag({input_id}) +
-                    (*expression.predicate)->ToString());
+                    ExpressionIdentity(*expression.predicate));
             if (filtered == group || filtered == input_id) {
               continue;
             }

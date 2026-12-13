@@ -230,12 +230,19 @@ class TransactionWriteSet final {
     }
   };
 
+  struct DiskTombstone {
+    uint64_t offset{0};
+    bool uncounted_erase{false};
+  };
+
   std::vector<RowPosition> small_{};
   std::unordered_set<RowPosition> spill_{};
   std::vector<RowPosition> spill_tail_{};
   std::shared_ptr<SpillStore> spill_store_{};
   std::unique_ptr<SpillSegmentWriter> segment_writer_{};
   uint64_t spill_segment_id_{0};  // kInvalidSpillSegmentId
+  uint64_t flushed_bytes_{0};
+  std::unordered_map<RowPosition, DiskTombstone> disk_tombstones_{};
   ProcessMemoryCharge mem_charge_{MemoryPoolKind::kTx, 0, /*forced=*/false};
   size_t total_count_{0};
   bool spilled_{false};

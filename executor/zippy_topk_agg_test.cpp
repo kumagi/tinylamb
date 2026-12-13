@@ -244,5 +244,36 @@ TEST(ZippyTopKAggTest, EndToEndSqlTlcsParityAndActivation) {
   db->DeleteAll();
 }
 
+TEST(ZippyTopKAggTest, ColdZeroAndNullGroupsNeverCertifyUnderfilledTopK) {
+  ZippyTopKAggregator zero_cold;
+  zero_cold.AddSum(140, 5);
+  zero_cold.AddSum(330, 4);
+  zero_cold.AddSum(403, 0);
+
+  ZippyTopKAggregator null_cold;
+  null_cold.AddSum(140, 5);
+  null_cold.AddSum(330, 4);
+  null_cold.AddNullValKey(403);
+
+  std::vector<ZippyTopKAggregator::Entry> out;
+  EXPECT_FALSE(zero_cold.TryExtractExactTopK(3, &out));
+  EXPECT_FALSE(null_cold.TryExtractExactTopK(3, &out));
+
+  // Positive K=2 threshold (tau=4 > max_cold=0) remains safely certifiable.
+  ASSERT_TRUE(zero_cold.TryExtractExactTopK(2, &out));
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].key, 140);
+  EXPECT_EQ(out[0].agg, 5);
+  EXPECT_EQ(out[1].key, 330);
+  EXPECT_EQ(out[1].agg, 4);
+
+  ASSERT_TRUE(null_cold.TryExtractExactTopK(2, &out));
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].key, 140);
+  EXPECT_EQ(out[0].agg, 5);
+  EXPECT_EQ(out[1].key, 330);
+  EXPECT_EQ(out[1].agg, 4);
+}
+
 }  // namespace
 }  // namespace tinylamb::relational_detail::partitioned_detail

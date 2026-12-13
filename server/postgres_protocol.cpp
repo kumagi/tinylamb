@@ -1133,6 +1133,25 @@ StatusOr<std::string> BindSqlParameters(
   int block_comment_depth = 0;
   bool dollar_quote = false;
   std::string dollar_tag;
+  std::vector<bool> in_ordinal_clause_stack{false};
+  std::string prev_word;
+  auto is_unsigned_int_literal = [](std::string_view s) {
+    if (s.empty()) {
+      return false;
+    }
+    return std::ranges::all_of(s, [](char c) {
+      return std::isdigit(static_cast<unsigned char>(c)) != 0;
+    });
+  };
+  auto is_ordinal_clause_terminator = [](std::string_view word) {
+    static constexpr std::array<std::string_view, 23> kTerminators = {
+        "LIMIT",   "OFFSET",    "FETCH",     "FOR",       "WINDOW",  "HAVING",
+        "QUALIFY", "UNION",     "INTERSECT", "EXCEPT",    "SELECT",  "FROM",
+        "WHERE",   "INTO",      "VALUES",    "SET",       "ROWS",    "RANGE",
+        "GROUPS",  "PARTITION", "PRECEDING", "FOLLOWING", "CURRENT",
+    };
+    return std::ranges::find(kTerminators, word) != kTerminators.end();
+  };
   for (size_t i = 0; i < sql.size(); ++i) {
     const char ch = sql[i];
     if (line_comment) {
@@ -1274,6 +1293,7 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (ch == '\'') {
+      prev_word.clear();
       if (IsTripleQuoteStart(sql, i, '\'')) {
         triple_quote = '\'';
         if (!append_str("'''")) {
@@ -1289,6 +1309,7 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (ch == '"') {
+      prev_word.clear();
       if (IsTripleQuoteStart(sql, i, '"')) {
         triple_quote = '"';
         if (!append_str(R"(""")")) {
@@ -1304,6 +1325,7 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (ch == '`') {
+      prev_word.clear();
       if (!append_char(ch)) {
         return exceeded_limit();
       }
@@ -1314,6 +1336,7 @@ StatusOr<std::string> BindSqlParameters(
       // Check for dollar-quoted string: $$ or $tag$ (where tag starts with
       // [A-Za-z_] and continues with [A-Za-z0-9_]*).
       if (i + 1 < sql.size() && sql[i + 1] == '$') {
+        prev_word.clear();
         dollar_tag = "$$";
         dollar_quote = true;
         if (!append_str("$$")) {
@@ -1332,6 +1355,7 @@ StatusOr<std::string> BindSqlParameters(
           ++j;
         }
         if (j < sql.size() && sql[j] == '$') {
+          prev_word.clear();
           dollar_tag.assign(sql.substr(i, j - i + 1));
           dollar_quote = true;
           if (!append_str(dollar_tag)) {
@@ -1361,8 +1385,17 @@ StatusOr<std::string> BindSqlParameters(
                              "bind parameter index out of range");
         }
         const std::string& param_sql = rendered[idx - 1];
-        if (!out.empty() && out.back() == '-' && !param_sql.empty() &&
-            param_sql.front() == '-') {
+        if (in_ordinal_clause_stack.back() &&
+            is_unsigned_int_literal(param_sql)) {
+          // Wrap integer bind parameters in ORDER BY / GROUP BY so the
+          // frontend treats them as constant sort/group expressions rather
+          // than SELECT-list ordinals.
+          if (!append_str("CAST(") || !append_str(param_sql) ||
+              !append_str(" AS INT64)")) {
+            return exceeded_limit();
+          }
+        } else if (!out.empty() && out.back() == '-' && !param_sql.empty() &&
+                   param_sql.front() == '-') {
           // Break `-` + `-5` so parameter substitution never forms a `--`
           // SQL line comment delimiter.
           if (!append_char('(') || !append_str(param_sql) ||
@@ -1374,9 +1407,51 @@ StatusOr<std::string> BindSqlParameters(
             return exceeded_limit();
           }
         }
+        prev_word.clear();
         i = j - 1;
         continue;
       }
+    }
+    if (std::isalpha(static_cast<unsigned char>(ch)) != 0 || ch == '_') {
+      size_t end = i + 1;
+      while (end < sql.size() &&
+             (std::isalnum(static_cast<unsigned char>(sql[end])) != 0 ||
+              sql[end] == '_')) {
+        ++end;
+      }
+      const std::string_view token = sql.substr(i, end - i);
+      if (!append_str(token)) {
+        return exceeded_limit();
+      }
+      std::string upper;
+      upper.reserve(token.size());
+      for (const char c : token) {
+        upper.push_back(
+            static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+      }
+      if (upper == "BY" && (prev_word == "ORDER" || prev_word == "GROUP")) {
+        in_ordinal_clause_stack.back() = true;
+      } else if (in_ordinal_clause_stack.back() &&
+                 is_ordinal_clause_terminator(upper)) {
+        in_ordinal_clause_stack.back() = false;
+      }
+      prev_word = std::move(upper);
+      i = end - 1;
+      continue;
+    }
+    if (ch == '(') {
+      in_ordinal_clause_stack.push_back(false);
+      prev_word.clear();
+    } else if (ch == ')') {
+      if (in_ordinal_clause_stack.size() > 1) {
+        in_ordinal_clause_stack.pop_back();
+      }
+      prev_word.clear();
+    } else if (ch == ';') {
+      in_ordinal_clause_stack.back() = false;
+      prev_word.clear();
+    } else if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+      prev_word.clear();
     }
     if (!append_char(ch)) {
       return exceeded_limit();

@@ -150,6 +150,54 @@ TEST_F(PredictiveTranslationTest, HitsAndInvalidationParity) {
             Status::kNotExists);
 }
 
+TEST_F(PredictiveTranslationTest,
+       PredictedSlotDoesNotBreakLoadFuzzyCheckpointQuiescence) {
+  auto setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, p1,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  const page_id_t pid = p1->PageID();
+  ASSIGN_OR_ASSERT_FAIL(slot_t, slot, p1->Insert(setup, "persisted"));
+  p1.PageUnlock();
+  ASSERT_SUCCESS(setup.PreCommit());
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
+  const uint64_t hits_before = pm_->PredictiveTranslationHits();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref1, pm_->GetPage(pid, /*shared=*/true));
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref2, pm_->GetPage(pid, /*shared=*/true));
+  }
+  ASSERT_GT(pm_->PredictiveTranslationHits(), hits_before);
+
+  const Status load_status = pm_->LoadFuzzyCheckpoint(nullptr);
+
+  EXPECT_EQ(load_status, Status::kSuccess);
+  auto reader = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, reloaded, pm_->GetPage(pid, /*shared=*/true));
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, value, reloaded->Read(reader, slot));
+  EXPECT_EQ(value, "persisted");
+  reloaded.PageUnlock();
+  ASSERT_SUCCESS(reader.Abort());
+
+  auto aborted = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, temp_page,
+                        pm_->AllocateNewPage(aborted, PageType::kRowPage));
+  const page_id_t temp_pid = temp_page->PageID();
+  temp_page.PageUnlock();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, warm1,
+                          pm_->GetPage(temp_pid, /*shared=*/true));
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, warm2,
+                          pm_->GetPage(temp_pid, /*shared=*/true));
+  }
+  ASSERT_SUCCESS(aborted.Abort());
+  EXPECT_EQ(pm_->GetPage(temp_pid, /*shared=*/true).GetStatus(),
+            Status::kNotExists);
+  EXPECT_EQ(pm_->LoadFuzzyCheckpoint(nullptr), Status::kSuccess);
+}
+
 TEST_F(PredictiveTranslationTest, MicrobenchmarkHotLookup) {
   constexpr size_t kTotalPages = 8192;
   constexpr size_t kHotPages = 4096;

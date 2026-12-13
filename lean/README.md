@@ -21,7 +21,7 @@ cd lean
 ~/.elan/bin/lake build
 ```
 
-- 既定ターゲット群（`TinylambOpt`, `demo`, `CheckProofs`, `CheckAllGoals`, `flock`）に含まれる `CheckProofs` は、インポートされた `TinylambOpt.*` モジュールの定理（`theorem`）および `Prop` 型定義（`def`）を全件走査し、`sorryAx` を含む `{propext, Classical.choice, Quot.sound}` および Lean 標準決定手続き由来の `_native.native_decide.ax_*` / `_native.bv_decide.ax_*` 以外の公理に依存する宣言があれば失敗します。また走査件数が 0 件の場合（空のアンブレラ import 等）も失敗します。未 import の `TinylambOpt/` 配下モジュールの `sorry` 監査は `lean/scripts/verify_lean_goals.sh`（ステップ `[5/5]` の `lean/scripts/check_unimported_proofs.py`）が行います（なお `flock.*` モジュールは `CheckProofs`・`check_unimported_proofs.py` のいずれの対象にも含まれません）。各定理の保証範囲はその型と仮定で決まります。
+- 既定ターゲット群（`TinylambOpt`, `demo`, `CheckProofs`, `CheckAllGoals`, `flock`）に含まれる `CheckProofs` は、`CheckProofs.lean` の import 閉包内の `TinylambOpt.*` モジュールについて、定理（`theorem`）・`Prop` 型定義（`def`）および `axiom` / `opaque` / `inductive` 宣言を走査し、`sorryAx` を含む `{propext, Classical.choice, Quot.sound}` および Lean 標準決定手続き由来の `_native.native_decide.ax_*` / `_native.bv_decide.ax_*` 以外の公理に依存する宣言（または想定外の `axiom` 宣言）があれば失敗します。また走査件数が 0 件の場合（空のアンブレラ import 等）も失敗します。`CheckAllGoals` は `CheckAllGoals.lean` の import 閉包内にある `ResearchGoals` / `ProposedGoals` の `…Goal` 網羅と各 Goal 証明・反証定理の公理依存を検査します（`CheckProofs` 閉包外かつ `CheckAllGoals` 閉包内のみに含まれるモジュールの非 Goal 補助宣言は、Goal 証明から参照される場合に推移的に検査されます）。`CheckProofs.lean`・`CheckAllGoals.lean` のいずれの import 閉包にも含まれない未 import の `TinylambOpt/` 配下モジュールの宣言単位の公理・`sorry` 監査は `lean/scripts/verify_lean_goals.sh`（ステップ `[5/5]` の `lean/scripts/check_unimported_proofs.py`）が行います（なお `flock.*` モジュールはいずれの対象にも含まれません）。各定理の保証範囲はその型と仮定で決まります。
 - `CheckStorageExecutionProofs.lean`（`lean/scripts/verify_lean_goals.sh` が `lake env lean CheckStorageExecutionProofs.lean` として実行）は、圧縮・SQL 実行の固定 1,000 件の `Goal` すべてが証明または反証定理で覆われ、余分な公理に依存しないことを検査します。個別結果は [storage-execution-results](issues/research/storage-execution-results/README.md) にあります。
 - わざと誤った書き換えルールを `theorem` として書くと、コンパイルが通らず止まります。
 - **Elaborator 上限オプション方針（`maxHeartbeats` / `maxRecDepth`）**: 新規の証明では `set_option maxHeartbeats 0` や極端な `maxRecDepth` を付けず既定値を使い、追加の予算が必要な宣言に限って有限値を `set_option maxHeartbeats <N> in` 等で局所指定し理由を明記します。既存の生成・調査用モジュールに残るモジュール単位の `maxHeartbeats 0` / `maxRecDepth 10000` は後方互換のため許容しています（これらはエラボレータの計算上限でありカーネルの健全性や `CheckProofs` の公理検査は弱めませんが、非停止タクティクの早期検出のためリファクタリング時に段階的に引き締めます）。
@@ -138,7 +138,7 @@ example (groups : List (List (Option Int))) :
 
 命題・証明・モジュールは、扱う演算や保証する性質で命名します。測定日、対戦相手、ベンチマークのクエリ番号は調査記録の対応表で管理します。
 
-Lean で検証済みの各 C++ ルール・前処理パス・プロパティ導出には、直上に以下の統一コメントを付与しています：
+Lean で検証済みの各 C++ ルール・前処理パス・プロパティ導出には、直上に以下の統一コメントを付与しています（複数定理をまとめる `executor/detail/*proofs.hpp` 等では複数形 `// Lean proofs:` も使用します）：
 
 ```cpp
 // Lean proof: lean/TinylambOpt/<File>.lean (<theorem_names>)
@@ -149,5 +149,5 @@ Lean ファイル末尾の `C++ references` には、そのモデルや証明を
 全対応箇所はリポジトリルートから 1 コマンドで一覧できます：
 
 ```bash
-rg -n "Lean proof:" plan/ query/ expression/ executor/
+rg -n "Lean proofs?:" --glob '*.{hpp,cpp}'
 ```

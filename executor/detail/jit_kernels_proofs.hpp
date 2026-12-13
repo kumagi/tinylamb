@@ -10,7 +10,7 @@
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
-// JitKernels (511 files -> 100% connected)
+// JitKernels (504 cited files)
 // Lean proofs:
 // lean/TinylambOpt/ResearchProofs/JitKernels/BailoutPacketsLemmas.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/BailoutPackets_All.lean
@@ -316,7 +316,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/ParallelMoves_All.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/PlanePredicates_All.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/PredicatedStores_All.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BailoutPackets.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BailoutPackets_ColdReplayAtFirstFault.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BailoutPackets_CompactedBailoutOrdinal.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BailoutPackets_ErrorBitsSelectedOnly.lean
@@ -345,7 +344,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BytecodeStackMaps_StackMapLiveRegisterClosure.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BytecodeStackMaps_StackRecipeDedupExpand.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_BytecodeStackMaps_TerminalRangeOnlyRematerialization.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CivilTextGathers.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CivilTextGathers_CanonicalHourMinuteWideGather.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CivilTextGathers_FirstRowFormatCertificate.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CivilTextGathers_FixedOffsetRowSlice.lean
@@ -364,7 +362,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CodeReachability_SnapshotEvictionThenRootShrinks.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CodeReachability_StubOnlySpaceBudget.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_CodeReachability_UnrootedRecursionRefcount.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ConflictScatter.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ConflictScatter_CheckedScatterFromFinalExtrema.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ConflictScatter_DisjointWaveCommit.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ConflictScatter_LastLaneRmwSubstitution.lean
@@ -414,7 +411,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_DispatchTables_ShadowedArmDeletion.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_DispatchTables_SplitRangeAtVectorBoundary.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_DispatchTables_SplitTableAtHotBoundary.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ExcursionGuards.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_InListLowering_AdjacentIntegerIntervalReplacement.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_InListLowering_BiasedBitsetOutlier.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_InListLowering_CompositeAntiPredicateBooleanization.lean
@@ -424,7 +420,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_InListLowering_NullEntryFilterElision.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_InListLowering_SameCardinalityConstantSetCache.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_InListLowering_SkipColdResidualOnHotHit.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_NullWordFusion.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_NullWordFusion_BranchNullMaskMux.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_NullWordFusion_CoalesceNullIntersection.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_NullWordFusion_GatherWordIndexNarrowing.lean
@@ -451,7 +446,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ParallelMoves_ScratchOnHiddenDeoptEdge.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ParallelMoves_SourceSnapshotDeadStore.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_ParallelMoves_TwoCycleScratchRotation.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_PlanePredicates.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_PlanePredicates_BiasedResidualThreshold.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_PlanePredicates_CommonPlaneElision.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_PlanePredicates_DistinctMaskFromOr.lean
@@ -506,7 +500,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_TierInvestment_SameShapeBatchFusion.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_TierInvestment_SpecializeAtMaximumSuffixGain.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_TierInvestment_SuffixReturnTierUp.lean
-// lean/TinylambOpt/ResearchProofs/JitKernels/Proof_VersionDispatch.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_VersionDispatch_BitGuardImpliesWeaker.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_VersionDispatch_CanonicalGuardCodeKey.lean
 // lean/TinylambOpt/ResearchProofs/JitKernels/Proof_VersionDispatch_CommonBitsDetectDisjointness.lean

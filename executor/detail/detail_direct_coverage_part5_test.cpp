@@ -2022,10 +2022,8 @@ TEST(ExecutorDetailDirectPart5Test,
                      const std::vector<ColGroupKeySpec>& specs,
                      const std::vector<Expression>& fexprs) {
     ColumnarPredicateSet preds;
-    if (!CompilePredicatesFromExpressions(fexprs, {}, file, sc, sl, sc,
-                                          &preds)) {
-      return;
-    }
+    ASSERT_TRUE(
+        CompilePredicatesFromExpressions(fexprs, {}, file, sc, sl, sc, &preds));
     const ColumnarStageSchedule sched =
         BuildColumnarStageSchedule(sc, preds, specs, {});
     BlockDecodeScratch scratch;
@@ -2033,8 +2031,14 @@ TEST(ExecutorDetailDirectPart5Test,
                                                               nullptr);
     std::vector<uint32_t> cand_rows;
     uint64_t scanned = 0;
-    (void)DecodeAndFilterBlock(file, 0, sc, preds, sched, &scratch, &col_ptrs,
-                               &cand_rows, &scanned);
+    const StatusOr<bool> ok = DecodeAndFilterBlock(
+        file, 0, sc, preds, sched, &scratch, &col_ptrs, &cand_rows, &scanned);
+    ASSERT_TRUE(ok.HasValue());
+    EXPECT_EQ(ok.Value(), !cand_rows.empty());
+    EXPECT_LE(cand_rows.size(), scanned);
+    if (ok.Value()) {
+      EXPECT_GT(scanned, 0U);
+    }
   };
 
   auto cmp_i = [](std::string_view col, BinaryOperation op, int64_t v) {
@@ -2533,8 +2537,15 @@ TEST(ExecutorDetailDirectPart5Test,
     std::vector<const TlcsFile::DecodedColumnChunk*> col_ptrs(4, nullptr);
     std::vector<uint32_t> cand_rows;
     uint64_t scanned = 0;
-    (void)DecodeAndFilterBlock(*tlcs, 0, schema, preds, sched, &scratch,
-                               &col_ptrs, &cand_rows, &scanned);
+    const StatusOr<bool> ok =
+        DecodeAndFilterBlock(*tlcs, 0, schema, preds, sched, &scratch,
+                             &col_ptrs, &cand_rows, &scanned);
+    ASSERT_TRUE(ok.HasValue());
+    EXPECT_EQ(ok.Value(), !cand_rows.empty());
+    EXPECT_LE(cand_rows.size(), scanned);
+    if (ok.Value()) {
+      EXPECT_GT(scanned, 0U);
+    }
   };
 
   TypedFilterCompare cmp_an;
@@ -2868,8 +2879,15 @@ TEST(ExecutorDetailDirectPart5Test,
       std::vector<const TlcsFile::DecodedColumnChunk*> col_ptrs(4, nullptr);
       std::vector<uint32_t> cand_rows;
       uint64_t scanned = 0;
-      (void)DecodeAndFilterBlock(*tlcs, 0, schema, preds, sched, &scratch,
-                                 &col_ptrs, &cand_rows, &scanned);
+      const StatusOr<bool> ok =
+          DecodeAndFilterBlock(*tlcs, 0, schema, preds, sched, &scratch,
+                               &col_ptrs, &cand_rows, &scanned);
+      ASSERT_TRUE(ok.HasValue());
+      EXPECT_EQ(ok.Value(), !cand_rows.empty());
+      EXPECT_LE(cand_rows.size(), scanned);
+      if (ok.Value()) {
+        EXPECT_GT(scanned, 0U);
+      }
     };
 
     TypedFilterCompare cmp_sn_contains;
@@ -5198,6 +5216,69 @@ TEST(ExecutorDetailDirectPart5Test,
   }
 
   ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(ExecutorDetailDirectPart5Test,
+     EvaluateTypedConditionalOnRowOutOfBoundsReturnsNull) {
+  const Row narrow_row({Value(int64_t{5})});
+  relational_detail::TypedConditionalInput oob_left;
+  oob_left.condition.left = 2;
+  oob_left.condition.op = BinaryOperation::kEquals;
+  oob_left.condition.constant_payload = true;
+  oob_left.condition.int_constant = 5;
+  oob_left.then_int_constant = 1;
+  oob_left.result_type = ValueType::kInt64;
+
+  relational_detail::TypedConditionalInput oob_right;
+  oob_right.condition.left = 0;
+  oob_right.condition.right = 2;
+  oob_right.condition.op = BinaryOperation::kEquals;
+  oob_right.condition.constant_payload = false;
+  oob_right.then_int_constant = 1;
+  oob_right.result_type = ValueType::kInt64;
+
+  relational_detail::TypedConditionalInput oob_then;
+  oob_then.condition.left = 0;
+  oob_then.condition.op = BinaryOperation::kEquals;
+  oob_then.condition.constant_payload = true;
+  oob_then.condition.int_constant = 5;
+  oob_then.then_column = 3;
+  oob_then.result_type = ValueType::kInt64;
+
+  const Value r_left =
+      relational_detail::EvaluateTypedConditionalOnRow(oob_left, narrow_row);
+  const Value r_right =
+      relational_detail::EvaluateTypedConditionalOnRow(oob_right, narrow_row);
+  const Value r_then =
+      relational_detail::EvaluateTypedConditionalOnRow(oob_then, narrow_row);
+
+  EXPECT_TRUE(r_left.IsNull());
+  EXPECT_TRUE(r_right.IsNull());
+  EXPECT_TRUE(r_then.IsNull());
+}
+
+TEST(ExecutorDetailDirectPart5Test,
+     HasMixedKeySignednessChecksQualifiedColumnOver4096Rows) {
+  relational_detail::Relation left;
+  left.schema = Schema("t", {Column(ColumnName("t", "k"), ValueType::kInt64)});
+  left.uniform_cell_types = false;
+  for (int64_t i = 0; i < 4099; ++i) {
+    left.AddRow(Row({Value(i)}));
+  }
+  left.AddRow(Row({Value(int64_t{1}).WithUnsigned()}));
+
+  relational_detail::Relation right;
+  right.schema = Schema("u", {Column(ColumnName("u", "k"), ValueType::kInt64)});
+  right.uniform_cell_types = true;
+  right.AddRow(Row({Value(int64_t{1})}));
+
+  const std::vector<relational_detail::EqualityKey> keys{
+      {.left = 0, .right = 0}};
+
+  const bool mixed =
+      relational_detail::HasMixedKeySignednessOrType(left, right, keys);
+
+  EXPECT_TRUE(mixed);
 }
 
 }  // namespace

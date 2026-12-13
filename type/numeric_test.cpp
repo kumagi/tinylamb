@@ -251,6 +251,10 @@ TEST(Numeric128Test, ConversionsAndRescale) {
   EXPECT_EQ(from_d.Value().ToString(), "1.5");
   EXPECT_DOUBLE_EQ(from_d.Value().ToDouble(), 1.5);
 
+  const auto from_half = Numeric128::FromDouble(2.675, 38, 2);
+  ASSERT_TRUE(from_half.HasValue());
+  EXPECT_EQ(from_half.Value().ToString(), "2.68");
+
   const auto rescaled = MustParse("1.005", 10, 3).Rescale(10, 2);
   ASSERT_TRUE(rescaled.HasValue());
   EXPECT_EQ(rescaled.Value().ToString(), "1.01");

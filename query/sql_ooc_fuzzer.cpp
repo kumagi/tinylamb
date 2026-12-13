@@ -1416,7 +1416,8 @@ class OocSession {
   std::string OpCommit() {
     const Status st = ActiveContext().PreCommit();
     if (st != Status::kSuccess) {
-      if (injecting_ && TolerableUnderInjection(st.GetCode())) {
+      if ((injecting_ || TempCapped()) &&
+          TolerableUnderInjection(st.GetCode())) {
         return ResolveAmbiguousCommit(st);
       }
       return "PreCommit failed: " + ToString(st) + "\n";
@@ -1603,8 +1604,9 @@ class OocSession {
     }
     const Status st = db_->CompactTableToTlcs(ActiveContext(), t->name);
     if (st != Status::kSuccess) {
-      if ((injecting_ || TempCapped()) &&
-          TolerableUnderInjection(st.GetCode())) {
+      if (st.GetCode() == StatusCode::kNotImplemented ||
+          ((injecting_ || TempCapped()) &&
+           TolerableUnderInjection(st.GetCode()))) {
         Bump(&OocStats::tolerated_failures);
         DisarmAndDetect();
         return OpAbort("post-compact-failure abort");

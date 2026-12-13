@@ -3212,7 +3212,7 @@ Status AccumulateScalarChunkSlice(
           continue;
         }
         if (col.type == ValueType::kDouble) {
-          double sum = 0.0;
+          double sum = target->SlimDoubleTotal(0, a);
           int64_t nn = 0;
           if (col.encoding == ColumnarColumn::Encoding::kConstant) {
             if (!std::isfinite(col.const_double)) {
@@ -3228,7 +3228,9 @@ Status AccumulateScalarChunkSlice(
               }
               continue;
             }
-            sum = col.const_double * static_cast<double>(take);
+            for (size_t i = 0; i < take; ++i) {
+              sum += col.const_double;
+            }
             nn = static_cast<int64_t>(take);
           } else if (col.IsFlat() && !col.has_null) {
             const double* __restrict src = col.doubles.data() + lr_start;
@@ -3275,13 +3277,13 @@ Status AccumulateScalarChunkSlice(
             }
             continue;
           }
-          target->SlimDoubleTotal(0, a) += sum;
+          target->SlimDoubleTotal(0, a) = sum;
           target->SlimCount(0, a) += nn;
           continue;
         }
         // Uniform signed int64 column (SUM INT64 or AVG INT64).
         if (kind == SlimAggKind::kAvgDouble) {
-          double sum = 0.0;
+          double sum = target->SlimDoubleTotal(0, a);
           int64_t nn = 0;
           if (!col.has_null) {
             for (size_t i = 0; i < take; ++i) {
@@ -3297,7 +3299,7 @@ Status AccumulateScalarChunkSlice(
               }
             }
           }
-          target->SlimDoubleTotal(0, a) += sum;
+          target->SlimDoubleTotal(0, a) = sum;
           target->SlimCount(0, a) += nn;
           continue;
         }
@@ -3339,7 +3341,7 @@ Status AccumulateScalarChunkSlice(
           expr_ok = false;
           break;
         }
-        double sum = 0.0;
+        double sum = target->SlimDoubleTotal(0, a);
         int64_t nn = 0;
         if (!item.coalesce_double) {
           for (size_t i = 0; i < sub; ++i) {
@@ -3362,7 +3364,7 @@ Status AccumulateScalarChunkSlice(
               }
             }
           } else {
-            target->SlimDoubleTotal(0, a) += sum;
+            target->SlimDoubleTotal(0, a) = sum;
             target->SlimCount(0, a) += nn;
           }
         } else {
@@ -3406,7 +3408,7 @@ Status AccumulateScalarChunkSlice(
                 }
               }
             } else {
-              target->SlimDoubleTotal(0, a) += sum;
+              target->SlimDoubleTotal(0, a) = sum;
               target->SlimCount(0, a) += nn;
             }
           } else {
@@ -3526,7 +3528,8 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
   bool parallel_sum_int_safe = true;
   for (size_t a = 0; a < plan.slim_kinds.size(); ++a) {
     const SlimAggKind kind = plan.slim_kinds[a];
-    if (IsSlimDistinctKind(kind)) {
+    if (IsSlimDistinctKind(kind) || kind == SlimAggKind::kSumDouble ||
+        kind == SlimAggKind::kAvgDouble) {
       parallel_sum_int_safe = false;
       break;
     }
@@ -5493,7 +5496,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     }
     return Status::kSuccess;
   };
-  static const bool partition_disabled =
+  const bool partition_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_PARTITION_AGG") !=
       nullptr;
   const size_t partitions =
@@ -8147,7 +8150,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
     // A large finest set must not monopolize one worker while the small
     // rollup totals finish early. Schedule contiguous group ranges across
     // all sets, then concatenate each set in its original encounter order.
-    static const bool split_disabled =
+    const bool split_disabled =
         ::tinylamb::platform::GetEnv(
             "TINYLAMB_DISABLE_GROUPING_SET_EMIT_SPLIT") != nullptr;
     const size_t workers = split_disabled

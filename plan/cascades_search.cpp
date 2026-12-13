@@ -48,6 +48,9 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades.hpp"
+#include "plan/decision_trace.hpp"
+#include "plan/merge_join_plan.hpp"
+#include "plan/product_plan.hpp"
 #include "query/query_data.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -1291,6 +1294,25 @@ std::string PhysicalOperatorName(const Plan& plan) {
   return text.substr(begin, end == std::string::npos ? end : end - begin);
 }
 
+// A plain "Product" hides the build strategy, and a merge's key order
+// determines whether it avoids the requested sort. Do not dump child trees.
+std::string TraceOperator(const Plan& plan) {
+  try {
+    if (const auto* merge = dynamic_cast<const MergeJoinPlan*>(plan.get())) {
+      std::string text = PhysicalOperatorName(plan) + " by";
+      for (const auto& key : merge->LeftKeys()) text += " " + key.ToString();
+      return text;
+    }
+    if (dynamic_cast<const ProductPlan*>(plan.get())) return plan->ToString();
+    return PhysicalOperatorName(plan);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (...) {
+    // Even a losing candidate with a broken renderer must not stop selection.
+    return "unavailable";
+  }
+}
+
 }  // namespace
 
 bool SatisfiesOrderingCollation(const Plan& plan,
@@ -1565,6 +1587,9 @@ std::optional<BestPlan> SearchEngine::Optimize(
     const Implement& implement, const RuleContext& context) {
   const bool profile =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
+  AutomaticPlanTrace capture;
+  auto* trace = PlanDecisionTrace::Current();
+  const size_t first_decision = trace ? trace->Decisions().size() : 0;
   const auto explore_begin = std::chrono::steady_clock::now();
   Explore(root);
   // The memo is append-only, so a truncated exploration still yields a valid
@@ -1587,6 +1612,12 @@ std::optional<BestPlan> SearchEngine::Optimize(
   const auto lower_begin = std::chrono::steady_clock::now();
   std::optional<BestPlan> result =
       OptimizeGroup(root, properties, implement, context);
+  if (trace) {
+    trace->Finish({root, result.has_value(), BudgetExhausted(),
+                   ExploreLimitReached(), OptimizeLimitReached(),
+                   memo_.Degraded(), RuleFailureCount(), first_decision,
+                   trace->Decisions().size() - first_decision});
+  }
   if (OptimizeLimitReached()) {
     LOG(WARN) << "Cascades optimization step limit reached; returning best "
                  "plan from the explored subset";
@@ -1971,13 +2002,43 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
   std::optional<PlanAlternative> best_alt;
   bool best_shares_child_plan = false;
   bool any_child_cycle = false;
-  double best_score = std::numeric_limits<double>::infinity();
   const Group& memo_group = memo_.Get(group);
+  auto* trace = PlanDecisionTrace::Current();
+  auto* decision =
+      trace && !trace->Truncated()
+          ? trace->Begin(group, FormatPhysicalProperties(properties),
+                         memo_group.relations)
+          : nullptr;
+  const auto rejected = [&](size_t index, std::string_view reason,
+                            std::string_view rule = {}) {
+    if (decision && trace->Admit()) {
+      decision->candidates.push_back(
+          {.expression = index,
+           .rule = std::string(rule),
+           .physical = {},
+           .children = memo_group.expressions[index].children,
+           .rejection = std::string(reason)});
+    }
+  };
+  struct EvaluatedCandidate {
+    size_t expression_index{};
+    PlanAlternative alternative;
+    double cost{};
+    double nominal_score{};
+    std::array<double, 3> scenario_scores{};
+    double max_regret_ratio{1.0};
+    double max_regret_loss{0.0};
+    bool is_empty_op{false};
+    bool shares_child{false};
+    std::optional<size_t> trace_index{};
+  };
+  std::vector<EvaluatedCandidate> evaluated;
   for (size_t index = 0; index < memo_group.expressions.size(); ++index) {
     const LogicalExpression& expression = memo_group.expressions[index];
     std::vector<PhysicalProperties> child_properties =
         RequiredChildProperties(expression, properties);
     if (child_properties.size() != expression.children.size()) {
+      rejected(index, "child_property_mismatch");
       continue;
     }
     const bool topn_had_explicit_collation =
@@ -2068,6 +2129,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
           any_child_cycle = true;
         }
         if (!child_plan) {
+          rejected(index, child_cycle ? "cycle" : "no_child_plan");
           valid = false;
           break;
         }
@@ -2082,25 +2144,32 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
         child_cost = 0;
       }
       if (!std::isfinite(child_cost)) {
+        rejected(index, "nonfinite_child_cost");
         continue;
       }
 
       try {
-        for (PlanAlternative alternative : implement(
-                 group, memo_, expression, children, properties, context)) {
+        auto alternatives =
+            implement(group, memo_, expression, children, properties, context);
+        if (alternatives.empty()) rejected(index, "no_implementation");
+        for (PlanAlternative& alternative : alternatives) {
           if (!alternative.plan || !std::isfinite(alternative.local_cost)) {
+            rejected(index,
+                     alternative.plan ? "nonfinite_local_cost" : "null_plan",
+                     alternative.rule_name);
             continue;
           }
           const double cost = child_cost + alternative.local_cost;
           double score = cost;
+          const bool delivers_order =
+              !needs_ordering ||
+              (alternative.plan->IsOrderedBy(required_order, required_ascending,
+                                             properties.sort_nulls_first) &&
+               SatisfiesOrderingCollation(alternative.plan, properties));
           // Property-driven ordering decision (D6): alternatives that cannot
           // deliver the required ordering carry the sort the engine would have
           // to insert; the engine-side SortExecutor remains the safety net.
-          if (needs_ordering &&
-              (!alternative.plan->IsOrderedBy(required_order,
-                                              required_ascending,
-                                              properties.sort_nulls_first) ||
-               !SatisfiesOrderingCollation(alternative.plan, properties))) {
+          if (!delivers_order) {
             // The enforcer sorts this alternative's output.
             const double rows = std::isfinite(alternative.estimated_rows)
                                     ? std::max(0.0, alternative.estimated_rows)
@@ -2108,33 +2177,82 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
             score += rows * std::log2(std::max(2.0, rows));
           }
           if (!std::isfinite(cost) || !std::isfinite(score)) {
+            rejected(index, "nonfinite_score", alternative.rule_name);
             continue;
           }
-          if (!best || score < best_score ||
-              (score == best_score &&
-               expression.operation == LogicalOperator::kEmpty)) {
-            const bool shares_child =
-                std::ranges::any_of(children, [&](const BestPlan& child) {
-                  return child.plan == alternative.plan;
-                });
-            best_score = score;
-            best_shares_child_plan = shares_child;
-            best = BestPlan{.plan = alternative.plan,
-                            .cost = cost,
-                            .estimated_rows = alternative.estimated_rows,
-                            .group = group,
-                            .expression_index = index};
-            best_alt = std::move(alternative);
+          const double point_rows =
+              std::isfinite(alternative.estimated_rows)
+                  ? std::max(0.0, alternative.estimated_rows)
+                  : 0.0;
+          const double low_rows = (alternative.scenario_low_rows >= 0.0 &&
+                                   std::isfinite(alternative.scenario_low_rows))
+                                      ? alternative.scenario_low_rows
+                                      : point_rows;
+          const double high_rows =
+              (alternative.scenario_high_rows >= 0.0 &&
+               std::isfinite(alternative.scenario_high_rows))
+                  ? alternative.scenario_high_rows
+                  : point_rows;
+          const auto score_at_rows = [&](double scenario_rows,
+                                         bool is_nominal) -> double {
+            if (is_nominal) {
+              return score;
+            }
+            const double var_delta = alternative.variable_cost_per_output_row *
+                                     (scenario_rows - point_rows);
+            const double adj_local =
+                std::max(0.0, alternative.local_cost + var_delta);
+            double s_cost = child_cost + adj_local;
+            if (!delivers_order) {
+              s_cost += scenario_rows * std::log2(std::max(2.0, scenario_rows));
+              s_cost += EstimateMemorySpillCost(OperatorCostKind::kSort,
+                                                scenario_rows);
+            }
+            return std::isfinite(s_cost) ? s_cost : score;
+          };
+          const bool shares_child =
+              std::ranges::any_of(children, [&](const BestPlan& child) {
+                return child.plan == alternative.plan;
+              });
+          std::optional<size_t> trace_idx;
+          if (decision && trace->Admit()) {
+            trace_idx = decision->candidates.size();
+            decision->candidates.push_back(PlanCandidate{
+                .expression = index,
+                .rule = alternative.rule_name,
+                .physical = TraceOperator(alternative.plan),
+                .children = expression.children,
+                .rows = alternative.estimated_rows,
+                .local_cost = alternative.local_cost,
+                .child_cost = child_cost,
+                .score = score,
+                .rejection = {},
+                .provenance = alternative.cardinality_provenance,
+            });
           }
+          evaluated.push_back(EvaluatedCandidate{
+              .expression_index = index,
+              .alternative = std::move(alternative),
+              .cost = cost,
+              .nominal_score = score,
+              .scenario_scores = {score_at_rows(low_rows, false),
+                                  score_at_rows(point_rows, true),
+                                  score_at_rows(high_rows, false)},
+              .is_empty_op = (expression.operation == LogicalOperator::kEmpty),
+              .shares_child = shares_child,
+              .trace_index = trace_idx,
+          });
         }
       } catch (const std::bad_alloc&) {
         throw;
       } catch (const std::exception& e) {
+        rejected(index, "implementation_error");
         ++rule_failure_count_;
         LOG(WARN) << "Cascades implementation for '"
                   << static_cast<unsigned>(expression.operation)
                   << "' threw: " << e.what();
       } catch (...) {
+        rejected(index, "implementation_error");
         ++rule_failure_count_;
         LOG(WARN) << "Cascades implementation for '"
                   << static_cast<unsigned>(expression.operation)
@@ -2142,10 +2260,89 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
       }
     }
   }
-  if (best_alt) {
+  if (!evaluated.empty()) {
+    std::array<double, 3> best_in_scenario{
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity()};
+    double min_nominal_score = std::numeric_limits<double>::infinity();
+    for (const EvaluatedCandidate& cand : evaluated) {
+      min_nominal_score = std::min(min_nominal_score, cand.nominal_score);
+      for (size_t s = 0; s < 3; ++s) {
+        best_in_scenario[s] =
+            std::min(best_in_scenario[s], cand.scenario_scores[s]);
+      }
+    }
+    for (EvaluatedCandidate& cand : evaluated) {
+      double max_ratio = 1.0;
+      double max_loss = 0.0;
+      for (size_t s = 0; s < 3; ++s) {
+        const double b = best_in_scenario[s];
+        const double cs = cand.scenario_scores[s];
+        const double loss = std::max(0.0, cs - b);
+        const double ratio = (b > 0.0) ? std::max(1.0, cs / b) : 1.0;
+        max_ratio = std::max(max_ratio, ratio);
+        max_loss = std::max(max_loss, loss);
+      }
+      cand.max_regret_ratio = max_ratio;
+      cand.max_regret_loss = max_loss;
+      if (cand.trace_index.has_value() && decision != nullptr) {
+        PlanCandidate& tc = decision->candidates[*cand.trace_index];
+        tc.max_regret_ratio = max_ratio;
+        tc.max_regret_loss = max_loss;
+      }
+    }
+    const double nominal_cap =
+        min_nominal_score *
+        (1.0 + std::max(0.0, context.max_nominal_regret_overhead));
+    size_t winner_pos = 0;
+    for (size_t i = 1; i < evaluated.size(); ++i) {
+      const EvaluatedCandidate& cur = evaluated[i];
+      const EvaluatedCandidate& win = evaluated[winner_pos];
+      bool better = false;
+      if (context.enable_robust_selection) {
+        const bool cur_within = cur.nominal_score <= nominal_cap + 1e-9;
+        const bool win_within = win.nominal_score <= nominal_cap + 1e-9;
+        if (cur_within != win_within) {
+          better = cur_within;
+        } else if (std::abs(cur.max_regret_ratio - win.max_regret_ratio) >
+                   1e-9) {
+          better = cur.max_regret_ratio < win.max_regret_ratio;
+        } else if (std::abs(cur.max_regret_loss - win.max_regret_loss) > 1e-9) {
+          better = cur.max_regret_loss < win.max_regret_loss;
+        } else if (cur.nominal_score != win.nominal_score) {
+          better = cur.nominal_score < win.nominal_score;
+        } else {
+          better = cur.is_empty_op && !win.is_empty_op;
+        }
+      } else {
+        better = (cur.nominal_score < win.nominal_score) ||
+                 (cur.nominal_score == win.nominal_score && cur.is_empty_op &&
+                  !win.is_empty_op);
+      }
+      if (better) {
+        winner_pos = i;
+      }
+    }
+    EvaluatedCandidate& chosen = evaluated[winner_pos];
+    if (decision) {
+      if (chosen.trace_index.has_value()) {
+        decision->winner = *chosen.trace_index;
+      } else {
+        decision->winner.reset();
+      }
+    }
+    best_shares_child_plan = chosen.shares_child;
+    best = BestPlan{.plan = chosen.alternative.plan,
+                    .cost = chosen.cost,
+                    .estimated_rows = chosen.alternative.estimated_rows,
+                    .group = group,
+                    .expression_index = chosen.expression_index};
+    best_alt = std::move(chosen.alternative);
+  }
+  if (best_alt && !best_shares_child_plan) {
     AttachPlanExplainInfo(*best_alt, properties, context);
   }
-  static_cast<void>(best_shares_child_plan);
   optimizing_.erase(cache_key);
   if (any_child_cycle) {
     if (hit_cycle != nullptr) {

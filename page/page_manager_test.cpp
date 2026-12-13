@@ -36,6 +36,7 @@
 #include "common/encoder.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
@@ -54,6 +55,22 @@
 
 namespace tinylamb {
 namespace {
+
+void RemovePageManagerFiles(const std::string& prefix) {
+  std::ignore = std::remove((prefix + ".db").c_str());
+  std::ignore = std::remove((prefix + ".db.ckpt").c_str());
+  std::ignore = std::remove((prefix + ".db.ckpt.tmp").c_str());
+  std::ignore = std::remove((prefix + ".db.blocks").c_str());
+  std::ignore = std::remove((prefix + ".db.lsm").c_str());
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+    const std::string fname = entry.path().filename().string();
+    if (fname.starts_with(prefix + ".db.blocks.") ||
+        fname.starts_with(prefix + ".db.lsm.")) {
+      std::filesystem::remove(entry.path(), ec);
+    }
+  }
+}
 
 class PageManagerTest : public ::testing::Test {
  protected:
@@ -75,18 +92,7 @@ class PageManagerTest : public ::testing::Test {
     rm_.reset();
     logger_.reset();
     pm_.reset();
-    std::ignore = std::remove((prefix_ + ".db").c_str());
-    std::ignore = std::remove((prefix_ + ".db.ckpt").c_str());
-    std::ignore = std::remove((prefix_ + ".db.ckpt.tmp").c_str());
-    std::ignore = std::remove((prefix_ + ".db.blocks").c_str());
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
-      const std::string fname = entry.path().filename().string();
-      if (fname.starts_with(prefix_ + ".db.blocks.") ||
-          fname.starts_with(prefix_ + ".db.lsm.")) {
-        std::filesystem::remove(entry.path(), ec);
-      }
-    }
+    RemovePageManagerFiles(prefix_);
     RemoveLogAndSegments(prefix_ + ".log");
   }
 
@@ -2133,6 +2139,7 @@ TEST_F(PageManagerTest, AbortRowPageLinkUndoAdvancesLiveSeq) {
 TEST(PageManagerDurableWaiterTest,
      CheckpointWithoutWaiterFailsForPositiveWalLsn) {
   const std::string prefix = "pm_durable_waiter-" + RandomString();
+  const ScopeExit cleanup([&] { RemovePageManagerFiles(prefix); });
   {
     // Deliberately no SetDurableWaiter: this is the embedded-with-logger
     // misconfiguration the barrier must catch.
@@ -2148,12 +2155,12 @@ TEST(PageManagerDurableWaiterTest,
     // The snapshot must refuse to be written: durability cannot be proven.
     EXPECT_EQ(pm->WriteFuzzyCheckpoint(0), Status::kRuntimeError);
   }
-  std::ignore = std::remove((prefix + ".db").c_str());
 }
 
 TEST(PageManagerReplayLinkTest,
      ReplayCommittedSetRowPageLinksPersistsAcrossFuzzyCheckpoint) {
   const std::string prefix = "pm_replay_links-" + RandomString();
+  const ScopeExit cleanup([&] { RemovePageManagerFiles(prefix); });
   {
     auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
     ASSERT_TRUE(pm != nullptr);
@@ -2178,7 +2185,6 @@ TEST(PageManagerReplayLinkTest,
     EXPECT_EQ(p6->body.row_page.prev_page_id_, 5U);
     EXPECT_EQ(p6->body.row_page.committed_prev_page_id_, 5U);
   }
-  std::ignore = std::remove((prefix + ".db").c_str());
 }
 
 TEST(RowPageReservationTest, UpdateRowNoSpaceDoesNotMutateSlotTable) {
@@ -2361,27 +2367,14 @@ TEST_F(PageManagerTest, DestroyEvictedPageRemovesPageAndMissingBlockFails) {
   std::filesystem::remove(prefix_ + ".db.blocks", ec);
   for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
     const std::string fname = entry.path().filename().string();
-    if (fname.starts_with(prefix_ + ".db.blocks.")) {
+    if (fname == prefix_ + ".db.blocks" ||
+        fname.starts_with(prefix_ + ".db.blocks.")) {
       std::filesystem::remove(entry.path(), ec);
     }
   }
   auto reopened = PageManager::Create(prefix_ + ".db", 64, false).MoveValue();
   const Status load_st = reopened->LoadFuzzyCheckpoint(nullptr);
-  if (load_st == Status::kSuccess) {
-    bool saw_error = false;
-    for (size_t i = 1; i < pids.size(); ++i) {
-      auto res = reopened->GetPage(pids[i]);
-      if (!res.HasValue()) {
-        saw_error = true;
-        EXPECT_EQ(res.GetStatus(), Status::kCorrupt);
-      } else {
-        res.Value().PageUnlock();
-      }
-    }
-    EXPECT_TRUE(saw_error);
-  } else {
-    EXPECT_EQ(load_st, Status::kCorrupt);
-  }
+  EXPECT_EQ(load_st, Status::kCorrupt);
 }
 
 TEST_F(PageManagerTest, PageRefAndRowPageErrorAndFormatCoverage) {
@@ -2777,7 +2770,9 @@ TEST_F(PageManagerTest, OutOfLineStoreSweepsOrphanBlobSegmentsOnOpen) {
   EXPECT_TRUE(std::filesystem::exists(live_path));
   EXPECT_FALSE(std::filesystem::exists(orphan_path));
 
-  // No-checkpoint open (missing/empty .db) also sweeps orphan blob files.
+  // Missing/empty .db must NOT destructively sweep blob files during
+  // LoadFuzzyCheckpoint before recovery validates the WAL anchor; sweeping is
+  // deferred until after recovery succeeds.
   const std::string fresh_db = prefix_ + ".fresh.db";
   auto fresh_pm = PageManager::Create(fresh_db, 64, false).MoveValue();
   const std::string fresh_orphan =
@@ -2793,6 +2788,9 @@ TEST_F(PageManagerTest, OutOfLineStoreSweepsOrphanBlobSegmentsOnOpen) {
   ASSERT_SUCCESS(fresh_pm->LoadFuzzyCheckpoint(nullptr, &loaded));
 
   EXPECT_FALSE(loaded);
+  EXPECT_TRUE(std::filesystem::exists(fresh_orphan));
+
+  fresh_pm->GetOutOfLineStore().SweepOrphanSegments();
   EXPECT_FALSE(std::filesystem::exists(fresh_orphan));
   fresh_pm.reset();
   std::ignore = std::remove(fresh_db.c_str());
@@ -3073,6 +3071,103 @@ TEST_F(PageManagerTest,
   EXPECT_TRUE(ref->IsExclusivelyOwnedByCurrentThread());
   ref.PageUnlock();
   ASSERT_SUCCESS(tm_->Abort(t));
+}
+
+TEST_F(PageManagerTest, InlineCheckpointMergesImmutableAndCommittedTombstones) {
+  constexpr page_id_t kTreeId = 9901;
+  Transaction setup = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmInsert(setup, kTreeId, "k_del", "old_deleted"));
+  ASSERT_SUCCESS(pm_->LsmInsert(setup, kTreeId, "k_upd", "old_value"));
+  ASSERT_SUCCESS(pm_->LsmInsert(setup, kTreeId, "k_keep", "kept_value"));
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  pm_->FreezeLsmCommittedToImmutableForTest(kTreeId);
+
+  Transaction mutate = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmDelete(mutate, kTreeId, "k_del"));
+  ASSERT_SUCCESS(pm_->LsmUpdate(mutate, kTreeId, "k_upd", "new_value"));
+  ASSERT_SUCCESS(mutate.PreCommit());
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
+
+  Transaction reader = tm_->Begin();
+  const auto del_res = pm_->LsmRead(kTreeId, "k_del", &reader);
+  EXPECT_FALSE(del_res.HasValue());
+  EXPECT_EQ(del_res.GetStatus(), Status::kNotExists);
+
+  const auto upd_res = pm_->LsmRead(kTreeId, "k_upd", &reader);
+  ASSERT_TRUE(upd_res.HasValue());
+  EXPECT_EQ(upd_res.Value(), "new_value");
+
+  const auto keep_res = pm_->LsmRead(kTreeId, "k_keep", &reader);
+  ASSERT_TRUE(keep_res.HasValue());
+  EXPECT_EQ(keep_res.Value(), "kept_value");
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(PageManagerTest,
+       FailedApplyTransactionCommitPreservesDestroyedPageForAbortRollback) {
+  auto setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, evict_ref,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, destroy_ref,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  const page_id_t pid_evict = evict_ref->PageID();
+  const page_id_t pid_destroy = destroy_ref->PageID();
+  ASSERT_TRUE(evict_ref->Insert(setup, "evict-row").HasValue());
+  ASSIGN_OR_ASSERT_FAIL(slot_t, destroy_slot,
+                        destroy_ref->Insert(setup, "committed-row"));
+  evict_ref.PageUnlock();
+  destroy_ref.PageUnlock();
+  ASSERT_SUCCESS(setup.PreCommit());
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid_destroy));
+    ref.PageUnlock();
+  }
+  std::error_code ec;
+  bool truncated_blocks = false;
+  for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+    const std::string fname = entry.path().filename().string();
+    if (fname == prefix_ + ".db.blocks" ||
+        fname.starts_with(prefix_ + ".db.blocks.")) {
+      std::filesystem::resize_file(entry.path(), 0, ec);
+      ASSERT_FALSE(ec);
+      truncated_blocks = true;
+    }
+  }
+  ASSERT_TRUE(truncated_blocks);
+  auto txn = tm_->Begin();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid_destroy));
+    ASSERT_SUCCESS(pm_->DestroyPage(txn, ref.get()));
+    ref.PageUnlock();
+  }
+  LogRecord fail_rec(0, txn.ID(), LogType::kInsertRow);
+  fail_rec.pid = pid_evict;
+  fail_rec.slot = 1;
+  fail_rec.redo_data = "x";
+  LogRecord destroy_rec(0, txn.ID(), LogType::kSystemDestroyPage);
+  destroy_rec.pid = pid_destroy;
+  const std::vector<LogRecord> recs = {fail_rec, destroy_rec};
+
+  const Status commit_status =
+      pm_->ApplyTransactionCommit(txn.ID(), logger_->BufferedLSN(), recs);
+  const Status abort_status =
+      pm_->ApplyTransactionAbort(txn.ID(), {destroy_rec});
+
+  EXPECT_NE(commit_status, Status::kSuccess);
+  EXPECT_EQ(abort_status, Status::kSuccess);
+  auto reader = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, restored,
+                        pm_->GetPage(pid_destroy, /*shared=*/true));
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, row,
+                        restored->Read(reader, destroy_slot));
+  EXPECT_EQ(row, "committed-row");
+  restored.PageUnlock();
+  ASSERT_SUCCESS(reader.Abort());
+  ASSERT_SUCCESS(txn.Abort());
 }
 
 }  // namespace

@@ -16,6 +16,38 @@
 
 namespace tinylamb::execution_strategies {
 
+namespace {
+
+int64_t ClampToInt64(platform::Int128 v) noexcept {
+  constexpr auto kMin64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr auto kMax64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  if (v > kMax64) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (v < kMin64) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return static_cast<int64_t>(v);
+}
+
+platform::Int128 SaturatingAddInt128(platform::Int128 a,
+                                     platform::Int128 b) noexcept {
+  constexpr platform::Int128 kMax128 =
+      static_cast<platform::Int128>((~static_cast<platform::UInt128>(0)) >> 1);
+  constexpr platform::Int128 kMin128 = -kMax128 - 1;
+  if (b > 0 && a > kMax128 - b) {
+    return kMax128;
+  }
+  if (b < 0 && a < kMin128 - b) {
+    return kMin128;
+  }
+  return a + b;
+}
+
+}  // namespace
+
 // ============================================================================
 // 1. FrameIndexes
 // ============================================================================
@@ -894,11 +926,13 @@ std::vector<size_t> PatchedRangeFilter(
     const std::unordered_map<size_t, int64_t>& patches) {
   std::vector<size_t> out;
   for (size_t i = 0; i < deltas.size(); ++i) {
-    int64_t val = base + static_cast<int64_t>(deltas[i]);
+    platform::Int128 val = static_cast<platform::Int128>(base) +
+                           static_cast<platform::Int128>(deltas[i]);
     if (auto it = patches.find(i); it != patches.end()) {
-      val = it->second;
+      val = static_cast<platform::Int128>(it->second);
     }
-    if (lo <= val && val <= hi) {
+    if (static_cast<platform::Int128>(lo) <= val &&
+        val <= static_cast<platform::Int128>(hi)) {
       out.push_back(i);
     }
   }
@@ -940,17 +974,17 @@ int64_t OverlapDot(const std::vector<std::pair<int64_t, size_t>>& a,
 std::vector<int64_t> ApplyRangeEdits(
     std::vector<int64_t> xs,
     const std::vector<std::tuple<size_t, size_t, int64_t>>& edits) {
-  std::vector<int64_t> diff(xs.size() + 1, 0);
+  std::vector<platform::Int128> diff(xs.size() + 1, 0);
   for (const auto& [l, r, d] : edits) {
     if (l < r && l < xs.size()) {
-      diff[l] += d;
-      diff[std::min(r, xs.size())] -= d;
+      diff[l] += static_cast<platform::Int128>(d);
+      diff[std::min(r, xs.size())] -= static_cast<platform::Int128>(d);
     }
   }
-  int64_t acc = 0;
+  platform::Int128 acc = 0;
   for (size_t i = 0; i < xs.size(); ++i) {
     acc += diff[i];
-    xs[i] += acc;
+    xs[i] = ClampToInt64(static_cast<platform::Int128>(xs[i]) + acc);
   }
   return xs;
 }
@@ -986,12 +1020,13 @@ std::vector<int64_t> SecondDifferencesDecode(int64_t p0, int64_t p1,
   out.reserve(2 + d2.size());
   out.push_back(p0);
   out.push_back(p1);
-  int64_t prev = p1;
-  int64_t slope = p1 - p0;
+  platform::Int128 prev = p1;
+  platform::Int128 slope =
+      static_cast<platform::Int128>(p1) - static_cast<platform::Int128>(p0);
   for (int64_t dd : d2) {
-    slope += dd;
-    prev += slope;
-    out.push_back(prev);
+    slope = SaturatingAddInt128(slope, static_cast<platform::Int128>(dd));
+    prev = SaturatingAddInt128(prev, slope);
+    out.push_back(ClampToInt64(prev));
   }
   return out;
 }
@@ -1100,7 +1135,14 @@ KeyBag DeltaJoinBatch(const KeyBag& a, const KeyBag& b, const KeyBag& da,
     const int64_t bk = get(b, k);
     const int64_t dak = get(da, k);
     const int64_t dbk = get(db, k);
-    const int64_t d = (dak * bk) + (ak * dbk) + (dak * dbk);
+    const platform::Int128 t1 =
+        static_cast<platform::Int128>(dak) * static_cast<platform::Int128>(bk);
+    const platform::Int128 t2 =
+        static_cast<platform::Int128>(ak) * static_cast<platform::Int128>(dbk);
+    const platform::Int128 t3 =
+        static_cast<platform::Int128>(dak) * static_cast<platform::Int128>(dbk);
+    const int64_t d =
+        ClampToInt64(SaturatingAddInt128(SaturatingAddInt128(t1, t2), t3));
     if (d != 0) {
       delta[k] = d;
     }
@@ -1119,11 +1161,12 @@ KeyBag DeltaOuterPadding(const KeyBag& a, const KeyBag& b, const KeyBag& db) {
     if (ak == 0) {
       continue;
     }
-    const int64_t old_b = get(b, k);
-    const int64_t new_b = old_b + dbk;
-    const int64_t old_fan = std::max<int64_t>(1, old_b);
-    const int64_t new_fan = std::max<int64_t>(1, new_b);
-    const int64_t d = ak * (new_fan - old_fan);
+    const platform::Int128 old_b = get(b, k);
+    const platform::Int128 new_b = old_b + static_cast<platform::Int128>(dbk);
+    const platform::Int128 old_fan = std::max<platform::Int128>(1, old_b);
+    const platform::Int128 new_fan = std::max<platform::Int128>(1, new_b);
+    const int64_t d =
+        ClampToInt64(static_cast<platform::Int128>(ak) * (new_fan - old_fan));
     if (d != 0) {
       delta[k] = d;
     }
@@ -1500,9 +1543,12 @@ std::vector<int64_t> RankedJoinTopKSums(const std::vector<int64_t>& desc_a,
   if (k == 0 || desc_a.empty() || desc_b.empty()) {
     return out;
   }
-  out.reserve(std::min(k, desc_a.size() * desc_b.size()));
+  const platform::UInt128 total_pairs =
+      static_cast<platform::UInt128>(desc_a.size()) *
+      static_cast<platform::UInt128>(desc_b.size());
+  out.reserve(total_pairs < k ? static_cast<size_t>(total_pairs) : k);
   struct Node {
-    int64_t sum;
+    platform::Int128 sum;
     size_t i;
     size_t j;
     bool operator<(const Node& o) const noexcept { return sum < o.sum; }
@@ -1510,14 +1556,18 @@ std::vector<int64_t> RankedJoinTopKSums(const std::vector<int64_t>& desc_a,
   std::priority_queue<Node> pq;
   const size_t init_rows = std::min(k, desc_a.size());
   for (size_t i = 0; i < init_rows; ++i) {
-    pq.push(Node{.sum = desc_a[i] + desc_b[0], .i = i, .j = 0});
+    pq.push(Node{.sum = static_cast<platform::Int128>(desc_a[i]) +
+                        static_cast<platform::Int128>(desc_b[0]),
+                 .i = i,
+                 .j = 0});
   }
   while (!pq.empty() && out.size() < k) {
     Node cur = pq.top();
     pq.pop();
-    out.push_back(cur.sum);
+    out.push_back(ClampToInt64(cur.sum));
     if (cur.j + 1 < desc_b.size()) {
-      pq.push(Node{.sum = desc_a[cur.i] + desc_b[cur.j + 1],
+      pq.push(Node{.sum = static_cast<platform::Int128>(desc_a[cur.i]) +
+                          static_cast<platform::Int128>(desc_b[cur.j + 1]),
                    .i = cur.i,
                    .j = cur.j + 1});
     }

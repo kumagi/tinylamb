@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -44,11 +45,10 @@ bool CountQuoteParity(const char* ptr, std::size_t len, char quote) {
 // Parses one RFC-4180 record starting at `pos` into `fields` (using `scratch`
 // only when a quoted field contains escaped quotes). Advances `pos` to the
 // first byte of the next record (past '\n' or to `len`).
-void ParseOneRecord(const char* ptr, std::size_t len, std::size_t& pos,
-                    char delim, char quote,
-                    std::vector<std::string_view>& fields,
-                    std::string& scratch,
-                    std::vector<std::pair<std::size_t, std::size_t>>& scratch_spans) {
+void ParseOneRecord(
+    const char* ptr, std::size_t len, std::size_t& pos, char delim, char quote,
+    std::vector<std::string_view>& fields, std::string& scratch,
+    std::vector<std::pair<std::size_t, std::size_t>>& scratch_spans) {
   fields.clear();
   scratch.clear();
   scratch_spans.clear();
@@ -193,67 +193,28 @@ bool CsvRowView::ParseDouble(std::string_view field, double* out) {
   if (p == end) {
     return false;
   }
-  // Fast path for standard decimal numbers without exponent: [-+]?\d+(\.\d+)?
-  bool neg = false;
-  if (*p == '-') {
-    neg = true;
+  // std::from_chars rejects leading '+' and accepts inf/nan; allow only
+  // finite decimal floating-point syntax:
+  // [-+]?(digits(.digits)?|.digits)(e...)?
+  if (*p == '+') {
     ++p;
-  } else if (*p == '+') {
-    ++p;
-  }
-  if (p == end) {
-    return false;
-  }
-  uint64_t int_part = 0;
-  uint64_t frac_part = 0;
-  uint64_t frac_scale = 1;
-  int digits = 0;
-  bool fast_ok = true;
-  while (p < end && *p >= '0' && *p <= '9') {
-    if (digits < 18) {
-      int_part = (int_part * 10) + static_cast<uint64_t>(*p - '0');
-    } else {
-      fast_ok = false;
-      break;
+    if (p == end || !((*p >= '0' && *p <= '9') || *p == '.')) {
+      return false;
     }
-    ++digits;
-    ++p;
-  }
-  if (fast_ok && p < end && *p == '.') {
-    ++p;
-    while (p < end && *p >= '0' && *p <= '9') {
-      if (digits < 18 && frac_scale < 1000000000000000000ULL) {
-        frac_part = (frac_part * 10) + static_cast<uint64_t>(*p - '0');
-        frac_scale *= 10;
-      } else {
-        fast_ok = false;
-        break;
-      }
-      ++digits;
-      ++p;
+  } else if (*p == '-') {
+    if (p + 1 == end || !((p[1] >= '0' && p[1] <= '9') || p[1] == '.')) {
+      return false;
     }
-  }
-  if (fast_ok && p == end && digits > 0) {
-    double val =
-        static_cast<double>(int_part) +
-        (static_cast<double>(frac_part) / static_cast<double>(frac_scale));
-    *out = neg ? -val : val;
-    return true;
-  }
-  // Fallback for exponents / extreme precision.
-  std::string tmp(field);
-  char* str_end = nullptr;
-  const double v = std::strtod(tmp.c_str(), &str_end);
-  if (str_end == tmp.c_str()) {
+  } else if (!((*p >= '0' && *p <= '9') || *p == '.')) {
     return false;
   }
-  while (*str_end == ' ' || *str_end == '\t') {
-    ++str_end;
-  }
-  if (*str_end != '\0') {
+  double val = 0.0;
+  const auto [ptr, ec] =
+      std::from_chars(p, end, val, std::chars_format::general);
+  if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
     return false;
   }
-  *out = v;
+  *out = val;
   return true;
 }
 
@@ -279,7 +240,8 @@ void FusedCsvParser::ParseSequential(
 bool FusedCsvParser::ParseChunk(
     std::string_view data, std::size_t chunk_begin, std::size_t chunk_end,
     bool is_first_chunk, bool start_in_quote, const CsvParseOptions& options,
-    const std::function<void(const CsvRowView&)>& on_row) {
+    const std::function<void(const CsvRowView&)>& on_row,
+    std::size_t* out_first_record, std::size_t* out_end_pos) {
   const char* ptr = data.data();
   const std::size_t len = data.size();
   const char delim = options.delimiter;
@@ -293,9 +255,18 @@ bool FusedCsvParser::ParseChunk(
         (start > 0 && data[start - 1] != '\n')) {
       const auto lf = data.find('\n', start);
       if (lf == std::string_view::npos) {
+        if (out_first_record != nullptr) {
+          *out_first_record = chunk_end;
+        }
+        if (out_end_pos != nullptr) {
+          *out_end_pos = chunk_end;
+        }
         return false;
       }
       start = lf + 1;
+    }
+    if (out_first_record != nullptr) {
+      *out_first_record = start < chunk_end ? start : chunk_end;
     }
     std::vector<std::string_view> columns;
     while (start < chunk_end && start < len) {
@@ -313,15 +284,17 @@ bool FusedCsvParser::ParseChunk(
       }
       on_row(CsvRowView(columns.data(), columns.size()));
       if (lf == std::string_view::npos) {
+        start = len;
         break;
       }
       start = lf + 1;
     }
+    if (out_end_pos != nullptr) {
+      *out_end_pos = start;
+    }
     return false;
   }
 
-  // Compute exact quote parity over [chunk_begin, chunk_end) for O(T)
-  // reconciliation in the parallel driver.
   const bool parity =
       CountQuoteParity(ptr + chunk_begin, chunk_end - chunk_begin, quote);
 
@@ -339,30 +312,48 @@ bool FusedCsvParser::ParseChunk(
                      scratch_spans);
     }
   } else {
-    // Non-first chunk: find the first record starting in
+    // Non-first chunk: find the first candidate record starting in
     // [chunk_begin, chunk_end).
-    // If the byte immediately before chunk_begin is an unquoted '\n', then
-    // chunk_begin itself is the start of a new record. Note that '\n' != quote,
-    // so quote state at chunk_begin - 1 equals start_in_quote.
     if (chunk_begin == 0 || ptr[chunk_begin - 1] != '\n' || start_in_quote) {
-      bool in_q = start_in_quote;
-      while (pos < chunk_end) {
-        const char c = ptr[pos];
-        if (c == quote) {
-          in_q = !in_q;
-        } else if (c == '\n' && !in_q) {
-          ++pos;
-          break;
+      if (!start_in_quote) {
+        // Speculative seek: jump directly to the next '\n' without toggling
+        // quote parity on stray quotes in unquoted fields. Exact boundary
+        // reconciliation in ParseFused re-parses if chunk_begin actually
+        // landed inside a multi-line quoted field.
+        const void* nl = std::memchr(ptr + pos, '\n', chunk_end - pos);
+        if (nl == nullptr) {
+          pos = chunk_end;
+        } else {
+          pos =
+              static_cast<std::size_t>(static_cast<const char*>(nl) - ptr) + 1;
         }
-        ++pos;
+      } else {
+        bool in_q = true;
+        while (pos < chunk_end) {
+          const char c = ptr[pos];
+          if (c == quote) {
+            in_q = !in_q;
+          } else if (c == '\n' && !in_q) {
+            ++pos;
+            break;
+          }
+          ++pos;
+        }
       }
-      // If we hit chunk_end without crossing an unquoted '\n', then no record
-      // starts in [chunk_begin, chunk_end) — the entire chunk belongs to a
-      // record that started in an earlier chunk.
       if (pos >= chunk_end) {
+        if (out_first_record != nullptr) {
+          *out_first_record = chunk_end;
+        }
+        if (out_end_pos != nullptr) {
+          *out_end_pos = chunk_end;
+        }
         return parity;
       }
     }
+  }
+
+  if (out_first_record != nullptr) {
+    *out_first_record = pos;
   }
 
   while (pos < chunk_end && pos < len) {
@@ -372,7 +363,36 @@ bool FusedCsvParser::ParseChunk(
     }
   }
 
+  if (out_end_pos != nullptr) {
+    *out_end_pos = pos;
+  }
   return parity;
+}
+
+std::size_t FusedCsvParser::ParseChunkExact(
+    std::string_view data, std::size_t exact_start, std::size_t chunk_end,
+    const CsvParseOptions& options,
+    const std::function<void(const CsvRowView&)>& on_row) {
+  const char* ptr = data.data();
+  const std::size_t len = data.size();
+  const char delim = options.delimiter;
+  const char quote = options.quote;
+
+  std::size_t pos = exact_start;
+  std::vector<std::string_view> fields;
+  fields.reserve(32);
+  std::string scratch;
+  scratch.reserve(256);
+  std::vector<std::pair<std::size_t, std::size_t>> scratch_spans;
+  scratch_spans.reserve(32);
+
+  while (pos < chunk_end && pos < len) {
+    ParseOneRecord(ptr, len, pos, delim, quote, fields, scratch, scratch_spans);
+    if (!fields.empty()) {
+      on_row(CsvRowView(fields.data(), fields.size()));
+    }
+  }
+  return pos;
 }
 
 }  // namespace tinylamb

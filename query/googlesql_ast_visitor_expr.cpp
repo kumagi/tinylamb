@@ -679,26 +679,105 @@ UnnestArrayOfQuantifiedSubquery(  // NOLINT(misc-no-recursion)
   if (source == nullptr || source->kind != "TablePathExpression") {
     return nullptr;
   }
-  const GoogleSqlAstNode* unnest = source->Child("UnnestExpression");
+  const GoogleSqlAstNode* unnest = nullptr;
+  for (const auto& child : source->children) {
+    if (child->kind == "Location" || child->kind == "Alias") {
+      continue;
+    }
+    if (child->kind == "UnnestExpression" && unnest == nullptr) {
+      unnest = child.get();
+      continue;
+    }
+    return nullptr;
+  }
   if (unnest == nullptr) {
     return nullptr;
   }
-  if (source->Child("WithOffset") != nullptr ||
-      source->Child("WithOffsetClause") != nullptr) {
+  const GoogleSqlAstNode* expr_with_alias = nullptr;
+  for (const auto& child : unnest->children) {
+    if (child->kind == "Location") {
+      continue;
+    }
+    if (child->kind == "ExpressionWithOptAlias" && expr_with_alias == nullptr) {
+      expr_with_alias = child.get();
+      continue;
+    }
     return nullptr;
   }
-  const GoogleSqlAstNode* expr_with_alias =
-      unnest->Child("ExpressionWithOptAlias");
   if (expr_with_alias == nullptr) {
     return nullptr;
   }
+  const GoogleSqlAstNode* array_expr = nullptr;
   for (const auto& child : expr_with_alias->children) {
     if (child->kind != "Location" && child->kind != "Identifier" &&
         child->kind != "Alias") {
-      return child.get();
+      array_expr = child.get();
+      break;
     }
   }
-  return nullptr;
+  if (array_expr == nullptr) {
+    return nullptr;
+  }
+  std::string unnest_alias;
+  if (auto src_alias = Alias(*source);
+      src_alias.HasValue() && !src_alias.Value().empty()) {
+    unnest_alias = src_alias.MoveValue();
+  } else if (auto expr_alias = Alias(*expr_with_alias);
+             expr_alias.HasValue() && !expr_alias.Value().empty()) {
+    unnest_alias = expr_alias.MoveValue();
+  }
+
+  // Verify the single SELECT item projects the UNNEST element itself (either
+  // plain `*` or an unqualified reference to the UNNEST alias), not a constant
+  // or outer-scope column.
+  const GoogleSqlAstNode* select_col = select_list->children.front().get();
+  if (select_col == nullptr || select_col->kind != "SelectColumn") {
+    return nullptr;
+  }
+  const GoogleSqlAstNode* proj = nullptr;
+  for (const auto& child : select_col->children) {
+    if (child->kind == "Location" || child->kind == "Alias") {
+      continue;
+    }
+    if (proj != nullptr) {
+      return nullptr;
+    }
+    proj = child.get();
+  }
+  if (proj == nullptr) {
+    return nullptr;
+  }
+  if (proj->kind == "Star") {
+    for (const auto& child : proj->children) {
+      if (child->kind != "Location") {
+        return nullptr;
+      }
+    }
+    return array_expr;
+  }
+  if (unnest_alias.empty()) {
+    return nullptr;
+  }
+  std::string projected_name;
+  if (proj->kind == "PathExpression") {
+    auto parts_or = PathParts(*proj);
+    if (!parts_or.HasValue() || parts_or.Value().size() != 1) {
+      return nullptr;
+    }
+    projected_name = parts_or.MoveValue()[0];
+  } else if (proj->kind == "Identifier") {
+    auto id_or = Identifier(*proj);
+    if (!id_or.HasValue()) {
+      return nullptr;
+    }
+    projected_name = id_or.MoveValue();
+  } else {
+    return nullptr;
+  }
+  if (Lower(projected_name) != Lower(unnest_alias)) {
+    return nullptr;
+  }
+  return array_expr;
 }
 
 StatusOr<BinaryOperation> BinaryOp(std::string_view detail) {
@@ -878,9 +957,13 @@ Expression SubstituteUdfParameter(const std::string& path_name) {
 }
 Expression WrapIfBoolean(Expression expr, const GoogleSqlAstNode& node) {
   if (IsPredicateAstNode(node)) {
+    Expression is_not_null =
+        UnaryExpressionExp(expr, UnaryOperation::kIsNotNull);
     return CaseExpressionExp(
-        {{std::move(expr), ConstantValueExp(Value(std::string("true")))}},
-        ConstantValueExp(Value(std::string("false"))));
+        {{std::move(expr), ConstantValueExp(Value(std::string("true")))},
+         {std::move(is_not_null),
+          ConstantValueExp(Value(std::string("false")))}},
+        ConstantValueExp(Value()));
   }
   return expr;
 }
@@ -2181,6 +2264,7 @@ StatusOr<Expression> ExpandUdfCall(const std::string& name,
   if (arguments.size() < udf.parameters.size()) {
     for (size_t i = arguments.size(); i < udf.parameters.size(); ++i) {
       if (i < udf.default_values.size() && udf.default_values[i] != nullptr) {
+        const VisitSourceScope defining_source(udf.source_sql);
         ASSIGN_OR_RETURN(Expression, hv75693_0,
                          (VisitExpression(*udf.default_values[i])));
         arguments.push_back(std::move(hv75693_0));
@@ -2221,6 +2305,7 @@ StatusOr<Expression> ExpandUdfCall(const std::string& name,
       source.join_type = JoinType::kCross;
       source.query = std::move(inner);
       source.alias = "__udf_args";
+      const VisitSourceScope defining_source(udf.source_sql);
       ASSIGN_OR_RETURN(Expression, h_uda_body, (VisitExpression(*udf.body)));
       auto outer = std::make_shared<SelectStatement>(
           std::vector<NamedExpression>{
@@ -2242,6 +2327,7 @@ StatusOr<Expression> ExpandUdfCall(const std::string& name,
   t_udf_frames.push_back(frame);
   Expression result;
   Status st_udf = [&]() -> Status {
+    const VisitSourceScope defining_source(udf.source_sql);
     ASSIGN_OR_RETURN(Expression, h_tmp_2097, (VisitExpression(*udf.body)));
     result = std::move(h_tmp_2097);
     return Status::kSuccess;

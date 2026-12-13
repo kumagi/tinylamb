@@ -21,6 +21,7 @@
 
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -62,18 +63,11 @@ bool IdentifierEqualsCI(std::string_view left, std::string_view right) {
   return left.size() == right.size() &&
          std::equal(left.begin(), left.end(), right.begin(),
                     [](char lhs, char rhs) {
-                      return std::tolower(static_cast<unsigned char>(lhs)) ==
-                             std::tolower(static_cast<unsigned char>(rhs));
+                      return AsciiToLower(lhs) == AsciiToLower(rhs);
                     });
 }
 
-std::string AsciiLower(std::string_view s) {
-  std::string out(s);
-  for (char& ch : out) {
-    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  }
-  return out;
-}
+std::string AsciiLower(std::string_view s) { return AsciiToLower(s); }
 
 std::vector<Expression> SplitAndConjuncts(const Expression& expr) {
   std::vector<Expression> out;
@@ -5117,7 +5111,7 @@ bool RemapColumnsInExpr(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kAggregateExp: {
       const auto& a = expr->AsAggregateExpression();
-      if (a.HasWhereFilter() || a.NeedsGroupContext()) {
+      if (a.HasWhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy()) {
         return false;
       }
       Expression nc;
@@ -5125,7 +5119,13 @@ bool RemapColumnsInExpr(  // NOLINT(misc-no-recursion)
           !RemapColumnsInExpr(a.Child(), rels, cte_alias, col_map, &nc)) {
         return false;
       }
-      *out = AggregateExpressionExp(a.GetType(), std::move(nc), a.Distinct());
+      auto rebuilt = std::make_shared<AggregateExpression>(
+          a.GetType(), std::move(nc), a.Distinct());
+      rebuilt->SetNullHandling(a.GetNullHandling());
+      if (!a.ArrayElementSqlType().empty()) {
+        rebuilt->SetArrayElementSqlType(a.ArrayElementSqlType());
+      }
+      *out = std::move(rebuilt);
       return true;
     }
     default:
@@ -5166,7 +5166,7 @@ void CollectResolvedColsInExpr(  // NOLINT(misc-no-recursion)
       return;
     case TypeTag::kAggregateExp: {
       const auto& a = expr->AsAggregateExpression();
-      if (a.HasWhereFilter() || a.NeedsGroupContext()) {
+      if (a.HasWhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy()) {
         *ok = false;
         return;
       }
@@ -8097,7 +8097,153 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
       SelectStatement* grouped_target{nullptr};
       SelectStatement* union_target{nullptr};
       std::unordered_map<std::string, std::string> cols;  // low -> canon
+      std::unordered_map<std::string, Column> col_types;  // low -> Column
     };
+    auto resolve_leaf_col_type = [&](SelectStatement* leaf,
+                                     const ColumnName& cn,
+                                     Column* col_out) -> bool {
+      if (leaf == nullptr) {
+        return false;
+      }
+      const std::string nl = AsciiLower(cn.name);
+      const std::string sl = AsciiLower(cn.schema);
+      size_t hits = 0;
+      Column found;
+      for (const SelectSource& gs : leaf->Sources()) {
+        if (gs.query != nullptr || gs.table.empty()) {
+          continue;
+        }
+        const std::string gal = gs.alias.empty() ? gs.table : gs.alias;
+        if (!sl.empty() && sl != AsciiLower(gal) &&
+            sl != AsciiLower(gs.table)) {
+          continue;
+        }
+        StatusOr<std::shared_ptr<Table>> gt = ctx.GetTable(gs.table);
+        if (!gt.HasValue() || gt.Value() == nullptr) {
+          continue;
+        }
+        const Schema& gsc = gt.Value()->GetSchema();
+        for (size_t c = 0; c < gsc.ColumnCount(); ++c) {
+          if (AsciiLower(gsc.GetColumn(c).Name().name) == nl) {
+            found = gsc.GetColumn(c);
+            ++hits;
+            break;
+          }
+        }
+      }
+      if (hits != 1) {
+        return false;
+      }
+      *col_out = found;
+      return true;
+    };
+    auto populate_query_col_types =
+        [&](SelectStatement* q, std::unordered_map<std::string, Column>* out) {
+          if (q == nullptr) {
+            return;
+          }
+          if (q->UnionAll().empty() && q->GetSetOperationTree() == nullptr) {
+            for (const NamedExpression& ne : q->SelectList()) {
+              if (!ne.expression ||
+                  ne.expression->Type() != TypeTag::kColumnValue) {
+                continue;
+              }
+              const ColumnName& cn =
+                  ne.expression->AsColumnValue().GetColumnName();
+              const std::string nm = ne.name.empty() ? cn.name : ne.name;
+              if (nm.empty() || nm == "*") {
+                continue;
+              }
+              Column col;
+              if (resolve_leaf_col_type(q, cn, &col)) {
+                (*out)[AsciiLower(nm)] = col;
+              }
+            }
+            return;
+          }
+          std::vector<SelectStatement*> leaves;
+          auto collect_leaves = [&](auto& self, SelectStatement* s) -> bool {
+            if (s == nullptr) {
+              return false;
+            }
+            if (const auto& tree = s->GetSetOperationTree(); tree != nullptr) {
+              for (SetOperationKind k : tree->kinds) {
+                if (k != SetOperationKind::kUnionAll &&
+                    k != SetOperationKind::kUnion) {
+                  return false;
+                }
+              }
+              if (!self(self, tree->first.get())) {
+                return false;
+              }
+              for (const auto& br : tree->branches) {
+                if (!self(self, br.get())) {
+                  return false;
+                }
+              }
+              return true;
+            }
+            if (s->UnionAll().empty()) {
+              leaves.push_back(s);
+              return true;
+            }
+            for (auto k : s->SetOperationKinds()) {
+              if (k != SetOperationKind::kUnionAll &&
+                  k != SetOperationKind::kUnion) {
+                return false;
+              }
+            }
+            leaves.push_back(s);
+            for (const auto& br : s->UnionAll()) {
+              if (!self(self, br.get())) {
+                return false;
+              }
+            }
+            return true;
+          };
+          if (!collect_leaves(collect_leaves, q) || leaves.size() < 2) {
+            return;
+          }
+          const size_t n_cols = leaves[0]->SelectList().size();
+          for (SelectStatement* br : leaves) {
+            if (br->SelectList().size() != n_cols) {
+              return;
+            }
+          }
+          for (size_t ci = 0; ci < n_cols; ++ci) {
+            const NamedExpression& ne0 = leaves[0]->SelectList()[ci];
+            if (!ne0.expression ||
+                ne0.expression->Type() != TypeTag::kColumnValue) {
+              continue;
+            }
+            const ColumnName& cn0 =
+                ne0.expression->AsColumnValue().GetColumnName();
+            const std::string nm = ne0.name.empty() ? cn0.name : ne0.name;
+            if (nm.empty() || nm == "*") {
+              continue;
+            }
+            Column col0;
+            if (!resolve_leaf_col_type(leaves[0], cn0, &col0)) {
+              continue;
+            }
+            bool all_comparable = true;
+            for (size_t li = 1; li < leaves.size(); ++li) {
+              const Expression& be = leaves[li]->SelectList()[ci].expression;
+              Column col_li;
+              if (!be || be->Type() != TypeTag::kColumnValue ||
+                  !resolve_leaf_col_type(leaves[li],
+                                         be->AsColumnValue().GetColumnName(),
+                                         &col_li) ||
+                  !ComparableEquijoinColumns(col0, col_li)) {
+                all_comparable = false;
+                break;
+              }
+            }
+            if (all_comparable) {
+              (*out)[AsciiLower(nm)] = col0;
+            }
+          }
+        };
     std::vector<SrcMeta> metas(nsrc);
     for (size_t i = 0; i < nsrc; ++i) {
       const SelectSource& src = stmt->Sources()[i];
@@ -8126,6 +8272,7 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
             metas[i].cols[AsciiLower(nm)] = nm;
           }
         }
+        populate_query_col_types(q, &metas[i].col_types);
       } else if (!src.table.empty()) {
         auto cit = local_env.find(metas[i].table_low);
         if (cit != local_env.end() && cit->second != nullptr) {
@@ -8146,6 +8293,7 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
               metas[i].cols[AsciiLower(nm)] = nm;
             }
           }
+          populate_query_col_types(q, &metas[i].col_types);
         } else {
           StatusOr<std::shared_ptr<Table>> t = ctx.GetTable(src.table);
           if (t.HasValue() && t.Value() != nullptr) {
@@ -8153,7 +8301,9 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
             const Schema& sc = t.Value()->GetSchema();
             for (size_t c = 0; c < sc.ColumnCount(); ++c) {
               const std::string& cname = sc.GetColumn(c).Name().name;
-              metas[i].cols[AsciiLower(cname)] = cname;
+              const std::string clow = AsciiLower(cname);
+              metas[i].cols[clow] = cname;
+              metas[i].col_types[clow] = sc.GetColumn(c);
             }
           }
         }
@@ -8260,7 +8410,13 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
           std::string rc;
           if (resolve_col(l->AsColumnValue().GetColumnName(), &ls, &lc) &&
               resolve_col(r->AsColumnValue().GetColumnName(), &rs, &rc)) {
-            uf_union(get_node(ls, lc), get_node(rs, rc));
+            const auto ltit = metas[ls].col_types.find(lc);
+            const auto rtit = metas[rs].col_types.find(rc);
+            if (ltit != metas[ls].col_types.end() &&
+                rtit != metas[rs].col_types.end() &&
+                ComparableEquijoinColumns(ltit->second, rtit->second)) {
+              uf_union(get_node(ls, lc), get_node(rs, rc));
+            }
             continue;
           }
         }
@@ -8393,12 +8549,13 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
 
         // Collect all inner columns of `g` equal to `gk_cn` (including
         // equi-join partners inside `g->WhereClause()`).
-        auto resolve_g_col = [&](const ColumnName& cn,
-                                 ColumnName* out) -> bool {
+        auto resolve_g_col = [&](const ColumnName& cn, ColumnName* out,
+                                 Column* col_out = nullptr) -> bool {
           const std::string nl = AsciiLower(cn.name);
           const std::string sl = AsciiLower(cn.schema);
           size_t hits = 0;
           ColumnName found;
+          Column found_col;
           for (size_t gi = 0; gi < g->Sources().size(); ++gi) {
             if (g_tables[gi] == nullptr) {
               continue;
@@ -8413,6 +8570,7 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
             for (size_t c = 0; c < gsc.ColumnCount(); ++c) {
               if (AsciiLower(gsc.GetColumn(c).Name().name) == nl) {
                 found = ColumnName(gal, gsc.GetColumn(c).Name().name);
+                found_col = gsc.GetColumn(c);
                 ++hits;
                 break;
               }
@@ -8422,6 +8580,9 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
             return false;
           }
           *out = std::move(found);
+          if (col_out != nullptr) {
+            *col_out = found_col;
+          }
           return true;
         };
 
@@ -8463,8 +8624,13 @@ bool PushTransitiveGroupedSubqueryDimSemiFilter(SelectStatement* root,
                 r->Type() == TypeTag::kColumnValue) {
               ColumnName lcn;
               ColumnName rcn;
-              if (resolve_g_col(l->AsColumnValue().GetColumnName(), &lcn) &&
-                  resolve_g_col(r->AsColumnValue().GetColumnName(), &rcn)) {
+              Column lcol;
+              Column rcol;
+              if (resolve_g_col(l->AsColumnValue().GetColumnName(), &lcn,
+                                &lcol) &&
+                  resolve_g_col(r->AsColumnValue().GetColumnName(), &rcn,
+                                &rcol) &&
+                  ComparableEquijoinColumns(lcol, rcol)) {
                 auto same_col = [](const ColumnName& a, const ColumnName& b) {
                   return AsciiLower(a.schema) == AsciiLower(b.schema) &&
                          AsciiLower(a.name) == AsciiLower(b.name);

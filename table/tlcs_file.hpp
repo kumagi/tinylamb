@@ -687,9 +687,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const std::shared_ptr<const platform::MemoryMap>& mmap,
       bool* capacity_rejected = nullptr) const;
 
+  [[nodiscard]] bool MmapMatchesOpenedFile(
+      const platform::MemoryMap& mmap) const noexcept;
+
   std::string path_;
   int fd_{-1};
   uint64_t file_size_{0};
+  std::array<uint8_t, 72> header_bytes_{};
   uint32_t format_version_{kFormatVersion};
   std::atomic<uint64_t> layout_generation_{0};
   page_id_t first_pid_{0};

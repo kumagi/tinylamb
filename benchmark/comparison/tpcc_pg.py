@@ -110,7 +110,12 @@ def main():
         pg.close()
         for trial in range(1,a.trials+1):
             if trial>1:
-                stack.process.terminate(); stack.process.wait(timeout=30)
+                stack.process.terminate()
+                try:
+                    stack.process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    stack.process.kill()
+                    stack.process.wait()
                 db = stack.work/f'database-{trial}'; clone(a.fixture,db)
                 env={k:v for k,v in os.environ.items() if not k.startswith('TINYLAMB_')}
                 env.update(TINYLAMB_BUFFER_POOL_BYTES='536870912',TINYLAMB_QUERY_MEMORY_BYTES=str(256<<20),TINYLAMB_SERVER_METRICS='1')

@@ -2874,9 +2874,9 @@ TEST(PaxChunkCodecsTest, OptFsstCompressionAndRoundTrip) {
                        kAdjs[(i * 3) % 8] + " " + kNouns[(i * 5) % 8] +
                        " with extended warranty and standard packaging #" +
                        std::to_string((i * 13) % 500);
-    rows.emplace_back(std::vector<Value>{
-        Value(static_cast<int64_t>(i)), Value(std::move(path)),
-        Value(std::move(desc))});
+    rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(i)),
+                                         Value(std::move(path)),
+                                         Value(std::move(desc))});
   }
   const auto run = fuzz::MakeRun(rows, sc, 1);
 
@@ -2911,12 +2911,267 @@ TEST(PaxChunkCodecsTest, OptFsstCompressionAndRoundTrip) {
   }
 
   std::cout << "OPTFSST_BENCH legacy_bytes=" << legacy_bytes
-            << " opt_bytes=" << opt_bytes
-            << " ratio=" << (static_cast<double>(legacy_bytes) /
-                             static_cast<double>(opt_bytes))
+            << " opt_bytes=" << opt_bytes << " ratio="
+            << (static_cast<double>(legacy_bytes) /
+                static_cast<double>(opt_bytes))
             << "x legacy_ms=" << legacy_ms << " opt_ms=" << opt_ms
             << " speedup=" << (legacy_ms / std::max(opt_ms, 1e-6)) << "x\n";
   EXPECT_LT(opt_bytes, legacy_bytes);
+}
+
+TEST(PaxChunkCodecsTest, DeserializeRejectsWidenedAllColumnZoneMap) {
+  const Schema sc("azm_pin", {Column("k", ValueType::kInt64),
+                              Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(32);
+  for (int i = 0; i < 32; ++i) {
+    rows.emplace_back(
+        std::vector<Value>{Value(static_cast<int64_t>(1000 + i)),
+                           Value(static_cast<int64_t>(10 + (i % 11)))});
+  }
+  const auto run = fuzz::MakeRun(rows, sc, 1);
+  const auto built = PaxChunk::BuildFromSortedRun(run, sc, true);
+  ASSERT_TRUE(built.HasValue()) << built.GetStatus();
+  ASSERT_TRUE(built.Value().GetFooter().all_zm_present);
+
+  const std::vector<char>& orig = built.Value().Data();
+  ASSERT_GE(orig.size(), 12U);
+  const uint32_t footer_size =
+      (static_cast<uint32_t>(static_cast<uint8_t>(orig[orig.size() - 4]))
+       << 24) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(orig[orig.size() - 3]))
+       << 16) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(orig[orig.size() - 2]))
+       << 8) |
+      static_cast<uint32_t>(static_cast<uint8_t>(orig[orig.size() - 1]));
+  const size_t footer_off = orig.size() - 4 - footer_size;
+  std::vector<char> needle;
+  AppendBE64(needle, 1000);
+  AppendBE64(needle, 1031);
+  AppendBE64(needle, 10);
+  AppendBE64(needle, 20);
+  const auto found =
+      std::search(orig.begin() + static_cast<ptrdiff_t>(footer_off), orig.end(),
+                  needle.begin(), needle.end());
+  ASSERT_NE(found, orig.end());
+  const size_t v_azm_off =
+      static_cast<size_t>(std::distance(orig.begin(), found)) + 16;
+
+  auto write_be64 = [](std::vector<char>& buf, size_t off, uint64_t val) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      buf[off++] = static_cast<char>((val >> shift) & 0xFFU);
+    }
+  };
+
+  std::vector<char> widened = orig;
+  write_be64(widened, v_azm_off, 0);
+  write_be64(widened, v_azm_off + 8, 99);
+  fuzz::ResignChunkCrc(widened);
+  EXPECT_FALSE(PaxChunk::Deserialize(widened).HasValue());
+
+  std::vector<char> sentinel = orig;
+  write_be64(sentinel, v_azm_off, static_cast<uint64_t>(INT64_MIN));
+  write_be64(sentinel, v_azm_off + 8, static_cast<uint64_t>(INT64_MAX));
+  fuzz::ResignChunkCrc(sentinel);
+  EXPECT_FALSE(PaxChunk::Deserialize(sentinel).HasValue());
+
+  PaxChunk::Footer unvalidated_footer;
+  unvalidated_footer.row_group_count = 1;
+  unvalidated_footer.column_count = 1;
+  unvalidated_footer.row_counts = {4};
+  unvalidated_footer.all_zm_present = true;
+  unvalidated_footer.all_zone_mins = {INT64_MIN};
+  unvalidated_footer.all_zone_maxs = {INT64_MAX};
+  PaxChunk unvalidated_chunk({}, std::move(unvalidated_footer));
+  int64_t mn = 0;
+  int64_t mx = 0;
+  EXPECT_NE(unvalidated_chunk.ColumnMinMax(0, &mn, &mx), Status::kSuccess);
+}
+
+TEST(PaxChunkCodecsTest,
+     DecodeCascadeI64AllChecksFooterParamForTopkArithSparse) {
+  std::vector<char> topk;
+  AppendBE16(topk, 1);  // d = 1
+  AppendBE16(topk, 0);  // nexc = 0
+  AppendBE64(topk, 77);
+  for (int i = 1; i < 15; ++i) {
+    AppendBE64(topk, 0);
+  }
+  for (int i = 0; i < 15; ++i) {
+    AppendBE16(topk, 0);
+  }
+  topk.push_back(0);     // ischeme = kPlain
+  AppendBE32(topk, 0);   // iparam
+  topk.push_back(0x00);  // nibbles for 2 rows: codes 0, 0
+
+  std::vector<int64_t> out(2, -1);
+  ASSERT_TRUE(DecodeCascadeI64All(topk.data(), Scheme::kTopk, 0, 2,
+                                  topk.data() + topk.size(), out.data()));
+  EXPECT_EQ(out, (std::vector<int64_t>{77, 77}));
+  ASSERT_TRUE(DecodeCascadeI64All(topk.data(), Scheme::kTopk, 1, 2,
+                                  topk.data() + topk.size(), out.data()));
+  EXPECT_EQ(out, (std::vector<int64_t>{0, 0}));
+  EXPECT_EQ(Int64RegionAt(topk.data(), Scheme::kTopk, 1, 2, 0,
+                          topk.data() + topk.size()),
+            0);
+
+  std::vector<char> arith;
+  AppendBE64(arith, 100);  // a = 100
+  AppendBE64(arith, 5);    // d = 5
+  arith.push_back(0);      // ischeme = kPlain
+  AppendBE32(arith, 0);    // iparam
+  AppendBE16(arith, 0);    // nexc = 0
+  arith.push_back(static_cast<char>(0xC0));
+
+  ASSERT_TRUE(DecodeCascadeI64All(arith.data(), Scheme::kArith, 0, 2,
+                                  arith.data() + arith.size(), out.data()));
+  EXPECT_EQ(out, (std::vector<int64_t>{100, 105}));
+  ASSERT_TRUE(DecodeCascadeI64All(arith.data(), Scheme::kArith, 1, 2,
+                                  arith.data() + arith.size(), out.data()));
+  EXPECT_EQ(out, (std::vector<int64_t>{0, 0}));
+  EXPECT_EQ(Int64RegionAt(arith.data(), Scheme::kArith, 1, 2, 0,
+                          arith.data() + arith.size()),
+            0);
+
+  std::vector<char> sparse;
+  sparse.push_back(0);     // vs = kPlain
+  AppendBE32(sparse, 0);   // vprm
+  AppendBE32(sparse, 8);   // vlen
+  sparse.push_back(1);     // pos_bpv = 1
+  AppendBE32(sparse, 1);   // nnz = 1
+  AppendBE64(sparse, 0);   // FOR-BA pos base = 0
+  sparse.push_back(1);     // pos[0] = 1
+  AppendBE64(sparse, 55);  // val[0] = 55
+
+  ASSERT_TRUE(DecodeCascadeI64All(sparse.data(), Scheme::kSparse, 1, 2,
+                                  sparse.data() + sparse.size(), out.data()));
+  EXPECT_EQ(out, (std::vector<int64_t>{0, 55}));
+  ASSERT_TRUE(DecodeCascadeI64All(sparse.data(), Scheme::kSparse, 2, 2,
+                                  sparse.data() + sparse.size(), out.data()));
+  EXPECT_EQ(out, (std::vector<int64_t>{0, 0}));
+  EXPECT_EQ(Int64RegionAt(sparse.data(), Scheme::kSparse, 2, 2, 1,
+                          sparse.data() + sparse.size()),
+            0);
+}
+
+TEST(PaxChunkCodecsTest, TileDictFastPredicateMaskRespectsClampVerdict) {
+  std::vector<char> tile;
+  tile.push_back(3);  // d = 3 (w = 2 bits/row)
+  AppendBE64(tile, 10);
+  AppendBE64(tile, 20);
+  AppendBE64(tile, 30);
+  tile.push_back(0x1B);  // 4 rows with codes {0, 1, 2, 3}; code 3 clamps to 0
+  const auto chunk =
+      AuditSingleColumnChunk(Scheme::kTileDict, 4, std::move(tile), 0);
+
+  ReducePlan plan;
+  plan.op = AggOp::kMin;
+  plan.col = 0;
+  plan.preds.push_back(Predicate{.col = 0, .op = ScanOp::kGt, .lit = 5});
+  plan.preds.push_back(Predicate{.col = 0, .op = ScanOp::kLt, .lit = 100});
+  const auto result = ReduceColumn(chunk, plan);
+
+  ASSERT_TRUE(result.valid);
+  EXPECT_EQ(result.count, 3U);
+  EXPECT_EQ(result.min_val, 10);
+}
+
+TEST(PaxChunkCodecsTest, DeserializeRejectsCorruptedDeltaCompositeCheckpoints) {
+  const Schema sc("dc_ckpt", {Column("k", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(260);
+  for (int i = 0; i < 260; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(i * 7))});
+  }
+  const auto run = fuzz::MakeRun(rows, sc, 1);
+
+  for (const char* scheme_name : {"DELTAFOR", "DELTABITWEAVE", "DELTASIMD"}) {
+    ScopedEnvVar force("TINYLAMB_FORCE_SCHEME", scheme_name);
+    const auto built = PaxChunk::BuildFromSortedRun(run, sc, true);
+    ASSERT_TRUE(built.HasValue()) << scheme_name << ": " << built.GetStatus();
+    ASSERT_TRUE(PaxChunk::Deserialize(built.Value().Data()).HasValue())
+        << scheme_name;
+
+    const size_t off = built.Value().GetFooter().column_offsets[0];
+    std::vector<char> bad_mid = built.Value().Data();
+    ASSERT_LT(off + 10, bad_mid.size());
+    bad_mid[off + 10] ^= 0x01;  // flip a byte in checkpoint[1]
+    fuzz::ResignChunkCrc(bad_mid);
+    EXPECT_FALSE(PaxChunk::Deserialize(bad_mid).HasValue()) << scheme_name;
+
+    std::vector<char> bad_tail = built.Value().Data();
+    ASSERT_LT(off + 26, bad_tail.size());
+    bad_tail[off + 26] ^= 0x01;  // flip a byte in trailing checkpoint[3]
+    fuzz::ResignChunkCrc(bad_tail);
+    EXPECT_FALSE(PaxChunk::Deserialize(bad_tail).HasValue()) << scheme_name;
+  }
+}
+
+TEST(PaxChunkCodecsTest, ApproxCountDistinctClampsHugeHllEstimateWithoutUB) {
+  PaxChunk::Footer footer;
+  footer.row_group_count = 1;
+  footer.column_count = 1;
+  footer.row_counts = {1};
+  footer.hll_present = true;
+  footer.hll_sketches.assign(64, 63);
+  const PaxChunk chunk({}, std::move(footer));
+
+  const uint64_t est = ApproxCountDistinct(chunk, 0);
+
+  EXPECT_EQ(est, std::numeric_limits<uint64_t>::max());
+}
+
+TEST(PaxChunkCodecsTest, DeserializeRejectsForgedExtStatsAndOverflowNulls) {
+  const Schema sc("ext_validate", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)});
+  const int64_t big = (INT64_MAX / 2) + 100;
+  const auto run = fuzz::MakeRun(
+      {Row({Value(int64_t{1}), Value(big)}),
+       Row({Value(int64_t{2}), Value(big)}), Row({Value(int64_t{3}), Value()})},
+      sc, 1);
+  const auto built = PaxChunk::BuildFromSortedRun(run, sc, true);
+  ASSERT_TRUE(built.HasValue()) << built.GetStatus();
+  const auto& f = built.Value().GetFooter();
+  ASSERT_TRUE(f.col_stats_present);
+  ASSERT_TRUE(f.ext_stats_present);
+  ASSERT_EQ(f.col_sum_valid[1], 0U);
+  ASSERT_EQ(f.col_nulls[1], 1U);
+  ASSERT_EQ(f.col_modes[1], big);
+  ASSERT_EQ(f.col_mode_counts[1], 2U);
+
+  const std::vector<char>& orig = built.Value().Data();
+  ASSERT_GE(orig.size(), 4U);
+  const uint32_t footer_size = ReadBE32(orig.data() + orig.size() - 4);
+  ASSERT_LE(static_cast<size_t>(footer_size) + 4U, orig.size());
+  const size_t footer_off = orig.size() - 4U - static_cast<size_t>(footer_size);
+  std::vector<char> needle;
+  AppendBE64(needle, static_cast<uint64_t>(big));  // col_mins[1]
+  AppendBE64(needle, static_cast<uint64_t>(big));  // col_maxs[1]
+  AppendBE64(needle, 1U);                          // col_nulls[1]
+  AppendBE64(needle, static_cast<uint64_t>(big));  // col_modes[1]
+  AppendBE64(needle, 2U);                          // col_mode_counts[1]
+  const auto found =
+      std::search(orig.begin() + static_cast<ptrdiff_t>(footer_off), orig.end(),
+                  needle.begin(), needle.end());
+  ASSERT_NE(found, orig.end());
+  const size_t ext_off =
+      static_cast<size_t>(std::distance(orig.begin(), found));
+  auto write_be64 = [](std::vector<char>& buf, size_t off, uint64_t val) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      buf[off++] = static_cast<char>((val >> shift) & 0xFFU);
+    }
+  };
+
+  std::vector<char> forged_nulls = orig;
+  write_be64(forged_nulls, ext_off + 16, 0U);
+  fuzz::ResignChunkCrc(forged_nulls);
+
+  std::vector<char> forged_mode_count = orig;
+  write_be64(forged_mode_count, ext_off + 32, 999U);
+  fuzz::ResignChunkCrc(forged_mode_count);
+
+  EXPECT_FALSE(PaxChunk::Deserialize(forged_nulls).HasValue());
+  EXPECT_FALSE(PaxChunk::Deserialize(forged_mode_count).HasValue());
 }
 
 }  // namespace

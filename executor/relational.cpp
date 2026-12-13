@@ -45,6 +45,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/grouped_numeric_hash.hpp"
+#include "executor/detail/modular_agg_joins.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
@@ -78,6 +79,7 @@
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
+#include "plan/decision_trace.hpp"
 #include "plan/plan.hpp"
 #include "query/statement.hpp"
 #include "table/full_scan_iterator.hpp"
@@ -2022,12 +2024,187 @@ Status ValidateGroupedColumns(
   return Status::kSuccess;
 }
 
+bool BuildModularAggJoinCandidate(
+    TransactionContext& context, const SelectStatement& statement,
+    const relational_detail::CteMap& ctes,
+    relational_detail::ModularAggJoinQuery* out_query,
+    std::vector<SelectStatement::OrderByTerm>* out_tail_order,
+    std::shared_ptr<SelectStatement>* out_resolved) {
+  if (statement.Sources().size() < 2 || statement.Distinct() ||
+      statement.HasDistinctOn() || statement.Having() || statement.Qualify() ||
+      relational_detail::HasWindowFunctions(statement) ||
+      !statement.UnionAll().empty() ||
+      statement.GetSetOperationTree() != nullptr ||
+      relational_detail::StatementContainsVolatileFunction(statement) ||
+      relational_detail::ContainsQuery(statement.WhereClause()) ||
+      ContainsParameterSlot(statement.WhereClause())) {
+    return false;
+  }
+  out_query->sources.clear();
+  out_query->sources.reserve(statement.Sources().size());
+  std::vector<Column> combined_cols;
+  for (size_t si = 0; si < statement.Sources().size(); ++si) {
+    const SelectSource& s = statement.Sources()[si];
+    if (s.query != nullptr || s.unnest || s.is_lateral ||
+        s.sample.has_value() || !s.using_columns.empty() ||
+        s.from_nested_join || s.table.empty() || ctes.contains(s.table) ||
+        ctes.contains(AsciiToLower(s.table)) ||
+        relational_detail::ContainsQuery(s.join_condition) ||
+        ContainsParameterSlot(s.join_condition) ||
+        (si == 0 && s.join_condition) ||
+        (si > 0 && s.join_type != JoinType::kLeft &&
+         s.join_type != JoinType::kInner && s.join_type != JoinType::kCross)) {
+      return false;
+    }
+    StatusOr<std::shared_ptr<Table>> tbl_or = context.GetTable(s.table);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return false;
+    }
+    const std::string qualifier = s.alias.empty() ? s.table : s.alias;
+    if (std::ranges::any_of(out_query->sources, [&](const auto& prev) {
+          return IdentifierEquals(prev.qualifier, qualifier);
+        })) {
+      return false;
+    }
+    StatusOr<std::shared_ptr<TableStatistics>> stats_or =
+        context.GetStats(s.table);
+    Schema qualified_schema = qualifier.empty()
+                                  ? tbl_or.Value()->GetSchema()
+                                  : relational_detail::QualifySchema(
+                                        tbl_or.Value()->GetSchema(), qualifier);
+    for (slot_t ci = 0; ci < qualified_schema.ColumnCount(); ++ci) {
+      combined_cols.push_back(qualified_schema.GetColumn(ci));
+    }
+    out_query->sources.push_back(relational_detail::ModularJoinSourceDesc{
+        .table = tbl_or.MoveValue(),
+        .stats = stats_or.HasValue() ? stats_or.MoveValue() : nullptr,
+        .qualifier = qualifier,
+        .qualified_schema = std::move(qualified_schema),
+        .is_left_join = (si > 0 && s.join_type == JoinType::kLeft),
+        .join_condition = s.join_condition,
+    });
+  }
+  const Schema combined_schema("", std::move(combined_cols));
+  *out_resolved =
+      relational_detail::ResolveGroupingAliases(statement, combined_schema);
+  const SelectStatement& eff = *out_resolved ? **out_resolved : statement;
+  if (eff.SelectList().empty()) {
+    return false;
+  }
+  for (const NamedExpression& item : eff.SelectList()) {
+    if (!item.expression || item.star_modifiers != nullptr ||
+        relational_detail::ContainsQuery(item.expression) ||
+        ContainsParameterSlot(item.expression)) {
+      return false;
+    }
+  }
+  for (const Expression& g : eff.GroupBy()) {
+    if (!g || relational_detail::ContainsQuery(g) || ContainsParameterSlot(g)) {
+      return false;
+    }
+  }
+  *out_tail_order = eff.OrderBy();
+  for (auto& term : *out_tail_order) {
+    if (!term.expression || relational_detail::ContainsQuery(term.expression) ||
+        ContainsParameterSlot(term.expression)) {
+      return false;
+    }
+    if (term.expression->Type() == TypeTag::kConstantValue) {
+      if (term.ordinal_resolved) {
+        return false;
+      }
+      const Value& v = term.expression->AsConstantValue().GetValue();
+      if (v.type == ValueType::kInt64 && !v.IsNull() &&
+          v.value.int_value >= 1 &&
+          static_cast<size_t>(v.value.int_value) <= eff.SelectList().size()) {
+        continue;
+      }
+      return false;
+    }
+    size_t hits = 0;
+    size_t match_pos = eff.SelectList().size();
+    if (term.expression->Type() != TypeTag::kColumnValue) {
+      const std::string want = term.expression->ToString();
+      for (size_t pos = 0; pos < eff.SelectList().size(); ++pos) {
+        const Expression& item = eff.SelectList()[pos].expression;
+        if (item && item->ToString() == want) {
+          match_pos = pos;
+          ++hits;
+        }
+      }
+    } else {
+      const ColumnName& col = term.expression->AsColumnValue().GetColumnName();
+      if (!col.schema.empty()) {
+        for (size_t pos = 0; pos < eff.SelectList().size(); ++pos) {
+          const Expression& item = eff.SelectList()[pos].expression;
+          if (item && item->Type() == TypeTag::kColumnValue &&
+              IdentifierEquals(item->AsColumnValue().GetColumnName().schema,
+                               col.schema) &&
+              IdentifierEquals(item->AsColumnValue().GetColumnName().name,
+                               col.name)) {
+            match_pos = pos;
+            ++hits;
+          }
+        }
+      } else {
+        for (size_t pos = 0; pos < eff.SelectList().size(); ++pos) {
+          const NamedExpression& item = eff.SelectList()[pos];
+          if (!item.name.empty() && IdentifierEquals(item.name, col.name)) {
+            match_pos = pos;
+            ++hits;
+          }
+        }
+        if (hits == 0) {
+          for (size_t pos = 0; pos < eff.SelectList().size(); ++pos) {
+            const NamedExpression& item = eff.SelectList()[pos];
+            if (item.expression &&
+                item.expression->Type() == TypeTag::kColumnValue &&
+                IdentifierEquals(
+                    item.expression->AsColumnValue().GetColumnName().name,
+                    col.name)) {
+              match_pos = pos;
+              ++hits;
+            }
+          }
+        }
+      }
+    }
+    if (hits != 1) {
+      return false;
+    }
+    term.expression =
+        ConstantValueExp(Value(static_cast<int64_t>(match_pos + 1)));
+    term.ordinal_resolved = false;
+  }
+  out_query->where_clause = eff.WhereClause();
+  out_query->is_group_all = eff.IsGroupAll();
+  out_query->group_by.clear();
+  if (!eff.IsGroupAll()) {
+    out_query->group_by = eff.GroupBy();
+  }
+  out_query->select_list.clear();
+  out_query->select_list.reserve(eff.SelectList().size());
+  for (size_t si = 0; si < eff.SelectList().size(); ++si) {
+    const NamedExpression& item = eff.SelectList()[si];
+    out_query->select_list.emplace_back(
+        relational_detail::ProjectionName(item, si), item.expression);
+  }
+  return true;
+}
+
 }  // namespace
 
 StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     TransactionContext& context, const SelectStatement& statement,
     const Scope* outer, const CteMap& inherited_ctes,
     GroupedOutputSink* output_sink, bool columnar_output) {
+  AutomaticPlanTrace capture;
+  auto* trace = PlanDecisionTrace::Current();
+  const size_t invocation = trace ? trace->NextInvocation() : 0;
+  const ScopedTraceInvocation scoped_invocation(trace, invocation);
+  const auto record = [&](std::string_view path, bool taken) {
+    if (trace) trace->Route(invocation, path, taken ? "selected" : "declined");
+  };
   EnsureReusableProjections(context, context.execution_runtime());
   if (outer == nullptr) {
     if (ExecutionRuntime* runtime = context.execution_runtime();
@@ -2046,6 +2223,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       ASSIGN_OR_RETURN(Relation, trial,
                        ExecuteQuery(context, *prefix, nullptr, inherited_ctes,
                                     nullptr, columnar_output));
+      record("OrderedPrefixTrial", trial.TotalRows() == statement.Limit());
       if (trial.TotalRows() == statement.Limit()) {
         return trial;
       }
@@ -2053,18 +2231,21 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     ASSIGN_OR_RETURN(std::optional<Relation>, banded,
                      TryExecutePartitionBandedOrderByLimit(
                          context, statement, inherited_ctes, columnar_output));
+    record("TryExecutePartitionBandedOrderByLimit", banded.has_value());
     if (banded) {
       return std::move(*banded);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, lex_prefix,
                      TryExecuteLexicographicDimPrefixTopK(
                          context, statement, inherited_ctes, columnar_output));
+    record("TryExecuteLexicographicDimPrefixTopK", lex_prefix.has_value());
     if (lex_prefix) {
       return std::move(*lex_prefix);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, rollup_prefix,
                      TryExecuteRollupPartitionPrefixTopK(
                          context, statement, inherited_ctes, columnar_output));
+    record("TryExecuteRollupPartitionPrefixTopK", rollup_prefix.has_value());
     if (rollup_prefix) {
       return std::move(*rollup_prefix);
     }
@@ -2079,6 +2260,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     if (auto* runtime = context.execution_runtime()) {
       runtime->boundary_ms += ElapsedMs(boundary_begin);
     }
+    record("OptimizeDerivedBoundaries", optimized != nullptr);
     if (optimized) {
       return ExecuteQuery(context, *optimized, outer, inherited_ctes,
                           output_sink, columnar_output);
@@ -2088,124 +2270,148 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     ASSIGN_OR_RETURN(std::optional<Relation>, null_counts,
                      TryExecuteColumnarNullMaskScalarCounts(context, statement,
                                                             inherited_ctes));
+    record("TryExecuteColumnarNullMaskScalarCounts", null_counts.has_value());
     if (null_counts) {
       return std::move(*null_counts);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, multi_buckets,
                      TryExecuteMultiBucketScalarCrossJoin(context, statement,
                                                           inherited_ctes));
+    record("TryExecuteMultiBucketScalarCrossJoin", multi_buckets.has_value());
     if (multi_buckets) {
       return std::move(*multi_buckets);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, promo_ret_thresh,
                      TryExecutePromoReturnThresholdCounts(context, statement,
                                                           inherited_ctes));
+    record("TryExecutePromoReturnThresholdCounts",
+           promo_ret_thresh.has_value());
     if (promo_ret_thresh) {
       return std::move(*promo_ret_thresh);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, margin,
         TryExecuteYearlyMargin(context, statement, inherited_ctes));
+    record("TryExecuteYearlyMargin", margin.has_value());
     if (margin) {
       return std::move(*margin);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, mkt_share,
         TryExecuteMarketShareYearRoutes(context, statement, inherited_ctes));
+    record("TryExecuteMarketShareYearRoutes", mkt_share.has_value());
     if (mkt_share) {
       return std::move(*mkt_share);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, ord_fetch,
         TryExecuteOrderedFetchTopN(context, statement, inherited_ctes));
+    record("TryExecuteOrderedFetchTopN", ord_fetch.has_value());
     if (ord_fetch) {
       return std::move(*ord_fetch);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, surr_isect,
         TryExecuteSurrogateIntersectCount(context, statement, inherited_ctes));
+    record("TryExecuteSurrogateIntersectCount", surr_isect.has_value());
     if (surr_isect) {
       return std::move(*surr_isect);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, surr_pivot,
         TryExecuteSurrogateChannelPivot(context, statement, inherited_ctes));
+    record("TryExecuteSurrogateChannelPivot", surr_pivot.has_value());
     if (surr_pivot) {
       return std::move(*surr_pivot);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, two_pass_avg,
                      TryExecuteTwoPassGroupAvgThreshold(
                          context, statement, inherited_ctes, columnar_output));
+    record("TryExecuteTwoPassGroupAvgThreshold", two_pass_avg.has_value());
     if (two_pass_avg) {
       return std::move(*two_pass_avg);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, dir_buckets,
         TryExecuteDirectionBuckets(context, statement, inherited_ctes));
+    record("TryExecuteDirectionBuckets", dir_buckets.has_value());
     if (dir_buckets) {
       return std::move(*dir_buckets);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, retire_exists,
         TryExecuteRetireWitnessExists(context, statement, inherited_ctes));
+    record("TryExecuteRetireWitnessExists", retire_exists.has_value());
     if (retire_exists) {
       return std::move(*retire_exists);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, distinct_witness_pair,
         TryExecuteDistinctWitnessPairCount(context, statement, inherited_ctes));
+    record("TryExecuteDistinctWitnessPairCount",
+           distinct_witness_pair.has_value());
     if (distinct_witness_pair) {
       return std::move(*distinct_witness_pair);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, rebucket_hist,
         TryExecuteRebucketLeftJoinHist(context, statement, inherited_ctes));
+    record("TryExecuteRebucketLeftJoinHist", rebucket_hist.has_value());
     if (rebucket_hist) {
       return std::move(*rebucket_hist);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, rev_runs,
         TryExecuteContiguousRevenueRuns(context, statement, inherited_ctes));
+    record("TryExecuteContiguousRevenueRuns", rev_runs.has_value());
     if (rev_runs) {
       return std::move(*rev_runs);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, radix_cnt,
         TryExecuteRadixPacked2x32JoinCount(context, statement, inherited_ctes));
+    record("TryExecuteRadixPacked2x32JoinCount", radix_cnt.has_value());
     if (radix_cnt) {
       return std::move(*radix_cnt);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, posting_band_agg,
         TryExecutePostingBandJoinScalarAgg(context, statement, inherited_ctes));
+    record("TryExecutePostingBandJoinScalarAgg", posting_band_agg.has_value());
     if (posting_band_agg) {
       return std::move(*posting_band_agg);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, weighted_sum,
         TryExecuteFactLeftJoinWeightedSum(context, statement, inherited_ctes));
+    record("TryExecuteFactLeftJoinWeightedSum", weighted_sum.has_value());
     if (weighted_sum) {
       return std::move(*weighted_sum);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, mem_scalar_agg,
                      TryExecuteSingleTableMembershipScalarAgg(
                          context, statement, inherited_ctes));
+    record("TryExecuteSingleTableMembershipScalarAgg",
+           mem_scalar_agg.has_value());
     if (mem_scalar_agg) {
       return std::move(*mem_scalar_agg);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, pushed,
         TryPushGroupedCteJoins(context, statement, inherited_ctes));
+    record("TryPushGroupedCteJoins", pushed.has_value());
     if (pushed) {
       return std::move(*pushed);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, qcount,
                      TryExecuteQuotientGidDistinctSetOpCount(context, statement,
                                                              inherited_ctes));
+    record("TryExecuteQuotientGidDistinctSetOpCount", qcount.has_value());
     if (qcount) {
       return std::move(*qcount);
     }
   }
+  record("relational_fallback", true);
   CteMap ctes = inherited_ctes;
   // WITH entries live in an unordered map, so declaration order is lost;
   // execute them in dependency order (a CTE may reference earlier ones).
@@ -4764,6 +4970,33 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     return window_over_aggregate;
   }
 
+  // Modular LEFT JOIN multiplicity + equi-partitioned monotone threshold
+  // aggregation (overfit.md §6.1). Evaluates soundness and work-cost against
+  // the general join+aggregation path over any 2..N base tables without
+  // table-count ceilings or identifier matching.
+  if (outer == nullptr && output_sink == nullptr) {
+    relational_detail::ModularAggJoinQuery mod_query;
+    std::vector<SelectStatement::OrderByTerm> tail_order;
+    std::shared_ptr<SelectStatement> resolved_mod;
+    if (BuildModularAggJoinCandidate(context, statement, ctes, &mod_query,
+                                     &tail_order, &resolved_mod)) {
+      const SelectStatement& eff = resolved_mod ? *resolved_mod : statement;
+      ASSIGN_OR_RETURN(std::optional<Relation>, mod_rel,
+                       relational_detail::EvaluateAndExecuteModularAggJoin(
+                           context, mod_query));
+      record("ModularAggJoin", mod_rel.has_value());
+      if (mod_rel.has_value()) {
+        Relation out = std::move(*mod_rel);
+        if (!eff.OrderBy().empty()) {
+          SelectStatement tail(eff);
+          tail.SetOrderBy(std::move(tail_order));
+          RETURN_IF_FAIL(ApplyOrderBy(context, tail, &out, outer, ctes));
+        }
+        return LimitedRows(eff, std::move(out), &context, outer, &ctes);
+      }
+    }
+  }
+
   bool where_fully_applied = false;
   struct PostFusionHavingFilter {
     bool active{false};
@@ -5875,6 +6108,20 @@ Status RelationalExecutor::Initialize() {
   null_aware_anti_build_contains_null_ =
       runtime.null_aware_anti_build_contains_null;
   relation_spills_ = runtime.relation_spills;
+  if (auto* trace = PlanDecisionTrace::Current()) {
+    trace->RecordWork(ExecutionWorkSummary{
+        .invocation = trace->ActiveInvocation(),
+        .engine = "relational",
+        .output_rows = total_row_count_,
+        .scan_rows = scan_rows_,
+        .scan_values_decoded = scan_values_decoded_,
+        .join_comparisons = join_comparisons_,
+        .key_filter_rejected = key_filter_rejected_,
+        .spill_bytes_written = std::nullopt,
+        .peak_resident_bytes = std::nullopt,
+        .effective_dop = 1,
+    });
+  }
   initialized_ = true;
   return Status::kSuccess;
 }
@@ -6146,6 +6393,19 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
            << '\n';
   }
   WriteEstimatedPhysicalPlan(*context_, *effective, output, 2);
+  if (context_ != nullptr) {
+    relational_detail::ModularAggJoinQuery mod_query;
+    std::vector<SelectStatement::OrderByTerm> tail_order;
+    std::shared_ptr<SelectStatement> resolved_mod;
+    if (relational_detail::BuildModularAggJoinCandidate(
+            *context_, *effective, explain_ctes, &mod_query, &tail_order,
+            &resolved_mod)) {
+      const auto eval = relational_detail::InspectModularAggJoin(mod_query);
+      if (eval.profitable) {
+        output << "  ModularAggJoin [rule=" << eval.rule_name << "]\n";
+      }
+    }
+  }
   // A predicate that reaches the base scan or moves across a derived-table
   // boundary via OptimizeDerivedBoundaries is surfaced in EXPLAIN so the
   // displayed plan reflects the executable pushdown.

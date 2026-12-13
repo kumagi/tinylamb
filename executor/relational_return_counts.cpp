@@ -81,12 +81,6 @@ namespace tinylamb::relational_detail {
 StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD") !=
-      nullptr;
-  if (disabled) {
-    return std::optional<Relation>{};
-  }
   const auto& sources = statement.Sources();
   if (sources.size() != 11 || !statement.WithQueries().empty() ||
       !statement.UnionAll().empty() ||
@@ -97,6 +91,11 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       statement.Offset() != 0 || statement.GroupBy().size() != 3 ||
       statement.SelectList().size() != 6 || HasWindowFunctions(statement) ||
       StatementContainsVolatileFunction(statement)) {
+    return std::optional<Relation>{};
+  }
+
+  // A/B comparisons can change the override between two executions.
+  if (platform::GetEnv("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD")) {
     return std::optional<Relation>{};
   }
 

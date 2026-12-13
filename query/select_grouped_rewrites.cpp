@@ -3447,9 +3447,46 @@ bool CollapseSharedUniqueDimAcrossJoinedSubqueries(SelectStatement* outer,
   }
 
   // Build transitive column-equality graph over outer WHERE + INNER ON.
+  // Only add edges between columns whose types, signedness, text domain, and
+  // collation are identical: cross-type equalities (e.g. INT64 = DOUBLE = INT64
+  // rounding) and mixed-collation chains are not transitive.
   auto col_token = [](std::string_view schema, std::string_view col) {
     return LoweredStarName(schema) + "." + LoweredStarName(col);
   };
+  auto comparable_columns = [](const Column& a, const Column& b) noexcept {
+    return !a.IsInterval() && !b.IsInterval() && a.Type() == b.Type() &&
+           a.IsUnsigned() == b.IsUnsigned() &&
+           a.GetTextDomain() == b.GetTextDomain() &&
+           a.GetCollation() == b.GetCollation() &&
+           (a.Type() == ValueType::kInt64 || a.Type() == ValueType::kDate ||
+            a.Type() == ValueType::kDouble || a.Type() == ValueType::kVarChar);
+  };
+  std::unordered_map<std::string, Column> col_types;
+  for (const DeferredDimSite& site : sites) {
+    const Schema& dsc = site.dim_tbl->GetSchema();
+    for (const auto& [out_low, dim_col] : site.out_to_dim_col) {
+      const int doff = dsc.Offset(ColumnName("", dim_col));
+      if (doff >= 0) {
+        col_types.emplace(col_token(site.outer_alias, out_low),
+                          dsc.GetColumn(static_cast<size_t>(doff)));
+      }
+    }
+  }
+  for (const SelectSource& s : outer->Sources()) {
+    if (s.query != nullptr || s.table.empty()) {
+      continue;
+    }
+    StatusOr<std::shared_ptr<Table>> tbl = ctx.GetTable(s.table);
+    if (!tbl.HasValue() || tbl.Value() == nullptr) {
+      continue;
+    }
+    const std::string qualifier = s.alias.empty() ? s.table : s.alias;
+    const Schema& sc = tbl.Value()->GetSchema();
+    for (size_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+      const Column& col = sc.GetColumn(ci);
+      col_types.emplace(col_token(qualifier, col.Name().name), col);
+    }
+  }
   std::vector<Expression> outer_conjs = SplitConjuncts(outer->WhereClause());
   for (const SelectSource& s : outer->Sources()) {
     if (s.join_condition) {
@@ -3477,6 +3514,12 @@ bool CollapseSharedUniqueDimAcrossJoinedSubqueries(SelectStatement* outer,
     }
     const std::string lt = col_token(lc.schema, lc.name);
     const std::string rt = col_token(rc.schema, rc.name);
+    const auto ltit = col_types.find(lt);
+    const auto rtit = col_types.find(rt);
+    if (ltit == col_types.end() || rtit == col_types.end() ||
+        !comparable_columns(ltit->second, rtit->second)) {
+      continue;
+    }
     eq_adj[lt].push_back(rt);
     eq_adj[rt].push_back(lt);
   }
@@ -5051,38 +5094,47 @@ namespace {
 std::string CanonicalGroupedDerivedFingerprint(const SelectStatement& q) {
   std::string fp;
   fp.reserve(256);
-  fp += "S:";
-  for (const SelectSource& bs : q.Sources()) {
-    fp += bs.table;
-    fp += '/';
-    fp += bs.alias;
-    fp += '/';
-    fp += std::to_string(static_cast<int>(bs.join_type));
-    fp += '/';
-    if (bs.join_condition) {
-      fp += bs.join_condition->ToString();
-    }
+  const auto append_str = [&](std::string_view s) {
+    fp += std::to_string(s.size());
+    fp += ':';
+    fp += s;
     fp += ';';
+  };
+  const auto append_expr = [&](const Expression& e) {
+    if (!e) {
+      fp += "0:;";
+      return;
+    }
+    const std::string s = e->ToString();
+    fp += '1';
+    append_str(s);
+  };
+  fp += "S:";
+  fp += std::to_string(q.Sources().size());
+  fp += ':';
+  for (const SelectSource& bs : q.Sources()) {
+    append_str(bs.table);
+    append_str(bs.alias);
+    fp += std::to_string(static_cast<int>(bs.join_type));
+    fp += ';';
+    append_expr(bs.join_condition);
   }
   fp += "|W:";
-  if (q.WhereClause()) {
-    fp += q.WhereClause()->ToString();
-  }
+  append_expr(q.WhereClause());
   fp += "|G:";
+  fp += std::to_string(q.GroupBy().size());
+  fp += ':';
   for (const Expression& g : q.GroupBy()) {
-    fp += g->ToString();
-    fp += ',';
+    append_expr(g);
   }
   fp += "|H:";
-  if (q.Having()) {
-    fp += q.Having()->ToString();
-  }
+  append_expr(q.Having());
   fp += "|P:";
+  fp += std::to_string(q.SelectList().size());
+  fp += ':';
   for (const NamedExpression& item : q.SelectList()) {
-    fp += item.name;
-    fp += '=';
-    fp += item.expression->ToString();
-    fp += ',';
+    append_str(item.name);
+    append_expr(item.expression);
   }
   return fp;
 }

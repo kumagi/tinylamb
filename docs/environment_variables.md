@@ -156,6 +156,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_GROUPED_ROUTE` | Unset/default prefers the relational/grouped pipeline route for grouped statements; `=cascades` selects Cascades first. |
 | `TINYLAMB_RULE_STATS` | Presence-based: print Cascades rule application counters. |
 | `TINYLAMB_DEBUG_DUMP_MEMO` | Dump every Cascades memo group (tag, scan filter, expression fingerprints) to stderr after exploration. Diagnostic for D1 (one group, one meaning) violations. |
+| `TINYLAMB_PLAN_TRACE` | Presence at first use enables [plan decision JSON on stderr](cascades_optimizer.md#plan-decision-trace). Includes relation and column names. |
+| `TINYLAMB_PLAN_FUZZ_STRICT` | Presence makes `plan_quality_fuzzer_libfuzzer` stop on score or row-estimate changes under renaming and conjunct permutation. |
 | `TINYLAMB_PLAN_PROFILE` | Presence-based (any value, including `=0`, enables): prints plan-time profiling (rule wall time table, parse-subprocess and prepare-statement timings). |
 | `TINYLAMB_JOIN_CARD_DEBUG` | Prints per-key selectivity inputs and hash-join orientation candidates so a collapsed estimate or a wrong build side is visible. |
 | `TINYLAMB_FUSION_DEBUG` | Trace grouped-join fusion decisions. |

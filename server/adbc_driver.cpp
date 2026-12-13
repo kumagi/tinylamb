@@ -140,7 +140,7 @@ struct OutputColumn {
   ArrowType arrow_type;
 };
 
-ArrowType ArrowTypeFor(ValueType type, const Column* column) {
+ArrowType ArrowTypeFor(ValueType type, const Column* column, bool is_unsigned) {
   switch (type) {
     case ValueType::kNull:
       return NANOARROW_TYPE_NA;
@@ -148,8 +148,9 @@ ArrowType ArrowTypeFor(ValueType type, const Column* column) {
       if (column != nullptr && column->IsBool()) {
         return NANOARROW_TYPE_BOOL;
       }
-      return column != nullptr && column->IsUnsigned() ? NANOARROW_TYPE_UINT64
-                                                       : NANOARROW_TYPE_INT64;
+      return is_unsigned || (column != nullptr && column->IsUnsigned())
+                 ? NANOARROW_TYPE_UINT64
+                 : NANOARROW_TYPE_INT64;
     case ValueType::kDouble:
       return NANOARROW_TYPE_DOUBLE;
     case ValueType::kVarChar:
@@ -218,11 +219,19 @@ AdbcStatusCode SetResultSchema(StreamState& stream, const GoogleSqlAstNode& ast,
   }
   stream.columns.reserve(count);
   for (size_t i = 0; i < count; ++i) {
-    if (ast_names ||
-        ((i >= types.size() || types[i] == ValueType::kNull) &&
-         (i >= columns.size() || columns[i].Type() == ValueType::kNull))) {
-      // Some expressions have no declared type in the plan. Preserve their
-      // first batch for GetNext while reading its physical column types.
+    const Column* column =
+        !ast_names && i < columns.size() ? &columns[i] : nullptr;
+    ValueType type = column != nullptr ? column->Type() : ValueType::kNull;
+    if (type == ValueType::kNull && !ast_names && i < types.size()) {
+      type = types[i];
+    }
+    const bool may_need_batch_unsigned =
+        type == ValueType::kInt64 &&
+        (column == nullptr || (!column->IsBool() && !column->IsUnsigned()));
+    if (ast_names || type == ValueType::kNull || may_need_batch_unsigned) {
+      // Some expressions have no declared type or omit unsigned metadata in
+      // the plan (e.g. CAST(... AS UINT64) or MAX(u)). Preserve their first
+      // batch for GetNext while reading its physical column types and flags.
       auto& first_batch = stream.first_batch.emplace();
       if (result->NextBatch(&first_batch) == 0 &&
           result->GetStatus() != Status::kSuccess) {
@@ -238,11 +247,17 @@ AdbcStatusCode SetResultSchema(StreamState& stream, const GoogleSqlAstNode& ast,
     if (type == ValueType::kNull && !ast_names && i < types.size()) {
       type = types[i];
     }
-    if (type == ValueType::kNull && stream.first_batch &&
-        i < stream.first_batch->ColumnCount()) {
-      type = stream.first_batch->ColumnAt(i).Type();
+    bool is_unsigned = column != nullptr && column->IsUnsigned();
+    if (stream.first_batch && i < stream.first_batch->ColumnCount()) {
+      const ColumnVector& vector = stream.first_batch->ColumnAt(i);
+      if (type == ValueType::kNull) {
+        type = vector.Type();
+      }
+      if (vector.IsUnsigned()) {
+        is_unsigned = true;
+      }
     }
-    const ArrowType arrow_type = ArrowTypeFor(type, column);
+    const ArrowType arrow_type = ArrowTypeFor(type, column, is_unsigned);
     const std::string_view name =
         i < names.size() && !names[i].empty() && names[i] != "*"
             ? std::string_view(names[i])
@@ -265,14 +280,31 @@ AdbcStatusCode SetResultSchema(StreamState& stream, const GoogleSqlAstNode& ast,
 }
 
 int AppendArrowColumn(const ColumnVector& column, const OutputColumn& output,
-                      ArrowArray* array) {
+                      size_t column_index, ArrowArray* array,
+                      ArrowError* error) {
   if (column.IsHeterogeneous()) {
+    ArrowErrorSet(error, "TinyLamb column %zu is heterogeneous", column_index);
     return EINVAL;
   }
   if (column.Type() == ValueType::kNull) {
-    return ArrowArrayAppendNull(array, static_cast<int64_t>(column.Size()));
+    const int result =
+        ArrowArrayAppendNull(array, static_cast<int64_t>(column.Size()));
+    if (result != 0) {
+      ArrowErrorSet(error,
+                    "Could not append nulls to Arrow column %zu (errno %d)",
+                    column_index, result);
+    }
+    return result;
   }
   if (column.Type() != output.type) {
+    ArrowErrorSet(error, "TinyLamb column %zu type does not match Arrow schema",
+                  column_index);
+    return EINVAL;
+  }
+  if (output.arrow_type == NANOARROW_TYPE_INT64 && column.IsUnsigned()) {
+    ArrowErrorSet(
+        error, "TinyLamb column %zu is unsigned but Arrow schema expects INT64",
+        column_index);
     return EINVAL;
   }
   for (size_t i = 0; i < column.Size(); ++i) {
@@ -284,6 +316,8 @@ int AppendArrowColumn(const ColumnVector& column, const OutputColumn& output,
       const std::string& value = column.StringData()[i];
       if (output.arrow_type == NANOARROW_TYPE_STRING &&
           !IsValidUtf8Text(value)) {
+        ArrowErrorSet(error, "TinyLamb column %zu contains invalid UTF-8 text",
+                      column_index);
         return EILSEQ;
       }
       ArrowBufferView bytes{};
@@ -299,6 +333,9 @@ int AppendArrowColumn(const ColumnVector& column, const OutputColumn& output,
       result = ArrowArrayAppendInt(array, column.IntegerData()[i]);
     }
     if (result != 0) {
+      ArrowErrorSet(error,
+                    "Could not append value to Arrow column %zu (errno %d)",
+                    column_index, result);
       return result;
     }
   }
@@ -306,12 +343,18 @@ int AppendArrowColumn(const ColumnVector& column, const OutputColumn& output,
 }
 
 int GetSchema(ArrowArrayStream* stream, ArrowSchema* out) noexcept {
+  if (stream == nullptr || stream->private_data == nullptr || out == nullptr) {
+    return EINVAL;
+  }
   auto& state = *static_cast<StreamState*>(stream->private_data);
   *out = {};
   return ArrowSchemaDeepCopy(state.schema.get(), out);
 }
 
 int GetNext(ArrowArrayStream* stream, ArrowArray* out) noexcept {
+  if (stream == nullptr || stream->private_data == nullptr || out == nullptr) {
+    return EINVAL;
+  }
   auto& state = *static_cast<StreamState*>(stream->private_data);
   *out = {};
   if (!state.query) {
@@ -365,17 +408,22 @@ int GetNext(ArrowArrayStream* stream, ArrowArray* out) noexcept {
       return state.Fail(code, error.message);
     }
     if (const int code = ArrowArrayStartAppending(array.get()); code != 0) {
-      return state.Fail(code, "Could not start Arrow batch");
+      ArrowErrorSet(&error, "Could not start Arrow batch (errno %d)", code);
+      return state.Fail(code, error.message);
     }
     for (size_t i = 0; i < state.columns.size(); ++i) {
       const ColumnVector& column = chunk.ColumnAt(i);
       if (column.Size() != count) {
         return state.Fail(EINVAL, "TinyLamb batch contains a short column");
       }
-      if (const int code =
-              AppendArrowColumn(column, state.columns[i], array->children[i]);
+      error = {};
+      if (const int code = AppendArrowColumn(column, state.columns[i], i,
+                                             array->children[i], &error);
           code != 0) {
-        return state.Fail(code, "Could not convert TinyLamb column to Arrow");
+        return state.Fail(code,
+                          error.message[0] != '\0'
+                              ? error.message
+                              : "Could not convert TinyLamb column to Arrow");
       }
     }
     array->length = static_cast<int64_t>(count);
@@ -395,19 +443,29 @@ int GetNext(ArrowArrayStream* stream, ArrowArray* out) noexcept {
 }
 
 const char* GetLastError(ArrowArrayStream* stream) noexcept {
+  if (stream == nullptr || stream->private_data == nullptr) {
+    return nullptr;
+  }
   const auto& state = *static_cast<const StreamState*>(stream->private_data);
   return state.last_error.message[0] == '\0' ? nullptr
                                              : state.last_error.message;
 }
 
 void ReleaseStream(ArrowArrayStream* stream) noexcept {
+  if (stream == nullptr) {
+    return;
+  }
   const std::unique_ptr<StreamState> state(
       static_cast<StreamState*>(stream->private_data));
   *stream = {};
 }
 
 AdbcStatusCode DatabaseNew(AdbcDatabase* database, AdbcError* error) noexcept {
-  return Guard(error, [&] {
+  return Guard(error, [&]() -> AdbcStatusCode {
+    if (database == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                   "Database handle is null");
+    }
     database->private_data = std::make_unique<DatabaseState>().release();
     return ADBC_STATUS_OK;
   });
@@ -416,6 +474,13 @@ AdbcStatusCode DatabaseNew(AdbcDatabase* database, AdbcError* error) noexcept {
 AdbcStatusCode DatabaseSetOption(AdbcDatabase* database, const char* key,
                                  const char* value, AdbcError* error) noexcept {
   return Guard(error, [&]() -> AdbcStatusCode {
+    if (database == nullptr || database->private_data == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Database is not initialized");
+    }
+    if (key == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_ARGUMENT, "Option key is null");
+    }
     auto& state = *static_cast<DatabaseState*>(database->private_data);
     if (state.database) {
       return Error(error, ADBC_STATUS_INVALID_STATE,
@@ -446,6 +511,10 @@ AdbcStatusCode DatabaseSetOption(AdbcDatabase* database, const char* key,
 
 AdbcStatusCode DatabaseInit(AdbcDatabase* database, AdbcError* error) noexcept {
   return Guard(error, [&]() -> AdbcStatusCode {
+    if (database == nullptr || database->private_data == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Database is not initialized");
+    }
     auto& state = *static_cast<DatabaseState*>(database->private_data);
     if (state.database) {
       return Error(error, ADBC_STATUS_INVALID_STATE,
@@ -470,7 +539,11 @@ AdbcStatusCode DatabaseInit(AdbcDatabase* database, AdbcError* error) noexcept {
 }
 
 AdbcStatusCode DatabaseRelease(AdbcDatabase* database,
-                               AdbcError* /*unused*/) noexcept {
+                               AdbcError* error) noexcept {
+  if (database == nullptr) {
+    return Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                 "Database handle is null");
+  }
   const std::unique_ptr<DatabaseState> state(static_cast<DatabaseState*>(
       std::exchange(database->private_data, nullptr)));
   return ADBC_STATUS_OK;
@@ -478,7 +551,11 @@ AdbcStatusCode DatabaseRelease(AdbcDatabase* database,
 
 AdbcStatusCode ConnectionNew(AdbcConnection* connection,
                              AdbcError* error) noexcept {
-  return Guard(error, [&] {
+  return Guard(error, [&]() -> AdbcStatusCode {
+    if (connection == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                   "Connection handle is null");
+    }
     connection->private_data = std::make_unique<ConnectionState>().release();
     return ADBC_STATUS_OK;
   });
@@ -487,19 +564,33 @@ AdbcStatusCode ConnectionNew(AdbcConnection* connection,
 AdbcStatusCode ConnectionInit(AdbcConnection* connection,
                               AdbcDatabase* database,
                               AdbcError* error) noexcept {
-  const auto& state = *static_cast<DatabaseState*>(database->private_data);
-  auto& attached = *static_cast<ConnectionState*>(connection->private_data);
-  if (!state.database || attached.database) {
-    return Error(error, ADBC_STATUS_INVALID_STATE,
-                 "Expected an open database and a new connection");
-  }
-  attached = {.database = state.database, .threads = state.threads};
-  return ADBC_STATUS_OK;
+  return Guard(error, [&]() -> AdbcStatusCode {
+    if (connection == nullptr || connection->private_data == nullptr ||
+        database == nullptr || database->private_data == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Expected an initialized database and connection");
+    }
+    const auto& state = *static_cast<DatabaseState*>(database->private_data);
+    auto& attached = *static_cast<ConnectionState*>(connection->private_data);
+    if (!state.database || attached.database) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Expected an open database and a new connection");
+    }
+    attached = {.database = state.database, .threads = state.threads};
+    return ADBC_STATUS_OK;
+  });
 }
 
-AdbcStatusCode ConnectionSetOption(AdbcConnection* /*unused*/, const char* key,
+AdbcStatusCode ConnectionSetOption(AdbcConnection* connection, const char* key,
                                    const char* value,
                                    AdbcError* error) noexcept {
+  if (connection == nullptr || connection->private_data == nullptr) {
+    return Error(error, ADBC_STATUS_INVALID_STATE,
+                 "Connection is not initialized");
+  }
+  if (key == nullptr) {
+    return Error(error, ADBC_STATUS_INVALID_ARGUMENT, "Option key is null");
+  }
   if (std::string_view(key) == ADBC_CONNECTION_OPTION_AUTOCOMMIT &&
       value != nullptr &&
       std::string_view(value) == ADBC_OPTION_VALUE_ENABLED) {
@@ -510,7 +601,11 @@ AdbcStatusCode ConnectionSetOption(AdbcConnection* /*unused*/, const char* key,
 }
 
 AdbcStatusCode ConnectionRelease(AdbcConnection* connection,
-                                 AdbcError* /*unused*/) noexcept {
+                                 AdbcError* error) noexcept {
+  if (connection == nullptr) {
+    return Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                 "Connection handle is null");
+  }
   const std::unique_ptr<ConnectionState> state(static_cast<ConnectionState*>(
       std::exchange(connection->private_data, nullptr)));
   return ADBC_STATUS_OK;
@@ -520,6 +615,14 @@ AdbcStatusCode StatementNew(AdbcConnection* connection,
                             AdbcStatement* statement,
                             AdbcError* error) noexcept {
   return Guard(error, [&]() -> AdbcStatusCode {
+    if (connection == nullptr || connection->private_data == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Connection is not initialized");
+    }
+    if (statement == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                   "Statement handle is null");
+    }
     const auto& attached =
         *static_cast<ConnectionState*>(connection->private_data);
     if (!attached.database) {
@@ -533,7 +636,11 @@ AdbcStatusCode StatementNew(AdbcConnection* connection,
 
 AdbcStatusCode StatementSetSqlQuery(AdbcStatement* statement, const char* sql,
                                     AdbcError* error) noexcept {
-  return Guard(error, [&] {
+  return Guard(error, [&]() -> AdbcStatusCode {
+    if (statement == nullptr || statement->private_data == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Statement is not initialized");
+    }
     auto& state = *static_cast<StatementState*>(statement->private_data);
     state.sql = sql == nullptr ? "" : sql;
     return ADBC_STATUS_OK;
@@ -545,6 +652,10 @@ AdbcStatusCode StatementExecuteQuery(AdbcStatement* statement,
                                      int64_t* rows_affected,
                                      AdbcError* error) noexcept {
   return Guard(error, [&]() -> AdbcStatusCode {
+    if (statement == nullptr || statement->private_data == nullptr) {
+      return Error(error, ADBC_STATUS_INVALID_STATE,
+                   "Statement is not initialized");
+    }
     auto& state = *static_cast<StatementState*>(statement->private_data);
     if (state.sql.empty()) {
       return Error(error, ADBC_STATUS_INVALID_STATE, "No SQL query is set");
@@ -560,6 +671,12 @@ AdbcStatusCode StatementExecuteQuery(AdbcStatement* statement,
     }
     const auto ast = GoogleSqlAstParser::Parse(parsed.ast);
     if (!ast.HasValue()) {
+      if (ast.GetStatus().GetMessage().find("multiple root nodes") !=
+          std::string::npos) {
+        return Error(
+            error, ADBC_STATUS_NOT_IMPLEMENTED,
+            "TinyLamb ADBC supports one read-only SELECT per statement");
+      }
       return Error(error, ast.GetStatus());
     }
     const GoogleSqlAstNode& root = *ast.Value();
@@ -603,7 +720,11 @@ AdbcStatusCode StatementExecuteQuery(AdbcStatement* statement,
 }
 
 AdbcStatusCode StatementRelease(AdbcStatement* statement,
-                                AdbcError* /*unused*/) noexcept {
+                                AdbcError* error) noexcept {
+  if (statement == nullptr) {
+    return Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                 "Statement handle is null");
+  }
   const std::unique_ptr<StatementState> state(static_cast<StatementState*>(
       std::exchange(statement->private_data, nullptr)));
   return ADBC_STATUS_OK;
@@ -623,6 +744,10 @@ AdbcDriverInit(int version, void* raw_driver, AdbcError* error) {
   if (version != ADBC_VERSION_1_0_0 && version != ADBC_VERSION_1_1_0) {
     return tinylamb::Error(error, ADBC_STATUS_NOT_IMPLEMENTED,
                            "Unsupported ADBC API version");
+  }
+  if (raw_driver == nullptr) {
+    return tinylamb::Error(error, ADBC_STATUS_INVALID_ARGUMENT,
+                           "Driver output pointer is null");
   }
   std::memset(raw_driver, 0,
               version == ADBC_VERSION_1_0_0 ? ADBC_DRIVER_1_0_0_SIZE

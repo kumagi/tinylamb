@@ -2354,4 +2354,151 @@ TEST_F(OptimizerTest, IndexScanRejectsOverflowingInt64AffineMultiply) {
   EXPECT_TRUE(scan.IsOrderedBy({k_mul_1}, {true}));
 }
 
+TEST_F(OptimizerTest, UnusedOuterJoinRejectsIntervalStringMismatchOnCondition) {
+  TransactionContext setup = rs_->BeginContext();
+  Column d_col("d", ValueType::kVarChar);
+  d_col.SetInterval(true);
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, left_tbl,
+      rs_->CreateTable(
+          setup, Schema("IvOJL", {d_col, Column("k", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      rs_->CreateTable(setup,
+                       Schema("IvOJR", {Column("k", ValueType::kInt64)})));
+  ASSERT_SUCCESS(left_tbl
+                     .Insert(setup.txn_, Row({Value("1-0 0 0:0:0").WithInterval(),
+                                              Value(int64_t{1})}))
+                     .GetStatus());
+  ASSERT_SUCCESS(
+      right_tbl.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  QueryData q;
+  q.from_ = {"IvOJL", "IvOJR"};
+  q.select_ = {NamedExpression("k", ColumnValueExp(ColumnName("IvOJL", "k")))};
+  q.distinct_ = true;
+  q.outer_joins_.push_back(QueryData::OuterJoinEdge{
+      .right_index = 1,
+      .join_kind = 0,
+      .on_condition = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("IvOJL", "d")), BinaryOperation::kEquals,
+          ConstantValueExp(Value("x")))});
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  std::ostringstream dumped;
+  plan->Dump(dumped, 0);
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_NE(dumped.str().find("IvOJR"), std::string::npos);
+}
+
+TEST_F(OptimizerTest, UnusedOuterJoinRejectsNonBoolNotOnCondition) {
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, left_tbl,
+      rs_->CreateTable(setup,
+                       Schema("NotOJL", {Column("x", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      rs_->CreateTable(setup,
+                       Schema("NotOJR", {Column("k", ValueType::kInt64)})));
+  ASSERT_SUCCESS(
+      left_tbl.Insert(setup.txn_, Row({Value(int64_t{2})})).GetStatus());
+  ASSERT_SUCCESS(
+      right_tbl.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  QueryData q;
+  q.from_ = {"NotOJL", "NotOJR"};
+  q.select_ = {NamedExpression("x", ColumnValueExp(ColumnName("NotOJL", "x")))};
+  q.distinct_ = true;
+  q.outer_joins_.push_back(QueryData::OuterJoinEdge{
+      .right_index = 1,
+      .join_kind = 0,
+      .on_condition = UnaryExpressionExp(
+          ColumnValueExp(ColumnName("NotOJL", "x")), UnaryOperation::kNot)});
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  std::ostringstream dumped;
+  plan->Dump(dumped, 0);
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_NE(dumped.str().find("NotOJR"), std::string::npos);
+}
+
+TEST_F(OptimizerTest, SamePhysicalJoinTypeRejectsIntervalAndCollationMismatch) {
+  TransactionContext setup = rs_->BeginContext();
+  Column iv_col("d", ValueType::kVarChar);
+  iv_col.SetInterval(true);
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, iv_tbl,
+      rs_->CreateTable(
+          setup, Schema("JoinIvL", {iv_col, Column("k", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, ci_tbl,
+      rs_->CreateTable(
+          setup, Schema("JoinCiL", {ci_col, Column("k", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, plain_tbl,
+      rs_->CreateTable(setup,
+                       Schema("JoinPlainR", {Column("s", ValueType::kVarChar),
+                                             Column("k", ValueType::kInt64)})));
+  ASSERT_SUCCESS(iv_tbl
+                     .Insert(setup.txn_, Row({Value("1-0 0 0:0:0").WithInterval(),
+                                              Value(int64_t{1})}))
+                     .GetStatus());
+  ASSERT_SUCCESS(
+      ci_tbl
+          .Insert(setup.txn_,
+                  Row({Value("ABC").WithCollation(
+                           static_cast<uint8_t>(Collation::kCaseInsensitive)),
+                       Value(int64_t{1})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      plain_tbl.Insert(setup.txn_, Row({Value("abc"), Value(int64_t{1})}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  QueryData q_iv;
+  q_iv.from_ = {"JoinIvL", "JoinPlainR"};
+  q_iv.select_ = {
+      NamedExpression("lk", ColumnValueExp(ColumnName("JoinIvL", "k"))),
+      NamedExpression("rk", ColumnValueExp(ColumnName("JoinPlainR", "k")))};
+  q_iv.where_ = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("JoinIvL", "d")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("JoinPlainR", "s")));
+
+  QueryData q_ci;
+  q_ci.from_ = {"JoinCiL", "JoinPlainR"};
+  q_ci.select_ = {
+      NamedExpression("lk", ColumnValueExp(ColumnName("JoinCiL", "k"))),
+      NamedExpression("rk", ColumnValueExp(ColumnName("JoinPlainR", "k")))};
+  q_ci.where_ = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("JoinCiL", "s")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("JoinPlainR", "s")));
+
+  TransactionContext ctx = rs_->BeginContext();
+  auto plan_iv_or = Optimizer::Optimize(q_iv, ctx);
+  auto plan_ci_or = Optimizer::Optimize(q_ci, ctx);
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  if (plan_iv_or.HasValue()) {
+    std::ostringstream dump_iv;
+    plan_iv_or.Value()->Dump(dump_iv, 0);
+    EXPECT_EQ(dump_iv.str().find("HashJoin"), std::string::npos);
+    EXPECT_EQ(dump_iv.str().find("MergeJoin"), std::string::npos);
+  }
+  if (plan_ci_or.HasValue()) {
+    std::ostringstream dump_ci;
+    plan_ci_or.Value()->Dump(dump_ci, 0);
+    EXPECT_EQ(dump_ci.str().find("HashJoin"), std::string::npos);
+    EXPECT_EQ(dump_ci.str().find("MergeJoin"), std::string::npos);
+  }
+}
+
 }  // namespace tinylamb

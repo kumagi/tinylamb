@@ -245,4 +245,33 @@ TEST(FlatIntSetTest, ConcurrentInsertPublishesAtomicBounds) {
   EXPECT_FALSE(set.Contains(kKeys));
 }
 
+TEST(FlatIntSetTest, ConcurrentHashModeInsertPublishesAllMembers) {
+  constexpr int64_t kKeys = 4096;
+  constexpr int kWorkers = 8;
+  constexpr int kKeysPerWorker = static_cast<int>(kKeys / kWorkers);
+  relational_detail::FlatIntSet set;
+  set.Reserve(static_cast<size_t>(kKeys));
+
+  std::vector<std::jthread> workers;
+  workers.reserve(kWorkers);
+  for (int w = 0; w < kWorkers; ++w) {
+    workers.emplace_back([&, w] {
+      for (int i = 0; i < kKeysPerWorker; ++i) {
+        const int64_t key =
+            (static_cast<int64_t>(w) + (kWorkers * i)) * 100003LL;
+        set.Insert(key);
+        set.Insert(key);
+      }
+    });
+  }
+  workers.clear();
+
+  ASSERT_TRUE(set.HasBounds());
+  EXPECT_EQ(set.Size(), static_cast<size_t>(kKeys));
+  for (int64_t idx = 0; idx < kKeys; ++idx) {
+    EXPECT_TRUE(set.Contains(idx * 100003LL)) << "idx " << idx;
+  }
+  EXPECT_FALSE(set.Contains(1));
+}
+
 }  // namespace tinylamb

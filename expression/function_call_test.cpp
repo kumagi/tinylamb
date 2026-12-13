@@ -2938,5 +2938,35 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
+TEST(FunctionCallTest, ParseTimeEnforcesEnSFractionalDigitLimit) {
+  const auto exact_3 =
+      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.123")});
+  const auto fewer_2 =
+      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.12")});
+  const auto no_frac =
+      ExecuteFunction("parse_time", {Value("%E3S"), Value("05")});
+  const auto extra_4 =
+      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.1234")});
+  const auto star_4 =
+      ExecuteFunction("parse_time", {Value("%E*S"), Value("05.1234")});
+  const auto followed_by_hour =
+      ExecuteFunction("parse_time", {Value("%E3S%H"), Value("05.12304")});
+  const auto trailing_dot =
+      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.")});
+
+  ASSERT_TRUE(exact_3.HasValue()) << exact_3.GetStatus();
+  EXPECT_EQ(exact_3.Value(), Value("00:00:05.123"));
+  ASSERT_TRUE(fewer_2.HasValue()) << fewer_2.GetStatus();
+  EXPECT_EQ(fewer_2.Value(), Value("00:00:05.120"));
+  ASSERT_TRUE(no_frac.HasValue()) << no_frac.GetStatus();
+  EXPECT_EQ(no_frac.Value(), Value("00:00:05"));
+  EXPECT_EQ(extra_4.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(star_4.HasValue()) << star_4.GetStatus();
+  EXPECT_EQ(star_4.Value(), Value("00:00:05.123400"));
+  ASSERT_TRUE(followed_by_hour.HasValue()) << followed_by_hour.GetStatus();
+  EXPECT_EQ(followed_by_hour.Value(), Value("04:00:05.123"));
+  EXPECT_EQ(trailing_dot.GetStatus(), Status::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace tinylamb

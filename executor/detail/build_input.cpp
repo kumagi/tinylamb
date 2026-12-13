@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/decision_trace.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -48,6 +49,7 @@
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_rpt_transfer.hpp"
+#include "executor/detail/runtime_filter_cost_model.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/scan_tuple_filter.hpp"
 #include "executor/detail/split_join.hpp"
@@ -4866,21 +4868,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       if (key_column && best_driver_selective && !other_selective) {
         continue;
       }
-      // Do not spend single-threaded O(driver_rows) time building a
-      // RuntimeFilter from a large unfiltered driver (e.g. H2O H5 12M-row y ->
-      // 20M-row x), or from a large driver that is not materially smaller than
-      // the target table.
-      if (!other_selective &&
-          (driver_rows > 250000 ||
-           (estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
-            driver_rows * 4 > estimated_rows[idx]))) {
-        continue;
-      }
-      if (driver_rows > 100000 &&
-          estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
-          driver_rows * 2 > estimated_rows[idx]) {
-        continue;
-      }
       const BinaryExpression& binary =
           predicate.expression->AsBinaryExpression();
       const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
@@ -4917,10 +4904,53 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       }
       const auto projected_col =
           static_cast<slot_t>(std::distance(proj.begin(), proj_it));
-      if (relations[idx].schema.GetColumn(*idx_col).GetConstraint().ctype ==
-              Constraint::kPrimaryKey &&
-          estimated_rows[idx] <= 100000 &&
-          driver_rows >= estimated_rows[idx] * 2) {
+      const bool target_is_pk =
+          relations[idx].schema.GetColumn(*idx_col).GetConstraint().ctype ==
+          Constraint::kPrimaryKey;
+      const size_t target_distinct =
+          (target_stats.HasValue() &&
+           *idx_col < target_stats.Value()->Columns())
+              ? target_stats.Value()->Column(*idx_col).Distinct()
+              : 0;
+      const uint64_t driver_cache_key = (static_cast<uint64_t>(other) << 32) |
+                                        static_cast<uint64_t>(*other_col);
+      const bool already_cached =
+          driver_filter_cache.contains(driver_cache_key);
+      const RuntimeFilterCostBreakdown pre_eval =
+          EvaluateRuntimeFilterBenefit(RuntimeFilterCostInput{
+              .driver_rows = driver_rows,
+              .driver_distinct_keys = 0,
+              .target_rows = estimated_rows[idx],
+              .target_distinct_keys = target_distinct,
+              .target_projected_cols = std::max<size_t>(1, proj.size()),
+              .domain_coverage = -1.0,
+              .prior_pass_rate = key_filter ? best_driver_coverage : 1.0,
+              .range_prune_fraction = 0.0,
+              .filter_already_built = already_cached,
+              .check_before_decode = true,
+              .driver_is_selective = other_selective,
+              .target_key_is_unique = target_is_pk,
+              .proven_empty = driver_rows == 0,
+          });
+      if (!pre_eval.profitable) {
+        if (auto* trace = PlanDecisionTrace::Current()) {
+          trace->RecordFilter(RuntimeFilterDecision{
+              .stage = "build_input_direct",
+              .driver = statement.Sources()[other].table,
+              .target = statement.Sources()[idx].table,
+              .outcome = "declined",
+              .reason = pre_eval.reason,
+              .driver_rows = driver_rows,
+              .distinct_keys = 0,
+              .target_rows =
+                  estimated_rows[idx] == std::numeric_limits<size_t>::max()
+                      ? 0
+                      : estimated_rows[idx],
+              .added_cost = pre_eval.added_cost,
+              .saved_cost = pre_eval.saved_cost,
+              .net_benefit = pre_eval.net_benefit,
+          });
+        }
         continue;
       }
       if (key_column.has_value() && *key_column == projected_col &&
@@ -4945,17 +4975,22 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                                [&](const ExactFilteredEdge& e) {
                                  return e.projected_col == *other_col;
                                }) &&
-          target_stats.HasValue() &&
-          *idx_col < target_stats.Value()->Columns()) {
-        const size_t col_distinct =
-            target_stats.Value()->Column(*idx_col).Distinct();
-        if (col_distinct > 0 && driver_rows >= col_distinct * 2) {
-          continue;
-        }
+          target_distinct > 0 && driver_rows >= target_distinct * 2) {
+        continue;
       }
 
       const CachedDriverFilter& built = get_driver_filter(other, *other_col);
       if (!built.valid) {
+        if (auto* trace = PlanDecisionTrace::Current()) {
+          trace->RecordFilter(RuntimeFilterDecision{
+              .stage = "build_input_direct",
+              .driver = statement.Sources()[other].table,
+              .target = statement.Sources()[idx].table,
+              .outcome = "declined",
+              .reason = "filter_build_failed",
+              .driver_rows = driver_rows,
+          });
+        }
         continue;
       }
       const std::shared_ptr<const RuntimeFilterGroup>& candidate = built.filter;
@@ -4974,26 +5009,81 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             estimated_rows[other] >= candidate->DistinctKeys() &&
             estimated_rows[other] > 0) {
           domain_size = static_cast<double>(estimated_rows[other]);
-        } else if (other_selective && target_stats.HasValue() &&
-                   *idx_col < target_stats.Value()->Columns()) {
-          const size_t col_distinct =
-              target_stats.Value()->Column(*idx_col).Distinct();
-          if (col_distinct >= candidate->DistinctKeys() && col_distinct > 0) {
-            domain_size = static_cast<double>(col_distinct);
-          }
+        } else if (other_selective &&
+                   target_distinct >= candidate->DistinctKeys() &&
+                   target_distinct > 0) {
+          domain_size = static_cast<double>(target_distinct);
         }
         coverage =
             std::min(1.0, static_cast<double>(candidate->DistinctKeys()) /
                               std::max(1.0, domain_size));
       }
+      const RuntimeFilterCostBreakdown post_eval =
+          EvaluateRuntimeFilterBenefit(RuntimeFilterCostInput{
+              .driver_rows = driver_rows,
+              .driver_distinct_keys = candidate->DistinctKeys(),
+              .target_rows = estimated_rows[idx],
+              .target_distinct_keys = target_distinct,
+              .target_projected_cols = std::max<size_t>(1, proj.size()),
+              .domain_coverage = coverage,
+              .prior_pass_rate = key_filter ? best_driver_coverage : 1.0,
+              .range_prune_fraction =
+                  candidate->Has(RuntimeFilterKind::kMinMax)
+                      ? std::max(0.0, (1.0 - coverage) * 0.25)
+                      : 0.0,
+              .filter_already_built = already_cached,
+              .check_before_decode = true,
+              .driver_is_selective = other_selective,
+              .target_key_is_unique = target_is_pk,
+              .proven_empty = candidate->RejectsAll(),
+              .uses_bloom = candidate->Has(RuntimeFilterKind::kBloom),
+          });
       // Skip near-full key domains (e.g. all supplier keys vs lineitem): the
       // membership test then costs more than the row it saves.  A range-only
       // SIP filter is still worth building there, because the enclosure costs
       // two comparisons and prunes whatever falls outside the driver range.
-      if (!other_selective && !built.saw_null &&
-          candidate->DistinctKeys() >= driver_rows && driver_rows >= 1000 &&
-          !candidate->Has(RuntimeFilterKind::kMinMax)) {
+      if ((!other_selective && !built.saw_null &&
+           candidate->DistinctKeys() >= driver_rows && driver_rows >= 1000 &&
+           !candidate->Has(RuntimeFilterKind::kMinMax)) ||
+          (!post_eval.profitable &&
+           !candidate->Has(RuntimeFilterKind::kMinMax))) {
+        if (auto* trace = PlanDecisionTrace::Current()) {
+          trace->RecordFilter(RuntimeFilterDecision{
+              .stage = "build_input_direct",
+              .driver = statement.Sources()[other].table,
+              .target = statement.Sources()[idx].table,
+              .outcome = "declined",
+              .reason = post_eval.reason,
+              .driver_rows = driver_rows,
+              .distinct_keys = candidate->DistinctKeys(),
+              .target_rows =
+                  estimated_rows[idx] == std::numeric_limits<size_t>::max()
+                      ? 0
+                      : estimated_rows[idx],
+              .added_cost = post_eval.added_cost,
+              .saved_cost = post_eval.saved_cost,
+              .net_benefit = post_eval.net_benefit,
+          });
+        }
         continue;
+      }
+      if (auto* trace = PlanDecisionTrace::Current()) {
+        trace->RecordFilter(RuntimeFilterDecision{
+            .stage = "build_input_direct",
+            .driver = statement.Sources()[other].table,
+            .target = statement.Sources()[idx].table,
+            .outcome = already_cached ? "reused" : "built",
+            .reason = post_eval.reason,
+            .driver_rows = driver_rows,
+            .distinct_keys = candidate->DistinctKeys(),
+            .target_rows =
+                estimated_rows[idx] == std::numeric_limits<size_t>::max()
+                    ? 0
+                    : estimated_rows[idx],
+            .added_cost = post_eval.added_cost,
+            .saved_cost = post_eval.saved_cost,
+            .net_benefit = post_eval.net_benefit,
+        });
       }
       const ValueType col_type =
           relations[idx].schema.GetColumn(*idx_col).Type();
@@ -5088,12 +5178,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           }
           const auto projected_col =
               static_cast<slot_t>(std::distance(proj.begin(), proj_it));
-          if (relations[idx].schema.GetColumn(*idx_col).GetConstraint().ctype ==
-                  Constraint::kPrimaryKey &&
-              estimated_rows[idx] <= 100000 &&
-              relations[member.rel].TotalRows() >= estimated_rows[idx] * 2) {
-            continue;
-          }
           if (key_column.has_value() && *key_column == projected_col &&
               best_driver_selective && best_driver_exact &&
               relations[member.rel].TotalRows() >= best_driver_rows) {
@@ -5113,15 +5197,54 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                                      ->table_key_filters.end() &&
                        stored->second.OwnedBy(statement);
               }());
-          if (!member_is_selective &&
-              (member_rows > 250000 ||
-               (estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
-                member_rows * 4 > estimated_rows[idx]))) {
-            continue;
-          }
-          if (member_rows > 100000 &&
-              estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
-              member_rows * 2 > estimated_rows[idx]) {
+          const bool target_is_pk =
+              relations[idx].schema.GetColumn(*idx_col).GetConstraint().ctype ==
+              Constraint::kPrimaryKey;
+          const size_t target_distinct =
+              (target_stats.HasValue() &&
+               *idx_col < target_stats.Value()->Columns())
+                  ? target_stats.Value()->Column(*idx_col).Distinct()
+                  : 0;
+          const uint64_t member_cache_key =
+              (static_cast<uint64_t>(member.rel) << 32) |
+              static_cast<uint64_t>(static_cast<slot_t>(*member_col));
+          const bool member_already_cached =
+              driver_filter_cache.contains(member_cache_key);
+          const RuntimeFilterCostBreakdown trans_pre_eval =
+              EvaluateRuntimeFilterBenefit(RuntimeFilterCostInput{
+                  .driver_rows = member_rows,
+                  .driver_distinct_keys = 0,
+                  .target_rows = estimated_rows[idx],
+                  .target_distinct_keys = target_distinct,
+                  .target_projected_cols = std::max<size_t>(1, proj.size()),
+                  .domain_coverage = -1.0,
+                  .prior_pass_rate = key_filter ? best_driver_coverage : 1.0,
+                  .range_prune_fraction = 0.0,
+                  .filter_already_built = member_already_cached,
+                  .check_before_decode = true,
+                  .driver_is_selective = member_is_selective,
+                  .target_key_is_unique = target_is_pk,
+                  .proven_empty = member_rows == 0,
+              });
+          if (!trans_pre_eval.profitable) {
+            if (auto* trace = PlanDecisionTrace::Current()) {
+              trace->RecordFilter(RuntimeFilterDecision{
+                  .stage = "build_input_transitive",
+                  .driver = statement.Sources()[member.rel].table,
+                  .target = statement.Sources()[idx].table,
+                  .outcome = "declined",
+                  .reason = trans_pre_eval.reason,
+                  .driver_rows = member_rows,
+                  .distinct_keys = 0,
+                  .target_rows =
+                      estimated_rows[idx] == std::numeric_limits<size_t>::max()
+                          ? 0
+                          : estimated_rows[idx],
+                  .added_cost = trans_pre_eval.added_cost,
+                  .saved_cost = trans_pre_eval.saved_cost,
+                  .net_benefit = trans_pre_eval.net_benefit,
+              });
+            }
             continue;
           }
           const CachedDriverFilter& built =
@@ -5135,19 +5258,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           const int64_t observed_max = built.observed_max;
           const bool cand_exact = built.cand_exact;
           const size_t driver_rows = relations[member.rel].TotalRows();
-          const bool member_selective =
-              is_derived_selective(member.rel) ||
-              (estimated_rows[member.rel] >= 100 &&
-               driver_rows * 10 <= estimated_rows[member.rel] * 8) ||
-              !local_predicates[member.rel].empty() ||
-              (context.execution_runtime() != nullptr && [&] {
-                const auto stored =
-                    context.execution_runtime()->table_key_filters.find(
-                        TableKeyFilterKey(statement.Sources()[member.rel]));
-                return stored != context.execution_runtime()
-                                     ->table_key_filters.end() &&
-                       stored->second.OwnedBy(statement);
-              }());
+          const bool member_selective = member_is_selective;
           // Estimated pruning power: the fraction of the driver's key span
           // the filter covers.  A full-span domain (s_suppkey holds every
           // supplier key) rejects nothing however small the driver is; a
@@ -5157,23 +5268,78 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           if (observed_max >= observed_min) {
             double domain_size = static_cast<double>(observed_max) -
                                  static_cast<double>(observed_min) + 1.0;
-            if (member_selective && target_stats.HasValue() &&
-                *idx_col < target_stats.Value()->Columns()) {
-              const size_t col_distinct =
-                  target_stats.Value()->Column(*idx_col).Distinct();
-              if (col_distinct >= candidate->DistinctKeys() &&
-                  col_distinct > 0) {
-                domain_size = static_cast<double>(col_distinct);
-              }
+            if (member_selective &&
+                target_distinct >= candidate->DistinctKeys() &&
+                target_distinct > 0) {
+              domain_size = static_cast<double>(target_distinct);
             }
             coverage =
                 std::min(1.0, static_cast<double>(candidate->DistinctKeys()) /
                                   std::max(1.0, domain_size));
           }
-          if (!member_selective && !built.saw_null &&
-              candidate->DistinctKeys() >= driver_rows && driver_rows >= 1000 &&
-              !candidate->Has(RuntimeFilterKind::kMinMax)) {
+          const RuntimeFilterCostBreakdown trans_post_eval =
+              EvaluateRuntimeFilterBenefit(RuntimeFilterCostInput{
+                  .driver_rows = driver_rows,
+                  .driver_distinct_keys = candidate->DistinctKeys(),
+                  .target_rows = estimated_rows[idx],
+                  .target_distinct_keys = target_distinct,
+                  .target_projected_cols = std::max<size_t>(1, proj.size()),
+                  .domain_coverage = coverage,
+                  .prior_pass_rate = key_filter ? best_driver_coverage : 1.0,
+                  .range_prune_fraction =
+                      candidate->Has(RuntimeFilterKind::kMinMax)
+                          ? std::max(0.0, (1.0 - coverage) * 0.25)
+                          : 0.0,
+                  .filter_already_built = member_already_cached,
+                  .check_before_decode = true,
+                  .driver_is_selective = member_selective,
+                  .target_key_is_unique = target_is_pk,
+                  .proven_empty = candidate->RejectsAll(),
+                  .uses_bloom = candidate->Has(RuntimeFilterKind::kBloom),
+              });
+          if ((!member_selective && !built.saw_null &&
+               candidate->DistinctKeys() >= driver_rows &&
+               driver_rows >= 1000 &&
+               !candidate->Has(RuntimeFilterKind::kMinMax)) ||
+              (!trans_post_eval.profitable &&
+               !candidate->Has(RuntimeFilterKind::kMinMax))) {
+            if (auto* trace = PlanDecisionTrace::Current()) {
+              trace->RecordFilter(RuntimeFilterDecision{
+                  .stage = "build_input_transitive",
+                  .driver = statement.Sources()[member.rel].table,
+                  .target = statement.Sources()[idx].table,
+                  .outcome = "declined",
+                  .reason = trans_post_eval.reason,
+                  .driver_rows = driver_rows,
+                  .distinct_keys = candidate->DistinctKeys(),
+                  .target_rows =
+                      estimated_rows[idx] == std::numeric_limits<size_t>::max()
+                          ? 0
+                          : estimated_rows[idx],
+                  .added_cost = trans_post_eval.added_cost,
+                  .saved_cost = trans_post_eval.saved_cost,
+                  .net_benefit = trans_post_eval.net_benefit,
+              });
+            }
             continue;
+          }
+          if (auto* trace = PlanDecisionTrace::Current()) {
+            trace->RecordFilter(RuntimeFilterDecision{
+                .stage = "build_input_transitive",
+                .driver = statement.Sources()[member.rel].table,
+                .target = statement.Sources()[idx].table,
+                .outcome = member_already_cached ? "reused" : "built",
+                .reason = trans_post_eval.reason,
+                .driver_rows = driver_rows,
+                .distinct_keys = candidate->DistinctKeys(),
+                .target_rows =
+                    estimated_rows[idx] == std::numeric_limits<size_t>::max()
+                        ? 0
+                        : estimated_rows[idx],
+                .added_cost = trans_post_eval.added_cost,
+                .saved_cost = trans_post_eval.saved_cost,
+                .net_benefit = trans_post_eval.net_benefit,
+            });
           }
           const ValueType col_type =
               relations[idx].schema.GetColumn(*idx_col).Type();

@@ -1188,4 +1188,203 @@ TEST(GoogleSqlFrontendTest, NormalizeCreateTableEngineWithLeadingComment) {
   }
 }
 
+TEST(GoogleSqlFrontendTest, IlikeAndAtTimeZoneAllowTriviaBeforeCallParens) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT UPPER (s) ILIKE 'a%' AS m FROM t",
+      "SELECT UPPER /*c*/ (s) ILIKE 'a%' AS m FROM t",
+      "SELECT SAFE.UPPER (s) ILIKE 'a%' AS m FROM t",
+      "SELECT s FROM t WHERE s ILIKE UPPER ('A%')",
+      "SELECT s FROM t WHERE s ILIKE SAFE.UPPER ('A%')",
+      "SELECT (s) ILIKE 'a%' AS m FROM t",
+      "SELECT s FROM t WHERE NOT (s) ILIKE 'a%'",
+      "SELECT CAST (ts AS TIMESTAMP) AT TIME ZONE 'Asia/Tokyo' FROM t",
+      "SELECT ts AT TIME ZONE UPPER ('utc') FROM t",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+}
+
+TEST(GoogleSqlFrontendTest, IlikeAllowsFromJoinWhereAndFetchFollowers) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT s ILIKE 'a%' FROM t",
+      "SELECT * FROM t1 JOIN t2 ON t1.s ILIKE t2.p JOIN t3 ON t2.id = t3.id",
+      "SELECT * FROM t1 JOIN t2 ON t1.s ILIKE t2.p LEFT JOIN t3 ON t2.id = "
+      "t3.id",
+      "SELECT * FROM t1 JOIN t2 ON t1.s ILIKE t2.p WHERE t1.id = 1",
+      "SELECT s FROM t WHERE s ILIKE 'a%' FETCH FIRST 1 ROWS ONLY",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+}
+
+TEST(GoogleSqlFrontendTest,
+     NestedLimitWithTiesRewritesInsideSubqueriesAndCtes) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT * FROM (SELECT a, b FROM t ORDER BY b LIMIT 1 WITH TIES)",
+      "WITH c AS (SELECT a, b FROM t ORDER BY b LIMIT 1 WITH TIES) "
+      "SELECT * FROM c",
+      "SELECT * FROM t WHERE a IN "
+      "(SELECT a FROM t ORDER BY b LIMIT 1 WITH TIES)",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    ASSERT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+    EXPECT_NE(res.ast.find("WithTies"), std::string::npos) << res.ast;
+  }
+}
+
+TEST(GoogleSqlFrontendTest,
+     WindowFrameExcludeIgnoresFakeFrameInsideMultilineString) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::string sql =
+      "SELECT '''\nWindowFrame [0-1]\n''', "
+      "SUM(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW EXCLUDE CURRENT ROW) FROM t";
+
+  const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+
+  ASSERT_TRUE(res.ok) << res.error;
+  const size_t real_frame = res.ast.find("WindowFrame(ROWS)");
+  ASSERT_NE(real_frame, std::string::npos) << res.ast;
+  const size_t exclusion =
+      res.ast.find("WindowFrameExclusion(CURRENT ROW)", real_frame);
+  EXPECT_NE(exclusion, std::string::npos) << res.ast;
+}
+
+TEST(GoogleSqlFrontendTest, IlikeHandlesArrayLiteralOperands) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT [s][OFFSET(0)] ILIKE 'a%' AS m FROM t",
+      "SELECT a FROM t WHERE s ILIKE ['a%'][OFFSET(0)] ORDER BY a",
+      "SELECT [s][OFFSET(0)] ILIKE ['a%'][OFFSET(0)] FROM t",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+}
+
+TEST(GoogleSqlFrontendTest,
+     NestedFetchFirstRewritesInsideDerivedTablesAndCtes) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> only_queries = {
+      "SELECT * FROM (SELECT a, b FROM t ORDER BY b DESC FETCH FIRST 2 ROWS "
+      "ONLY) ORDER BY a",
+      "WITH c AS (SELECT a, b FROM t ORDER BY b DESC OFFSET 1 ROW FETCH NEXT "
+      "2 ROWS ONLY) SELECT * FROM c ORDER BY a",
+  };
+  const std::vector<std::string> ties_queries = {
+      "SELECT * FROM (SELECT a, b FROM t ORDER BY b DESC FETCH FIRST 2 ROWS "
+      "WITH TIES) ORDER BY a",
+      "WITH c AS (SELECT a, b FROM t ORDER BY b DESC FETCH FIRST 2 ROWS WITH "
+      "TIES) SELECT * FROM c ORDER BY a",
+  };
+
+  for (const std::string& sql : only_queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+  for (const std::string& sql : ties_queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    ASSERT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+    EXPECT_NE(res.ast.find("WithTies"), std::string::npos) << res.ast;
+  }
+}
+
+TEST(GoogleSqlFrontendTest, FetchAndOffsetAllowSemicolonInsideStringLiteral) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT s FROM t ORDER BY s FETCH FIRST length(';') ROWS",
+      "SELECT s FROM t ORDER BY s OFFSET length(';') ROWS FETCH FIRST "
+      "length(';;') ROWS ONLY",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+}
+
+TEST(GoogleSqlFrontendTest,
+     CreateTableEngineSupportsRawAndTripleQuotedStrings) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> ddls = {
+      "CREATE TABLE t (a INT64) USING r'columnar'",
+      "CREATE TABLE t (a INT64) USING '''columnar'''",
+      "CREATE TABLE t (a INT64) USING r'''columnar'''",
+      "CREATE TABLE t (a INT64) WITH (engine = r'columnar')",
+      "CREATE TABLE t (a INT64) ENGINE = '''columnar'''",
+  };
+
+  for (const std::string& ddl : ddls) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(ddl);
+    EXPECT_TRUE(res.ok) << "DDL failed: " << ddl << "\nError: " << res.error;
+  }
+}
+
+TEST(GoogleSqlFrontendTest, IlikeHandlesRawSingleQuotedEscapedQuote) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::string sql = R"(SELECT s FROM t WHERE s ILIKE r'F\'%')";
+
+  const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+
+  EXPECT_TRUE(res.ok) << res.error;
+}
+
+TEST(GoogleSqlFrontendTest, IlikeAllowsAscDescNullsAndForFollowers) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT a, s FROM t ORDER BY s ILIKE 'a%' DESC, a",
+      "SELECT a, s FROM t ORDER BY s ILIKE 'a%' ASC, a",
+      "SELECT a, s FROM t ORDER BY s ILIKE 'a%' NULLS LAST, a",
+      "SELECT a FROM t WHERE s ILIKE 'a%' FOR UPDATE",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+}
+
 }  // namespace tinylamb

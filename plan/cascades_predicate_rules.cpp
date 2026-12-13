@@ -117,11 +117,32 @@ bool IsIntConstantValue(const Expression& expr, int64_t expected) {
          v.value.int_value == expected;
 }
 
+struct ExtendedExprType {
+  ValueType type{ValueType::kNull};
+  bool is_boolean{false};
+};
+
+bool MemoColumnIsInterval(const Memo& memo, const ColumnName& col) {
+  if (col.schema.empty() || col.name.empty() || col.name == "*") {
+    return false;
+  }
+  const auto& schemas = memo.GetTableSchemas();
+  const auto it = schemas.find(col.schema);
+  if (it == schemas.end()) {
+    return false;
+  }
+  const int off = it->second.Offset(ColumnName("", col.name));
+  return off >= 0 &&
+         it->second.GetColumn(static_cast<size_t>(off)).IsInterval();
+}
+
 // Proves that `expr` cannot throw on any row of the catalog schemas recorded
-// in `memo`, and returns its result ValueType. Covers LIKE/NOT LIKE over
-// VARCHAR, overflow-free DOUBLE arithmetic and string concatenation, and
-// total scalar functions (UPPER/LOWER/LENGTH/TRIM/ABS(DOUBLE)/COALESCE/IFNULL).
-std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
+// in `memo`, and returns its result ValueType (and whether it is provably in
+// the BOOL {0, 1, NULL} domain). Covers LIKE/NOT LIKE over VARCHAR,
+// overflow-free DOUBLE arithmetic and string concatenation, and total scalar
+// functions (UPPER/LOWER/LENGTH/TRIM/ABS(DOUBLE)/COALESCE/IFNULL).
+std::optional<ExtendedExprType>
+SafeExtendedExprType(  // NOLINT(misc-no-recursion)
     const Memo& memo, const Expression& expr, size_t depth = 0) {
   if (!expr || depth > 64) {
     return std::nullopt;
@@ -130,20 +151,26 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
     case TypeTag::kConstantValue: {
       const Value& v = expr->AsConstantValue().GetValue();
       if (v.IsNull()) {
-        return ValueType::kNull;
+        return ExtendedExprType{.type = ValueType::kNull, .is_boolean = true};
       }
       if (v.IsInterval() || v.type == ValueType::kArray) {
         return std::nullopt;
       }
-      return v.type;
+      const bool is_bool = v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                           (v.value.int_value == 0 || v.value.int_value == 1);
+      return ExtendedExprType{.type = v.type, .is_boolean = is_bool};
     }
     case TypeTag::kColumnValue: {
+      const ColumnName& col_name = expr->AsColumnValue().GetColumnName();
+      if (MemoColumnIsInterval(memo, col_name)) {
+        return std::nullopt;
+      }
       const std::optional<ValueType> col_type =
-          ResolveMemoColumnType(memo, expr->AsColumnValue().GetColumnName());
+          ResolveMemoColumnType(memo, col_name);
       if (!col_type || *col_type == ValueType::kArray) {
         return std::nullopt;
       }
-      return col_type;
+      return ExtendedExprType{.type = *col_type, .is_boolean = false};
     }
     case TypeTag::kUnaryExp: {
       const auto& unary = expr->AsUnaryExpression();
@@ -155,16 +182,18 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
       switch (unary.Op()) {
         case UnaryOperation::kIsNull:
         case UnaryOperation::kIsNotNull:
-          return ValueType::kInt64;
+          return ExtendedExprType{.type = ValueType::kInt64,
+                                  .is_boolean = true};
         case UnaryOperation::kNot:
-          if (*child_type == ValueType::kInt64 ||
-              *child_type == ValueType::kNull) {
-            return ValueType::kInt64;
+          if (child_type->is_boolean || child_type->type == ValueType::kNull) {
+            return ExtendedExprType{.type = ValueType::kInt64,
+                                    .is_boolean = true};
           }
           return std::nullopt;
         case UnaryOperation::kMinus:
-          if (*child_type == ValueType::kDouble) {
-            return ValueType::kDouble;
+          if (child_type->type == ValueType::kDouble) {
+            return ExtendedExprType{.type = ValueType::kDouble,
+                                    .is_boolean = false};
           }
           return std::nullopt;
         default:
@@ -184,7 +213,8 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
         const Value& pattern = bin.Right()->AsConstantValue().GetValue();
         if (pattern.IsNull()) {
           return SafeExtendedExprType(memo, bin.Left(), depth + 1)
-                     ? std::optional<ValueType>(ValueType::kInt64)
+                     ? std::optional<ExtendedExprType>(ExtendedExprType{
+                           .type = ValueType::kInt64, .is_boolean = true})
                      : std::nullopt;
         }
         if (pattern.type != ValueType::kVarChar || pattern.IsInterval() ||
@@ -194,10 +224,11 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
           return std::nullopt;
         }
         const auto lt = SafeExtendedExprType(memo, bin.Left(), depth + 1);
-        if (!lt || (*lt != ValueType::kVarChar && *lt != ValueType::kNull)) {
+        if (!lt ||
+            (lt->type != ValueType::kVarChar && lt->type != ValueType::kNull)) {
           return std::nullopt;
         }
-        return ValueType::kInt64;
+        return ExtendedExprType{.type = ValueType::kInt64, .is_boolean = true};
       }
       const auto lt = SafeExtendedExprType(memo, bin.Left(), depth + 1);
       const auto rt = SafeExtendedExprType(memo, bin.Right(), depth + 1);
@@ -208,9 +239,10 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
         case BinaryOperation::kXor:
-          if ((*lt == ValueType::kInt64 || *lt == ValueType::kNull) &&
-              (*rt == ValueType::kInt64 || *rt == ValueType::kNull)) {
-            return ValueType::kInt64;
+          if ((lt->is_boolean || lt->type == ValueType::kNull) &&
+              (rt->is_boolean || rt->type == ValueType::kNull)) {
+            return ExtendedExprType{.type = ValueType::kInt64,
+                                    .is_boolean = true};
           }
           return std::nullopt;
         case BinaryOperation::kEquals:
@@ -221,28 +253,34 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kGreaterThanEquals:
         case BinaryOperation::kIsDistinctFrom:
         case BinaryOperation::kIsNotDistinctFrom:
-          return ExtendedTypesComparable(*lt, *rt)
-                     ? std::optional<ValueType>(ValueType::kInt64)
+          return ExtendedTypesComparable(lt->type, rt->type)
+                     ? std::optional<ExtendedExprType>(ExtendedExprType{
+                           .type = ValueType::kInt64, .is_boolean = true})
                      : std::nullopt;
         case BinaryOperation::kAdd:
         case BinaryOperation::kSubtract:
         case BinaryOperation::kMultiply: {
-          if (*lt == ValueType::kNull || *rt == ValueType::kNull) {
-            return ValueType::kNull;
+          if (lt->type == ValueType::kNull || rt->type == ValueType::kNull) {
+            return ExtendedExprType{.type = ValueType::kNull,
+                                    .is_boolean = true};
           }
-          if (bin.Op() == BinaryOperation::kAdd && *lt == ValueType::kVarChar &&
-              *rt == ValueType::kVarChar) {
-            return ValueType::kVarChar;
+          if (bin.Op() == BinaryOperation::kAdd &&
+              lt->type == ValueType::kVarChar &&
+              rt->type == ValueType::kVarChar) {
+            return ExtendedExprType{.type = ValueType::kVarChar,
+                                    .is_boolean = false};
           }
           const bool l_num =
-              (*lt == ValueType::kInt64 || *lt == ValueType::kDouble);
+              (lt->type == ValueType::kInt64 || lt->type == ValueType::kDouble);
           const bool r_num =
-              (*rt == ValueType::kInt64 || *rt == ValueType::kDouble);
+              (rt->type == ValueType::kInt64 || rt->type == ValueType::kDouble);
           if (l_num && r_num &&
-              (*lt == ValueType::kDouble || *rt == ValueType::kDouble)) {
-            return ValueType::kDouble;
+              (lt->type == ValueType::kDouble ||
+               rt->type == ValueType::kDouble)) {
+            return ExtendedExprType{.type = ValueType::kDouble,
+                                    .is_boolean = false};
           }
-          if (*lt == ValueType::kInt64 && *rt == ValueType::kInt64) {
+          if (lt->type == ValueType::kInt64 && rt->type == ValueType::kInt64) {
             const bool safe_int = (bin.Op() == BinaryOperation::kAdd &&
                                    (IsIntConstantValue(bin.Left(), 0) ||
                                     IsIntConstantValue(bin.Right(), 0))) ||
@@ -254,7 +292,8 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
                                     IsIntConstantValue(bin.Left(), 1) ||
                                     IsIntConstantValue(bin.Right(), 1)));
             if (safe_int) {
-              return ValueType::kInt64;
+              return ExtendedExprType{.type = ValueType::kInt64,
+                                      .is_boolean = false};
             }
           }
           return std::nullopt;
@@ -271,11 +310,11 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
       }
       for (const Expression& item : in.list_) {
         const auto it = SafeExtendedExprType(memo, item, depth + 1);
-        if (!it || !ExtendedTypesComparable(*ct, *it)) {
+        if (!it || !ExtendedTypesComparable(ct->type, it->type)) {
           return std::nullopt;
         }
       }
-      return ValueType::kInt64;
+      return ExtendedExprType{.type = ValueType::kInt64, .is_boolean = true};
     }
     case TypeTag::kFunctionCallExp: {
       const auto& fn = expr->AsFunctionCallExpression();
@@ -283,8 +322,10 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
       const auto& args = fn.Args();
       if ((name == "upper" || name == "lower") && args.size() == 1) {
         const auto at = SafeExtendedExprType(memo, args[0], depth + 1);
-        if (at && (*at == ValueType::kVarChar || *at == ValueType::kNull)) {
-          return ValueType::kVarChar;
+        if (at &&
+            (at->type == ValueType::kVarChar || at->type == ValueType::kNull)) {
+          return ExtendedExprType{.type = ValueType::kVarChar,
+                                  .is_boolean = false};
         }
         return std::nullopt;
       }
@@ -293,8 +334,10 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
            name == "octet_length") &&
           args.size() == 1) {
         const auto at = SafeExtendedExprType(memo, args[0], depth + 1);
-        if (at && (*at == ValueType::kVarChar || *at == ValueType::kNull)) {
-          return ValueType::kInt64;
+        if (at &&
+            (at->type == ValueType::kVarChar || at->type == ValueType::kNull)) {
+          return ExtendedExprType{.type = ValueType::kInt64,
+                                  .is_boolean = false};
         }
         return std::nullopt;
       }
@@ -302,43 +345,55 @@ std::optional<ValueType> SafeExtendedExprType(  // NOLINT(misc-no-recursion)
           (args.size() == 1 || args.size() == 2)) {
         for (const Expression& arg : args) {
           const auto at = SafeExtendedExprType(memo, arg, depth + 1);
-          if (!at || (*at != ValueType::kVarChar && *at != ValueType::kNull)) {
+          if (!at || (at->type != ValueType::kVarChar &&
+                      at->type != ValueType::kNull)) {
             return std::nullopt;
           }
         }
-        return ValueType::kVarChar;
+        return ExtendedExprType{.type = ValueType::kVarChar,
+                                .is_boolean = false};
       }
       if (name == "abs" && args.size() == 1) {
         const auto at = SafeExtendedExprType(memo, args[0], depth + 1);
-        if (at && (*at == ValueType::kDouble || *at == ValueType::kNull)) {
-          return ValueType::kDouble;
+        if (at &&
+            (at->type == ValueType::kDouble || at->type == ValueType::kNull)) {
+          return ExtendedExprType{.type = ValueType::kDouble,
+                                  .is_boolean = false};
         }
         return std::nullopt;
       }
       if ((name == "coalesce" && !args.empty()) ||
           (name == "ifnull" && args.size() == 2)) {
         ValueType common = ValueType::kNull;
+        bool all_boolean = true;
         for (const Expression& arg : args) {
           const auto at = SafeExtendedExprType(memo, arg, depth + 1);
           if (!at) {
             return std::nullopt;
           }
-          if (*at == ValueType::kNull) {
+          if (!at->is_boolean && at->type != ValueType::kNull) {
+            all_boolean = false;
+          }
+          if (at->type == ValueType::kNull) {
             continue;
           }
           if (common == ValueType::kNull) {
-            common = *at;
-          } else if (common == *at) {
+            common = at->type;
+          } else if (common == at->type) {
             continue;
           } else if ((common == ValueType::kInt64 ||
                       common == ValueType::kDouble) &&
-                     (*at == ValueType::kInt64 || *at == ValueType::kDouble)) {
+                     (at->type == ValueType::kInt64 ||
+                      at->type == ValueType::kDouble)) {
             common = ValueType::kDouble;
           } else {
             return std::nullopt;
           }
         }
-        return common;
+        return ExtendedExprType{
+            .type = common,
+            .is_boolean = all_boolean && (common == ValueType::kInt64 ||
+                                          common == ValueType::kNull)};
       }
       return std::nullopt;
     }
@@ -1352,7 +1407,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           return;
         }
         for (const Value& element : elements) {
-          if (element.IsArray()) {
+          if (element.IsArray() || element.IsStruct()) {
             return;
           }
         }
@@ -1369,6 +1424,13 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           for (size_t i = 0; i < section.ColumnCount(); ++i) {
             if (!IdentifierEquals(section.GetColumn(i).Name().schema,
                                   rel_name)) {
+              return;
+            }
+          }
+          const ValueType col0_type = section.GetColumn(0).Type();
+          for (const Value& element : elements) {
+            if (!element.IsNull() && col0_type != ValueType::kNull &&
+                element.type != col0_type) {
               return;
             }
           }
@@ -3284,7 +3346,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           branch_tag += ':';
           AppendInteger(branch_tag, i);
           branch_tag += ':';
-          branch_tag += branch_predicate->ToString();
+          branch_tag += ExpressionIdentity(branch_predicate);
           const GroupId branch_group =
               memo.EnsureDerivedGroup(input_relations, branch_tag);
           if (branch_group == input_id || branch_group == group) {
@@ -3655,7 +3717,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                         pos = ui;
                       }
                     }
-                    if (!pos.has_value() || !(*bo)[*pos].expression) {
+                    if (!pos.has_value() || !(*bo)[*pos].expression ||
+                        !SafeToReduceEvaluationCount((*bo)[*pos].expression)) {
                       ok = false;
                       return node;
                     }

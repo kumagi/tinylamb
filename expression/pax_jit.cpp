@@ -10,12 +10,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,6 +34,12 @@
 #include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 #include "table/tlcs_compression.hpp"
+
+#ifdef __clang__
+#define TINYLAMB_PAX_JIT_CALL_BOUNDARY __attribute__((no_sanitize("function")))
+#else
+#define TINYLAMB_PAX_JIT_CALL_BOUNDARY
+#endif
 
 #ifdef TINYLAMB_HAS_LLVM
 #pragma GCC diagnostic push
@@ -56,6 +66,38 @@
 #endif
 
 namespace tinylamb {
+
+namespace pax_jit_detail {
+
+void RunPaxParallelWorkers(size_t nworkers,
+                           const std::function<void(size_t)>& run_worker) {
+  if (nworkers <= 1) {
+    run_worker(0);
+    return;
+  }
+  std::vector<std::exception_ptr> worker_errors(nworkers);
+  const Status st = RunParallelTasks(nworkers, [&](size_t wid) {
+    try {
+      run_worker(wid);
+    } catch (...) {
+      worker_errors[wid] = std::current_exception();
+      throw;
+    }
+  });
+  for (const auto& ep : worker_errors) {
+    if (ep) {
+      std::rethrow_exception(ep);
+    }
+  }
+  if (!st.ok()) {
+    if (st == Status::kMemoryLimitExceeded) {
+      throw std::bad_alloc();
+    }
+    throw std::runtime_error("PaxCompressedJit parallel task failed");
+  }
+}
+
+}  // namespace pax_jit_detail
 
 namespace {
 
@@ -7762,10 +7804,10 @@ FusedQ6BitWeaveFn GetFusedQ6BitWeaveKernel(uint8_t w_sd, uint8_t w_d0,
 // Accumulates exact integer mantissas per group (64B = 1 cache line per slot,
 // zero sitofp / fdiv inside the row loop) and scales once per group per RG.
 struct alignas(16) Q1IntSlot {
-  int64_t sum_qty{0};   // offset 0
-  int64_t sum_ext{0};   // offset 8
-  int64_t sum_disc{0};  // offset 16
-  int64_t count{0};     // offset 24
+  int64_t sum_qty{0};     // offset 0
+  int64_t sum_ext{0};     // offset 8
+  int64_t sum_disc{0};    // offset 16
+  int64_t count{0};       // offset 24
   __int128_t sum_dp{0};   // offset 32
   __int128_t sum_chg{0};  // offset 48
 };
@@ -8526,13 +8568,7 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregate(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
-  }
+  pax_jit_detail::RunPaxParallelWorkers(nworkers, run_worker);
 
   for (const auto& a : accs) {
     res.count += a.count;
@@ -8705,13 +8741,7 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
-  }
+  pax_jit_detail::RunPaxParallelWorkers(nworkers, run_worker);
 
   std::map<std::pair<std::string, std::string>, PaxJitQ1DoubleGroup> merged;
   for (const auto& w : workers) {
@@ -8887,13 +8917,7 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndices(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
-  }
+  pax_jit_detail::RunPaxParallelWorkers(nworkers, run_worker);
 
   size_t total_out = 0;
   for (const auto& w : workers) {
@@ -10048,10 +10072,16 @@ bool ExtractNativeSubRegionSlices(const PaxNativeColBlockRef& ref,
       return false;
     }
     out->reserve(ref.owned_block->subs.size());
+    uint64_t sum_rows = 0;
     for (const auto& sub : ref.owned_block->subs) {
+      if (static_cast<uint8_t>(sub.scheme) >= kPaxSchemeCount ||
+          sub.row_count > PaxChunk::kRowGroupSize) {
+        return false;
+      }
       out->push_back(SubRegionToSlice(sub));
+      sum_rows += sub.row_count;
     }
-    return true;
+    return sum_rows == expected_rows;
   }
   const auto raw = ref.raw_bytes;
   if (raw.size() < 8 || raw[0] != 1U) {
@@ -10618,14 +10648,25 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
 
       // Extract zero-copy sub-region descriptors for active columns
       size_t nsubs = 0;
+      const std::vector<RegionSlice>* ref_subs = nullptr;
       auto extract_col = [&](slot_t col, std::vector<RegionSlice>* dst) {
         if (!ExtractNativeSubRegionSlices(row_cols[col], bn, dst)) {
           return false;
         }
-        if (nsubs == 0) {
+        if (ref_subs == nullptr) {
+          ref_subs = dst;
           nsubs = dst->size();
+          return true;
         }
-        return dst->size() == nsubs;
+        if (dst->size() != nsubs) {
+          return false;
+        }
+        for (size_t s = 0; s < nsubs; ++s) {
+          if ((*dst)[s].rows != (*ref_subs)[s].rows) {
+            return false;
+          }
+        }
+        return true;
       };
       bool ok = true;
       for (size_t pi = 0; ok && pi < str_preds.size(); ++pi) {
@@ -11072,13 +11113,7 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
-  }
+  pax_jit_detail::RunPaxParallelWorkers(nworkers, run_worker);
   for (const auto& w : workers) {
     res.count += w.count;
     res.sum += w.sum;
@@ -11242,14 +11277,25 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
       }
 
       size_t nsubs = 0;
+      const std::vector<RegionSlice>* ref_subs = nullptr;
       auto extract_col = [&](slot_t col, std::vector<RegionSlice>* dst) {
         if (!ExtractNativeSubRegionSlices(row_cols[col], bn, dst)) {
           return false;
         }
-        if (nsubs == 0) {
+        if (ref_subs == nullptr) {
+          ref_subs = dst;
           nsubs = dst->size();
+          return true;
         }
-        return dst->size() == nsubs;
+        if (dst->size() != nsubs) {
+          return false;
+        }
+        for (size_t s = 0; s < nsubs; ++s) {
+          if ((*dst)[s].rows != (*ref_subs)[s].rows) {
+            return false;
+          }
+        }
+        return true;
       };
       bool ok = true;
       for (size_t pi = 0; ok && pi < str_preds.size(); ++pi) {
@@ -11361,13 +11407,7 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
     }
   };
 
-  if (nworkers == 1) {
-    run_worker(0);
-  } else {
-    if (const Status st = RunParallelTasks(nworkers, run_worker); !st.ok()) {
-      // Workers do not throw; preserve existing no-throw contract.
-    }
-  }
+  pax_jit_detail::RunPaxParallelWorkers(nworkers, run_worker);
   size_t total_out = 0;
   for (const auto& w : workers) {
     total_out += w.rows.size();
@@ -12960,6 +13000,7 @@ struct ColSubCursor {
   }
 };
 
+#ifdef TINYLAMB_HAS_LLVM
 enum class StarJitColEnc : uint8_t {
   kNone = 0,
   kFlatI64 = 1,
@@ -14244,7 +14285,9 @@ bool RunStarJoinAggJit(uint32_t row_count,
     }
     uint64_t tile_matched = 0;
     uint8_t non_finite = 0;
-    fn(tile_n, &args, &tile_matched, &non_finite);
+    [&]() TINYLAMB_PAX_JIT_CALL_BOUNDARY {
+      fn(tile_n, &args, &tile_matched, &non_finite);
+    }();
     if (non_finite != 0U) {
       return false;
     }
@@ -14253,6 +14296,13 @@ bool RunStarJoinAggJit(uint32_t row_count,
   }
   return true;
 }
+#else
+bool RunStarJoinAggJit(uint32_t /*row_count*/,
+                       const PaxCompressedJit::Star2DimAggSpec& /*spec*/,
+                       PaxCompressedJit::Star2DimAggState* /*state*/) {
+  return false;
+}
+#endif  // TINYLAMB_HAS_LLVM
 
 }  // namespace
 
@@ -14428,13 +14478,21 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
           ++cs0[gid].cnt;
           cs0[gid].sum += v;
         } else {
-          sum0[gid] += v;
-          if (v > 0) {
-            pos0[gid] += v;
-          } else if (v < 0) {
-            neg0[gid] += v;
+          if (sum0 != nullptr) {
+            sum0[gid] += v;
           }
-          ++cnt0[gid];
+          if (v > 0) {
+            if (pos0 != nullptr) {
+              pos0[gid] += v;
+            }
+          } else if (v < 0) {
+            if (neg0 != nullptr) {
+              neg0[gid] += v;
+            }
+          }
+          if (cnt0 != nullptr) {
+            ++cnt0[gid];
+          }
         }
       }
       state->matched_rows += matched;
@@ -14743,13 +14801,21 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
           ++cs0[gid].cnt;
           cs0[gid].sum += v;
         } else {
-          sum0[gid] += v;
-          if (v > 0) {
-            pos0[gid] += v;
-          } else if (v < 0) {
-            neg0[gid] += v;
+          if (sum0 != nullptr) {
+            sum0[gid] += v;
           }
-          ++cnt0[gid];
+          if (v > 0) {
+            if (pos0 != nullptr) {
+              pos0[gid] += v;
+            }
+          } else if (v < 0) {
+            if (neg0 != nullptr) {
+              neg0[gid] += v;
+            }
+          }
+          if (cnt0 != nullptr) {
+            ++cnt0[gid];
+          }
         }
       }
       state->matched_rows += sub_matched;
@@ -14903,14 +14969,17 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
       const uint8_t kind = spec.agg_kind[ai];
       uint64_t* __restrict cnt_p = state->cnt[ai];
       if (kind == 0) {  // COUNT(*)
-        for (uint32_t j = 0; j < nhit; ++j) {
-          ++cnt_p[hit_gids[j]];
+        if (cnt_p != nullptr) {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            ++cnt_p[hit_gids[j]];
+          }
         }
         continue;
       }
       ColSubCursor& ac = c_agg[ai];
       // ALP compressed-domain integer mantissa accumulation for DOUBLE SUM/AVG!
-      if (kind == 3 && !alp_m_sum.empty() &&
+      if (kind == 3 && !alp_m_sum.empty() && cnt_p != nullptr &&
+          state->sum_d[ai] != nullptr &&
           ac.col->kind == CompressedColRef::Kind::kPaxNative) {
         uint32_t lr = 0;
         const RegionSlice* reg = ac.FindSub(row_base, &lr);
@@ -14995,14 +15064,16 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
       }
 
       if (kind == 1) {  // COUNT(col)
-        if (ac.nulls == nullptr) {
-          for (uint32_t j = 0; j < nhit; ++j) {
-            ++cnt_p[hit_gids[j]];
-          }
-        } else {
-          for (uint32_t j = 0; j < nhit; ++j) {
-            if (ac.nulls[row_base + hit_rows[j]] == 0U) {
+        if (cnt_p != nullptr) {
+          if (ac.nulls == nullptr) {
+            for (uint32_t j = 0; j < nhit; ++j) {
               ++cnt_p[hit_gids[j]];
+            }
+          } else {
+            for (uint32_t j = 0; j < nhit; ++j) {
+              if (ac.nulls[row_base + hit_rows[j]] == 0U) {
+                ++cnt_p[hit_gids[j]];
+              }
             }
           }
         }
@@ -15037,13 +15108,21 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
             }
             const uint32_t gid = hit_gids[j];
             const int64_t v = sub_vals[j];
-            sum_p[gid] += v;
-            if (v > 0) {
-              pos_p[gid] += v;
-            } else if (v < 0) {
-              neg_p[gid] += v;
+            if (sum_p != nullptr) {
+              sum_p[gid] += v;
             }
-            ++cnt_p[gid];
+            if (v > 0) {
+              if (pos_p != nullptr) {
+                pos_p[gid] += v;
+              }
+            } else if (v < 0) {
+              if (neg_p != nullptr) {
+                neg_p[gid] += v;
+              }
+            }
+            if (cnt_p != nullptr) {
+              ++cnt_p[gid];
+            }
           }
         }
       } else {  // SUM/AVG(DOUBLE)
@@ -15058,11 +15137,15 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
             return false;
           }
           const uint32_t gid = hit_gids[j];
-          sum_dp[gid] += dv;
-          if (!std::isfinite(sum_dp[gid])) {
-            return false;
+          if (sum_dp != nullptr) {
+            sum_dp[gid] += dv;
+            if (!std::isfinite(sum_dp[gid])) {
+              return false;
+            }
           }
-          ++cnt_p[gid];
+          if (cnt_p != nullptr) {
+            ++cnt_p[gid];
+          }
         }
       }
     }
@@ -17687,12 +17770,6 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
 
 }  // namespace
 
-#ifdef __clang__
-#define TINYLAMB_PAX_JIT_CALL_BOUNDARY __attribute__((no_sanitize("function")))
-#else
-#define TINYLAMB_PAX_JIT_CALL_BOUNDARY
-#endif
-
 namespace {
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -18756,7 +18833,7 @@ bool ValidateRadixSpec(const PaxCompressedJit::DictGroupAggSpec& spec) {
 
 }  // namespace
 
-bool PaxCompressedJit::DictGroupAggDirectChunk(
+TINYLAMB_PAX_JIT_CALL_BOUNDARY bool PaxCompressedJit::DictGroupAggDirectChunk(
     uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
     const int64_t* vals, const uint8_t* allowed, DictGroupAggSlot* slots) {
   if (!ValidateDictCodeBytes(spec.code_bytes) || slots == nullptr) {
@@ -18791,11 +18868,9 @@ bool PaxCompressedJit::DictGroupAggDirectChunk(
 #endif
 }
 
-bool PaxCompressedJit::DictRadixCountChunk(uint32_t row_count,
-                                           const DictGroupAggSpec& spec,
-                                           const uint8_t* codes,
-                                           const uint8_t* allowed,
-                                           uint32_t* counts) {
+TINYLAMB_PAX_JIT_CALL_BOUNDARY bool PaxCompressedJit::DictRadixCountChunk(
+    uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
+    const uint8_t* allowed, uint32_t* counts) {
   if (!ValidateRadixSpec(spec) || counts == nullptr) {
     return false;
   }
@@ -18825,7 +18900,7 @@ bool PaxCompressedJit::DictRadixCountChunk(uint32_t row_count,
 #endif
 }
 
-bool PaxCompressedJit::DictRadixScatterChunk(
+TINYLAMB_PAX_JIT_CALL_BOUNDARY bool PaxCompressedJit::DictRadixScatterChunk(
     uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
     const int64_t* vals, const uint8_t* allowed, uint32_t* offsets,
     uint8_t* dst_local_codes, int64_t* dst_vals) {
@@ -18868,10 +18943,12 @@ bool PaxCompressedJit::DictRadixScatterChunk(
 #endif
 }
 
-bool PaxCompressedJit::DictGroupAggPartitionChunk(
-    uint32_t row_count, const DictGroupAggSpec& spec,
-    const uint8_t* local_codes, const int64_t* part_vals,
-    DictGroupAggSlot* local_slots) {
+TINYLAMB_PAX_JIT_CALL_BOUNDARY bool
+PaxCompressedJit::DictGroupAggPartitionChunk(uint32_t row_count,
+                                             const DictGroupAggSpec& spec,
+                                             const uint8_t* local_codes,
+                                             const int64_t* part_vals,
+                                             DictGroupAggSlot* local_slots) {
   if ((spec.local_code_bytes != 2 && spec.local_code_bytes != 4) ||
       local_slots == nullptr) {
     return false;
@@ -19538,7 +19615,7 @@ PaxCompressedJit::GetCollapsedProbeAggKernel(
 #endif
 }
 
-bool PaxCompressedJit::CollapsedProbeAggChunk(
+TINYLAMB_PAX_JIT_CALL_BOUNDARY bool PaxCompressedJit::CollapsedProbeAggChunk(
     const CollapsedProbeAggSpec& spec, const CollapsedProbeAggArgs& args) {
   using ValEnc = CollapsedProbeAggSpec::ValEncoding;
   if (!ValidateCollapsedProbeAggSpec(spec)) {

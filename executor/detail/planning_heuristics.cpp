@@ -679,27 +679,13 @@ bool HasMixedKeySignednessOrType(const Relation& left, const Relation& right,
   }
   const auto check_side = [](const Relation& rel, bool is_left,
                              const std::vector<EqualityKey>& eq_keys) {
-    if (rel.HasSpill()) {
+    if (rel.uniform_cell_types || rel.HasSpill()) {
       return false;
     }
     const bool is_col = rel.HasColumnarOnly();
     const size_t total_rows =
         is_col ? rel.columnar->total_rows : rel.InMemoryRows().size();
     if (total_rows == 0) {
-      return false;
-    }
-    bool needs_check = total_rows <= 4096;
-    if (!needs_check) {
-      for (const EqualityKey& key : eq_keys) {
-        const size_t col = is_left ? key.left : key.right;
-        if (col < rel.schema.ColumnCount() &&
-            rel.schema.GetColumn(col).Name().schema.empty()) {
-          needs_check = true;
-          break;
-        }
-      }
-    }
-    if (!needs_check) {
       return false;
     }
     if (is_col) {
@@ -771,7 +757,7 @@ bool HasMixedKeySignednessOrType(const Relation& left, const Relation& right,
 std::vector<Expression> ResidualJoinPredicates(
     const Schema& left, const Schema& right,
     const std::vector<Expression>& predicates, bool allow_binary_varchar) {
-  static const bool varchar_elision_disabled =
+  const bool varchar_elision_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_VARCHAR_KEY_ELISION") !=
       nullptr;
   const bool elide_binary_varchar =

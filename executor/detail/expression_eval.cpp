@@ -75,6 +75,7 @@
 #include "expression/interval_expression.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/json_text.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
@@ -540,7 +541,14 @@ bool JsonObjectFieldTexts(std::string_view json,
 // 1 = TRUE, 0 = FALSE, -1 = UNKNOWN.
 StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right);
 
-int CompareEncodedField(std::string_view raw_left, std::string_view raw_right) {
+constexpr int kMaxEncodedFieldDepth = 128;
+
+StatusOr<int> CompareEncodedField(std::string_view raw_left,
+                                  std::string_view raw_right, int depth = 0) {
+  if (depth >= kMaxEncodedFieldDepth) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "struct JSON comparison nesting depth exceeded");
+  }
   auto trim = [](std::string_view s) {
     size_t b = 0;
     size_t e = s.size();
@@ -574,7 +582,8 @@ int CompareEncodedField(std::string_view raw_left, std::string_view raw_right) {
     }
     bool saw_unknown = false;
     for (size_t i = 0; i < lv.size(); ++i) {
-      const int field = CompareEncodedField(lv[i], rv[i]);
+      ASSIGN_OR_RETURN(int, field,
+                       CompareEncodedField(lv[i], rv[i], depth + 1));
       if (field == 0) {
         return 0;
       }
@@ -593,7 +602,7 @@ int CompareEncodedField(std::string_view raw_left, std::string_view raw_right) {
     if (!inner_l.empty() && !inner_r.empty() && inner_l.front() == '{' &&
         inner_l.back() == '}' && inner_r.front() == '{' &&
         inner_r.back() == '}') {
-      return CompareEncodedField(inner_l, inner_r);
+      return CompareEncodedField(inner_l, inner_r, depth + 1);
     }
     return inner_l == inner_r ? 1 : 0;
   }
@@ -663,7 +672,7 @@ StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
     }
     bool saw_unknown = false;
     for (size_t i = 0; i < lv.size(); ++i) {
-      const int field = CompareEncodedField(lv[i], rv[i]);
+      ASSIGN_OR_RETURN(int, field, CompareEncodedField(lv[i], rv[i], 1));
       if (field == 0) {
         return 0;
       }
@@ -1779,13 +1788,13 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
       // their prepared executor and the allocator would recycle them).
       if (context.execution_runtime() != nullptr) {
         auto& retained = context.execution_runtime()->retained_statements;
-        // Evaluated once per outer row, a statement repeats in runs; the
-        // retention push (a shared_ptr refcount + append) is skipped for
-        // anything already among the last few retained entries.
+        // Evaluated once per outer row, a statement repeats in runs; scan in
+        // reverse so repeats hit immediately while still deduplicating across
+        // the whole list (avoiding unbounded growth when > 8 subqueries
+        // rotate).
         bool already_retained = false;
-        for (size_t k = retained.size() > 8 ? retained.size() - 8 : 0;
-             k < retained.size(); ++k) {
-          if (retained[k] == value.Query()) {
+        for (size_t k = retained.size(); k > 0; --k) {
+          if (retained[k - 1] == value.Query()) {
             already_retained = true;
             break;
           }
@@ -2518,7 +2527,42 @@ void CollectExpressionColumns(  // NOLINT(misc-no-recursion)
   std::unordered_set<ColumnName> touched = expression->TouchedColumns();
   columns->merge(touched);
   if (expression->Type() == TypeTag::kQueryExp) {
-    CollectStatementColumns(*expression->AsQueryExpression().Query(), columns);
+    const QueryExpression& query = expression->AsQueryExpression();
+    CollectExpressionColumns(query.Test(), columns);
+    CollectStatementColumns(*query.Query(), columns);
+    return;
+  }
+  if (expression->Type() == TypeTag::kAggregateExp) {
+    const AggregateExpression& agg = expression->AsAggregateExpression();
+    CollectExpressionColumns(agg.Child(), columns);
+    CollectExpressionColumns(agg.WhereFilter(), columns);
+    CollectExpressionColumns(agg.HavingCondition(), columns);
+    CollectExpressionColumns(agg.SecondaryArg(), columns);
+    for (const Expression& arg : agg.TrailingArgs()) {
+      CollectExpressionColumns(arg, columns);
+    }
+    for (const auto& term : agg.InnerOrderBy()) {
+      CollectExpressionColumns(term.expression, columns);
+    }
+    for (const Expression& key : agg.InnerGroupBy()) {
+      CollectExpressionColumns(key, columns);
+    }
+    return;
+  }
+  if (expression->Type() == TypeTag::kLambdaExp) {
+    const LambdaExpression& lambda = expression->AsLambdaExpression();
+    std::unordered_set<ColumnName> body_columns;
+    CollectExpressionColumns(lambda.Body(), &body_columns);
+    for (const ColumnName& col : body_columns) {
+      const bool is_param =
+          col.schema.empty() &&
+          std::ranges::any_of(lambda.Parameters(), [&](const std::string& p) {
+            return IdentifierEquals(p, col.name);
+          });
+      if (!is_param) {
+        columns->insert(col);
+      }
+    }
     return;
   }
   for (const Expression& child : ExpressionChildren(expression)) {

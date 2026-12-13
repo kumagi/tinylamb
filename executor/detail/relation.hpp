@@ -120,6 +120,7 @@ struct Relation {
   [[nodiscard]] Status EnsureRowsMaterialized();
 
   void ReleaseCharge();
+  void ReleaseBytes(size_t bytes);
   [[nodiscard]] static bool HasAmpleMemoryBudget();
   void EnsureSpill();
   // Floor cap (64 MiB) for a single Relation's unspilled resident buffer when
@@ -450,6 +451,16 @@ struct Relation {
       total += spill_tail_->Count();
     }
     return total;
+  }
+
+  void TransferChargeFrom(Relation& other) {
+    charged_bytes_ += other.charged_bytes_;
+    pending_charge_ += other.pending_charge_;
+    other.charged_bytes_ = 0;
+    other.pending_charge_ = 0;
+    if (pending_charge_ >= ChargeFlushGranularity()) {
+      FlushPendingCharge();
+    }
   }
 
  private:

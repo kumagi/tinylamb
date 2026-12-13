@@ -9,6 +9,37 @@ and lists the uncovered ones. Also rejects `sorryAx` in registered proofs. -/
 
 open Lean
 
+private def isDigitGroups : List Char → Bool
+  | [] => false
+  | c :: cs =>
+    if !c.isDigit then false
+    else
+      let rec go (prevUnderscore : Bool) : List Char → Bool
+        | [] => !prevUnderscore
+        | '_' :: rest => if prevUnderscore then false else go true rest
+        | ch :: rest => if ch.isDigit then go false rest else false
+      go false cs
+
+private def isNativeDecideAxiom (env : Environment) (ax : Name) : Bool :=
+  match ax with
+  | .str (.str (.str parent "_native") kind) leaf =>
+    if parent == .anonymous then false
+    else if kind != "native_decide" && kind != "bv_decide" then false
+    else
+      let validLeaf := match leaf.toList with
+        | 'a' :: 'x' :: '_' :: rest => isDigitGroups rest
+        | _ => false
+      if !validLeaf then false
+      else
+        match env.find? ax with
+        | some (.axiomInfo ai) =>
+          ai.type.isAppOfArity ``Eq 3 &&
+          (ai.type.getArg! 0).isConstOf ``Bool &&
+          (ai.type.getArg! 2).isConstOf ``Bool.true &&
+          (kind != "native_decide" || (ai.type.getArg! 1).isAppOf ``decide)
+        | _ => false
+  | _ => false
+
 run_cmd do
   let env ← getEnv
   let goalPrefix := `TinylambOpt.ResearchGoals.JitFrontiers
@@ -33,7 +64,7 @@ run_cmd do
         let axs ← collectAxioms name
         if axs.contains ``sorryAx then bad := bad.push name
         for ax in axs do
-          unless (ax.toString.contains "_native.native_decide.ax_" ||
+          unless (isNativeDecideAxiom env ax ||
             ax = ``propext || ax = ``Classical.choice || ax = ``Quot.sound) do
             bad := bad.push name
         if info.type.isAppOf ``Not then refuted := refuted.insert g else proven := proven.insert g

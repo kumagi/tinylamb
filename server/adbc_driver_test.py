@@ -22,6 +22,8 @@ INSERT INTO sample
 SELECT id, IF(MOD(id, 7) = 0, NULL, CONCAT('行', CAST(id AS STRING))),
        id + 0.5, MOD(id, 2) = 0, DATE '2026-12-12', b'abc'
 FROM UNNEST(GENERATE_ARRAY(1, 2300)) AS id;
+CREATE TABLE unsigned_sample (v UINT64);
+INSERT INTO unsigned_sample VALUES (1), (18446744073709551615);
 """,
             cwd=workspace,
             check=True,
@@ -78,6 +80,13 @@ FROM UNNEST(GENERATE_ARRAY(1, 2300)) AS id;
                 else:
                     raise AssertionError("The read-only driver accepted DELETE")
 
+                try:
+                    cursor.execute("SELECT 1 AS one; SELECT 2 AS two")
+                except dbapi.NotSupportedError as err:
+                    assert "malformed AST" not in str(err), str(err)
+                else:
+                    raise AssertionError("The driver accepted multi-statement SQL")
+
                 cursor.execute("SELECT COUNT(*) AS count FROM sample")
                 assert cursor.fetch_arrow_table().to_pylist() == [{"count": 2300}]
 
@@ -87,6 +96,47 @@ FROM UNNEST(GENERATE_ARRAY(1, 2300)) AS id;
                 cursor.execute(
                     "SELECT * FROM (SELECT id AS n, label FROM sample WHERE id = 1) AS s")
                 assert cursor.fetch_arrow_table().to_pylist() == [{"n": 1, "label": "行1"}]
+
+                cursor.execute(
+                    "SELECT CAST(18446744073709551615 AS UINT64) AS u FROM sample LIMIT 1")
+                cast_u64 = cursor.fetch_arrow_table()
+                assert cast_u64.schema == pa.schema([("u", pa.uint64())]), cast_u64.schema
+                assert cast_u64.to_pylist() == [{"u": 18446744073709551615}]
+
+                cursor.execute("SELECT MAX(v) AS m FROM unsigned_sample")
+                max_u64 = cursor.fetch_arrow_table()
+                assert max_u64.schema == pa.schema([("m", pa.uint64())]), max_u64.schema
+                assert max_u64.to_pylist() == [{"m": 18446744073709551615}]
+
+                # Queries without plan-level column types must infer types from
+                # the first batch (or fall back to Arrow null when empty/NULL).
+                cursor.execute("SELECT 1 AS one")
+                assert cursor.fetch_arrow_table().to_pylist() == [{"one": 1}]
+
+                cursor.execute("SELECT TRUE AS b, DATE '2026-01-02' AS d")
+                lit_row = cursor.fetch_arrow_table().to_pylist()
+                assert lit_row == [{"b": 1, "d": date(2026, 1, 2)}] or lit_row == [
+                    {"b": True, "d": date(2026, 1, 2)}
+                ], lit_row
+
+                cursor.execute(
+                    "SELECT COUNT(*) AS c FROM sample WHERE id <= 3 GROUP BY id"
+                )
+                assert cursor.fetch_arrow_table().to_pylist() == [
+                    {"c": 1},
+                    {"c": 1},
+                    {"c": 1},
+                ]
+
+                cursor.execute("SELECT NULL AS x")
+                null_tbl = cursor.fetch_arrow_table()
+                assert null_tbl.schema == pa.schema([("x", pa.null())]), null_tbl.schema
+                assert null_tbl.to_pylist() == [{"x": None}]
+
+                cursor.execute("SELECT 1 AS one WHERE FALSE")
+                empty_lit = cursor.fetch_arrow_table()
+                assert empty_lit.num_rows == 0
+                assert empty_lit.schema == pa.schema([("one", pa.null())]), empty_lit.schema
 
         assert first_batch.to_pylist() == expected[: first_batch.num_rows]
         print(f"Read {len(expected)} rows in batches of {[b.num_rows for b in batches]}")

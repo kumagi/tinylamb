@@ -42,6 +42,7 @@ class TableStatistics;
 inline constexpr size_t kHistogramBucketCount = 16;
 inline constexpr size_t kBoundaryValueCount = 5;
 inline constexpr size_t kMostCommonValueCount = 5;
+inline constexpr size_t kMaxCompositeStatPairs = 6;
 
 struct ValueFrequency {
   Value value;
@@ -50,6 +51,35 @@ struct ValueFrequency {
   bool operator==(const ValueFrequency&) const = default;
   friend Encoder& operator<<(Encoder& encoder, const ValueFrequency& frequency);
   friend Decoder& operator>>(Decoder& decoder, ValueFrequency& frequency);
+};
+
+struct CompositeTupleFrequency {
+  Value first;
+  Value second;
+  size_t count{0};
+
+  bool operator==(const CompositeTupleFrequency&) const = default;
+  friend Encoder& operator<<(Encoder& encoder,
+                             const CompositeTupleFrequency& frequency);
+  friend Decoder& operator>>(Decoder& decoder,
+                             CompositeTupleFrequency& frequency);
+};
+
+struct CompositeColumnStats {
+  size_t first_column{0};
+  size_t second_column{0};
+  size_t non_null_pairs{0};
+  size_t null_pairs{0};
+  size_t distinct_pairs{0};
+  std::vector<CompositeTupleFrequency> most_common_tuples;
+
+  [[nodiscard]] double EstimateJoinMatches(const CompositeColumnStats& other,
+                                           bool swap_other = false) const;
+
+  bool operator==(const CompositeColumnStats&) const = default;
+  friend Encoder& operator<<(Encoder& encoder,
+                             const CompositeColumnStats& stats);
+  friend Decoder& operator>>(Decoder& decoder, CompositeColumnStats& stats);
 };
 
 // Equi-depth histogram bucket. Values are inclusive at both boundaries.
@@ -137,7 +167,8 @@ class ColumnStats {
                                            bool null_safe = false) const;
   // LpBound (SIGMOD 2025) degree-sequence norms (0.0 when unmeasured) and
   // Holder-inequality pessimistic upper bound on equijoin output cardinality:
-  //   min(||d_L||_1 * ||d_R||_inf, ||d_L||_inf * ||d_R||_1, ||d_L||_2 * ||d_R||_2).
+  //   min(||d_L||_1 * ||d_R||_inf, ||d_L||_inf * ||d_R||_1, ||d_L||_2 *
+  //   ||d_R||_2).
   [[nodiscard]] double DegreeL2Norm() const;
   [[nodiscard]] double DegreeLinfNorm() const;
   [[nodiscard]] double EstimateLpJoinUpperBound(const ColumnStats& other,
@@ -154,6 +185,8 @@ class ColumnStats {
   friend Decoder& operator>>(Decoder& decoder, ColumnStats& stats);
   friend Encoder& operator<<(Encoder& encoder, const TableStatistics& stats);
   friend Decoder& operator>>(Decoder& decoder, TableStatistics& stats);
+  friend std::string EncodeTlcsColumnStats(
+      const std::vector<ColumnStats>& columns);
   friend std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
       std::string_view encoded, size_t column_count);
   friend std::ostream& operator<<(std::ostream& out, const ColumnStats& stats);
@@ -194,7 +227,8 @@ class TableStatistics {
   bool operator==(const TableStatistics& other) const {
     // layout_generation_ is only a freshness handle, not statistical content:
     // the same ANALYZE result read in another incarnation must compare equal.
-    return row_count_ == other.row_count_ && *stats_ == *other.stats_;
+    return row_count_ == other.row_count_ && *stats_ == *other.stats_ &&
+           *composite_stats_ == *other.composite_stats_;
   }
   ~TableStatistics() = default;
 
@@ -216,6 +250,15 @@ class TableStatistics {
   [[nodiscard]] const ColumnStats& Column(size_t index) const {
     return stats_->at(index);
   }
+  [[nodiscard]] const std::vector<CompositeColumnStats>& CompositeStats()
+      const noexcept {
+    return *composite_stats_;
+  }
+  // Looks up measured joint statistics for (col_a, col_b). Sets `*swapped =
+  // true` when the stored pair order is (col_b, col_a).
+  [[nodiscard]] const CompositeColumnStats* FindCompositeStats(
+      size_t col_a, size_t col_b, bool* swapped = nullptr) const noexcept;
+  void AssignCompositeStats(std::vector<CompositeColumnStats> pairs);
 
   // Table::LayoutGeneration() at the moment these statistics were measured
   // (0 = never measured in this process, or measured across a row mutation).
@@ -265,6 +308,8 @@ class TableStatistics {
   }
   std::shared_ptr<std::vector<ColumnStats>> stats_ =
       std::make_shared<std::vector<ColumnStats>>();
+  std::shared_ptr<std::vector<CompositeColumnStats>> composite_stats_ =
+      std::make_shared<std::vector<CompositeColumnStats>>();
   uint64_t layout_generation_{0};
 };
 
@@ -294,8 +339,11 @@ class StreamingStatsCollector {
   std::unique_ptr<Impl> impl_;
 };
 
-// Decode the stats blob written in the checked TLCS directory. Derivations
-// from optimizer statistics must not use its exact boundary-count contract.
+// Encode / decode the stats blob written in the checked TLCS directory.
+// Derivations from optimizer statistics must not use its exact boundary-count
+// contract.
+[[nodiscard]] std::string EncodeTlcsColumnStats(
+    const std::vector<ColumnStats>& columns);
 [[nodiscard]] std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
     std::string_view encoded, size_t column_count);
 

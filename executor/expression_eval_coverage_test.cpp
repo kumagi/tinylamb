@@ -12,6 +12,8 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/decoder.hpp"
@@ -21,10 +23,17 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "executor/detail/window_eval.hpp"
+#include "executor/detail/window_eval_internal.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/query_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
@@ -600,6 +609,221 @@ TEST_F(ExpressionEvalSqlTest, ArrayConcatAndAggElementTypes) {
   ExpectError(
       "SELECT ELEMENTWISE_SUM(arr) FROM "
       "(SELECT ['hello'] AS arr UNION ALL SELECT ['x'] AS arr)");
+}
+
+TEST(ExpressionEvalUnitTest,
+     DecodeSketchRejectsInflatedCountWithoutAmplifyingAllocation) {
+  const std::string crafted_header =
+      "544c485831010000000000000000ffffffffffffffff";
+  int typecode = 0;
+  int64_t precision = 0;
+  std::vector<std::string> entries;
+
+  const bool ok = relational_detail::DecodeSketch(crafted_header, &typecode,
+                                                  &precision, &entries);
+
+  EXPECT_FALSE(ok);
+  EXPECT_EQ(entries.capacity(), 0U);
+}
+
+TEST(ExpressionEvalUnitTest,
+     DeeplyNestedStructJsonComparisonRespectsDepthLimit) {
+  constexpr size_t kDeep = 256;
+  std::string deep;
+  deep.reserve(kDeep * 6 + 1);
+  for (size_t i = 0; i < kDeep; ++i) {
+    deep += "{\"a\":";
+  }
+  deep += '1';
+  deep.append(kDeep, '}');
+  const Value deep_val(std::move(deep));
+  const Value shallow_val("{\"a\":{\"b\":{\"c\":1}}}");
+
+  const StatusOr<int> deep_res =
+      relational_detail::ThreeValuedEquals(deep_val, deep_val);
+  const StatusOr<int> shallow_res =
+      relational_detail::ThreeValuedEquals(shallow_val, shallow_val);
+
+  ASSERT_FALSE(deep_res.HasValue());
+  EXPECT_EQ(deep_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_TRUE(shallow_res.HasValue()) << shallow_res.GetStatus();
+  EXPECT_EQ(shallow_res.Value(), 1);
+}
+
+TEST(ExpressionEvalUnitTest, SharedBaseRelationCacheGuardsSameThreadReentry) {
+  relational_detail::SharedBaseRelationCache cache;
+  std::shared_ptr<const std::vector<
+      relational_detail::SharedBaseRelationCache::DensePkEntry>>
+      dense_hit;
+  std::shared_ptr<
+      const relational_detail::SharedBaseRelationCache::CachedPkDict>
+      dict_hit;
+  std::shared_ptr<
+      const relational_detail::SharedBaseRelationCache::CachedSplitRightDict>
+      split_hit;
+
+  ASSERT_TRUE(cache.AcquirePkDenseSlot("k", &dense_hit));
+  EXPECT_FALSE(cache.AcquirePkDenseSlot("k", &dense_hit));
+  EXPECT_EQ(dense_hit, nullptr);
+  ASSERT_TRUE(cache.AcquirePkDictSlot("k", &dict_hit));
+  EXPECT_FALSE(cache.AcquirePkDictSlot("k", &dict_hit));
+  EXPECT_EQ(dict_hit, nullptr);
+  ASSERT_TRUE(cache.AcquireSplitRightDictSlot("k", &split_hit));
+  EXPECT_FALSE(cache.AcquireSplitRightDictSlot("k", &split_hit));
+  EXPECT_EQ(split_hit, nullptr);
+
+  cache.AbandonPkDense("k");
+  cache.AbandonPkDict("k");
+  cache.AbandonSplitRightDict("k");
+
+  EXPECT_TRUE(cache.AcquirePkDenseSlot("k", &dense_hit));
+  cache.AbandonPkDense("k");
+}
+
+TEST(ExpressionEvalUnitTest, BaseRelationArenaBoundsChecksHandleEmptyAndOob) {
+  relational_detail::BaseRelationArena arena;
+
+  EXPECT_TRUE(arena.IsNull(0, 0));
+  EXPECT_EQ(arena.VarcharOrdinal(5), 0U);
+  EXPECT_TRUE(arena.Varchar(0, 0).empty());
+
+  arena.stride = 1;
+  arena.slot_types = {ValueType::kInt64};
+  relational_detail::BaseRelationArena mismatched;
+  mismatched.stride = 2;
+  mismatched.rows = 1;
+  arena.AppendTyped(mismatched);
+
+  EXPECT_EQ(arena.rows, 0U);
+}
+
+TEST(ExpressionEvalUnitTest, WindowOrderValuesOperatorBracketBoundsChecked) {
+  relational_detail::WindowOrderValues empty_vals;
+
+  EXPECT_TRUE(empty_vals[0].empty());
+  EXPECT_TRUE(std::as_const(empty_vals)[0].empty());
+
+  relational_detail::WindowOrderValues owned(1, 2);
+  owned[0][0] = Value(42);
+
+  EXPECT_EQ(owned[0].size(), 2U);
+  EXPECT_TRUE(owned[1].empty());
+}
+
+TEST(ExpressionEvalUnitTest, RelationResetContentsClearsErrorAndReleaseBytes) {
+  relational_detail::Relation rel;
+  rel.schema = Schema("t", {Column("a", ValueType::kInt64)});
+  rel.AddRow(Row({Value(1)}));
+  rel.AddRow(Row({Value(2)}));
+  const size_t initial_charge = rel.ChargedBytes();
+
+  ASSERT_GT(initial_charge, 0U);
+  rel.ReleaseBytes(initial_charge / 2);
+
+  EXPECT_EQ(rel.ChargedBytes(), initial_charge - (initial_charge / 2));
+  rel.ResetContents();
+
+  EXPECT_EQ(rel.ChargedBytes(), 0U);
+  EXPECT_EQ(rel.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rel.FinishSpill(), Status::kSuccess);
+}
+
+TEST(ExpressionEvalUnitTest, ContainsAggregateFindsAggregateInsideWindow) {
+  const Expression agg = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp("x"));
+  const Expression win = WindowFunctionCallExp(
+      "ROW_NUMBER", {}, {}, {WindowOrderTerm{.expression = agg}});
+
+  EXPECT_TRUE(relational_detail::ContainsAggregate(win));
+}
+
+TEST(ExpressionEvalUnitTest, CountStatementTablesCountsOuterTableInNonRecCte) {
+  auto cte_body = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{}, std::vector<std::string>{"t"}, nullptr);
+  SelectStatement root(std::vector<NamedExpression>{},
+                       std::vector<std::string>{"t"}, nullptr);
+  root.AddWithQuery("t", cte_body);
+  std::unordered_map<std::string, size_t> counts;
+
+  relational_detail::CountStatementTables(root, &counts);
+
+  EXPECT_EQ(counts["t"], 1U);
+}
+
+TEST(ExpressionEvalUnitTest, WindowLayoutKeyAvoidsDelimiterCollision) {
+  WindowFunctionCallExpression w1;
+  w1.partition_by = {ColumnValueExp("a|b")};
+  WindowFunctionCallExpression w2;
+  w2.partition_by = {ColumnValueExp("a"), ColumnValueExp("b")};
+
+  EXPECT_NE(relational_detail::WindowLayoutKey(w1),
+            relational_detail::WindowLayoutKey(w2));
+}
+
+TEST(ExpressionEvalUnitTest, GroupsFrameAcceptsHighBitUnsignedOffset) {
+  const std::string db_name = "groups_uint64_offset_" + RandomString();
+  auto db_or = Database::Create(db_name);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  TransactionContext ctx = db->BeginContext();
+  Schema schema("t", {Column("k", ValueType::kInt64)});
+  std::vector<Row> rows = {Row({Value(1)}), Row({Value(2)}), Row({Value(3)})};
+  Value big_offset(static_cast<int64_t>(uint64_t{1} << 63));
+  big_offset.SetUnsigned();
+  WindowFunctionCallExpression win;
+  win.function = "COUNT";
+  win.args = {ColumnValueExp("k")};
+  win.order_by = {WindowOrderTerm{.expression = ColumnValueExp("k")}};
+  win.has_frame = true;
+  win.frame_unit = WindowFrameUnit::kGroups;
+  win.frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                     ConstantValueExp(big_offset)};
+  win.frame_end = {WindowFrameBoundType::kCurrentRow, nullptr};
+  std::vector<Value> out;
+
+  const Status st = relational_detail::ComputeOneWindow(ctx, win, rows, schema,
+                                                        nullptr, {}, &out);
+
+  ASSERT_EQ(st, Status::kSuccess) << st;
+  ASSERT_EQ(out.size(), 3U);
+  EXPECT_EQ(out[0], Value(1));
+  EXPECT_EQ(out[1], Value(2));
+  EXPECT_EQ(out[2], Value(3));
+}
+
+TEST(ExpressionEvalUnitTest, RetainedStatementsDeduplicatesPastEightQueries) {
+  const std::string db_name = "retained_dedup_" + RandomString();
+  auto db_or = Database::Create(db_name);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  TransactionContext ctx = db->BeginContext();
+  relational_detail::ExecutionRuntime runtime;
+  ctx.set_execution_runtime(&runtime);
+  std::vector<Expression> queries;
+  queries.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    auto stmt = std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{
+            NamedExpression("c", ConstantValueExp(Value(i)))},
+        std::vector<std::string>{}, nullptr);
+    queries.push_back(std::make_shared<QueryExpression>(std::move(stmt),
+                                                        nullptr, false, false));
+  }
+  const Schema empty_schema;
+  const Row empty_row;
+  const relational_detail::Scope scope{.row = &empty_row,
+                                       .schema = &empty_schema};
+  const relational_detail::CteMap ctes;
+
+  for (int round = 0; round < 3; ++round) {
+    for (const Expression& q : queries) {
+      const StatusOr<Value> res =
+          relational_detail::TryEvaluate(q, scope, nullptr, ctx, ctes);
+      ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+    }
+  }
+
+  EXPECT_EQ(runtime.retained_statements.size(), 10U);
 }
 
 }  // namespace tinylamb

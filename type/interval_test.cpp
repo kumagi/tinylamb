@@ -502,12 +502,17 @@ TEST(IntervalTest, FractionalLiteralsIgnoreAmbientLcNumeric) {
     }
   } restore{saved};
 
+  bool applied = false;
   for (const char* loc :
        {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8"}) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+      applied = true;
       break;
     }
+  }
+  if (!applied) {
+    GTEST_SKIP() << "no comma-decimal LC_NUMERIC locale installed";
   }
 
   const auto day = IntervalValue::TryParse("1.5", "day");

@@ -104,6 +104,7 @@ ROTATION=(
   "ooc_pipeline_sinks_fuzzer:180"
   "window_eval_fuzzer:180"
   "table_fuzzer:180"
+  "plan_quality_fuzzer_libfuzzer:180"
 )
 
 sync_corpus_to_tmpfs() {

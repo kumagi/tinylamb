@@ -503,10 +503,11 @@ class FlatIntSet {
         }
       }
     }
-    // Writers may overlap (the dense build uses several workers).  Publish the
-    // range with atomic RMWs so concurrent inserts converge on the true
-    // [min, max] instead of losing one another's extreme key: Contains uses
-    // this range as its first gate, so a stale bound hides real members.
+    // Writers may overlap (in dense mode, or in hash mode after Reserve()
+    // pre-sizes the slot table so no rehash occurs).  Publish the range with
+    // atomic RMWs so concurrent inserts converge on the true [min, max]
+    // instead of losing one another's extreme key: Contains uses this range
+    // as its first gate, so a stale bound hides real members.
     AtomicFetchMin(min_key_, key);
     AtomicFetchMax(max_key_, key);
     has_bounds_.store(true, std::memory_order_relaxed);
@@ -522,16 +523,30 @@ class FlatIntSet {
       }
       return;
     }
+    // 3-state slot protocol (0 = empty, 1 = claiming, 2 = occupied) makes
+    // concurrent pre-reserved hash-mode inserts race-free without a mutex.
     size_t slot = SlotOf(key);
-    while (slots_[slot].used != 0) {
+    for (;;) {
+      std::atomic_ref<uint8_t> state(slots_[slot].used);
+      uint8_t cur = state.load(std::memory_order_acquire);
+      if (cur == 0) {
+        if (state.compare_exchange_weak(cur, 1, std::memory_order_acquire,
+                                        std::memory_order_relaxed)) {
+          slots_[slot].key = key;
+          state.store(2, std::memory_order_release);
+          size_.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        continue;
+      }
+      while (cur == 1) {
+        cur = state.load(std::memory_order_acquire);
+      }
       if (slots_[slot].key == key) {
         return;
       }
       slot = (slot + 1) & mask_;
     }
-    slots_[slot].key = key;
-    slots_[slot].used = 1;
-    size_.fetch_add(1, std::memory_order_relaxed);
   }
 
   [[nodiscard]] bool Contains(int64_t key) const noexcept {
@@ -676,7 +691,7 @@ class FlatIntSet {
  private:
   struct Slot {
     int64_t key;
-    uint8_t used;
+    alignas(std::atomic_ref<uint8_t>::required_alignment) uint8_t used;
   };
 
   static size_t CapacityFor(size_t members) {

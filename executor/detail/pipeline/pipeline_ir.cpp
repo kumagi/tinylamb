@@ -374,8 +374,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
     auto consume_and_spill = [&](const DataChunk& chunk,
                                  bool compacted) -> Status {
-      const auto t0 = enable_compaction ? std::chrono::steady_clock::now()
-                                        : std::chrono::steady_clock::time_point{};
+      const auto t0 = enable_compaction
+                          ? std::chrono::steady_clock::now()
+                          : std::chrono::steady_clock::time_point{};
       RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, chunk));
       if (enable_compaction) {
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -414,7 +415,8 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         continue;
       }
       const size_t threshold = compactor_ctrl.CurrentThresholdRows();
-      if (threshold == 0 || (compact_buf.Empty() && batch.Size() >= threshold)) {
+      if (threshold == 0 ||
+          (compact_buf.Empty() && batch.Size() >= threshold)) {
         RETURN_IF_FAIL(consume_and_spill(batch, false));
         continue;
       }
@@ -848,6 +850,25 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       }
     }
     completed_metrics_ = ctx_->Snapshot();
+    emitted_rows_ += destination->Size();
+    if (root_exhausted_ && !work_traced_) {
+      work_traced_ = true;
+      if (auto* trace = PlanDecisionTrace::Current()) {
+        trace->RecordWork(ExecutionWorkSummary{
+            .invocation = trace->ActiveInvocation(),
+            .engine = "pipeline",
+            .output_rows = emitted_rows_,
+            .scan_rows = std::nullopt,
+            .scan_values_decoded = std::nullopt,
+            .join_comparisons = std::nullopt,
+            .key_filter_rejected = std::nullopt,
+            .spill_bytes_written =
+                static_cast<size_t>(completed_metrics_.ooc.spill_bytes),
+            .peak_resident_bytes = completed_metrics_.ooc.op_peak_bytes,
+            .effective_dop = completed_metrics_.effective_dop,
+        });
+      }
+    }
     return destination->Size();
   } catch (const std::bad_alloc&) {
     destination->Reset();

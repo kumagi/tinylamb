@@ -101,7 +101,8 @@ CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
         domain = val.type;
         int_vals.reserve(list.size());
       } else if (val.type == ValueType::kVarChar && val.Collation() == 0 &&
-                 !val.IsInterval() && !val.IsJson()) {
+                 !val.IsInterval() && !val.IsJson() &&
+                 PlainStringComparable(val.value.varchar_value)) {
         domain = ValueType::kVarChar;
         str_vals.reserve(list.size());
       } else {
@@ -122,7 +123,8 @@ CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
       int_vals.push_back(val.value.int_value);
     } else {
       if (val.type != ValueType::kVarChar || val.Collation() != 0 ||
-          val.IsInterval() || val.IsJson()) {
+          val.IsInterval() || val.IsJson() ||
+          !PlainStringComparable(val.value.varchar_value)) {
         return {};
       }
       str_vals.emplace_back(val.value.varchar_value);
@@ -146,8 +148,7 @@ CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
     }
     out.min_val = mn;
     out.max_val = mx;
-    const uint64_t span =
-        static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+    const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
     if (span <= kMaxDenseBitsetSpan) {
       out.kind = CompiledInConstantSet::Kind::kIntBitset;
       out.bitset.assign((span >> 6U) + 1U, 0ULL);
@@ -270,7 +271,8 @@ std::optional<Value> CompiledInConstantSet::Probe(
   }
   if (kind == Kind::kStringHash) {
     if (test.type != ValueType::kVarChar || test.Collation() != 0 ||
-        test.IsInterval() || test.IsJson()) {
+        test.IsInterval() || test.IsJson() ||
+        !PlainStringComparable(test.value.varchar_value)) {
       return std::nullopt;
     }
     if (string_set.contains(std::string_view(test.value.varchar_value))) {

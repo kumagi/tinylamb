@@ -340,8 +340,12 @@ TEST(SqlSessionFuzzer, RepeatSeedForNondeterministicBugs) {
       parsed_repeat <= 0 || parsed_repeat > std::numeric_limits<int>::max()) {
     GTEST_SKIP() << "invalid TINYLAMB_SESSION_REPEAT";
   }
+  // Keep unit-test overrides within the 60s add_simple_test budget; longer
+  // campaigns belong in the standalone sql_session_fuzzer_libfuzzer binary.
+  constexpr int kMaxUnitSessionFuzzRepeat = 32;
   const auto seed = static_cast<uint64_t>(parsed_seed);
-  const int repeat = static_cast<int>(parsed_repeat);
+  const int repeat =
+      std::min(static_cast<int>(parsed_repeat), kMaxUnitSessionFuzzRepeat);
   for (int i = 0; i < repeat; ++i) {
     // Same fold as SessionFuzzTry so a .test file's -- seed: value can be
     // passed verbatim.

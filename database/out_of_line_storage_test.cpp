@@ -25,7 +25,9 @@
 #include "common/crc32c.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "database/database.hpp"
+#include "database/database_files.hpp"
 #include "gtest/gtest.h"
 #include "page/out_of_line_store.hpp"
 #include "query/sql_engine.hpp"
@@ -901,10 +903,13 @@ TEST(OutOfLineStorageTest, WalOnlyRecoveryUnderTightTxBudgetSpillsAndRecovers) {
 }  // namespace
 TEST(OutOfLineStorageTest, SharedPendingSpillFileAndConcurrentRecoveryStage) {
   const std::string db_name = "ool_shared_spill_" + RandomString(8);
+  const ScopeExit cleanup_blobs(
+      [&] { database_files::RemoveCompanionStorageFiles(db_name); });
   OutOfLineStore store(db_name);
   auto& budget = ProcessMemoryBudget::Global();
   const bool prev_spill = budget.AlwaysSpillEnabled();
   budget.SetTestAlwaysSpill(true);
+  const ScopeExit restore_spill([&] { budget.SetTestAlwaysSpill(prev_spill); });
 
   const std::string payload(8192, 'x');
   std::vector<OutOfLineValueId> ids;
@@ -946,11 +951,6 @@ TEST(OutOfLineStorageTest, SharedPendingSpillFileAndConcurrentRecoveryStage) {
   ASSIGN_OR_ASSERT_FAIL(std::string, recovered,
                         store.ReadFull(0, rec_id, whole.size()));
   EXPECT_EQ(recovered, whole);
-
-  budget.SetTestAlwaysSpill(false);
-  if (prev_spill) {
-    budget.SetTestAlwaysSpill(true);
-  }
 }
 
 }  // namespace tinylamb

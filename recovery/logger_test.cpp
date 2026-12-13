@@ -1054,8 +1054,9 @@ TEST_F(LoggerTest, WaitForDurableWakesOnFinishWithoutHanging) {
     while (!waiter_started.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
-    ASSERT_SUCCESS(logger->Finish());
+    const Status finish_status = logger->Finish();
     waiter.join();
+    ASSERT_SUCCESS(finish_status);
 
     EXPECT_NE(wait_status, Status::kSuccess);
     RemoveLogAndSegments(iter_name);

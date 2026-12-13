@@ -218,6 +218,90 @@ the built-in worklist and rule-application ceilings remain the final safety
 nets. `plan/phase0_contract_test.cpp` exercises both the fingerprint-idempotent
 and unique-growth budget paths.
 
+## Plan decision trace
+
+```sh
+cmake --build build -j --target tinylamb plan_quality_fuzz
+TINYLAMB_PLAN_TRACE=1 ./build/tinylamb mydb < query.sql 2> trace.log
+grep '^{"plan_trace":' trace.log | jq '.decisions[] | select(.winner != null) | .candidates[.winner]'
+```
+
+The default is off. A fresh search emits one JSON record to stderr. A
+relational execution can emit another. The compiled plan cache can skip
+search entirely. Use EXPLAIN for a fresh planning run and execute the
+query or use EXPLAIN ANALYZE to see runtime dispatch. Trace files can contain
+schema names and plan text. Keep them with the corresponding SQL.
+
+* `searches` gives the root group, search limits, memo degradation, rule
+  failures and the range of decisions for each search. Only freshly evaluated
+  groups generate decisions. A memo hit reuses the previous result.
+* Each `decisions` entry records a group and required properties.
+  `winner` is a zero-based index into `candidates`. Each candidate carries
+  the expression index, child group IDs, rule and physical operation.
+  `score = child_cost + local_cost + ordering_penalty`. The penalty affects
+  selection locally. Only built work contributes to the parent's child cost.
+  `selected`, `tie` and `higher_score` compare against the final group
+  winner. Some explored groups are absent from the winning root tree.
+  Rejections include cycles, unavailable children, invalid costs and empty
+  implementation sets. Individual rules that generate no candidates are
+  silent when another rule implements the expression.
+* `routes` records ordered attempts at the entrance to relational
+  `ExecuteQuery`, grouped by invocation, including prefix trials, boundary
+  rewrites and the general fallback. A decline means the helper returned
+  no result. The first success ends the trial sequence. Choices deeper
+  inside a helper or the fallback are outside this trace.
+* A capture holds up to 8,192 events across decisions, candidates, search
+  summaries and routes. Discard incomplete records (`truncated=true`) for
+  automated comparisons. C++ callers can scope a `PlanDecisionTrace`
+  around planning or execution and inspect its typed records or `Json()`.
+  Captures nest on one thread. A worker thread has its own sink.
+
+## Plan quality fuzzer
+
+```sh
+./build/plan_quality_fuzz --seed 1 --iterations 10000 --jsonl > plans.jsonl
+./build/plan_quality_fuzz --case 0262000000000000
+./build/plan_quality_fuzz --case 0662000000000000 --max-drift 1
+```
+
+Run the same seed on both revisions and compare per-case JSON rows by
+`case`. The summary lists the worst replay input for each metric. Replay
+prints the base decision trace and, when sensitivity is detected, the
+most divergent equivalent variant to stderr. The last command exercises
+the strict equivalence check and can fail on current plans.
+
+The driver passes synthetic catalog statistics to the real Cascades
+physical search, with no database files, SQL parsing, timing or query
+execution. Each eight-byte input encodes a join family. Byte 0 selects
+three relations (bit 0, otherwise two), composite equality (bit 1),
+requested ordering on the first x column (bit 2), a star instead of a
+chain (bit 3), and diagonal correlation for each table (bits 4 to 6).
+The key domain size is byte 1 plus two. Bytes 2 to 4 set the power-of-two
+repeat counts and bytes 5 to 7 the extra weight on x=0. Each table starts
+as a square grid of (x,y) pairs. A diagonal table moves every y onto x.
+This makes exact join counts computable even for large logical inputs.
+
+Every run checks search completion, valid costs, minimum-score selection,
+and agreement with the returned plan. Two-table runs also compare with
+the merge rule removed and verify that adding a second equality cannot
+increase estimated rows. Three additional diagnostics support optional
+positive integer thresholds.
+
+| Flag | Failure condition |
+|---|---|
+| `--max-q-error N` | Estimated root rows and exact rows differ by more than a factor of N, flooring the estimate at one. |
+| `--max-drift N` | Renaming tables and columns or reversing conjuncts changes the root score or estimate by more than a factor of N. |
+| `--max-intermediate-ratio N` | The first join produces over N times as many rows as the smallest connected first join in a three-table graph. |
+
+These ratios flag cases for investigation. They do not predict a wall-time
+ratio. Exit codes are 0 for completion, 1 for a failed check and 2 for
+invalid arguments. The normal CTest target runs deterministic cases.
+For coverage-guided mutation, build `plan_quality_fuzzer_libfuzzer` with
+Clang and `-DTINYLAMB_ENABLE_FUZZ=ON`, then run it in a scratch directory
+with `-max_len=8`. Short inputs are zero-padded. The libFuzzer driver
+prints a replay command on failure. Set `TINYLAMB_PLAN_FUZZ_STRICT=1`
+to trap equivalent-input sensitivity too.
+
 ## Adding a scalar rule with the C++ DSL
 
 ```cpp

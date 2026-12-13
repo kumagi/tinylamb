@@ -28,6 +28,7 @@
 #include "common/crc32c.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
@@ -170,6 +171,10 @@ class RecoveryManagerTest : public ::testing::Test {
 // Both end queries distinguish a missing directory from an empty WAL.
 TEST(RecoveryManagerLogEndStatus, PropagatesIoFailure) {
   const std::string dir = "recovery_logend_" + RandomString();
+  const ScopeExit cleanup_dir([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
   const std::string missing = dir + "/nested/nope.log";
   {
     RecoveryManager rm(missing, nullptr);
@@ -199,8 +204,6 @@ TEST(RecoveryManagerLogEndStatus, PropagatesIoFailure) {
     ASSIGN_OR_ASSERT_FAIL(lsn_t, end, rm.LogEndStatus());
     EXPECT_EQ(end, 1234U);
   }
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST_F(RecoveryManagerTest, TornTailWithoutLoggerIsNotReportedRepaired) {

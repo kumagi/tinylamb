@@ -931,9 +931,9 @@ size_t DollarQuoteDelimiterEnd(std::string_view sql, size_t pos) {
   return pos;
 }
 
-// Copies a "..." or `...` identifier verbatim into the fingerprint, honoring
-// doubled quote escapes.  Contents never reach the literal scanner, so an
-// apostrophe inside an identifier cannot start a string parameter.
+// Copies a `...` backtick-quoted identifier verbatim into the fingerprint,
+// honoring doubled quote escapes. Contents never reach the literal scanner, so
+// an apostrophe inside an identifier cannot start a string parameter.
 void AppendQuotedIdentifier(std::string_view sql, size_t& i,
                             std::string& fingerprint, char quote) {
   fingerprint.push_back(quote);
@@ -977,7 +977,7 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       ++i;
       continue;
     }
-    if (c == '-' && next == '-') {
+    if ((c == '-' && next == '-') || c == '#') {
       while (i < sql.size() && sql[i] != '\n') {
         result.fingerprint.push_back(sql[i]);
         ++i;
@@ -1012,19 +1012,17 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       }
     }
     const bool is_triple_double = double_run == 3 || double_run >= 6;
-    if (c == '\'' || is_triple_double) {
+    if (c == '\'' || c == '"') {
       const bool is_triple = is_triple_single || is_triple_double;
-      const char quote = is_triple_double ? '"' : '\'';
+      const char quote = c == '"' ? '"' : '\'';
       const size_t quote_pos = i;
-      // T2547: resolve the r/B prefix BEFORE scanning.  In a raw literal a
-      // backslash is a plain character; treating it as an escape made the
-      // closing quote of `r'...\'` look escaped, dropping the statement to
-      // a permanent verbatim parse (closed=false → templatable=false).
-      // A b/B prefix (up to three r/B letters, matching the visitor's own
-      // DecodeSingleComponent: r?, b?, r?) marks a bytes literal: decoding it
-      // as text would UTF-8-encode its high bytes, so a cache replay bound a
-      // different constant than the first parse evaluated.  Stopping at two
-      // letters mis-scanned a composite prefix such as `rbr'...'`.
+      // Resolve the r/b prefix BEFORE scanning. In GoogleSQL, raw triple-quoted
+      // literals (`r'''...'''` / `r"""..."""`) treat backslash as a plain
+      // character, whereas raw single-quoted / double-quoted literals
+      // (`r'...'` / `r"..."`) still treat `\'` / `\"` (and `\\`) as escaped so
+      // `r'a\'b'` stays one closed literal (keeping the backslash in its value)
+      // and `r'a\'` is unclosed. A b/B prefix (up to three r/B letters,
+      // matching DecodeSingleComponent: r?, b?, r?) marks a bytes literal.
       bool is_raw_prefix = false;
       bool is_bytes_prefix = false;
       size_t prefix_end = quote_pos;
@@ -1053,10 +1051,11 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       std::string raw_literal;
       bool closed = false;
       while (i < sql.size()) {
-        if (!is_raw_prefix && sql[i] == '\\' && i + 1 < sql.size()) {
-          // Backslash escapes the next character inside a quoted
-          // string (the parser decodes \' and the splitter swallows the
-          // pair); consume both so a \' does not terminate this scan.
+        if ((!is_raw_prefix || !is_triple) && sql[i] == '\\' &&
+            i + 1 < sql.size()) {
+          // Backslash escapes the next character inside non-raw literals and
+          // raw single/double-quoted literals; consume both so `\'` / `\"`
+          // does not terminate this scan.
           raw_literal.push_back(sql[i]);
           raw_literal.push_back(sql[i + 1]);
           i += 2;
@@ -1072,8 +1071,9 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
           raw_literal.push_back(sql[i]);
           ++i;
         } else {
-          if (sql[i] == '\'') {
-            if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+          if (sql[i] == quote) {
+            if (quote == '\'' && !is_raw_prefix && i + 1 < sql.size() &&
+                sql[i + 1] == '\'') {
               raw_literal.push_back('\'');
               i += 2;
               continue;
@@ -1151,11 +1151,6 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         result.parameters.emplace_back(std::move(literal));
       }
       result.fingerprint += "'?'";
-      last_non_trivia_end = i;
-      continue;
-    }
-    if (c == '"') {
-      AppendQuotedIdentifier(sql, i, result.fingerprint, '"');
       last_non_trivia_end = i;
       continue;
     }

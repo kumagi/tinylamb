@@ -64,6 +64,7 @@ FUZZ_TARGETS=(
   googlesql_ast_fuzzer
   postgres_protocol_fuzzer
   postgres_session_fuzzer
+  plan_quality_fuzzer_libfuzzer
   sql_ooc_fuzz
 )
 

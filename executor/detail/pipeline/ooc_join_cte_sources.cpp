@@ -1107,7 +1107,14 @@ struct OocAppendableChunkStore {
         }
         reserved_for_row = row_bytes;
       }
-      staging_chunk_.Append(row, pos);
+      try {
+        staging_chunk_.Append(row, pos);
+      } catch (...) {
+        if (grant_cache_.has_value() && reserved_for_row > 0) {
+          grant_cache_->Release(reserved_for_row);
+        }
+        throw;
+      }
       staging_reserved_bytes_ += reserved_for_row;
       staging_bytes_ += row_bytes;
       if (key.has_value()) {
@@ -1548,6 +1555,8 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
   flushing_right_outer_ = false;
   right_outer_done_ = false;
   right_outer_global_idx_ = 0;
+  pending_batch_.Reset();
+  pending_cursor_ = 0;
   // A source can be reopened (e.g. a prepared statement rerun) with a
   // different key type. Drop the type latched by the previous run so it is
   // inferred again from this run's rows instead of rejecting them all.
@@ -1683,6 +1692,28 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
   const bool mark = kind_ == JoinKind::kMark;
 
   out->Reset(output_schema_, max_rows);
+  if (pending_cursor_ < pending_batch_.Size()) {
+    while (pending_cursor_ < pending_batch_.Size() && out->Size() < max_rows) {
+      out->Append(pending_batch_.RowAt(pending_cursor_),
+                  pending_batch_.PositionAt(pending_cursor_));
+      ++pending_cursor_;
+    }
+    if (pending_cursor_ >= pending_batch_.Size()) {
+      pending_batch_.Reset();
+      pending_cursor_ = 0;
+    }
+    if (out->Size() >= max_rows) {
+      return true;
+    }
+  }
+  auto stash_on_error = [&](Status st) -> Status {
+    if (!out->Empty()) {
+      pending_batch_ = std::move(*out);
+      pending_cursor_ = 0;
+      out->Reset();
+    }
+    return st;
+  };
 
   while (out->Size() < max_rows) {
     // 1. Flush unmatched right rows for kRightOuter / kFullOuter.
@@ -1707,7 +1738,7 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
               &cur_right_chunk_, &cur_right_chunk_start_gidx_);
           if (!got.HasValue()) {
             right_cursor_needs_reseek_ = true;
-            return got.GetStatus();
+            return stash_on_error(got.GetStatus());
           }
           if (!got.Value()) {
             flushing_right_outer_ = false;
@@ -1730,7 +1761,9 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
 
     // 2. Pull the next left row if none is active.
     if (!has_cur_left_) {
-      RETURN_IF_FAIL(PullNextLeftRow(ctx));
+      if (const Status st = PullNextLeftRow(ctx); !st.ok()) {
+        return stash_on_error(st);
+      }
       if (!has_cur_left_) {
         if (right_outer && !right_outer_done_ && !right_cache_->Empty()) {
           if (!out->Empty() && right_cache_->Spilled()) {
@@ -1738,7 +1771,7 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
           }
           Status rst = right_cache_->ResetCursor();
           if (rst != Status::kSuccess) {
-            return rst;
+            return stash_on_error(rst);
           }
           cur_right_chunk_.Reset();
           cur_right_idx_ = 0;
@@ -1766,7 +1799,7 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
         }
         Status rst = right_cache_->ResetCursor();
         if (rst != Status::kSuccess) {
-          return rst;
+          return stash_on_error(rst);
         }
         cur_right_chunk_.Reset();
         cur_right_idx_ = 0;
@@ -1803,7 +1836,9 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
       size_t replay_evals = 0;
       while (out->Size() < max_rows) {
         if ((++replay_evals & 1023U) == 0) {
-          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+          if (const Status st = CheckPipelineCancel(ctx); !st.ok()) {
+            return stash_on_error(st);
+          }
         }
         if (cur_right_idx_ >= cur_right_chunk_.Size()) {
           if (!out->Empty() && right_cache_->Spilled()) {
@@ -1817,7 +1852,7 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
               &stopped_by_bound);
           if (!got.HasValue()) {
             right_cursor_needs_reseek_ = true;
-            return got.GetStatus();
+            return stash_on_error(got.GetStatus());
           }
           if (!got.Value()) {
             if (stopped_by_bound) {
@@ -1934,12 +1969,13 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
           }
           const size_t pull_cap = std::max<size_t>(
               1, std::min<size_t>(kDefaultVectorSize, max_rows));
-          ASSIGN_OR_RETURN(
-              bool, got,
-              PullStreamChunk(ctx, right_.source.get(), right_.operators,
-                              &right_lookahead_chunk_, pull_cap,
-                              &right_stream_eof_));
-          if (!got || right_lookahead_chunk_.Empty()) {
+          StatusOr<bool> got = PullStreamChunk(
+              ctx, right_.source.get(), right_.operators,
+              &right_lookahead_chunk_, pull_cap, &right_stream_eof_);
+          if (!got.HasValue()) {
+            return stash_on_error(got.GetStatus());
+          }
+          if (!got.Value() || right_lookahead_chunk_.Empty()) {
             right_stream_eof_ = true;
             done_left_row = true;
             break;
@@ -1981,7 +2017,9 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
         if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
           return true;
         }
-        RETURN_IF_FAIL(right_cache_->AppendRow(rr, rpos, rk));
+        if (const Status st = right_cache_->AppendRow(rr, rpos, rk); !st.ok()) {
+          return stash_on_error(st);
+        }
         ++right_lookahead_idx_;
 
         ASSIGN_OR_RETURN(bool, passes, PairPasses(cur_left_row_, rr));
@@ -2708,6 +2746,8 @@ Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
   cur_right_idx_ = 0;
   cur_right_gidx_ = 0;
   right_cursor_needs_reseek_ = false;
+  pending_batch_.Reset();
+  pending_cursor_ = 0;
 
   if (left_.source != nullptr) {
     RETURN_IF_FAIL(left_.source->Open(ctx));
@@ -2801,11 +2841,37 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
   const bool mark = kind == JoinKind::kMark;
 
   out->Reset(cross_ctx_->output_schema, max_rows);
+  if (pending_cursor_ < pending_batch_.Size()) {
+    while (pending_cursor_ < pending_batch_.Size() && out->Size() < max_rows) {
+      out->Append(pending_batch_.RowAt(pending_cursor_),
+                  pending_batch_.PositionAt(pending_cursor_));
+      ++pending_cursor_;
+    }
+    if (pending_cursor_ >= pending_batch_.Size()) {
+      pending_batch_.Reset();
+      pending_cursor_ = 0;
+    }
+    if (out->Size() >= max_rows) {
+      return true;
+    }
+  }
+  auto stash_on_error = [&](Status st) -> Status {
+    if (!out->Empty()) {
+      pending_batch_ = std::move(*out);
+      pending_cursor_ = 0;
+      out->Reset();
+    }
+    return st;
+  };
 
   while (out->Size() < max_rows) {
-    RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+    if (const Status st = CheckPipelineCancel(ctx); !st.ok()) {
+      return stash_on_error(st);
+    }
     if (!has_cur_left_) {
-      RETURN_IF_FAIL(PullNextLeftRow(ctx));
+      if (const Status st = PullNextLeftRow(ctx); !st.ok()) {
+        return stash_on_error(st);
+      }
       if (!has_cur_left_) {
         break;
       }
@@ -2816,7 +2882,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
         if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
           return true;
         }
-        RETURN_IF_FAIL(right_cache_->ResetCursor());
+        if (const Status st = right_cache_->ResetCursor(); !st.ok()) {
+          return stash_on_error(st);
+        }
         cur_right_chunk_.Reset();
         cur_right_idx_ = 0;
         cur_right_gidx_ = 0;
@@ -2847,7 +2915,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       size_t replay_evals = 0;
       while (out->Size() < max_rows) {
         if ((++replay_evals & 1023U) == 0) {
-          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+          if (const Status st = CheckPipelineCancel(ctx); !st.ok()) {
+            return stash_on_error(st);
+          }
         }
         if (cur_right_idx_ >= cur_right_chunk_.Size()) {
           if (!out->Empty() && right_cache_->Spilled()) {
@@ -2858,7 +2928,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
           StatusOr<bool> got = right_cache_->NextChunk(&cur_right_chunk_);
           if (!got.HasValue()) {
             right_cursor_needs_reseek_ = true;
-            return got.GetStatus();
+            return stash_on_error(got.GetStatus());
           }
           if (!got.Value()) {
             cache_exhausted = true;
@@ -2929,11 +2999,13 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
                                      std::min<size_t>(kDefaultVectorSize,
                                                       max_rows - out->Size()))
                   : kDefaultVectorSize;
-          ASSIGN_OR_RETURN(
-              bool, got,
+          StatusOr<bool> got =
               PullStreamChunk(ctx, right_.source.get(), right_.operators,
-                              &cur_right_chunk_, pull_cap, &right_stream_eof_));
-          if (!got || cur_right_chunk_.Empty()) {
+                              &cur_right_chunk_, pull_cap, &right_stream_eof_);
+          if (!got.HasValue()) {
+            return stash_on_error(got.GetStatus());
+          }
+          if (!got.Value() || cur_right_chunk_.Empty()) {
             right_stream_eof_ = true;
             done_left_row = true;
             break;
@@ -2944,7 +3016,10 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
           const bool last_left_row =
               left_eof_ && in_left_idx_ >= in_left_chunk_.Size();
           if (!last_left_row) {
-            RETURN_IF_FAIL(right_cache_->AppendChunk(cur_right_chunk_));
+            if (const Status st = right_cache_->AppendChunk(cur_right_chunk_);
+                !st.ok()) {
+              return stash_on_error(st);
+            }
           }
         }
         const Row rr = cur_right_chunk_.RowAt(cur_right_idx_++);

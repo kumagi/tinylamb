@@ -29,9 +29,11 @@ import argparse
 import atexit
 import collections
 import html as html_mod
+import math
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -136,12 +138,18 @@ class Scheduler:
                      "--output-on-failure", "-I", f"{idx},{idx}", *self.filt], REPO)
         test_dir = quote_remote_path(f"{self.remote_root}/{self.args.build_dir}")
         rest = ["--output-on-failure", "-I", f"{idx},{idx}", *self.filt]
-        remote_cmd = f"ctest --test-dir {test_dir} " + " ".join(
+        ctest_cmd = f"ctest --test-dir {test_dir} " + " ".join(
             shlex.quote(x) for x in rest
         )
+        timeout_sec = max(1, int(math.ceil(self.args.test_timeout)))
+        remote_cmd = (
+            f"timeout --signal=TERM --kill-after=10 {timeout_sec} {ctest_cmd}"
+        )
         # sshd MaxSessions (~10) bounds channels per multiplexed connection, so
-        # workers round-robin over several persistent masters.
-        ssh = ssh_base() + ["-o", "ControlMaster=auto",
+        # workers round-robin over several persistent masters. Pass -tt so
+        # killing ssh delivers SIGHUP to the remote PTY process group.
+        ssh = ssh_base() + ["-tt",
+                            "-o", "ControlMaster=auto",
                             "-o", f"ControlPath={cm_path(os.getuid(), widx % self.nmaster)}"]
         return (ssh + [self.args.remote_host, remote_cmd], None)
 
@@ -155,17 +163,28 @@ class Scheduler:
             t0 = time.monotonic() - self.t_start
             timed_out = False
             try:
-                p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
-                                   errors="replace",
-                                   timeout=self.args.test_timeout)
-                rc = p.returncode
-                out = (p.stdout or "") + (p.stderr or "")
-            except subprocess.TimeoutExpired as e:
-                rc, timed_out = -1, True
-                # Keep both streams: the diagnostics that explain a timeout
-                # (assertions, sanitizer reports, ssh errors) are often only
-                # on stderr.
-                out = str(e.stdout or "") + str(e.stderr or "")
+                proc = subprocess.Popen(
+                    cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, errors="replace", start_new_session=True,
+                )
+                try:
+                    stdout, stderr = proc.communicate(timeout=self.args.test_timeout)
+                    rc = proc.returncode
+                    out = (stdout or "") + (stderr or "")
+                except subprocess.TimeoutExpired:
+                    rc, timed_out = -1, True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    try:
+                        stdout, stderr = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = "", ""
+                    # Keep both streams: the diagnostics that explain a timeout
+                    # (assertions, sanitizer reports, ssh errors) are often only
+                    # on stderr.
+                    out = (stdout or "") + (stderr or "")
             except Exception as e:
                 rc = -2
                 out = f"worker exception: {type(e).__name__}: {e}"

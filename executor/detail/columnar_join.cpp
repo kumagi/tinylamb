@@ -946,6 +946,9 @@ bool ColumnIntBiasFitsNoOverflow(const ColumnarTable& tbl, slot_t col_idx,
     if (ch.rows == 0) {
       continue;
     }
+    if (col_idx >= ch.columns.size()) {
+      return false;
+    }
     const ColumnarColumn& c = ch.columns[col_idx];
     if (!c.is_uniform || c.is_unsigned || c.is_interval) {
       return false;
@@ -1648,9 +1651,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     uint32_t row_begin{0};
     uint32_t row_end{0};
   };
-  static const bool probe_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE") !=
-      nullptr;
+  const bool probe_disabled = ::tinylamb::platform::GetEnv(
+                                  "TINYLAMB_DISABLE_PARALLEL_PROBE") != nullptr;
   const size_t max_w =
       QueryParallelWorkerLimit(std::thread::hardware_concurrency());
 

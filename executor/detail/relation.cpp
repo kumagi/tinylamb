@@ -381,6 +381,23 @@ void Relation::ReleaseCharge() {
   }
 }
 
+void Relation::ReleaseBytes(size_t bytes) {
+  if (bytes == 0 || charged_bytes_ == 0) {
+    return;
+  }
+  const size_t drop = std::min(bytes, charged_bytes_);
+  charged_bytes_ -= drop;
+  if (pending_charge_ >= drop) {
+    pending_charge_ -= drop;
+    return;
+  }
+  const size_t global_release = drop - pending_charge_;
+  pending_charge_ = 0;
+  if (global_release != 0) {
+    QueryMemoryBudget::Global().Release(global_release);
+  }
+}
+
 void Relation::EnsureSpill() {
   if (columnar != nullptr || shared_rows != nullptr) {
     if (EnsureRowsMaterializedChecked() != Status::kSuccess) {
@@ -973,6 +990,7 @@ void Relation::ResetContents() {
   extra_spills.clear();
   spill_tail_.reset();
   spilled_rows_ = 0;
+  spill_error_ = Status::kSuccess;
   ReleaseCharge();
 }
 

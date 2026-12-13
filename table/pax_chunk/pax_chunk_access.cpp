@@ -3392,7 +3392,8 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
     const auto ischeme = static_cast<uint8_t>(region[154]);
     const uint32_t iparam = ReadBE32(region + 155);
     const size_t nib_bytes = (static_cast<size_t>(n) + 1) / 2;
-    if (d == 0 || d > 15 || region + kTopkHeader + nib_bytes > region_end ||
+    if (d == 0 || d > 15 || nexc != param ||
+        region + kTopkHeader + nib_bytes > region_end ||
         (nexc > 0 && !InnerSchemeOk(ischeme))) {
       zero();
       return true;
@@ -3531,7 +3532,7 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
     const uint32_t iparam = ReadBE32(region + 17);
     const uint32_t nexc = ReadBE16(region + 21);
     const size_t bmp_bytes = (static_cast<size_t>(n) + 7) / 8;
-    if (region + 23 + bmp_bytes > region_end ||
+    if (nexc != param || nexc > n || region + 23 + bmp_bytes > region_end ||
         (nexc > 0 && !InnerSchemeOk(ischeme))) {
       zero();
       return true;
@@ -3700,7 +3701,8 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
     const uint32_t vprm = ReadBE32(region + 1);
     const uint32_t pbpv = static_cast<uint8_t>(region[9]);
     const uint32_t nnz = ReadBE32(region + 10);
-    if (nnz == 0 || nnz > n || pbpv < 1 || pbpv > 8 || !InnerSchemeOk(vs)) {
+    if (nnz != param || nnz == 0 || nnz > n || pbpv < 1 || pbpv > 8 ||
+        !InnerSchemeOk(vs)) {
       zero();
       return true;
     }

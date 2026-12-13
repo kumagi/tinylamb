@@ -11,6 +11,37 @@ or if both outcomes are registered.
 
 open Lean
 
+private def isDigitGroups : List Char → Bool
+  | [] => false
+  | c :: cs =>
+    if !c.isDigit then false
+    else
+      let rec go (prevUnderscore : Bool) : List Char → Bool
+        | [] => !prevUnderscore
+        | '_' :: rest => if prevUnderscore then false else go true rest
+        | ch :: rest => if ch.isDigit then go false rest else false
+      go false cs
+
+private def isNativeDecideAxiom (env : Environment) (ax : Name) : Bool :=
+  match ax with
+  | .str (.str (.str parent "_native") kind) leaf =>
+    if parent == .anonymous then false
+    else if kind != "native_decide" && kind != "bv_decide" then false
+    else
+      let validLeaf := match leaf.toList with
+        | 'a' :: 'x' :: '_' :: rest => isDigitGroups rest
+        | _ => false
+      if !validLeaf then false
+      else
+        match env.find? ax with
+        | some (.axiomInfo ai) =>
+          ai.type.isAppOfArity ``Eq 3 &&
+          (ai.type.getArg! 0).isConstOf ``Bool &&
+          (ai.type.getArg! 2).isConstOf ``Bool.true &&
+          (kind != "native_decide" || (ai.type.getArg! 1).isAppOf ``decide)
+        | _ => false
+  | _ => false
+
 run_cmd do
   let env ← getEnv
   let goalPrefix := `TinylambOpt.ResearchGoals.StorageExecution
@@ -28,10 +59,9 @@ run_cmd do
     if proofPrefix.isPrefixOf name then
       if let .axiomInfo _ := info then
         -- `native_decide` and `bv_decide` generate internal axioms named
-        -- `…._native.{native,bv}_decide.ax_*`; these are produced by the
+        -- `…._native.{native,bv}_decide.ax_<digits>`; these are produced by the
         -- kernel's native reduction, not user-written `axiom`.
-        unless name.toString.contains "_native.native_decide.ax_" ||
-               name.toString.contains "_native.bv_decide.ax_" do
+        unless isNativeDecideAxiom env name do
           throwError "unexpected axiom declaration: {name}"
   let mut proven : Std.HashSet Name := {}
   let mut refuted : Std.HashSet Name := {}
@@ -61,8 +91,7 @@ run_cmd do
           throwError "{name} depends on sorryAx"
         let allowedAxioms := #[``propext, ``Classical.choice, ``Quot.sound]
         for ax in axs do
-          if ax.toString.contains "_native.native_decide.ax_" ||
-             ax.toString.contains "_native.bv_decide.ax_" then
+          if isNativeDecideAxiom env ax then
             continue
           unless allowedAxioms.contains ax do
             throwError "{name} depends on unexpected axiom {ax}"

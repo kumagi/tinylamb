@@ -163,17 +163,21 @@ TEST_F(CatalogTest, Construction) {
 }
 
 TEST_F(CatalogTest, CreateTable) {
-  // Arrange -- begin context, define schema with 3 columns
   TransactionContext ctx = rs_->BeginContext();
   Schema new_schema("test_schema", {Column("col1", ValueType::kInt64),
                                     Column("key", ValueType::kInt64),
                                     Column("col3", ValueType::kVarChar)});
 
-  // Act -- create table and pre-commit
   ASSERT_SUCCESS(rs_->CreateTable(ctx, new_schema).GetStatus());
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 
-  // Assert -- implicit; no crash, no explicit assertions; gtest green on pass
+  TransactionContext read_ctx = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
+                              read_ctx.GetTable("test_schema"));
+  EXPECT_EQ(tbl->GetSchema(), new_schema);
+  const std::vector<std::string> tables = rs_->ListTables(read_ctx);
+  EXPECT_NE(std::ranges::find(tables, "test_schema"), tables.end());
+  ASSERT_SUCCESS(read_ctx.PreCommit());
 }
 
 TEST_F(CatalogTest, CreateTableRejectsUnencodableColumnNameAndAllowsRetry) {
@@ -265,7 +269,7 @@ TEST_F(CatalogTest, CreateDuplicateTable) {
   Schema schema("dup", {Column("c", ValueType::kInt64)});
   {
     TransactionContext ctx = rs_->BeginContext();
-    rs_->CreateTable(ctx, schema);
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
   }
 
@@ -310,7 +314,7 @@ TEST_F(CatalogTest, StatisticsUpdateAndRefresh) {
   Schema schema("stats_tbl", {Column("c", ValueType::kInt64)});
   {
     TransactionContext ctx = rs_->BeginContext();
-    rs_->CreateTable(ctx, schema);
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
   }
   {
@@ -454,7 +458,7 @@ TEST_F(CatalogTest, BeginReadOnlyContext) {
   Schema schema("ro_tbl", {Column("c", ValueType::kInt64)});
   {
     TransactionContext ctx = rs_->BeginContext();
-    rs_->CreateTable(ctx, schema);
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
   }
 
@@ -473,7 +477,7 @@ TEST_F(CatalogTest, StreamDatabaseAndContext) {
   Schema schema("stream_tbl", {Column("c", ValueType::kInt64)});
   {
     TransactionContext ctx = rs_->BeginContext();
-    rs_->CreateTable(ctx, schema);
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
   }
   TransactionContext ctx = rs_->BeginContext();
@@ -499,7 +503,7 @@ TEST_F(CatalogTest, TransactionContextCache) {
   Schema schema("cache_tbl", {Column("c", ValueType::kInt64)});
   {
     TransactionContext ctx = rs_->BeginContext();
-    rs_->CreateTable(ctx, schema);
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
   }
   TransactionContext ctx = rs_->BeginContext();
@@ -556,9 +560,7 @@ TEST_F(CatalogTest, PageStorageIgnoresRetiredPoolCapacityEnv) {
   // TINYLAMB_PAGE_POOL_BYTES is retired: PageManager::Create discards its
   // capacity argument. A stale value in the environment must not affect
   // database creation.
-  ASSERT_EQ(
-      ::tinylamb::platform::SetEnv("TINYLAMB_PAGE_POOL_BYTES", "8388608", 1),
-      0);
+  ScopedEnvVar pool_env("TINYLAMB_PAGE_POOL_BYTES", "8388608");
   {
     auto env_db_holder =
         Database::Create("catalog_test_env_pool-" + RandomString()).MoveValue();
@@ -570,11 +572,9 @@ TEST_F(CatalogTest, PageStorageIgnoresRetiredPoolCapacityEnv) {
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
     env_db.DeleteAll();
   }
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_PAGE_POOL_BYTES");
 
   // Arrange -- a sub-page value is equally ignored
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_PAGE_POOL_BYTES", "1000", 1),
-            0);
+  pool_env.Set("1000");
   {
     auto small_env_db_holder =
         Database::Create("catalog_test_small_env-" + RandomString())
@@ -587,7 +587,6 @@ TEST_F(CatalogTest, PageStorageIgnoresRetiredPoolCapacityEnv) {
     ASSERT_SUCCESS(ctx.txn_.PreCommit());
     small_env_db.DeleteAll();
   }
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_PAGE_POOL_BYTES");
 }
 
 TEST_F(CatalogTest, PageStoragePageSlotsAllocateReuse) {
@@ -1519,6 +1518,23 @@ TEST_F(CatalogTest, RenameColumnAllowsFunctionNameAndTypeConstructorInView) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(CatalogTest, RenameColumnAllowsParameterizedAndCastTypeNamesInView) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema schema("type_ctx_tbl", {Column("id", ValueType::kInt64),
+                                 Column("string", ValueType::kVarChar),
+                                 Column("int64", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_type_ctx",
+      "SELECT ARRAY<STRING>['a'] AS a, id::INT64 AS b FROM type_ctx_tbl"));
+
+  EXPECT_EQ(rs_->RenameColumn(ctx, "type_ctx_tbl", "id", "id2"),
+            Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "type_ctx_tbl", "string", "s"));
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "type_ctx_tbl", "int64", "n"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 TEST_F(CatalogTest, RenameColumnScopesSetOperationBranchesInView) {
   TransactionContext ctx = rs_->BeginContext();
   Schema t_schema("setop_t", {Column("x", ValueType::kInt64),
@@ -1684,6 +1700,107 @@ TEST(CatalogReaderTest, CtorIsNoexceptAndTracksAliveToken) {
   }
 
   EXPECT_TRUE(token.expired());
+}
+
+TEST_F(CatalogTest, ConcurrentCreateIndexRejectsLostUpdate) {
+  const Schema schema("ci_tbl", {Column("id", ValueType::kInt64),
+                                 Column("k", ValueType::kInt64)});
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSERT_TRUE(rs_->CreateTable(setup, schema).HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  TransactionContext ctx_a = rs_->BeginContext();
+  TransactionContext ctx_b = rs_->BeginContext();
+  TransactionContext ctx_stale = rs_->BeginContext();
+  ASSERT_SUCCESS(rs_->CreateIndex(
+      ctx_a, "ci_tbl", IndexSchema("idx1", {0}, {}, IndexMode::kNonUnique)));
+
+  EXPECT_EQ(
+      rs_->CreateIndex(ctx_b, "ci_tbl",
+                       IndexSchema("idx2", {1}, {}, IndexMode::kNonUnique)),
+      Status::kConflicts);
+  ASSERT_SUCCESS(ctx_b.Abort());
+
+  ASSERT_SUCCESS(ctx_a.PreCommit());
+
+  // ctx_stale still holds the pre-idx1 snapshot; it must not clobber idx1.
+  EXPECT_EQ(
+      rs_->CreateIndex(ctx_stale, "ci_tbl",
+                       IndexSchema("idx2", {1}, {}, IndexMode::kNonUnique)),
+      Status::kConflicts);
+  ASSERT_SUCCESS(ctx_stale.Abort());
+
+  TransactionContext check = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(check, "ci_tbl"));
+  ASSERT_EQ(tbl.IndexCount(), 1U);
+  EXPECT_EQ(tbl.GetIndex(0).sc_.name_, "idx1");
+}
+
+TEST_F(CatalogTest, ConcurrentUncommittedDdlPreventsCaseAndViewCollisions) {
+  const Schema upper("Foo", {Column("id", ValueType::kInt64)});
+  const Schema lower("foo", {Column("id", ValueType::kInt64)});
+
+  TransactionContext ctx_a = rs_->BeginContext();
+  TransactionContext ctx_b = rs_->BeginContext();
+  TransactionContext ctx_stale = rs_->BeginContext();
+  ASSERT_TRUE(rs_->CreateTable(ctx_a, upper).HasValue());
+
+  EXPECT_EQ(rs_->CreateTable(ctx_b, lower).GetStatus(), Status::kConflicts);
+  EXPECT_EQ(rs_->PutViewDefinition(ctx_b, "foo", "SELECT 1", false),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->PutMaterializedViewDefinition(ctx_b, "foo", "SELECT 1"),
+            Status::kConflicts);
+  ASSERT_SUCCESS(ctx_b.Abort());
+
+  ASSERT_SUCCESS(ctx_a.PreCommit());
+
+  // A stale snapshot begun before Foo committed must still see the conflict.
+  EXPECT_EQ(rs_->CreateTable(ctx_stale, lower).GetStatus(),
+            Status::kAlreadyExists);
+  EXPECT_EQ(rs_->PutViewDefinition(ctx_stale, "foo", "SELECT 1", false),
+            Status::kAlreadyExists);
+  EXPECT_EQ(rs_->PutMaterializedViewDefinition(ctx_stale, "foo", "SELECT 1"),
+            Status::kAlreadyExists);
+  ASSERT_SUCCESS(ctx_stale.Abort());
+
+  TransactionContext check = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, tables,
+                        rs_->TryListTables(check));
+  EXPECT_EQ(tables.size(), 1U);
+  EXPECT_EQ(tables[0], "Foo");
+  EXPECT_EQ(rs_->GetViewDefinition(check, "foo").GetStatus(),
+            Status::kNotExists);
+  EXPECT_EQ(rs_->GetMaterializedViewDefinition(check, "foo").GetStatus(),
+            Status::kNotExists);
+}
+
+TEST_F(CatalogTest, RenameTableRejectsCommaJoinedTableAfterOnOrUsing) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    for (const char* name : {"t_a", "t_b", "t_after_on", "t_after_using"}) {
+      ASSERT_TRUE(rs_->CreateTable(
+                         setup, Schema(name, {Column("id", ValueType::kInt64)}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(rs_->PutViewDefinition(
+        setup, "v_on_comma",
+        "SELECT * FROM t_a JOIN t_b ON t_a.id = t_b.id, t_after_on", false));
+    ASSERT_SUCCESS(rs_->PutViewDefinition(
+        setup, "v_using_comma",
+        "SELECT * FROM t_a JOIN t_b USING (id), t_after_using", false));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    EXPECT_EQ(rs_->RenameTable(ctx, "t_after_on", "t_after_on_new"),
+              Status::kConflicts);
+    EXPECT_EQ(rs_->RenameTable(ctx, "t_after_using", "t_after_using_new"),
+              Status::kConflicts);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
 }
 
 }  // namespace tinylamb

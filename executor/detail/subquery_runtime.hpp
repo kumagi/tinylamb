@@ -109,6 +109,7 @@ struct SharedBaseRelationCache {
     std::vector<std::pair<uint32_t, uint32_t>> subgid_rep_loc;
   };
   struct CachedSplitRightDict {
+    std::shared_ptr<const void> right_owner;
     uint32_t subgid_count{0};
     std::vector<uint32_t> subgid;
     std::vector<uint32_t> rep_idx;
@@ -133,7 +134,7 @@ struct SharedBaseRelationCache {
 
   bool AcquireBaseSlot(const std::string& key, RelationPtr* out_hit) {
     auto& active = ActiveThreadKeys();
-    const std::string tag = ThreadTag(this, key);
+    const std::string tag = ThreadTag(&base_in_flight_, key);
     if (active.contains(tag)) {
       return false;
     }
@@ -153,7 +154,7 @@ struct SharedBaseRelationCache {
   }
 
   void PublishBase(const std::string& key, RelationPtr rel) {
-    ActiveThreadKeys().erase(ThreadTag(this, key));
+    ActiveThreadKeys().erase(ThreadTag(&base_in_flight_, key));
     {
       std::scoped_lock lock(mu_);
       const size_t max_cache_bytes = std::min<size_t>(
@@ -172,7 +173,7 @@ struct SharedBaseRelationCache {
   }
 
   void AbandonBase(const std::string& key) {
-    ActiveThreadKeys().erase(ThreadTag(this, key));
+    ActiveThreadKeys().erase(ThreadTag(&base_in_flight_, key));
     {
       std::scoped_lock lock(mu_);
       base_in_flight_.erase(key);
@@ -183,75 +184,34 @@ struct SharedBaseRelationCache {
   bool AcquirePkDenseSlot(
       const std::string& key,
       std::shared_ptr<const std::vector<DensePkEntry>>* out_hit) {
-    std::unique_lock<std::mutex> lock(mu_);
-    for (;;) {
-      if (auto it = pk_dense_entries_.find(key);
-          it != pk_dense_entries_.end()) {
-        *out_hit = it->second;
-        return false;
-      }
-      if (!pk_dense_in_flight_.contains(key)) {
-        pk_dense_in_flight_.insert(key);
-        return true;
-      }
-      cv_.wait(lock);
-    }
+    return AcquireCachedSlot(pk_dense_entries_, pk_dense_in_flight_, key,
+                             out_hit);
   }
 
   void PublishPkDense(const std::string& key,
                       std::shared_ptr<const std::vector<DensePkEntry>> dense) {
-    {
-      std::scoped_lock lock(mu_);
-      if (dense != nullptr) {
-        pk_dense_entries_.emplace(key, std::move(dense));
-      }
-      pk_dense_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    PublishCachedSlot(pk_dense_entries_, pk_dense_in_flight_, key,
+                      std::move(dense));
   }
 
   void AbandonPkDense(const std::string& key) {
-    {
-      std::scoped_lock lock(mu_);
-      pk_dense_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    AbandonCachedSlot(pk_dense_in_flight_, key);
   }
 
   bool AcquirePkDictSlot(const std::string& key,
                          std::shared_ptr<const CachedPkDict>* out_hit) {
-    std::unique_lock<std::mutex> lock(mu_);
-    for (;;) {
-      if (auto it = pk_dict_entries_.find(key); it != pk_dict_entries_.end()) {
-        *out_hit = it->second;
-        return false;
-      }
-      if (!pk_dict_in_flight_.contains(key)) {
-        pk_dict_in_flight_.insert(key);
-        return true;
-      }
-      cv_.wait(lock);
-    }
+    return AcquireCachedSlot(pk_dict_entries_, pk_dict_in_flight_, key,
+                             out_hit);
   }
 
   void PublishPkDict(const std::string& key,
                      std::shared_ptr<const CachedPkDict> dict) {
-    {
-      std::scoped_lock lock(mu_);
-      if (dict != nullptr) {
-        pk_dict_entries_.emplace(key, std::move(dict));
-      }
-      pk_dict_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    PublishCachedSlot(pk_dict_entries_, pk_dict_in_flight_, key,
+                      std::move(dict));
   }
 
   void AbandonPkDict(const std::string& key) {
-    {
-      std::scoped_lock lock(mu_);
-      pk_dict_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    AbandonCachedSlot(pk_dict_in_flight_, key);
   }
 
  private:
@@ -269,6 +229,11 @@ struct SharedBaseRelationCache {
           entries,
       std::unordered_set<std::string>& in_flight, const std::string& key,
       std::shared_ptr<const EntryT>* out_hit) {
+    auto& active = ActiveThreadKeys();
+    const std::string tag = ThreadTag(&in_flight, key);
+    if (active.contains(tag)) {
+      return false;
+    }
     std::unique_lock<std::mutex> lock(mu_);
     for (;;) {
       if (auto it = entries.find(key); it != entries.end()) {
@@ -277,6 +242,7 @@ struct SharedBaseRelationCache {
       }
       if (!in_flight.contains(key)) {
         in_flight.insert(key);
+        active.insert(tag);
         return true;
       }
       cv_.wait(lock);
@@ -288,6 +254,7 @@ struct SharedBaseRelationCache {
       std::unordered_map<std::string, std::shared_ptr<const EntryT>>& entries,
       std::unordered_set<std::string>& in_flight, const std::string& key,
       std::shared_ptr<const EntryT> entry) {
+    ActiveThreadKeys().erase(ThreadTag(&in_flight, key));
     {
       std::scoped_lock lock(mu_);
       if (entry != nullptr) {
@@ -300,6 +267,7 @@ struct SharedBaseRelationCache {
 
   void AbandonCachedSlot(std::unordered_set<std::string>& in_flight,
                          const std::string& key) {
+    ActiveThreadKeys().erase(ThreadTag(&in_flight, key));
     {
       std::scoped_lock lock(mu_);
       in_flight.erase(key);
@@ -520,6 +488,9 @@ struct BaseRelationArena {
     }
   }
   [[nodiscard]] bool IsNull(size_t row, size_t column) const {
+    if (column >= null_bits.size() || (row >> 6) >= null_bits[column].size()) {
+      return true;
+    }
     return ((null_bits[column][row >> 6] >> (row & 63)) & 1U) != 0U;
   }
   // VARCHAR ordinal of `column` (its index among VARCHAR slots).  T2424:
@@ -538,8 +509,9 @@ struct BaseRelationArena {
         column < varchar_ordinal_cache.size()) {
       return varchar_ordinal_cache[column];
     }
+    const size_t limit = std::min(column, slot_types.size());
     size_t ordinal = 0;
-    for (size_t i = 0; i < column; ++i) {
+    for (size_t i = 0; i < limit; ++i) {
       if (slot_types[i] == ValueType::kVarChar) {
         ++ordinal;
       }
@@ -549,9 +521,17 @@ struct BaseRelationArena {
   // View into the arena's copy of cell (row, column); the arena must outlive
   // the view.
   [[nodiscard]] std::string_view Varchar(size_t row, size_t column) const {
-    const VarcharRun& run = varchars[VarcharOrdinal(column)];
+    const size_t ordinal = VarcharOrdinal(column);
+    if (ordinal >= varchars.size()) {
+      return {};
+    }
+    const VarcharRun& run = varchars[ordinal];
+    if (row >= run.ends.size()) {
+      return {};
+    }
     const size_t begin = row == 0 ? 0 : run.ends[row - 1];
-    if (run.ends[row] == begin) {
+    const size_t end = run.ends[row];
+    if (end <= begin || end > run.bytes.size()) {
       return {};
     }
     // `bytes` is a byte buffer (vector<uint8_t>), not a typed object whose
@@ -559,7 +539,7 @@ struct BaseRelationArena {
     // standard way to hand its bytes to string_view, with no
     // alignment/endianness/strict-aliasing assumption.
     return {reinterpret_cast<const char*>(run.bytes.data()) + begin,
-            run.ends[row] - begin};
+            end - begin};
   }
   // Append a contiguous run of rows (morsel buffer).  `cells` holds
   // rows * stride values in row-major order; `nulls` one byte per (row,
@@ -571,8 +551,16 @@ struct BaseRelationArena {
     if (run_rows == 0) {
       return;
     }
+    if (stride > 0 && (run_cells == nullptr || run_nulls == nullptr)) {
+      return;
+    }
+    if (null_bits.size() < stride) {
+      null_bits.resize(stride);
+    }
     const size_t first = rows;
-    cells.insert(cells.end(), run_cells, run_cells + (run_rows * stride));
+    if (stride > 0) {
+      cells.insert(cells.end(), run_cells, run_cells + (run_rows * stride));
+    }
     const size_t last_word = (first + (run_rows - 1)) >> 6;
     for (size_t c = 0; c < stride; ++c) {
       auto& bits = null_bits[c];
@@ -592,12 +580,32 @@ struct BaseRelationArena {
     if (run.rows == 0) {
       return;
     }
-    cells.insert(cells.end(), run.cells.begin(), run.cells.end());
+    if (run.stride != stride || run.cells.size() < run.rows * stride ||
+        run.null_bits.size() < stride ||
+        run.varchars.size() != varchars.size()) {
+      return;
+    }
+    for (size_t v = 0; v < varchars.size(); ++v) {
+      if (run.varchars[v].ends.size() < run.rows) {
+        return;
+      }
+    }
+    if (null_bits.size() < stride) {
+      null_bits.resize(stride);
+    }
+    if (stride > 0) {
+      cells.insert(
+          cells.end(), run.cells.begin(),
+          run.cells.begin() + static_cast<std::ptrdiff_t>(run.rows * stride));
+    }
     for (size_t c = 0; c < stride; ++c) {
       auto& bits = null_bits[c];
+      const auto& src_bits = run.null_bits[c];
       bits.resize(((rows + (run.rows - 1)) >> 6) + 1, 0);
       for (size_t r = 0; r < run.rows; ++r) {
-        if (((run.null_bits[c][r >> 6] >> (r & 63)) & 1U) != 0U) {
+        const size_t word = r >> 6;
+        if (word < src_bits.size() &&
+            ((src_bits[word] >> (r & 63)) & 1U) != 0U) {
           const size_t row = rows + r;
           bits[row >> 6] |= uint64_t{1} << (row & 63);
         }
@@ -608,9 +616,9 @@ struct BaseRelationArena {
       const VarcharRun& src = run.varchars[v];
       const size_t dst_bytes = dst.bytes.size();
       dst.bytes.insert(dst.bytes.end(), src.bytes.begin(), src.bytes.end());
-      dst.ends.reserve(dst.ends.size() + src.ends.size());
-      for (const size_t end : src.ends) {
-        dst.AppendEnd(dst_bytes, end);
+      dst.ends.reserve(dst.ends.size() + run.rows);
+      for (size_t r = 0; r < run.rows; ++r) {
+        dst.AppendEnd(dst_bytes, src.ends[r]);
       }
     }
     rows += run.rows;

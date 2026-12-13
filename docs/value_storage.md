@@ -55,10 +55,12 @@ bit 7 marks unsignedness and bits 4–5 encode integer width
 declared text domain, bit 6 marks the domain and bit 4 distinguishes TIMESTAMP
 (`0x50`) from STRING (`0x40`); in that case bits 4–5 are not an integer-width
 field. Other types cannot set the width bits.
-The self-describing Value and ARRAY-element type byte uses bits 0–2 for
-ValueType and bits 3–7 for the semantic tag (0=none, 1=binary, 2=CI,
-3=unsigned, 4=interval). The row-block spill codec stores the same tags in
-bits 3–5 and writes zero in bits 6–7. Old untagged values remain readable; older readers
+The self-describing Value, ARRAY-element, and row-block spill codecs share the
+same tag-byte layout: bits 0–2 store the low 3 bits of ValueType, bits 3–5
+store the semantic tag (0=none, 1=binary, 2=CI, 3=unsigned, 4=interval,
+5=timestamp), bit 6 (`0x40`) stores bit 3 of ValueType (0 for legacy types
+0–7, 1 for `kNumeric` = 8), and bit 7 (`0x80`) is always zero (rejected as
+corrupt on decode). Old untagged values remain readable; older readers
 reject the tagged encodings. Recreate old interval tables that had only VARCHAR
 metadata; their previous implicit string interpretation is no longer valid.
 

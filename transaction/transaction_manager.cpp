@@ -521,9 +521,10 @@ void TransactionManager::GcWorkerLoop() {
     // pending writers), skip scanning all 256 shards if neither the oldest
     // active snapshot nor the WAL durability frontier crossed the wakeup fence.
     if (new_commits == 0 && has_fence) {
-      uint64_t current_snap = std::numeric_limits<uint64_t>::max();
+      uint64_t current_snap = 0;
       {
         std::scoped_lock lock(transaction_table_lock);
+        current_snap = stable_timestamp_.load(std::memory_order_acquire);
         for (const auto& [id, snapshot] : active_snapshots_) {
           (void)id;
           current_snap = std::min(current_snap, snapshot);
@@ -1899,6 +1900,7 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     }
     if (policy == DeadlockPolicy::kWoundWait && txn.ID() < holder) {
       wound_holder(holder);
+      return Status::kSuccess;
     }
     std::scoped_lock graph_lock(wait_for_mu_);
     txn_id_t cursor = holder;
@@ -2522,10 +2524,10 @@ bool TransactionManager::HasPageVersionChains(page_id_t pid) const {
   return shard.counts.contains(pid);
 }
 
-void TransactionManager::VisitLiveVersionImages(
+Status TransactionManager::VisitLiveVersionImages(
     const std::function<void(std::string_view)>& visitor) const {
   if (!visitor) {
-    return;
+    return Status::kSuccess;
   }
   struct SpilledPayloadRef {
     std::shared_ptr<const SpilledVersionSegment> segment;
@@ -2545,7 +2547,7 @@ void TransactionManager::VisitLiveVersionImages(
       }
       return;
     }
-    if (payload.spilled_segment != nullptr && payload.spill_length > 0) {
+    if (payload.spill_length > 0) {
       spilled_refs.push_back({payload.spilled_segment, payload.spill_offset,
                               payload.spill_length, payload.spill_crc32});
     }
@@ -2571,18 +2573,19 @@ void TransactionManager::VisitLiveVersionImages(
     for (const SpilledPayloadRef& ref : spilled_refs) {
       StatusOr<std::optional<std::string>> loaded = ReadSpilledVersionPayload(
           ref.segment, ref.offset, ref.length, ref.crc32);
-      if (loaded.HasValue()) {
-        const auto& image = loaded.Value();
-        if (image.has_value() && !image->empty()) {
-          visitor(*image);
-        }
-      } else {
+      if (!loaded.HasValue()) {
         LOG(WARN) << "VisitLiveVersionImages: failed to read spilled version "
                      "payload: "
                   << loaded.GetStatus().GetMessage();
+        return loaded.GetStatus();
+      }
+      const auto& image = loaded.Value();
+      if (image.has_value() && !image->empty()) {
+        visitor(*image);
       }
     }
   }
+  return Status::kSuccess;
 }
 
 void TransactionManager::InvalidatePageVersions(page_id_t pid,
@@ -4635,16 +4638,26 @@ void TransactionManager::GarbageCollectVersions(
   }
   std::optional<uint64_t> oldest_snapshot;
   txn_id_t oldest_snapshot_txn = 0;
+  uint64_t gc_horizon = 0;
   // The table lock is released before any shard mutex is taken below: the two
   // are sequential, never nested in the reverse (shard -> table) direction.
   // This keeps GC out of the ABBA cycle documented in docs/lock_order.md 6.
   {
     std::scoped_lock lock(transaction_table_lock);
+    // Any transaction that calls Begin() after we release
+    // transaction_table_lock reads stable_timestamp_ >= this value. Bounding
+    // gc_horizon by stable_timestamp_ prevents GC from erasing or trimming a
+    // committed-but-unpublished version (begin_ts > stable_timestamp_) that a
+    // freshly begun snapshot at stable_timestamp_ must still read behind.
+    gc_horizon = stable_timestamp_.load(std::memory_order_acquire);
     for (const auto& [id, snapshot] : active_snapshots_) {
       if (!oldest_snapshot || snapshot < *oldest_snapshot) {
         oldest_snapshot = snapshot;
         oldest_snapshot_txn = id;
       }
+    }
+    if (oldest_snapshot && *oldest_snapshot < gc_horizon) {
+      gc_horizon = *oldest_snapshot;
     }
   }
   const lsn_t durable_lsn = logger_ == nullptr
@@ -4660,27 +4673,25 @@ void TransactionManager::GarbageCollectVersions(
       const bool latest_commit_durable =
           chain.committed.empty() || chain.committed.back().commit_lsn == 0 ||
           chain.committed.back().commit_lsn <= durable_lsn;
-      // The heap page is the authoritative latest image. Once no active
-      // snapshot can need an older image, retaining the latest committed
+      // The heap page is the authoritative latest image. Once no active or
+      // future snapshot can need an older image, retaining the latest committed
       // value here is both redundant and disastrous for OLTP: GC would scan
       // every row ever loaded on every pass. A deleted row needs no tombstone
       // for future snapshots either -- its physical slot/index entry is gone.
       if (!chain.pending && latest_commit_durable &&
-          (!oldest_snapshot || chain.committed.empty() ||
-           chain.committed.back().begin_ts <= *oldest_snapshot)) {
+          (chain.committed.empty() ||
+           chain.committed.back().begin_ts <= gc_horizon)) {
         ReleaseChainPayloadBytes(chain);
         const RowPosition erased_rp = chain_iter->first;
         chain_iter = shard.versions.erase(chain_iter);
         ForgetVersionChain(erased_rp);
         continue;
       }
-      if (oldest_snapshot) {
-        while (chain.committed.size() > 1 &&
-               chain.committed[1].begin_ts <= *oldest_snapshot) {
-          ReleaseVersionPayloadBytes(
-              chain.committed.front().payload.InlineBytes());
-          chain.committed.erase(chain.committed.begin());
-        }
+      while (chain.committed.size() > 1 &&
+             chain.committed[1].begin_ts <= gc_horizon) {
+        ReleaseVersionPayloadBytes(
+            chain.committed.front().payload.InlineBytes());
+        chain.committed.erase(chain.committed.begin());
       }
       if (!chain.pending && chain.committed.empty()) {
         const RowPosition erased_rp = chain_iter->first;

@@ -10,6 +10,7 @@ try:
         is_higher_better,
         main,
         parse_results,
+        perturb_sql,
     )
 except ModuleNotFoundError:
     from bench_gate import (
@@ -17,6 +18,7 @@ except ModuleNotFoundError:
         is_higher_better,
         main,
         parse_results,
+        perturb_sql,
     )
 
 
@@ -105,6 +107,67 @@ class BaselineAndMainTest(unittest.TestCase):
             neg_tsv = root / "neg.tsv"
             neg_tsv.write_text("query_time\t-999\n", encoding="utf-8")
             self.assertEqual(main(["--history", str(history), "--results", str(neg_tsv)]), 1)
+
+    def test_perturb_sql_renames_identifiers_preserves_literals_and_permutes_where(self):
+        sql = (
+            "SELECT o.o_custkey, COUNT(*) AS cnt -- lineitem comment\n"
+            "FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey\n"
+            "WHERE o.o_orderstatus = 'lineitem' "
+            "AND l.l_quantity BETWEEN 10 AND 20 "
+            "AND l.l_shipmode = 'RAIL'\n"
+            "GROUP BY o.o_custkey;"
+        )
+        p1 = perturb_sql(sql, seed=7)
+        p2 = perturb_sql(sql, seed=7)
+        self.assertEqual(p1, p2)
+        self.assertIn("'lineitem'", p1)
+        self.assertIn("-- lineitem comment", p1)
+        self.assertIn("BETWEEN 10 AND 20", p1)
+        self.assertNotIn("orders", p1)
+        self.assertNotIn("o_custkey", p1)
+
+    def test_perturbed_holdout_gate_blocks_nominal_only_overfit_gain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            history = root / "history.md"
+            history.write_text(
+                "## 2026-12-01\n"
+                "| `tpch_q72` | 100.0 |\n"
+                "| `tps` | 1000.0 |\n",
+                encoding="utf-8",
+            )
+            nominal = root / "nominal.json"
+            nominal.write_text('{"tpch_q72": 50.0, "tps": 1500.0}',
+                               encoding="utf-8")
+
+            # Perturbed holdout gets almost no gain (98.0s vs 50.0s nominal ->
+            # 50% nominal gain vs 2% perturbed gain -> 48% gap > 15%).
+            overfit_pert = root / "overfit_pert.json"
+            overfit_pert.write_text('{"tpch_q72": 98.0, "tps": 1480.0}',
+                                    encoding="utf-8")
+            self.assertEqual(
+                main([
+                    "--history", str(history),
+                    "--results", str(nominal),
+                    "--perturbed-results", str(overfit_pert),
+                    "--max-perturbation-gap-pct", "15",
+                ]),
+                1,
+            )
+
+            # Genuine structural optimization transfers to perturbed holdout too.
+            general_pert = root / "general_pert.json"
+            general_pert.write_text('{"tpch_q72": 54.0, "tps": 1450.0}',
+                                    encoding="utf-8")
+            self.assertEqual(
+                main([
+                    "--history", str(history),
+                    "--results", str(nominal),
+                    "--perturbed-results", str(general_pert),
+                    "--max-perturbation-gap-pct", "15",
+                ]),
+                0,
+            )
 
 
 if __name__ == "__main__":

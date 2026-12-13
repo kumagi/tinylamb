@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -157,6 +158,9 @@ bool OracleItersEnvValid() {
 }
 
 TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard0) {
+  // Keep unit-test overrides within the 60s add_simple_test budget; longer
+  // campaigns belong in the standalone sql_oracle_fuzzer_libfuzzer binary.
+  constexpr uint32_t kMaxUnitOracleFuzzIters = 16;
   uint32_t end_seed = 4;
   if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_ORACLE_ITERS")) {
     char* end = nullptr;
@@ -164,7 +168,8 @@ TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard0) {
     const long parsed = std::strtol(env, &end, 10);
     if (errno == 0 && end != env && *end == '\0' && parsed > 0 &&
         std::in_range<uint32_t>(parsed)) {
-      end_seed = static_cast<uint32_t>(parsed);
+      end_seed =
+          std::min(static_cast<uint32_t>(parsed), kMaxUnitOracleFuzzIters);
     }
   }
   RunSeededOracleRange(0, end_seed);

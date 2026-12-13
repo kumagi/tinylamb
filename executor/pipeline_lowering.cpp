@@ -81,10 +81,12 @@ struct RptLoweringTracker {
   };
 
   bool recording_transfer_scan{false};
-  std::unordered_map<const PlanBase*, std::vector<std::shared_ptr<PipelineSource>>>
+  std::unordered_map<const PlanBase*,
+                     std::vector<std::shared_ptr<PipelineSource>>>
       main_leaf_sources;
   std::unordered_map<const PlanBase*, size_t> main_leaf_first_stage;
-  std::unordered_map<const PlanBase*, std::vector<std::shared_ptr<PipelineSource>>>
+  std::unordered_map<const PlanBase*,
+                     std::vector<std::shared_ptr<PipelineSource>>>
       transfer_leaf_sources;
   std::unordered_map<const ProductPlan*, JoinBuildRecord> join_builds;
 
@@ -2126,7 +2128,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                         ColumnValueExp(agg_schema.GetColumn(i).Name()),
                     .ascending = true,
                     .nulls_first = true,
-                    .collation = Collation::kNone,
+                    .collation =
+                        CollationOfExpression(agg->GroupKeys()[i].expression),
                     .column_slot = i,
                 });
               }
@@ -2254,7 +2257,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               .ascending = true,
               .nulls_first = true,
               .collation =
-                  Collation::kNone,  // group keys use the default binary order
+                  CollationOfExpression(agg->GroupKeys()[i].expression),
               // Slot-based resolution: aggregate output names can collide
               // with group-key names, so never re-resolve by name here.
               .column_slot = i,

@@ -2,8 +2,11 @@
 
 import hmac
 import os
+import select
+import socket
 import socketserver
 import struct
+import time
 import uuid
 from contextlib import ExitStack
 
@@ -15,6 +18,7 @@ INT = struct.Struct("!I")
 MAX_MESSAGE = 4 * 1024 * 1024
 HANDSHAKE_TIMEOUT = float(os.environ.get("CLOUD_SQL_HANDSHAKE_TIMEOUT", "30"))
 IDLE_TIMEOUT = float(os.environ.get("CLOUD_SQL_IDLE_TIMEOUT", "3600"))
+STATEMENT_TIMEOUT = float(os.environ.get("CLOUD_SQL_STATEMENT_TIMEOUT", "300"))
 
 
 class GatewayRejection(ValueError):
@@ -150,7 +154,36 @@ class Session:
             raise GatewayRejection("preview accepts SELECT only", "25006")
         return node, select
 
-    def _run_stream(self, query, on_result):
+    def _wait_for_result(self, conn, deadline, client_sock=None):
+        """Wait until libpq has a result ready without blocking past deadline or client EOF."""
+        sock_fd = getattr(conn, "socket", -1)
+        if not callable(getattr(conn, "is_busy", None)) or sock_fd is None or sock_fd < 0:
+            return
+        conn.consume_input()
+        watch_client = client_sock
+        while conn.is_busy():
+            wait = 0.5
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("statement timeout")
+                wait = min(wait, remaining)
+            rlist = [sock_fd]
+            if watch_client is not None:
+                rlist.append(watch_client)
+            ready, _, _ = select.select(rlist, [], [], wait)
+            if watch_client is not None and watch_client in ready:
+                try:
+                    peek = watch_client.recv(1, socket.MSG_PEEK)
+                except OSError as exc:
+                    raise EOFError("client disconnected") from exc
+                if not peek:
+                    raise EOFError("client disconnected")
+                watch_client = None
+            if sock_fd in ready:
+                conn.consume_input()
+
+    def _run_stream(self, query, on_result, client_sock=None, timeout=None):
         if not self.active:
             active = ExitStack()
             self.db, self.row, self.engine = active.enter_context(
@@ -159,21 +192,31 @@ class Session:
             self.active = active
         try:
             # One command per Q makes every successful autocommit a selectable point.
-            node, select = self._validate(query)
+            node, select_only = self._validate(query)
             if self.row["readonly"]:
                 r = self.engine.conn.exec_(b"BEGIN READ ONLY")
                 if r.status == pq.ExecStatus.FATAL_ERROR:
                     raise ValueError("engine could not start read-only transaction")
             self.dirty |= (
                 node is not None
-                and not select
+                and not select_only
                 and not isinstance(node, ast.TransactionStmt)
+            )
+            eff_timeout = STATEMENT_TIMEOUT if timeout is None else timeout
+            deadline = (
+                time.monotonic() + eff_timeout
+                if eff_timeout is not None and eff_timeout > 0
+                else None
             )
             self.engine.conn.send_query(query.encode())
             self.engine.conn.set_single_row_mode()
             last_status = None
             last_command = b""
-            while (res := self.engine.conn.get_result()) is not None:
+            while True:
+                self._wait_for_result(self.engine.conn, deadline, client_sock=client_sock)
+                res = self.engine.conn.get_result()
+                if res is None:
+                    break
                 if res.status != pq.ExecStatus.SINGLE_TUPLE:
                     last_status = res.status
                     last_command = res.command_status or b""
@@ -201,7 +244,7 @@ class Session:
             self.close(exc)
             raise
 
-    def execute(self, query, emit=None):
+    def execute(self, query, emit=None, client_sock=None, timeout=None):
         buffered = None
         if emit is None:
             buffered = bytearray()
@@ -235,7 +278,7 @@ class Session:
             else:
                 raise ValueError("unsupported query result")
 
-        self._run_stream(query, on_result)
+        self._run_stream(query, on_result, client_sock=client_sock, timeout=timeout)
         if buffered is not None:
             return bytes(buffered) + final_frame
         return final_frame
@@ -280,7 +323,7 @@ class Session:
                         )
                 tag = (res.command_status or b"").decode()
 
-        self._run_stream(query, on_result)
+        self._run_stream(query, on_result, client_sock=client_sock, timeout=timeout)
         if fatal_error is not None:
             raise ValueError(fatal_error)
         return {"columns": columns, "rows": rows, "tag": tag, "total": total}
@@ -344,11 +387,20 @@ class Handler(socketserver.BaseRequestHandler):
                 was_in_transaction = session.status != b"I"
                 try:
                     output = session.execute(
-                        data.removesuffix(b"\0").decode(), emit=sock.sendall
+                        data.removesuffix(b"\0").decode(),
+                        emit=sock.sendall,
+                        client_sock=sock,
                     )
                 except GatewayRejection as exc:
                     sock.sendall(error(exc, exc.code) + frame(b"Z", session.status))
                     continue
+                except TimeoutError as exc:
+                    output = error(exc, "57014")
+                    if was_in_transaction:
+                        sock.sendall(output)
+                        break
+                except EOFError:
+                    break
                 except Exception as exc:  # noqa: BLE001 - translate failure at the wire boundary.
                     output = error(exc)
                     if was_in_transaction:

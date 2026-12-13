@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/decision_trace.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/build_input_internal.hpp"
@@ -154,8 +155,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
   size_t largest_unpred_base_rows = 0;
   std::vector<RptGraphNode> nodes(n);
   for (size_t i = 0; i < n; ++i) {
-    const bool is_direct_base =
-        base_sources[i] && !deferred_derived[i] && !statement.Sources()[i].sample;
+    const bool is_direct_base = base_sources[i] && !deferred_derived[i] &&
+                                !statement.Sources()[i].sample;
     const bool is_loaded_in_mem = loaded[i] && !relations[i].HasSpill();
     nodes[i].eligible_src = is_loaded_in_mem || is_direct_base;
     nodes[i].eligible_dst = !loaded[i] && is_direct_base;
@@ -252,8 +253,9 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
       ge.u = u;
       ge.v = v;
       // Single-hop small->large Forward RFs are already built for free by
-      // BuildInput's load_order loop; mark them covered so SolveRptTransferGraph
-      // only pre-scans them when a Backward pass or multi-hop chain needs them.
+      // BuildInput's load_order loop; mark them covered so
+      // SolveRptTransferGraph only pre-scans them when a Backward pass or
+      // multi-hop chain needs them.
       ge.covered_by_existing_df_u_to_v =
           (nodes[u].est_rows < nodes[v].est_rows);
       ge.covered_by_existing_df_v_to_u =
@@ -327,8 +329,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
       continue;
     }
     const bool src_in_memory = loaded[src] && !relations[src].HasSpill();
-    const bool reusable_src =
-        !src_in_memory && src < can_reuse_source.size() && can_reuse_source[src];
+    const bool reusable_src = !src_in_memory && src < can_reuse_source.size() &&
+                              can_reuse_source[src];
 
     // Cost-based Backward gate before scanning a non-reusable large source:
     // if scanning `src` cannot be reused into BuildInput, paying an extra full
@@ -338,6 +340,18 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
         !reusable_src && !cached_scans[src].valid &&
         nodes[src].est_rows > 16384 &&
         edge.dst_est_rows * 2 < nodes[src].est_rows) {
+      if (auto* trace = PlanDecisionTrace::Current()) {
+        trace->RecordFilter(RuntimeFilterDecision{
+            .stage = "rpt_backward",
+            .driver = std::to_string(src),
+            .target = std::to_string(dst),
+            .outcome = "declined",
+            .reason = "non_reusable_large_backward_source",
+            .driver_rows = nodes[src].est_rows,
+            .distinct_keys = 0,
+            .target_rows = edge.dst_est_rows,
+        });
+      }
       continue;
     }
 
@@ -352,8 +366,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
       src_rel_ptr = &cached_scans[src].rel;
       src_proj_ptr = &cached_scans[src].proj;
     } else {
-      const bool no_future_incoming = (last_incoming_edge[src] == SIZE_MAX ||
-                                       last_incoming_edge[src] < ei);
+      const bool no_future_incoming =
+          (last_incoming_edge[src] == SIZE_MAX || last_incoming_edge[src] < ei);
       // Gather all key slots needed by outgoing edges from `src` in the
       // current phase (until any future incoming edge to `src`).
       std::vector<slot_t> needed_keys;
@@ -450,6 +464,18 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
     // over `src_rows` keys costs more than scanning `dst` directly.
     if (edge.direction == RptTransferDirection::kBackward &&
         src_rows >= edge.dst_est_rows * 2) {
+      if (auto* trace = PlanDecisionTrace::Current()) {
+        trace->RecordFilter(RuntimeFilterDecision{
+            .stage = "rpt_backward",
+            .driver = std::to_string(src),
+            .target = std::to_string(dst),
+            .outcome = "declined",
+            .reason = "surviving_source_exceeds_2x_target",
+            .driver_rows = src_rows,
+            .distinct_keys = 0,
+            .target_rows = edge.dst_est_rows,
+        });
+      }
       continue;
     }
 
@@ -464,8 +490,8 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
             static_cast<slot_t>(std::distance(src_proj_ptr->begin(), pit));
       }
       RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
-          nullptr) {
+      if (::tinylamb::platform::GetEnv(
+              "TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") == nullptr) {
         builder.EnableDynamicFlatOnOverflow(true);
       }
       builder.Reserve(src_rows);
@@ -475,10 +501,38 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
         continue;
       }
       if (group->RejectsAll()) {
+        if (auto* trace = PlanDecisionTrace::Current()) {
+          trace->RecordFilter(RuntimeFilterDecision{
+              .stage = edge.direction == RptTransferDirection::kForward
+                           ? "rpt_forward"
+                           : "rpt_backward",
+              .driver = std::to_string(src),
+              .target = std::to_string(dst),
+              .outcome = "built",
+              .reason = "proven_empty_domain_short_circuit",
+              .driver_rows = src_rows,
+              .distinct_keys = 0,
+              .target_rows = edge.dst_est_rows,
+          });
+        }
         result.empty_short_circuit = true;
         return result;
       }
       if (!group->empty()) {
+        if (auto* trace = PlanDecisionTrace::Current()) {
+          trace->RecordFilter(RuntimeFilterDecision{
+              .stage = edge.direction == RptTransferDirection::kForward
+                           ? "rpt_forward"
+                           : "rpt_backward",
+              .driver = std::to_string(src),
+              .target = std::to_string(dst),
+              .outcome = "built",
+              .reason = "rpt_edge_scheduled",
+              .driver_rows = src_rows,
+              .distinct_keys = group->DistinctKeys(),
+              .target_rows = edge.dst_est_rows,
+          });
+        }
         if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_DYNAMIC") ==
             nullptr) {
           group->EnableDynamicBypass();

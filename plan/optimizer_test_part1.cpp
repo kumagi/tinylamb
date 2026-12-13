@@ -2710,4 +2710,60 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(context.PreCommit());
 }
 
+TEST_F(OptimizerTest, DynamicFilterSupportsAnnotatedLeftProbe) {
+  TransactionContext context = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc1_stats,
+                        context.GetStats("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc2_stats,
+                        context.GetStats("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc1_table,
+                        context.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc2_table,
+                        context.GetTable("Sc2"));
+  Plan left = std::make_shared<FullScanPlan>(*sc1_table, *sc1_stats);
+  Plan right = std::make_shared<FullScanPlan>(*sc2_table, *sc2_stats);
+  const cascades::ImplementationRule* hash_rule = nullptr;
+  for (const auto& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() == "hash_join") {
+      hash_rule = &rule;
+    }
+  }
+  ASSERT_NE(hash_rule, nullptr);
+  cascades::Memo memo;
+  (void)memo.Build({"Sc1", "Sc2"});
+  const cascades::GroupId r = memo.EnsureGroup({"Sc2"});
+  const cascades::GroupId annotated_left =
+      memo.EnsureDerivedGroup({"Sc1"}, "bloom_probe:left_test");
+  memo.Get(annotated_left).dynamic_filter_keys = {ColumnName("Sc1", "c1")};
+  const cascades::GroupId j =
+      memo.EnsureDerivedGroup({"Sc1", "Sc2"}, "root_join_left_probe");
+  const cascades::LogicalExpression join_expr{
+      .operation = cascades::LogicalOperator::kJoin,
+      .children = {annotated_left, r},
+      .predicate = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+          ColumnValueExp(ColumnName("Sc2", "d1")))};
+  memo.AddExpression(j, join_expr);
+  const std::vector<cascades::BestPlan> children{
+      cascades::BestPlan{
+          .plan = left, .estimated_rows = 40000.0, .group = annotated_left},
+      cascades::BestPlan{.plan = right, .estimated_rows = 5.0, .group = r}};
+
+  const auto alternatives = hash_rule->Apply(memo, j, join_expr, children,
+                                             cascades::PhysicalProperties{},
+                                             cascades::RuleContext::Empty());
+
+  std::optional<bool> build_left;
+  for (const auto& alternative : alternatives) {
+    const auto* product =
+        dynamic_cast<const ProductPlan*>(alternative.plan.get());
+    if (product != nullptr && product->PrefersDynamicFilter()) {
+      build_left = product->DynamicFilterBuildsLeft();
+      break;
+    }
+  }
+  EXPECT_EQ(build_left, std::optional<bool>(false));
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
 }  // namespace tinylamb

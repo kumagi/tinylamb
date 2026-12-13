@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/decision_trace.hpp"
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/runtime_filter.hpp"
@@ -495,6 +496,8 @@ class PipelineExecutor final : public ExecutorBase {
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;
   bool initialized_{false};
   bool root_exhausted_{false};
+  bool work_traced_{false};
+  size_t emitted_rows_{0};
   DataChunk scratch_chunk_;
   std::vector<std::string> stage_descriptions_;
   std::vector<std::string> stage_source_dumps_;

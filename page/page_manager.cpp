@@ -2988,14 +2988,18 @@ StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
       std::scoped_lock lk(blocks_mu_);
       if (use_predicted && predicted_frames_ != nullptr) {
         const auto& slot = (*predicted_frames_)[pred_idx];
-        if (slot.pid == page_id && slot.page != nullptr) {
-          if (slot.page->Type() != PageType::kRowPage) {
-            cache_misses_.fetch_add(1, std::memory_order_relaxed);
-            return Status::kNotExists;
+        if (slot.pid == page_id) {
+          if (std::shared_ptr<Page> locked = slot.page.lock();
+              locked != nullptr) {
+            if (locked->Type() != PageType::kRowPage) {
+              cache_misses_.fetch_add(1, std::memory_order_relaxed);
+              return Status::kNotExists;
+            }
+            predictive_translation_hits_.fetch_add(1,
+                                                   std::memory_order_relaxed);
+            cache_hits_.fetch_add(1, std::memory_order_relaxed);
+            page_sp = std::move(locked);
           }
-          predictive_translation_hits_.fetch_add(1, std::memory_order_relaxed);
-          cache_hits_.fetch_add(1, std::memory_order_relaxed);
-          page_sp = slot.page;
         }
       }
       if (page_sp == nullptr) {
@@ -3040,7 +3044,7 @@ StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
         bool confirmed = false;
         if (use_predicted && predicted_frames_ != nullptr) {
           const auto& slot = (*predicted_frames_)[pred_idx];
-          if (slot.pid == page_id && slot.page == page_sp &&
+          if (slot.pid == page_id && slot.raw_page == page_sp.get() &&
               !page_sp->IsEvicted()) {
             confirmed = true;
           }
@@ -3700,6 +3704,22 @@ size_t PageManager::LsmUncommittedStateForTest(page_id_t tree_id) const {
   }
   std::shared_lock tree_lk(tree->mutex);
   return tree->memtable.size() + tree->active_uncommitted_ops;
+}
+
+void PageManager::FreezeLsmCommittedToImmutableForTest(page_id_t tree_id) {
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = FindTreeLocked(tree_id);
+  }
+  if (tree == nullptr) {
+    return;
+  }
+  std::unique_lock tree_lk(tree->mutex);
+  if (tree->immutable_mem.empty() && !tree->committed_mem.empty()) {
+    tree->MoveCommittedToImmutableLocked();
+    AccountTreeMemoryLocked(*tree);
+  }
 }
 
 namespace {
@@ -4989,7 +5009,10 @@ Status PageManager::ApplyTransactionCommit(
     const Status s =
         ApplyTransactionCommitRecord(txn_id, commit_lsn, r, &state);
     if (s != Status::kSuccess) {
-      FinishTransactionCommit(txn_id, state);
+      // Do not run FinishTransactionCommit on mid-apply failure: recycling
+      // pending_destroyed_pages_ here would erase kUnknown shells and return
+      // their pids to free_ids_ before the caller's ApplyTransactionAbort can
+      // roll back kSystemDestroyPage.
       return s;
     }
   }
@@ -5577,23 +5600,45 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       }
       if (!use_lsm_disk) {
         tc.storage_mode = kLsmTreeStorageInline;
-        for (const auto& [k, c] : t->immutable_mem) {
-          if (!c.deleted) {
-            tc.inline_entries.push_back(LsmRunEntry{
-                .key = k,
-                .value = c.value,
-                .deleted = false,
-                .committed_lsn = c.committed_lsn,
-            });
+        // Merge immutable_mem (older) with committed_mem (newer) so a newer
+        // overwrite or tombstone in committed_mem supersedes immutable_mem
+        // before tombstones are dropped.
+        auto iit = t->immutable_mem.begin();
+        auto cmit = t->committed_mem.begin();
+        const auto iend = t->immutable_mem.end();
+        const auto cmend = t->committed_mem.end();
+        while (iit != iend || cmit != cmend) {
+          const std::string* key = nullptr;
+          const LsmTreeState::CommittedEntry* entry = nullptr;
+          if (iit != iend && cmit != cmend) {
+            const int cmp = iit->first.compare(cmit->first);
+            if (cmp < 0) {
+              key = &iit->first;
+              entry = &iit->second;
+              ++iit;
+            } else {
+              if (cmp == 0) {
+                ++iit;
+              }
+              key = &cmit->first;
+              entry = &cmit->second;
+              ++cmit;
+            }
+          } else if (iit != iend) {
+            key = &iit->first;
+            entry = &iit->second;
+            ++iit;
+          } else {
+            key = &cmit->first;
+            entry = &cmit->second;
+            ++cmit;
           }
-        }
-        for (const auto& [k, c] : t->committed_mem) {
-          if (!c.deleted) {
+          if (!entry->deleted) {
             tc.inline_entries.push_back(LsmRunEntry{
-                .key = k,
-                .value = c.value,
+                .key = *key,
+                .value = entry->value,
                 .deleted = false,
-                .committed_lsn = c.committed_lsn,
+                .committed_lsn = entry->committed_lsn,
             });
           }
         }
@@ -6989,7 +7034,10 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   const auto fsize = std::filesystem::file_size(db_name_, ec);
   if (ec || fsize == 0) {
     max_reflected_commit_end_.store(0, std::memory_order_release);
-    ool_store_.SweepOrphanSegments();
+    // Do not sweep orphan OOL blob segments here: the caller (recovery) has not
+    // yet validated whether the WAL prefix was recycled without a checkpoint
+    // anchor. Sweeping before anchor verification would destructively unlink
+    // blob segments needed if the missing/empty .db is restored from backup.
     return Status::kSuccess;
   }
   constexpr size_t kMinSize = kFuzzyCheckpointMagic.size() +
@@ -7342,7 +7390,11 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
         if (!reader.ReadU64(&bm.offset) || !reader.ReadU32(&bm.length) ||
             !reader.ReadU32(&bm.entry_count) ||
             !reader.ReadString(&bm.last_key) || bm.offset > lsm_file_size ||
-            bm.length > lsm_file_size - bm.offset) {
+            bm.length > lsm_file_size - bm.offset ||
+            bm.length < (3 * sizeof(uint32_t)) ||
+            bm.length > LsmRunBlockMeta::kMaxDecodedBytes ||
+            bm.entry_count == 0 ||
+            bm.entry_count > LsmRunBlockMeta::kMaxEntries) {
           return Status::kCorrupt;
         }
       }

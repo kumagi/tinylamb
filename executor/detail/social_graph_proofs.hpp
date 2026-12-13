@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -11,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/analytical_operators_proofs.hpp"
 
 namespace tinylamb::benchmark_rematch {
@@ -158,14 +160,37 @@ ApplyLateForumMembership(
     auto& acc = preagg[fid];
     acc = AddTotals(acc, WeightedTotal(1, score));
   }
+  auto sat_mul_u64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+    const platform::UInt128 prod =
+        static_cast<platform::UInt128>(a) * static_cast<platform::UInt128>(b);
+    constexpr auto kMaxU64 =
+        static_cast<platform::UInt128>(std::numeric_limits<uint64_t>::max());
+    return prod > kMaxU64 ? std::numeric_limits<uint64_t>::max()
+                          : static_cast<uint64_t>(prod);
+  };
+  auto sat_mul_i64_u64 = [](int64_t a, uint64_t b) noexcept -> int64_t {
+    const platform::Int128 prod =
+        static_cast<platform::Int128>(a) * static_cast<platform::Int128>(b);
+    constexpr auto kMin64 =
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+    constexpr auto kMax64 =
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+    if (prod > kMax64) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    if (prod < kMin64) {
+      return std::numeric_limits<int64_t>::min();
+    }
+    return static_cast<int64_t>(prod);
+  };
   std::unordered_map<uint64_t, NullableTotals> out;
   for (const auto& [fid, st] : preagg) {
     const auto it = forum_mult.find(fid);
     if (it != forum_mult.end() && it->second > 0) {
       out[fid] = NullableTotals{
-          .cnt = st.cnt * it->second,
-          .nn = st.nn * it->second,
-          .sum = st.sum * static_cast<int64_t>(it->second),
+          .cnt = sat_mul_u64(st.cnt, it->second),
+          .nn = sat_mul_u64(st.nn, it->second),
+          .sum = sat_mul_i64_u64(st.sum, it->second),
       };
     }
   }

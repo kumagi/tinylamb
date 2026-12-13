@@ -561,7 +561,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // decode buffer alive (no per-row vector reallocation for 6M+ rows), the
   // same trade ParallelScan makes for its chunk appends; VARCHAR/ARRAY cells
   // keep the move so long text never deep-copies.
-  static const bool fill_copy_disabled =
+  const bool fill_copy_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FILL_COPY") != nullptr;
   bool fill_copy = !fill_copy_disabled;
   for (slot_t i = 0; i < qualified_schema.ColumnCount(); ++i) {
@@ -1288,7 +1288,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // 8-byte payloads, VARCHAR bytes in per-slot arenas) so the typed fold's
   // cache-hit pass can stream cells without visiting per-Row heap blocks
   // (Q18/Q21's multi-million-row folds).
-  static const bool arena_disabled =
+  const bool arena_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_AGG_ARENA") != nullptr;
   std::shared_ptr<BaseRelationArena> fill_arena;
   std::vector<int64_t> arena_cell_buffer;
@@ -1299,7 +1299,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // consumers that cannot take the arena path). Non-reusable scans fold the
   // same decoded batches without mirroring them. Programs needing a Row use
   // owned scratch cells and the existing filter/accumulator evaluator.
-  static const bool typed_fill_enabled =
+  const bool typed_fill_enabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TYPED_FILL") == nullptr;
   bool typed_fill = false;
   if (!arena_disabled) {
@@ -1427,7 +1427,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   }
   // A/B hatch: TINYLAMB_DISABLE_HAVING_FAST=1 restores the per-group
   // AggregateResultMap path for every HAVING shape.
-  static const bool having_fast_disabled =
+  const bool having_fast_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_HAVING_FAST") != nullptr;
   std::vector<PositionalHaving> positional_having;
   if (having_expr != nullptr && !having_fast_disabled) {
@@ -1438,7 +1438,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   }
   // A/B hatch: TINYLAMB_DISABLE_FLAT_GROUP_FOLD=1 restores the per-group
   // vector-of-vector group storage.
-  static const bool flat_fold_disabled =
+  const bool flat_fold_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FLAT_GROUP_FOLD") !=
       nullptr;
   const slot_t early_mono_full_key =
@@ -6067,20 +6067,18 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                                     ? total_emitted
                                     : std::min<size_t>(total_emitted, 65536);
     output.rows.reserve(reserve_rows);
-    bool schema_types_set = false;
+    std::vector<ColumnTypeTracker> col_tracks(output_columns.size());
     for (auto& out_rows : worker_outputs) {
       for (Row& r : out_rows) {
-        if (!schema_types_set) {
-          for (size_t i = 0; i < output_columns.size(); ++i) {
-            output_columns[i] =
-                Column(output_columns[i].Name(), ValueTypeOf(r[i]));
-            output_columns[i].SetUnsigned(r[i].IsUnsigned());
-          }
-          schema_types_set = true;
+        for (size_t i = 0; i < output_columns.size(); ++i) {
+          col_tracks[i].Observe(r[i]);
         }
         output.AddRow(std::move(r));
       }
     }
+    output.uniform_cell_types = ColumnTypeTracker::FinalizeColumns(
+        std::span<const std::vector<ColumnTypeTracker>>(&col_tracks, 1),
+        output_columns);
     if (runtime != nullptr) {
       runtime->aggregate_ms += ElapsedMs(aggregate_begin);
     }
@@ -6340,6 +6338,12 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       std::push_heap(sortable.begin(), sortable.end(), precedes);
     }
   };
+  std::vector<ColumnTypeTracker> col_tracks(output_columns.size());
+  auto observe_row = [&](const Row& row) {
+    for (size_t i = 0; i < output_columns.size() && i < row.Count(); ++i) {
+      col_tracks[i].Observe(row[i]);
+    }
+  };
   std::vector<Value> finished_values;
   const size_t merged_group_count = merged.GroupCount();
   for (size_t group = 0; group < merged_group_count; ++group) {
@@ -6478,17 +6482,11 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       }
     }
     Row output_row(std::move(values));
-    if (output.TotalRows() == 0 && sortable.empty()) {
-      for (size_t i = 0; i < output_columns.size(); ++i) {
-        output_columns[i] =
-            Column(output_columns[i].Name(), ValueTypeOf(output_row[i]));
-        output_columns[i].SetUnsigned(output_row[i].IsUnsigned());
-      }
-    }
     if (!plan.order_items.empty()) {
       keyed.row = std::move(output_row);
       retain(std::move(keyed));
     } else {
+      observe_row(output_row);
       output.AddRow(std::move(output_row));
     }
   }
@@ -6504,9 +6502,13 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       std::ranges::stable_sort(sortable, precedes);
     }
     for (KeyedRow& keyed : sortable) {
+      observe_row(keyed.row);
       output.AddRow(std::move(keyed.row));
     }
   }
+  output.uniform_cell_types = ColumnTypeTracker::FinalizeColumns(
+      std::span<const std::vector<ColumnTypeTracker>>(&col_tracks, 1),
+      output_columns);
   if (runtime != nullptr) {
     runtime->aggregate_ms += ElapsedMs(aggregate_begin);
   }

@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -1012,21 +1013,29 @@ TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
   constexpr int64_t kAddedRows = 20;
   std::atomic<bool> start{false};
   std::atomic<bool> writer_done{false};
+  std::atomic<int> writer_failures{0};
+  std::atomic<int> reader_failures{0};
   std::string target_payload = MakePayload({1.0F, 0.0F});
 
   std::thread writer([&]() {
+    const ScopeExit mark_done(
+        [&]() { writer_done.store(true, std::memory_order_release); });
     while (!start.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
     for (int64_t id = 100; id < 100 + kAddedRows; ++id) {
       auto ctx = db_->BeginContext();
       auto tbl_or = db_->GetTable(ctx, "race_vec");
-      ASSERT_TRUE(tbl_or.HasValue());
+      if (!tbl_or.HasValue()) {
+        writer_failures.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
       Row row({Value(id), Value::VectorFromPayload(target_payload)});
-      ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
-      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      if (!tbl_or.Value().Insert(ctx.txn_, row).HasValue() ||
+          ctx.PreCommit() != Status::kSuccess) {
+        writer_failures.fetch_add(1, std::memory_order_relaxed);
+      }
     }
-    writer_done.store(true, std::memory_order_release);
   });
 
   std::thread reader([&]() {
@@ -1037,13 +1046,17 @@ TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
       if (tbl_or.HasValue()) {
         auto hits = tbl_or.Value().VectorSearch(ctx.txn_, "race_vec_idx",
                                                 target_payload, 30, 64);
-        EXPECT_TRUE(hits.HasValue()) << hits.GetStatus();
+        if (!hits.HasValue()) {
+          reader_failures.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     }
   });
 
   writer.join();
   reader.join();
+  ASSERT_EQ(writer_failures.load(std::memory_order_relaxed), 0);
+  ASSERT_EQ(reader_failures.load(std::memory_order_relaxed), 0);
 
   auto verify_ctx = db_->BeginReadOnlyContext();
   auto tbl_or = db_->GetTable(verify_ctx, "race_vec");

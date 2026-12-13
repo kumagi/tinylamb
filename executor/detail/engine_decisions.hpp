@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb::engine_decisions {
@@ -138,10 +139,24 @@ inline std::optional<FlushPlan> SelectFlushSubset(
   if (need_units == 0) {
     return FlushPlan{.total_io_cost = 0, .selected_indices = {}};
   }
+  platform::UInt128 total_avail = 0;
+  for (const FlushBucket& b : buckets) {
+    total_avail += b.reclaim_units;
+  }
+  if (total_avail < need_units) {
+    return std::nullopt;
+  }
   const size_t n = buckets.size();
+  if (need_units == std::numeric_limits<size_t>::max() ||
+      n == std::numeric_limits<size_t>::max()) {
+    return std::nullopt;
+  }
   constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
   // dp[i][rem] = min IO cost using buckets[i..n-1] to cover `rem` units.
   const size_t cols = need_units + 1;
+  if (n + 1 > std::numeric_limits<size_t>::max() / cols) {
+    return std::nullopt;
+  }
   std::vector<uint64_t> dp((n + 1) * cols, kInf);
   std::vector<uint8_t> take(n * cols, 0);
   dp[n * cols] = 0;
@@ -266,8 +281,13 @@ inline size_t HotRunTileCount(size_t left_count, size_t right_count,
   if (tile_width == 0 || left_count == 0 || right_count == 0) {
     return 0;
   }
-  const size_t total = left_count * right_count;
-  return (total + tile_width - 1) / tile_width;
+  const platform::UInt128 total = static_cast<platform::UInt128>(left_count) *
+                                  static_cast<platform::UInt128>(right_count);
+  const platform::UInt128 tiles = ((total - 1) / tile_width) + 1;
+  constexpr auto kMaxSize =
+      static_cast<platform::UInt128>(std::numeric_limits<size_t>::max());
+  return tiles > kMaxSize ? std::numeric_limits<size_t>::max()
+                          : static_cast<size_t>(tiles);
 }
 
 inline std::vector<std::pair<size_t, size_t>> HotRunTilePairs(
@@ -276,16 +296,20 @@ inline std::vector<std::pair<size_t, size_t>> HotRunTilePairs(
   if (tile_width == 0 || left_count == 0 || right_count == 0) {
     return out;
   }
-  const size_t total = left_count * right_count;
-  const size_t start = tile_idx * tile_width;
+  const platform::UInt128 total = static_cast<platform::UInt128>(left_count) *
+                                  static_cast<platform::UInt128>(right_count);
+  const platform::UInt128 start = static_cast<platform::UInt128>(tile_idx) *
+                                  static_cast<platform::UInt128>(tile_width);
   if (start >= total) {
     return out;
   }
-  const size_t count = std::min(tile_width, total - start);
+  const platform::UInt128 rem = total - start;
+  const size_t count = rem < tile_width ? static_cast<size_t>(rem) : tile_width;
   out.reserve(count);
   for (size_t j = 0; j < count; ++j) {
-    const size_t ord = start + j;
-    out.emplace_back(ord / right_count, ord % right_count);
+    const platform::UInt128 ord = start + j;
+    out.emplace_back(static_cast<size_t>(ord / right_count),
+                     static_cast<size_t>(ord % right_count));
   }
   return out;
 }

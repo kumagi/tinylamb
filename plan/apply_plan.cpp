@@ -13,6 +13,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "plan/plan.hpp"
 #include "query/statement.hpp"
 #include "table/table_statistics.hpp"
@@ -113,6 +114,25 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
       stats_(MakeStats(schema_, EstimatedRows(child_, kind_))) {}
+
+bool ApplyPlan::ContainsParameterSlots() const {
+  return (child_ && child_->ContainsParameterSlots()) ||
+         (inner_child_ && inner_child_->ContainsParameterSlots()) ||
+         ContainsParameterSlot(predicate_);
+}
+
+bool ApplyPlan::InstallParameterSlots(const std::vector<Value>& parameters,
+                                      size_t* cursor,
+                                      std::vector<Expression>* slots) {
+  if (inner_query_ != nullptr) {
+    return false;
+  }
+  return (!child_ ||
+          child_->InstallParameterSlots(parameters, cursor, slots)) &&
+         (!inner_child_ ||
+          inner_child_->InstallParameterSlots(parameters, cursor, slots)) &&
+         CollectParameterSlots(&predicate_, slots);
+}
 
 void ApplyPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent))

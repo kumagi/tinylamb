@@ -60,13 +60,16 @@
 namespace tinylamb {
 namespace {
 
-// TLSTATS + v4. v4 appends per-column optional VectorColumnStatistics; v3
-// appends the table's row-layout generation (the clustering proof stamp); v2
-// payloads are still readable and simply carry no proof or vector stats.
+// TLSTATS + v5. v5 appends per-column degree_l2_norm_ and degree_linf_norm_;
+// v4 appends per-column optional VectorColumnStatistics; v3 appends the
+// table's row-layout generation (the clustering proof stamp); v2 payloads are
+// still readable and simply carry no proof, vector stats, or degree norms.
 // The trailing 0x02 byte is a historical marker; the authoritative version
-// is kStatisticsVersion (currently 4), carried as an explicit field.
+// is kStatisticsVersion (currently 5), carried as an explicit field.
 constexpr uint64_t kStatisticsMagic = 0x544C535441545302ULL;
-constexpr uint64_t kStatisticsVersion = 4;
+constexpr uint64_t kStatisticsVersion = 6;
+constexpr uint64_t kStatisticsVersionV5 = 5;
+constexpr uint64_t kStatisticsVersionV4 = 4;
 constexpr uint64_t kStatisticsVersionV3 = 3;
 constexpr uint64_t kStatisticsVersionWithoutProof = 2;
 // Shared by encoder and decoder so a record we write can always be read back.
@@ -234,8 +237,23 @@ class ColumnCollector {
     }
 
     result.distinct_count = values.size();
+    const bool sampled = non_null_count_ > kStatSampleSize;
+    double raw_sample_pair_sum = 0.0;
+    size_t raw_sample_max_count = 0;
+    std::vector<size_t> raw_counts;
+    if (sampled) {
+      raw_counts.reserve(values.size());
+      for (const ValueFrequency& frequency : values) {
+        raw_counts.push_back(frequency.count);
+        raw_sample_max_count = std::max(raw_sample_max_count, frequency.count);
+        if (frequency.count > 1) {
+          const auto m = static_cast<double>(frequency.count);
+          raw_sample_pair_sum += m * (m - 1.0);
+        }
+      }
+    }
     double scale = 1.0;
-    if (non_null_count_ > kStatSampleSize) {
+    if (sampled) {
       scale = static_cast<double>(non_null_count_) /
               static_cast<double>(sorted.size());
       result.distinct_count = EstimateDistinct(values, sorted.size());
@@ -264,15 +282,50 @@ class ColumnCollector {
         vf.count = std::min<uint64_t>(estimated, non_null_count_);
       }
     }
-    double sum_sq = 0.0;
-    double max_deg = 0.0;
-    for (const ValueFrequency& vf : result.most_common) {
-      const auto c = static_cast<double>(vf.count);
-      sum_sq += c * c;
-      max_deg = std::max(c, max_deg);
+    if (!sampled) {
+      double sum_sq = 0.0;
+      double max_deg = 0.0;
+      for (const ValueFrequency& vf : result.most_common) {
+        const auto c = static_cast<double>(vf.count);
+        sum_sq += c * c;
+        max_deg = std::max(c, max_deg);
+      }
+      result.degree_l2_norm = std::sqrt(sum_sq);
+      result.degree_linf_norm = max_deg;
+    } else if (non_null_count_ > 0 && !sorted.empty()) {
+      const auto n_d = static_cast<double>(non_null_count_);
+      const auto s_d = static_cast<double>(sorted.size());
+      const double d_est =
+          std::clamp(static_cast<double>(result.distinct_count), 1.0, n_d);
+      const double avg_deg = n_d / d_est;
+      double max_deg = avg_deg;
+      for (const ValueFrequency& vf : result.lowest) {
+        max_deg = std::max(max_deg, static_cast<double>(vf.count));
+      }
+      for (const ValueFrequency& vf : result.highest) {
+        max_deg = std::max(max_deg, static_cast<double>(vf.count));
+      }
+      if (raw_sample_max_count >= 2) {
+        for (size_t i = 0; i < result.most_common.size(); ++i) {
+          if (raw_counts[i] >= 2) {
+            max_deg = std::max(
+                max_deg, static_cast<double>(result.most_common[i].count));
+          }
+        }
+      }
+      max_deg = std::clamp(max_deg, 1.0, n_d);
+      // Unbiased without-replacement Horvitz-Thompson F2 estimator:
+      // E[sum m_i(m_i - 1)] = (s(s-1) / (N(N-1))) * (F2 - N).
+      double f2 = n_d;
+      if (s_d > 1.0 && raw_sample_pair_sum > 0.0) {
+        f2 += (n_d * (n_d - 1.0) / (s_d * (s_d - 1.0))) * raw_sample_pair_sum;
+      }
+      const double f2_min =
+          std::max({n_d, (n_d * n_d) / d_est, max_deg * max_deg});
+      f2 = std::clamp(f2, f2_min, n_d * n_d);
+      result.degree_l2_norm = std::sqrt(f2);
+      result.degree_linf_norm = max_deg;
     }
-    result.degree_l2_norm = std::sqrt(sum_sq);
-    result.degree_linf_norm = max_deg;
 
     std::ranges::sort(result.most_common, [](const ValueFrequency& left,
                                              const ValueFrequency& right) {
@@ -331,7 +384,7 @@ class ColumnCollector {
       }
     }
     auto estimate = static_cast<double>(runs.size());
-    if (singletons > 0 && singletons < sampled) {
+    if (singletons > 0 && sampled > 0) {
       const double coverage = 1.0 - (static_cast<double>(singletons) /
                                      static_cast<double>(sampled));
       if (coverage >= 0.05) {
@@ -1462,8 +1515,11 @@ double ColumnStats::DegreeL2Norm() const {
   if (non_null_count_ == 0 || distinct_count_ == 0) {
     return 0.0;
   }
-  // Conservative fallback from MCVs + remaining mass when constructed without
-  // direct Lp measurement (e.g. legacy catalog decode).
+  // Conservative upper-bound fallback from MCVs + remaining mass when
+  // constructed without direct Lp measurement (e.g. legacy catalog decode).
+  // Concentrating the remaining mass on one value (with the remaining distinct
+  // values each taking count 1) maximizes sum(f_i^2) by convexity so Holder's
+  // L2_L * L2_R never underestimates the true join size.
   double sum_sq = 0.0;
   auto rem_mass = static_cast<double>(non_null_count_);
   auto rem_ndv = static_cast<double>(distinct_count_);
@@ -1476,9 +1532,12 @@ double ColumnStats::DegreeL2Norm() const {
     }
   }
   if (rem_mass > 0.0) {
-    const double denom = std::max(1.0, rem_ndv);
-    const double avg = rem_mass / denom;
-    sum_sq += denom * avg * avg;
+    if (rem_ndv > 1.0 && rem_mass >= rem_ndv) {
+      const double peak = rem_mass - (rem_ndv - 1.0);
+      sum_sq += (peak * peak) + (rem_ndv - 1.0);
+    } else {
+      sum_sq += rem_mass * rem_mass;
+    }
   }
   return std::sqrt(sum_sq);
 }
@@ -1553,6 +1612,16 @@ double TableStatistics::EstimateDistinctRows(
       return rows;
     }
     counts.push_back(std::clamp(ndv, 1.0, rows));
+  }
+  if (seen.size() == 2) {
+    if (const CompositeColumnStats* comp =
+            FindCompositeStats(seen[0], seen[1])) {
+      const double joint = static_cast<double>(comp->distinct_pairs) +
+                           (comp->null_pairs > 0 ? 1.0 : 0.0);
+      if (joint > 0.0) {
+        return std::clamp(joint, 1.0, rows);
+      }
+    }
   }
   std::ranges::sort(counts, std::greater<>());
   double estimate = 1.0, weight = 1.0;
@@ -1728,8 +1797,15 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
           std::clamp(degree_linf_norm_ * std::max(1.0, multiplier), 1.0, nn);
     }
     if (degree_l2_norm_ > 0.0) {
-      const double scaled_l2 = degree_l2_norm_ * std::max(0.0, multiplier);
-      degree_l2_norm_ = std::clamp(scaled_l2, std::sqrt(nn), nn);
+      // Filtering (multiplier < 1) can concentrate surviving rows on heavy
+      // hitters: true post-filter L2 stays bounded by min(orig_L2,
+      // sqrt(Linf' * nn), nn), never orig_L2 * selectivity.
+      const double max_l2 =
+          degree_linf_norm_ > 0.0
+              ? std::min(nn, std::sqrt(degree_linf_norm_ * nn))
+              : nn;
+      const double scaled_l2 = degree_l2_norm_ * std::max(1.0, multiplier);
+      degree_l2_norm_ = std::clamp(scaled_l2, std::sqrt(nn), max_l2);
     }
   }
   return *this;
@@ -1802,6 +1878,33 @@ class ViewStreambuf : public std::streambuf {
 };
 }  // namespace
 
+namespace {
+constexpr uint64_t kTlcsColumnStatsMagic = 0x544C435353544154ULL;
+constexpr uint64_t kTlcsColumnStatsVersion = 1ULL;
+}  // namespace
+
+std::string EncodeTlcsColumnStats(const std::vector<ColumnStats>& columns) {
+  std::ostringstream stream;
+  Encoder encoder(stream);
+  encoder << kTlcsColumnStatsMagic << kTlcsColumnStatsVersion
+          << static_cast<uint64_t>(columns.size());
+  for (const ColumnStats& column : columns) {
+    column.EncodeFixedFieldsAndCorrelation(encoder);
+    if (column.vector_stats_.has_value()) {
+      std::string blob;
+      if (column.vector_stats_->Serialize(&blob) == Status::kSuccess) {
+        encoder << true << blob;
+      } else {
+        encoder << false;
+      }
+    } else {
+      encoder << false;
+    }
+    encoder << column.degree_l2_norm_ << column.degree_linf_norm_;
+  }
+  return stream.str();
+}
+
 std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
     std::string_view encoded, size_t column_count) {
   if (encoded.empty()) {
@@ -1810,10 +1913,21 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
   ViewStreambuf buffer(encoded);
   std::istream stream(&buffer);
   Decoder decoder(stream);
-  uint64_t count = 0;
-  decoder >> count;
-  if (decoder.Failed() || count != column_count ||
-      count > kMaxStatisticsColumns) {
+  uint64_t first = 0;
+  decoder >> first;
+  if (decoder.Failed()) {
+    return std::nullopt;
+  }
+  const bool versioned = (first == kTlcsColumnStatsMagic);
+  uint64_t count = first;
+  if (versioned) {
+    uint64_t version = 0;
+    decoder >> version >> count;
+    if (decoder.Failed() || version != kTlcsColumnStatsVersion) {
+      return std::nullopt;
+    }
+  }
+  if (count != column_count || count > kMaxStatisticsColumns) {
     return std::nullopt;
   }
   std::vector<ColumnStats> columns(static_cast<size_t>(count));
@@ -1825,6 +1939,35 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
       return std::nullopt;
     }
     column.correlation_ = std::clamp(correlation, 0.0, 1.0);
+    if (versioned) {
+      bool has_vector_stats = false;
+      decoder >> has_vector_stats;
+      if (decoder.Failed()) {
+        return std::nullopt;
+      }
+      if (has_vector_stats) {
+        std::string blob;
+        decoder >> blob;
+        if (decoder.Failed()) {
+          return std::nullopt;
+        }
+        StatusOr<VectorColumnStatistics> vs_or =
+            VectorColumnStatistics::Deserialize(blob);
+        if (!vs_or.HasValue()) {
+          return std::nullopt;
+        }
+        column.vector_stats_ = vs_or.MoveValue();
+      }
+      double l2 = 0.0;
+      double linf = 0.0;
+      decoder >> l2 >> linf;
+      if (decoder.Failed() || !std::isfinite(l2) || !std::isfinite(linf) ||
+          l2 < 0.0 || linf < 0.0) {
+        return std::nullopt;
+      }
+      column.degree_l2_norm_ = l2;
+      column.degree_linf_norm_ = linf;
+    }
   }
   if (decoder.Failed() || !decoder.AtEnd()) {
     return std::nullopt;
@@ -1841,7 +1984,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   const uint64_t generation = target.LayoutGeneration();
   auto try_load_tlcs_stats = [&](std::string_view encoded,
                                  uint64_t total_rows) -> bool {
-    if (encoded.empty() || generation == 0 || target.RowsRewrittenInPlace()) {
+    // Small multi-column tables scan directly so bounded composite column-pair
+    // statistics are populated during ANALYZE alongside single-column stats.
+    if (encoded.empty() || generation == 0 || target.RowsRewrittenInPlace() ||
+        (schema.ColumnCount() >= 2 && total_rows <= 65536)) {
       return false;
     }
     auto decoded = DecodeTlcsColumnStats(encoded, schema.ColumnCount());
@@ -1854,6 +2000,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       }
       row_count_ = static_cast<size_t>(total_rows);
       stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(*decoded));
+      composite_stats_ = std::make_shared<std::vector<CompositeColumnStats>>();
       layout_generation_ = generation;
       return true;
     }
@@ -1904,6 +2051,185 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
                                                       total_vector_row_bytes));
   }
 
+  constexpr size_t kExactPairCap = 16384;
+  constexpr size_t kHllBits = 10;
+  constexpr size_t kHllRegisters = size_t{1} << kHllBits;
+
+  struct CompositePairCollector {
+    size_t col_a{0};
+    size_t col_b{0};
+    size_t non_null_pairs{0};
+    size_t null_pairs{0};
+    bool exact_overflowed{false};
+    std::unordered_set<uint64_t> exact_hashes;
+    std::array<uint8_t, kHllRegisters> hll{};
+    std::vector<std::pair<Value, Value>> sample;
+    std::mt19937_64 rng{// NOLINT(cert-msc32-c,cert-msc51-cpp)
+                        kStatisticsMagic ^ 0x517CC1B727220A95ULL};
+
+    static uint64_t Mix64(uint64_t x) noexcept {
+      x ^= x >> 30U;
+      x *= 0xbf58476d1ce4e5b9ULL;
+      x ^= x >> 27U;
+      x *= 0x94d049bb133111ebULL;
+      x ^= x >> 31U;
+      return x;
+    }
+
+    static uint64_t HashPair(const Value& a, const Value& b) {
+      const uint64_t ha = Mix64(std::hash<Value>{}(a) ^ 0x9e3779b97f4a7c15ULL);
+      const uint64_t hb = Mix64(std::hash<Value>{}(b) ^ 0xc2b2ae3d27d4eb4fULL);
+      return Mix64(ha ^ (hb + 0x9e3779b97f4a7c15ULL + (ha << 6U) + (ha >> 2U)));
+    }
+
+    void Observe(const Value& raw_a, const Value& raw_b) {
+      if (raw_a.IsNull() || raw_b.IsNull()) {
+        ++null_pairs;
+        return;
+      }
+      ++non_null_pairs;
+      const Value a = CompactValue(raw_a);
+      const Value b = CompactValue(raw_b);
+      const uint64_t h = HashPair(a, b);
+      if (!exact_overflowed) {
+        exact_hashes.insert(h);
+        if (exact_hashes.size() > kExactPairCap) {
+          exact_overflowed = true;
+          std::unordered_set<uint64_t>().swap(exact_hashes);
+        }
+      }
+      const size_t idx = static_cast<size_t>(h >> (64U - kHllBits));
+      const uint64_t rem = (h << kHllBits) | (uint64_t{1} << (kHllBits - 1U));
+      const auto rho = static_cast<uint8_t>(__builtin_clzll(rem) + 1);
+      if (rho > hll[idx]) {
+        hll[idx] = rho;
+      }
+      if (sample.size() < kStatSampleSize) {
+        sample.emplace_back(a, b);
+      } else {
+        const auto slot =
+            platform::UniformInt<uint64_t>(rng, 0, non_null_pairs - 1);
+        if (slot < kStatSampleSize) {
+          sample[static_cast<size_t>(slot)] = std::make_pair(a, b);
+        }
+      }
+    }
+
+    [[nodiscard]] CompositeColumnStats Finish() const {
+      CompositeColumnStats out;
+      out.first_column = col_a;
+      out.second_column = col_b;
+      out.non_null_pairs = non_null_pairs;
+      out.null_pairs = null_pairs;
+      if (non_null_pairs == 0) {
+        return out;
+      }
+      if (!exact_overflowed) {
+        out.distinct_pairs = std::max<size_t>(1, exact_hashes.size());
+      } else {
+        constexpr double kAlphaM = 0.7213 / (1.0 + 1.079 / kHllRegisters);
+        double sum = 0.0;
+        size_t zeros = 0;
+        for (uint8_t r : hll) {
+          sum += std::ldexp(1.0, -static_cast<int>(r));
+          if (r == 0) {
+            ++zeros;
+          }
+        }
+        const auto m = static_cast<double>(kHllRegisters);
+        double est = kAlphaM * m * m / sum;
+        if (est <= 2.5 * m && zeros > 0) {
+          est = m * std::log(m / static_cast<double>(zeros));
+        }
+        out.distinct_pairs = std::clamp<size_t>(
+            static_cast<size_t>(std::llround(est)), 1, non_null_pairs);
+      }
+
+      std::vector<std::pair<Value, Value>> sorted = sample;
+      std::ranges::sort(sorted, [](const auto& lhs, const auto& rhs) {
+        if (ValueLess{}(lhs.first, rhs.first)) {
+          return true;
+        }
+        if (ValueLess{}(rhs.first, lhs.first)) {
+          return false;
+        }
+        return ValueLess{}(lhs.second, rhs.second);
+      });
+      std::vector<CompositeTupleFrequency> runs;
+      runs.reserve(sorted.size());
+      for (const auto& [va, vb] : sorted) {
+        if (!runs.empty() && SameValue(runs.back().first, va) &&
+            SameValue(runs.back().second, vb)) {
+          ++runs.back().count;
+        } else {
+          runs.push_back(
+              CompositeTupleFrequency{.first = va, .second = vb, .count = 1});
+        }
+      }
+      if (non_null_pairs > sorted.size() && !sorted.empty()) {
+        const double scale = static_cast<double>(non_null_pairs) /
+                             static_cast<double>(sorted.size());
+        for (CompositeTupleFrequency& f : runs) {
+          f.count = ScaleCount(f.count, scale);
+        }
+      }
+      std::ranges::sort(runs, [](const CompositeTupleFrequency& lhs,
+                                 const CompositeTupleFrequency& rhs) {
+        return lhs.count > rhs.count;
+      });
+      if (runs.size() > kMostCommonValueCount) {
+        runs.resize(kMostCommonValueCount);
+      }
+      out.most_common_tuples = std::move(runs);
+      return out;
+    }
+  };
+
+  std::vector<CompositePairCollector> pair_collectors;
+  if (schema.ColumnCount() >= 2) {
+    const auto eligible_col = [&](size_t col) {
+      if (col >= schema.ColumnCount() || schema.GetColumn(col).IsVector()) {
+        return false;
+      }
+      const ValueType t = schema.GetColumn(col).Type();
+      return t == ValueType::kInt64 || t == ValueType::kDate ||
+             t == ValueType::kVarChar || t == ValueType::kDouble ||
+             t == ValueType::kNumeric;
+    };
+    const auto add_pair = [&](size_t a, size_t b) {
+      if (pair_collectors.size() >= kMaxCompositeStatPairs || a == b ||
+          !eligible_col(a) || !eligible_col(b)) {
+        return;
+      }
+      if (a > b) {
+        std::swap(a, b);
+      }
+      for (const auto& existing : pair_collectors) {
+        if (existing.col_a == a && existing.col_b == b) {
+          return;
+        }
+      }
+      CompositePairCollector pc;
+      pc.col_a = a;
+      pc.col_b = b;
+      pair_collectors.push_back(std::move(pc));
+    };
+    // Priority 1: adjacent leading key pairs of multi-column secondary indexes.
+    for (size_t idx = 0; idx < target.IndexCount(); ++idx) {
+      const auto& keys = target.GetIndex(idx).sc_.key_;
+      for (size_t k = 0; k + 1 < keys.size(); ++k) {
+        add_pair(keys[k], keys[k + 1]);
+      }
+    }
+    // Priority 2: pairs among the leading scalar columns (bounded by 4 cols).
+    const size_t pair_scan_cols = std::min<size_t>(schema.ColumnCount(), 4);
+    for (size_t a = 0; a < pair_scan_cols; ++a) {
+      for (size_t b = a + 1; b < pair_scan_cols; ++b) {
+        add_pair(a, b);
+      }
+    }
+  }
+
   // Collect into locals first so any malformed row leaves the previous
   // statistics intact instead of publishing a partial rebuild.
   size_t scanned_rows = 0;
@@ -1944,6 +2270,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
           }
         }
       }
+    }
+    for (CompositePairCollector& pc : pair_collectors) {
+      pc.Observe(row[pc.col_a], row[pc.col_b]);
     }
   }
   // A scan that stopped on an error would otherwise persist partial counts
@@ -2072,10 +2401,17 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       }
     }
   }
+  std::vector<CompositeColumnStats> rebuilt_composite;
+  rebuilt_composite.reserve(pair_collectors.size());
+  for (const CompositePairCollector& pc : pair_collectors) {
+    rebuilt_composite.push_back(pc.Finish());
+  }
   const bool stable =
       generation != 0 && target.LayoutGeneration() == generation;
   row_count_ = scanned_rows;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
+  composite_stats_ = std::make_shared<std::vector<CompositeColumnStats>>(
+      std::move(rebuilt_composite));
   layout_generation_ = stable ? generation : 0;
   if (stable && !target.RowsRewrittenInPlace()) {
     const auto existing = target.GetLSTableStore();
@@ -2316,6 +2652,8 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
         stats.non_null_count_ = 0;
         stats.null_count_ = result.row_count_;
         stats.distinct_count_ = 0;
+        stats.degree_l2_norm_ = 0.0;
+        stats.degree_linf_norm_ = 0.0;
         stats.histogram_.clear();
         stats.lowest_values_.clear();
         stats.highest_values_.clear();
@@ -2332,6 +2670,8 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
           stats.non_null_count_ = 0;
           stats.null_count_ = 0;
           stats.distinct_count_ = 0;
+          stats.degree_l2_norm_ = 0.0;
+          stats.degree_linf_norm_ = 0.0;
           stats.histogram_.clear();
           stats.lowest_values_.clear();
           stats.highest_values_.clear();
@@ -2352,6 +2692,26 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
   }
   // The estimate is a projection of this table, not the table itself: a
   // clustering claim must be re-derived from a fresh measurement.
+  if (!result.composite_stats_->empty()) {
+    const double comp_mult = row_count_ == 0
+                                 ? 0.0
+                                 : static_cast<double>(result.row_count_) /
+                                       static_cast<double>(row_count_);
+    const double comp_ndv_mult =
+        comp_mult < 1.0 ? std::sqrt(std::max(0.0, comp_mult)) : 1.0;
+    auto scaled_comp = std::make_shared<std::vector<CompositeColumnStats>>(
+        *result.composite_stats_);
+    for (CompositeColumnStats& cs : *scaled_comp) {
+      cs.non_null_pairs = ScaleCount(cs.non_null_pairs, comp_mult);
+      cs.null_pairs = ScaleCount(cs.null_pairs, comp_mult);
+      cs.distinct_pairs = std::min(
+          cs.non_null_pairs, ScaleCount(cs.distinct_pairs, comp_ndv_mult));
+      for (CompositeTupleFrequency& f : cs.most_common_tuples) {
+        f.count = ScaleCount(f.count, comp_mult);
+      }
+    }
+    result.composite_stats_ = std::move(scaled_comp);
+  }
   result.layout_generation_ = 0;
   return result;
 }
@@ -2362,9 +2722,26 @@ TableStatistics TableStatistics::ScaleToRows(size_t rows) const {
       row_count_ == 0
           ? 0
           : static_cast<double>(rows) / static_cast<double>(row_count_);
+  const double distinct_multiplier =
+      multiplier < 1.0 ? std::sqrt(std::max(0.0, multiplier)) : 1.0;
   result.row_count_ = rows;
   for (ColumnStats& stats : result.MutableColumns()) {
     stats *= multiplier;
+  }
+  if (!result.composite_stats_->empty()) {
+    auto scaled_comp = std::make_shared<std::vector<CompositeColumnStats>>(
+        *result.composite_stats_);
+    for (CompositeColumnStats& cs : *scaled_comp) {
+      cs.non_null_pairs = ScaleCount(cs.non_null_pairs, multiplier);
+      cs.null_pairs = ScaleCount(cs.null_pairs, multiplier);
+      cs.distinct_pairs =
+          std::min(cs.non_null_pairs,
+                   ScaleCount(cs.distinct_pairs, distinct_multiplier));
+      for (CompositeTupleFrequency& f : cs.most_common_tuples) {
+        f.count = ScaleCount(f.count, multiplier);
+      }
+    }
+    result.composite_stats_ = std::move(scaled_comp);
   }
   result.layout_generation_ = 0;
   return result;
@@ -2398,22 +2775,57 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows) const {
       }
       const double orig_l2 = stats.DegreeL2Norm();
       if (orig_l2 > 0.0) {
-        scaled.degree_l2_norm_ =
-            std::clamp(orig_l2 * std::max(0.0, multiplier), std::sqrt(nn), nn);
+        const double max_l2 =
+            scaled.degree_linf_norm_ > 0.0
+                ? std::min(nn, std::sqrt(scaled.degree_linf_norm_ * nn))
+                : nn;
+        const double scaled_l2 = orig_l2 * std::max(1.0, multiplier);
+        scaled.degree_l2_norm_ = std::clamp(scaled_l2, std::sqrt(nn), max_l2);
       }
     }
     result.stats_->push_back(std::move(scaled));
+  }
+  if (!composite_stats_->empty()) {
+    result.composite_stats_->reserve(composite_stats_->size());
+    for (const CompositeColumnStats& cs : *composite_stats_) {
+      CompositeColumnStats sc;
+      sc.first_column = cs.first_column;
+      sc.second_column = cs.second_column;
+      sc.non_null_pairs = ScaleCount(cs.non_null_pairs, multiplier);
+      sc.null_pairs = ScaleCount(cs.null_pairs, multiplier);
+      sc.distinct_pairs =
+          std::min(sc.non_null_pairs,
+                   ScaleCount(cs.distinct_pairs, distinct_multiplier));
+      sc.most_common_tuples = cs.most_common_tuples;
+      for (CompositeTupleFrequency& f : sc.most_common_tuples) {
+        f.count = ScaleCount(f.count, multiplier);
+      }
+      result.composite_stats_->push_back(std::move(sc));
+    }
   }
   return result;
 }
 
 void TableStatistics::Concat(const TableStatistics& rhs) {
+  const size_t left_width = stats_->size();
   if (stats_->empty()) {
     row_count_ = rhs.row_count_;
   }
   auto source = rhs.stats_;
   auto& columns = MutableColumns();
   columns.insert(columns.end(), source->begin(), source->end());
+  if (!rhs.composite_stats_->empty()) {
+    if (composite_stats_.use_count() != 1) {
+      composite_stats_ = std::make_shared<std::vector<CompositeColumnStats>>(
+          *composite_stats_);
+    }
+    for (const CompositeColumnStats& cs : *rhs.composite_stats_) {
+      CompositeColumnStats shifted = cs;
+      shifted.first_column += left_width;
+      shifted.second_column += left_width;
+      composite_stats_->push_back(std::move(shifted));
+    }
+  }
   // Two row sources are not one table's chain: no clustering proof survives.
   layout_generation_ = 0;
 }
@@ -2422,7 +2834,118 @@ void TableStatistics::Assign(size_t rows, std::vector<ColumnStats> columns,
                              uint64_t layout_generation) {
   row_count_ = rows;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(columns));
+  composite_stats_ = std::make_shared<std::vector<CompositeColumnStats>>();
   layout_generation_ = layout_generation;
+}
+
+const CompositeColumnStats* TableStatistics::FindCompositeStats(
+    size_t col_a, size_t col_b, bool* swapped) const noexcept {
+  if (col_a == col_b || composite_stats_ == nullptr) {
+    return nullptr;
+  }
+  const bool rev = col_a > col_b;
+  const size_t first = rev ? col_b : col_a;
+  const size_t second = rev ? col_a : col_b;
+  for (const CompositeColumnStats& cs : *composite_stats_) {
+    if (cs.first_column == first && cs.second_column == second) {
+      if (swapped != nullptr) {
+        *swapped = rev;
+      }
+      return &cs;
+    }
+  }
+  return nullptr;
+}
+
+void TableStatistics::AssignCompositeStats(
+    std::vector<CompositeColumnStats> pairs) {
+  for (CompositeColumnStats& p : pairs) {
+    if (p.first_column > p.second_column) {
+      std::swap(p.first_column, p.second_column);
+      for (CompositeTupleFrequency& f : p.most_common_tuples) {
+        std::swap(f.first, f.second);
+      }
+    }
+  }
+  composite_stats_ =
+      std::make_shared<std::vector<CompositeColumnStats>>(std::move(pairs));
+}
+
+double CompositeColumnStats::EstimateJoinMatches(
+    const CompositeColumnStats& other, bool swap_other) const {
+  if (non_null_pairs == 0 || other.non_null_pairs == 0) {
+    return 0.0;
+  }
+  double rem_rows_a = static_cast<double>(non_null_pairs);
+  size_t rem_ndv_a = std::max<size_t>(1, distinct_pairs);
+  size_t min_mcv_a = non_null_pairs;
+  for (const CompositeTupleFrequency& fa : most_common_tuples) {
+    rem_rows_a = std::max(0.0, rem_rows_a - static_cast<double>(fa.count));
+    if (rem_ndv_a > 0) {
+      --rem_ndv_a;
+    }
+    min_mcv_a = std::min(min_mcv_a, fa.count);
+  }
+
+  double rem_rows_b = static_cast<double>(other.non_null_pairs);
+  size_t rem_ndv_b = std::max<size_t>(1, other.distinct_pairs);
+  size_t min_mcv_b = other.non_null_pairs;
+  for (const CompositeTupleFrequency& fb : other.most_common_tuples) {
+    rem_rows_b = std::max(0.0, rem_rows_b - static_cast<double>(fb.count));
+    if (rem_ndv_b > 0) {
+      --rem_ndv_b;
+    }
+    min_mcv_b = std::min(min_mcv_b, fb.count);
+  }
+
+  const double avg_rem_a =
+      rem_ndv_a > 0 ? (rem_rows_a / static_cast<double>(rem_ndv_a)) : 0.0;
+  const double avg_rem_b =
+      rem_ndv_b > 0 ? (rem_rows_b / static_cast<double>(rem_ndv_b)) : 0.0;
+  const double fallback_a =
+      other.most_common_tuples.empty()
+          ? avg_rem_b
+          : std::min(avg_rem_b, static_cast<double>(min_mcv_b));
+  const double fallback_b =
+      most_common_tuples.empty()
+          ? avg_rem_a
+          : std::min(avg_rem_a, static_cast<double>(min_mcv_a));
+
+  const auto same_tuple = [&](const CompositeTupleFrequency& ta,
+                              const CompositeTupleFrequency& tb) {
+    const Value& b1 = swap_other ? tb.second : tb.first;
+    const Value& b2 = swap_other ? tb.first : tb.second;
+    return SameValue(ta.first, b1) && SameValue(ta.second, b2);
+  };
+
+  double matches = 0.0;
+  std::vector<bool> b_matched(other.most_common_tuples.size(), false);
+  for (const CompositeTupleFrequency& ta : most_common_tuples) {
+    bool hit = false;
+    for (size_t j = 0; j < other.most_common_tuples.size(); ++j) {
+      if (!b_matched[j] && same_tuple(ta, other.most_common_tuples[j])) {
+        b_matched[j] = true;
+        hit = true;
+        matches += static_cast<double>(ta.count) *
+                   static_cast<double>(other.most_common_tuples[j].count);
+        break;
+      }
+    }
+    if (!hit) {
+      matches += static_cast<double>(ta.count) * fallback_a;
+    }
+  }
+  for (size_t j = 0; j < other.most_common_tuples.size(); ++j) {
+    if (!b_matched[j]) {
+      matches +=
+          static_cast<double>(other.most_common_tuples[j].count) * fallback_b;
+    }
+  }
+  const size_t max_rem_ndv = std::max(rem_ndv_a, rem_ndv_b);
+  if (rem_rows_a > 0.0 && rem_rows_b > 0.0 && max_rem_ndv > 0) {
+    matches += (rem_rows_a * rem_rows_b) / static_cast<double>(max_rem_ndv);
+  }
+  return matches;
 }
 
 TableStatistics TableStatistics::operator*(size_t multiplier) const {
@@ -2432,8 +2955,71 @@ TableStatistics TableStatistics::operator*(size_t multiplier) const {
   for (ColumnStats& stats : result.MutableColumns()) {
     stats.Duplicate(multiplier);
   }
+  if (!result.composite_stats_->empty()) {
+    auto scaled_comp = std::make_shared<std::vector<CompositeColumnStats>>(
+        *result.composite_stats_);
+    for (CompositeColumnStats& cs : *scaled_comp) {
+      cs.non_null_pairs =
+          ScaleCount(cs.non_null_pairs, static_cast<double>(multiplier));
+      cs.null_pairs =
+          ScaleCount(cs.null_pairs, static_cast<double>(multiplier));
+      if (multiplier == 0) {
+        cs.distinct_pairs = 0;
+        cs.most_common_tuples.clear();
+      } else {
+        for (CompositeTupleFrequency& f : cs.most_common_tuples) {
+          f.count = ScaleCount(f.count, static_cast<double>(multiplier));
+        }
+      }
+    }
+    result.composite_stats_ = std::move(scaled_comp);
+  }
   result.layout_generation_ = 0;
   return result;
+}
+
+Encoder& operator<<(Encoder& encoder,
+                    const CompositeTupleFrequency& frequency) {
+  encoder << frequency.first << frequency.second
+          << static_cast<uint64_t>(frequency.count);
+  return encoder;
+}
+
+Decoder& operator>>(Decoder& decoder, CompositeTupleFrequency& frequency) {
+  uint64_t count = 0;
+  decoder >> frequency.first >> frequency.second >> count;
+  frequency.count = static_cast<size_t>(count);
+  return decoder;
+}
+
+Encoder& operator<<(Encoder& encoder, const CompositeColumnStats& stats) {
+  encoder << static_cast<uint64_t>(stats.first_column)
+          << static_cast<uint64_t>(stats.second_column)
+          << static_cast<uint64_t>(stats.non_null_pairs)
+          << static_cast<uint64_t>(stats.null_pairs)
+          << static_cast<uint64_t>(stats.distinct_pairs)
+          << stats.most_common_tuples;
+  return encoder;
+}
+
+Decoder& operator>>(Decoder& decoder, CompositeColumnStats& stats) {
+  uint64_t c0 = 0;
+  uint64_t c1 = 0;
+  uint64_t nn = 0;
+  uint64_t nulls = 0;
+  uint64_t ndv = 0;
+  decoder >> c0 >> c1 >> nn >> nulls >> ndv >> stats.most_common_tuples;
+  if (c0 >= kMaxStatisticsColumns || c1 >= kMaxStatisticsColumns || c0 >= c1 ||
+      stats.most_common_tuples.size() > kMostCommonValueCount) {
+    decoder.Fail();
+    return decoder;
+  }
+  stats.first_column = static_cast<size_t>(c0);
+  stats.second_column = static_cast<size_t>(c1);
+  stats.non_null_pairs = static_cast<size_t>(nn);
+  stats.null_pairs = static_cast<size_t>(nulls);
+  stats.distinct_pairs = static_cast<size_t>(ndv);
+  return decoder;
 }
 
 Encoder& operator<<(Encoder& encoder, const ValueFrequency& frequency) {
@@ -2499,6 +3085,8 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   // keep them readable with the neutral (fully clustered) default.  AtEnd
   // is the right probe here because the ColumnStats IS the whole payload.
   stats.correlation_ = 1.0;
+  stats.degree_l2_norm_ = 0.0;
+  stats.degree_linf_norm_ = 0.0;
   stats.vector_stats_.reset();
   if (!decoder.AtEnd()) {
     double correlation = 1.0;
@@ -2546,8 +3134,13 @@ Encoder& operator<<(Encoder& encoder, const TableStatistics& stats) {
     } else {
       encoder << false;
     }
+    encoder << column.degree_l2_norm_ << column.degree_linf_norm_;
   }
   encoder << stats.layout_generation_;
+  const std::vector<CompositeColumnStats> empty_comp;
+  const auto& comps =
+      stats.composite_stats_ != nullptr ? *stats.composite_stats_ : empty_comp;
+  encoder << comps;
   return encoder;
 }
 
@@ -2558,21 +3151,14 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     uint64_t version = 0;
     uint64_t rows = 0;
     decoder >> version;
-    if (version != kStatisticsVersion && version != kStatisticsVersionV3 &&
+    if (version != kStatisticsVersion && version != kStatisticsVersionV5 &&
+        version != kStatisticsVersionV4 && version != kStatisticsVersionV3 &&
         version != kStatisticsVersionWithoutProof) {
       decoder.Fail();
       return decoder;
     }
     decoder >> rows;
     stats.row_count_ = rows;
-    // stats_ is a vector<ColumnStats>, but whether each element carries the
-    // correlation tail and optional VectorColumnStatistics depends on the
-    // record version: v4 writes both, v3 writes correlation only, v2 writes
-    // neither.  Decode the elements here so the version flags reach every
-    // column -- the generic vector decode cannot carry them, and the
-    // per-column AtEnd() probe only works when a ColumnStats is the whole
-    // payload (inside the vector it sees later columns' bytes, and for the
-    // last column it sees layout_generation_).
     uint64_t column_count = 0;
     decoder >> column_count;
     if (column_count > kMaxStatisticsColumns) {
@@ -2582,10 +3168,13 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     stats.stats_ = std::make_shared<std::vector<ColumnStats>>();
     stats.stats_->resize(static_cast<size_t>(column_count));
     const bool has_correlation = version >= kStatisticsVersionV3;
-    const bool has_vector_stats = version >= kStatisticsVersion;
+    const bool has_vector_stats = version >= kStatisticsVersionV4;
+    const bool has_degree_norms = version >= kStatisticsVersionV5;
     for (ColumnStats& column : *stats.stats_) {
       column.DecodeFixedFields(decoder);
       column.correlation_ = 1.0;
+      column.degree_l2_norm_ = 0.0;
+      column.degree_linf_norm_ = 0.0;
       column.vector_stats_.reset();
       if (has_correlation) {
         double correlation = 1.0;
@@ -2616,6 +3205,20 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
           }
         }
       }
+      if (has_degree_norms && !decoder.Failed()) {
+        double l2 = 0.0;
+        double linf = 0.0;
+        decoder >> l2 >> linf;
+        if (!decoder.Failed()) {
+          if (!std::isfinite(l2) || l2 < 0.0 || !std::isfinite(linf) ||
+              linf < 0.0) {
+            decoder.Fail();
+          } else {
+            column.degree_l2_norm_ = l2;
+            column.degree_linf_norm_ = linf;
+          }
+        }
+      }
     }
     // A v2 record predates the proof stamp; it describes whatever the chain
     // looked like in an earlier process, so it certifies nothing.
@@ -2625,6 +3228,15 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
       decoder >> generation;
       if (!decoder.Failed()) {
         stats.layout_generation_ = generation;
+      }
+    }
+    stats.composite_stats_ =
+        std::make_shared<std::vector<CompositeColumnStats>>();
+    if (version >= kStatisticsVersion && !decoder.Failed()) {
+      std::vector<CompositeColumnStats> comps;
+      decoder >> comps;
+      if (!decoder.Failed()) {
+        stats.AssignCompositeStats(std::move(comps));
       }
     }
     return decoder;
@@ -2639,6 +3251,8 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
   }
   stats.stats_ = std::make_shared<std::vector<ColumnStats>>();
   stats.stats_->resize(marker);
+  stats.composite_stats_ =
+      std::make_shared<std::vector<CompositeColumnStats>>();
   stats.row_count_ = 0;
   stats.layout_generation_ = 0;
   for (ColumnStats& column : *stats.stats_) {
@@ -2859,7 +3473,7 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
 }
 
 std::string StreamingStatsCollector::FinishEncoded() const {
-  return Encode(FinishStats());
+  return EncodeTlcsColumnStats(FinishStats());
 }
 
 }  // namespace tinylamb

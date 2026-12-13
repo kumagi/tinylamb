@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -214,6 +215,12 @@ bool JitInt64Kernels::CanUseFilterProjectSum(int64_t min_value,
 struct JitInt64Kernels::Impl {
 #ifdef TINYLAMB_HAS_LLVM
   std::unique_ptr<llvm::orc::LLJIT> jit;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+  // Retain ownership of TPDE executable slabs for this Impl's lifetime so
+  // retired slabs unmap automatically once evicted and no live program uses
+  // them.
+  std::vector<std::shared_ptr<void>> tpde_slabs;
 #endif
   FilterFn filter{nullptr};
   ProjectionFn projection{nullptr};
@@ -2236,6 +2243,11 @@ struct ValidatedProgram {
             rspec.divisor == -1) {
           return std::nullopt;
         }
+        const ReciprocalDivModSpec expected =
+            ReciprocalDivModSpec::FromDivisor(rspec.divisor);
+        if (rspec.abs_d != expected.abs_d || rspec.recip != expected.recip) {
+          return std::nullopt;
+        }
         break;
       }
       case BytecodeOp::kPop:
@@ -2519,6 +2531,12 @@ struct JitBranchlessProgram::Impl {
 
 #ifdef TINYLAMB_HAS_LLVM
   std::unique_ptr<llvm::orc::LLJIT> jit;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+  // Retain ownership of TPDE executable slabs for this Impl's lifetime so
+  // retired slabs unmap automatically once evicted and no live program uses
+  // them.
+  std::vector<std::shared_ptr<void>> tpde_slabs;
 #endif
   ValidatedProgram spec;
   EvalFn eval_nonnull_checked{nullptr};
@@ -4155,44 +4173,63 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
 // back to LLVM ORC for control-flow/compressed/complex ops.
 class TpdeArm64Arena {
  public:
+  struct Slab {
+    uint8_t* base{nullptr};
+    size_t size{0};
+
+    Slab(uint8_t* b, size_t s) : base(b), size(s) {}
+    ~Slab() {
+      if (base != nullptr) {
+        ::munmap(base, size);
+      }
+    }
+    Slab(const Slab&) = delete;
+    Slab& operator=(const Slab&) = delete;
+  };
+
+  struct Allocation {
+    void* code{nullptr};
+    std::shared_ptr<Slab> slab;
+  };
+
   static TpdeArm64Arena& Instance() {
-    // Process-lifetime executable slab arena (matches ORC cache lifetime).
+    // Process-lifetime executable slab arena; rolled-over slabs are owned via
+    // shared_ptr<Slab> by compiled Impl objects and unmapped once evicted and
+    // no live JitBranchlessProgram references them.
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
     static auto* arena = new TpdeArm64Arena();
     return *arena;
   }
 
-  void* Emit(std::span<const uint32_t> insns) {
+  Allocation Emit(std::span<const uint32_t> insns) {
     if (insns.empty()) {
-      return nullptr;
+      return {};
     }
     const size_t bytes = insns.size() * sizeof(uint32_t);
     const size_t aligned = (bytes + 15U) & ~size_t{15};  // 16B aligned
     std::scoped_lock lock(mu_);
-    if (slab_ == nullptr || offset_ + aligned > slab_size_) {
+    if (!slab_ || offset_ + aligned > slab_->size) {
       const size_t alloc_size = std::max<size_t>(size_t{4} << 20, aligned);
       void* p = ::mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
       if (p == MAP_FAILED) {
-        return nullptr;
+        return {};
       }
-      slab_ = static_cast<uint8_t*>(p);
-      slab_size_ = alloc_size;
+      slab_ = std::make_shared<Slab>(static_cast<uint8_t*>(p), alloc_size);
       offset_ = 0;
     }
-    uint8_t* dst = slab_ + offset_;
+    uint8_t* dst = slab_->base + offset_;
     offset_ += aligned;
     ::pthread_jit_write_protect_np(0);
     std::memcpy(dst, insns.data(), bytes);
     ::pthread_jit_write_protect_np(1);
     ::sys_icache_invalidate(dst, bytes);
-    return dst;
+    return {.code = dst, .slab = slab_};
   }
 
  private:
   std::mutex mu_;
-  uint8_t* slab_{nullptr};
-  size_t slab_size_{0};
+  std::shared_ptr<Slab> slab_;
   size_t offset_{0};
 };
 
@@ -4244,7 +4281,8 @@ struct Arm64Emitter {
   }
   void Ret() { Emit(0xD65F03C0U); }
   void LdrUoff(uint32_t rt, uint32_t rn, uint32_t byte_off) {
-    Emit(0xF9400000U | ((byte_off / 8U) << 10U) | (rn << 5U) | rt);
+    assert((byte_off % 8U) == 0U && (byte_off / 8U) < 4096U);
+    Emit(0xF9400000U | (((byte_off / 8U) & 0xFFFU) << 10U) | (rn << 5U) | rt);
   }
   void LdrRegScaled8(uint32_t rt, uint32_t rn, uint32_t rm) {
     Emit(0xF8607800U | (rm << 16U) | (rn << 5U) | rt);
@@ -4304,9 +4342,8 @@ struct Arm64Emitter {
     Emit(0x9A9F07E0U | ((cond ^ 1U) << 12U) | rd);
   }
   void CbzPatch(size_t idx, uint32_t rt, int32_t rel_insns) {
-    code[idx] =
-        0xB4000000U | ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) |
-        rt;
+    code[idx] = 0xB4000000U |
+                ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) | rt;
   }
   void BCond(uint32_t cond, int32_t rel_insns) {
     Emit(0x54000000U | ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) |
@@ -4319,6 +4356,9 @@ bool CanUseTpdeArm64(const ValidatedProgram& spec) {
     return false;
   }
   if (spec.referenced_columns.size() > 16) {
+    return false;
+  }
+  if (spec.use_const_pool && spec.bound_consts.size() > 4096U) {
     return false;
   }
   for (const JitColumnEncodingSpec& enc : spec.column_encodings) {
@@ -4394,7 +4434,8 @@ bool CanUseTpdeArm64(const ValidatedProgram& spec) {
 }
 
 void* EmitTpdeArm64Kernel(const ValidatedProgram& spec, bool nullable_cols,
-                          bool filter_only, bool checked) {
+                          bool filter_only, bool checked,
+                          std::vector<std::shared_ptr<void>>* slabs) {
   Arm64Emitter e;
   e.code.reserve(128);
   // Prologue: save x19..x28, x29, x30 (96 bytes).
@@ -4550,7 +4591,8 @@ void* EmitTpdeArm64Kernel(const ValidatedProgram& spec, bool nullable_cols,
             e.Cset(14, Arm64Emitter::kCondHI);
             e.BicReg(14, 14, r_nr);
             e.OrrReg(28, 28, 14);
-            // 3VL AND: garbage-immune truth bits lt = l_nz & ~l_nr, rt = r_nz & ~r_nr.
+            // 3VL AND: garbage-immune truth bits lt = l_nz & ~l_nr, rt = r_nz &
+            // ~r_nr.
             e.CmpImm(l_vr, 0);
             e.Cset(l_vr, Arm64Emitter::kCondNE);
             e.BicReg(l_vr, l_vr, l_nr);
@@ -4660,7 +4702,12 @@ void* EmitTpdeArm64Kernel(const ValidatedProgram& spec, bool nullable_cols,
   e.LdpOff(21, 22, 16);
   e.LdpPost(19, 20, 96);
   e.Ret();
-  return TpdeArm64Arena::Instance().Emit(e.code);
+  TpdeArm64Arena::Allocation alloc = TpdeArm64Arena::Instance().Emit(e.code);
+  if (alloc.code != nullptr && alloc.slab && slabs != nullptr &&
+      (slabs->empty() || slabs->back().get() != alloc.slab.get())) {
+    slabs->push_back(std::move(alloc.slab));
+  }
+  return alloc.code;
 }
 
 BranchlessImplPtr TryCompileTpdeArm64(ValidatedProgram&& validated) {
@@ -4670,21 +4717,23 @@ BranchlessImplPtr TryCompileTpdeArm64(ValidatedProgram&& validated) {
   const auto begin = std::chrono::steady_clock::now();
   auto impl = std::make_shared<JitBranchlessProgram::Impl>();
   impl->eval_nonnull_checked =
-      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
-          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                              /*filter_only=*/false, /*checked=*/true));
+      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(EmitTpdeArm64Kernel(
+          validated, /*nullable_cols=*/false,
+          /*filter_only=*/false, /*checked=*/true, &impl->tpde_slabs));
   impl->eval_nullable_checked =
-      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
-          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                              /*filter_only=*/false, /*checked=*/true));
+      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(EmitTpdeArm64Kernel(
+          validated, /*nullable_cols=*/true,
+          /*filter_only=*/false, /*checked=*/true, &impl->tpde_slabs));
   impl->filter_nonnull_checked =
       reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
           EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                              /*filter_only=*/true, /*checked=*/true));
+                              /*filter_only=*/true, /*checked=*/true,
+                              &impl->tpde_slabs));
   impl->filter_nullable_checked =
       reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
           EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                              /*filter_only=*/true, /*checked=*/true));
+                              /*filter_only=*/true, /*checked=*/true,
+                              &impl->tpde_slabs));
   if (impl->eval_nonnull_checked == nullptr ||
       impl->eval_nullable_checked == nullptr ||
       impl->filter_nonnull_checked == nullptr ||
@@ -4695,19 +4744,23 @@ BranchlessImplPtr TryCompileTpdeArm64(ValidatedProgram&& validated) {
     impl->eval_nonnull_unchecked =
         reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
             EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                                /*filter_only=*/false, /*checked=*/false));
+                                /*filter_only=*/false, /*checked=*/false,
+                                &impl->tpde_slabs));
     impl->eval_nullable_unchecked =
         reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
             EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                                /*filter_only=*/false, /*checked=*/false));
+                                /*filter_only=*/false, /*checked=*/false,
+                                &impl->tpde_slabs));
     impl->filter_nonnull_unchecked =
         reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
             EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                                /*filter_only=*/true, /*checked=*/false));
+                                /*filter_only=*/true, /*checked=*/false,
+                                &impl->tpde_slabs));
     impl->filter_nullable_unchecked =
         reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
             EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                                /*filter_only=*/true, /*checked=*/false));
+                                /*filter_only=*/true, /*checked=*/false,
+                                &impl->tpde_slabs));
     if (impl->eval_nonnull_unchecked == nullptr ||
         impl->eval_nullable_unchecked == nullptr ||
         impl->filter_nonnull_unchecked == nullptr ||
@@ -6093,6 +6146,12 @@ struct JitStageProgram::Impl {
 
 #ifdef TINYLAMB_HAS_LLVM
   std::unique_ptr<llvm::orc::LLJIT> jit;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+  // Retain ownership of TPDE executable slabs for this Impl's lifetime so
+  // retired slabs unmap automatically once evicted and no live program uses
+  // them.
+  std::vector<std::shared_ptr<void>> tpde_slabs;
 #endif
   ValidatedStage spec;
   FilterProjectFn fp_nonnull{nullptr};

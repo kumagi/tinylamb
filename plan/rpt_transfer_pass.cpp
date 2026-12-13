@@ -10,6 +10,7 @@
 
 #include "common/join_kind.hpp"
 #include "expression/column_value.hpp"
+#include "expression/rewrite.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -57,6 +58,7 @@ struct LeafInfo {
   Plan scan_subtree;
   size_t est_rows{0};
   bool has_selective_pred{false};
+  bool has_volatile_pred{false};
 };
 
 struct GraphEdge {
@@ -99,15 +101,19 @@ std::vector<ColumnOrigin> CollectComponent(
     } else {
       idx = comp->leaves.size();
       comp->leaf_index_by_ptr.emplace(node.get(), idx);
-      const bool index_filtered =
-          dynamic_cast<const IndexScanPlan*>(node.get()) != nullptr ||
-          dynamic_cast<const IndexOnlyScanPlan*>(node.get()) != nullptr;
+      const auto* iscan = dynamic_cast<const IndexScanPlan*>(node.get());
+      const auto* ioscan = dynamic_cast<const IndexOnlyScanPlan*>(node.get());
+      const bool index_filtered = iscan != nullptr || ioscan != nullptr;
+      const bool volatile_scan =
+          (iscan != nullptr && ContainsVolatileCall(iscan->ScanPredicate())) ||
+          (ioscan != nullptr && ContainsVolatileCall(ioscan->ScanPredicate()));
       const bool row_reduced = node->EmitRowCount() < node->AccessRowCount();
       comp->leaves.push_back(LeafInfo{
           .leaf_plan = node,
           .scan_subtree = node,
           .est_rows = node->EmitRowCount(),
           .has_selective_pred = index_filtered || row_reduced,
+          .has_volatile_pred = volatile_scan,
       });
     }
     for (size_t c = 0; c < schema.ColumnCount(); ++c) {
@@ -132,6 +138,9 @@ std::vector<ColumnOrigin> CollectComponent(
     origins = CollectComponent(sel->Src(), comp, nested_roots, &child_leaf);
     if (child_leaf.has_value()) {
       LeafInfo& leaf = comp->leaves[*child_leaf];
+      if (ContainsVolatileCall(sel->Predicate())) {
+        leaf.has_volatile_pred = true;
+      }
       leaf.scan_subtree = node;
       leaf.est_rows = node->EmitRowCount();
       leaf.has_selective_pred = true;
@@ -341,7 +350,7 @@ void EmitTransferEdgesForComponent(const JoinComponent& comp,
     nodes.push_back(RptGraphNode{
         .est_rows = leaf.est_rows,
         .has_selective_pred = leaf.has_selective_pred,
-        .eligible_src = true,
+        .eligible_src = !leaf.has_volatile_pred,
         .eligible_dst = true,
     });
   }

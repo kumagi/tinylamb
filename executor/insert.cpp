@@ -722,6 +722,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     return Status::kSuccess;
   };
   std::vector<Row> materialized_rows;
+  QueryMemoryCharge materialized_rows_charge;
   bool use_materialized_rows = false;
   const auto materialize_source_rows = [&]() -> Status {
     if (use_materialized_rows) {
@@ -734,7 +735,16 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
         if ((++mat_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
           RETURN_IF_FAIL(txn_->CheckStatementTimeout());
         }
-        materialized_rows.push_back(mat_batch.RowAt(i));
+        Row row = mat_batch.RowAt(i);
+        const size_t row_bytes = EstimateRowBytes(row);
+        if (!materialized_rows_charge.TryAdd(row_bytes)) {
+          materialized_rows.clear();
+          materialized_rows_charge.ReleaseAll();
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "Insert source materialization exceeds query memory budget");
+        }
+        materialized_rows.push_back(std::move(row));
       }
     }
     RETURN_IF_FAIL(src_->GetStatus());

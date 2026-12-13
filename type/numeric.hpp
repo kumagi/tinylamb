@@ -75,9 +75,10 @@ class Numeric128 {
       uint64_t v, uint8_t precision = kDefaultPrecision,
       uint8_t scale = kDefaultScale);
 
-  // Converts a finite double to Numeric128 using exact decimal half-away-from-
-  // zero rounding and range checking. Rejects NaN and Infinity with
-  // StatusCode::kInvalidArgument.
+  // Converts a finite double to Numeric128 by formatting its shortest
+  // round-trip decimal representation (`std::to_chars`) and parsing with
+  // decimal half-away-from-zero rounding and range checking. Rejects NaN and
+  // Infinity with StatusCode::kInvalidArgument.
   [[nodiscard]] static StatusOr<Numeric128> FromDouble(
       double d, uint8_t precision = kDefaultPrecision,
       uint8_t scale = kDefaultScale);

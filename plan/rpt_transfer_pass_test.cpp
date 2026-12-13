@@ -30,6 +30,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
@@ -72,7 +73,8 @@ class ScopedDisableRpt {  // NOLINT(cppcoreguidelines-special-member-functions)
   std::string prev_;
 };
 
-class ScopedDisableRptBackward {  // NOLINT(cppcoreguidelines-special-member-functions)
+class
+    ScopedDisableRptBackward {  // NOLINT(cppcoreguidelines-special-member-functions)
  public:
   ScopedDisableRptBackward() {
     const char* prev =
@@ -227,6 +229,40 @@ TEST_F(RptTransferPassTest, SnowflakeThreeTableForwardOrder) {
   EXPECT_EQ(rpt.edges[1].hop_depth, 2U);
   EXPECT_EQ(rpt.edges[1].src_key_slots, (std::vector<slot_t>{0}));
   EXPECT_EQ(rpt.edges[1].dst_key_slots, (std::vector<slot_t>{0}));
+}
+
+TEST_F(RptTransferPassTest, VolatileSelectionPredicateExcludedAsSource) {
+  const TableStatistics fact_stats = MakeStats(fact_->GetSchema(), 10000);
+  const TableStatistics d1_stats = MakeStats(d1_->GetSchema(), 2000);
+  const TableStatistics d2_stats = MakeStats(d2_->GetSchema(), 100);
+  Plan fact_scan = std::make_shared<FullScanPlan>(*fact_, fact_stats);
+  Plan d1_scan = std::make_shared<FullScanPlan>(*d1_, d1_stats);
+  Plan d2_scan = std::make_shared<FullScanPlan>(*d2_, d2_stats);
+
+  Expression volatile_pred = std::make_shared<BinaryExpression>(
+      std::make_shared<FunctionCallExpression>("rand",
+                                               std::vector<Expression>{}),
+      BinaryOperation::kLessThan, ConstantValueExp(Value(0.5)));
+  Plan volatile_fact =
+      std::make_shared<SelectionPlan>(fact_scan, volatile_pred, fact_stats);
+  Plan volatile_d2 =
+      std::make_shared<SelectionPlan>(d2_scan, volatile_pred, d2_stats);
+
+  Plan join1 = std::make_shared<ProductPlan>(
+      volatile_fact, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      d1_scan, std::vector<ColumnName>{ColumnName("d1", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  Plan join2 = std::make_shared<ProductPlan>(
+      join1, std::vector<ColumnName>{ColumnName("d1", "d2_k")}, volatile_d2,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+
+  for (const RptTransferEdge& edge : rpt.edges) {
+    EXPECT_NE(edge.src_leaf, d2_scan.get());
+    EXPECT_NE(edge.src_leaf, fact_scan.get());
+  }
 }
 
 TEST_F(RptTransferPassTest, CyclicTriangleBreaksCycleViaSpanningTree) {
@@ -442,9 +478,9 @@ TEST_F(RptTransferPassTest,
       std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 5000));
   Plan d2_scan =
       std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 500));
-  Expression flag_eq = BinaryExpressionExp(
-      ColumnValueExp("flag"), BinaryOperation::kEquals,
-      ConstantValueExp(Value(int64_t{1})));
+  Expression flag_eq =
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
   Plan d2_sel = std::make_shared<SelectionPlan>(
       d2_scan, flag_eq, MakeStats(d2_->GetSchema(), 50));
 
@@ -528,9 +564,9 @@ TEST_F(RptTransferPassTest, BackwardPassTwoHopChainFromLargestRoot) {
   // (hop 2).
   Plan fact_scan = std::make_shared<FullScanPlan>(
       *fact_, MakeStats(fact_->GetSchema(), 50000));
-  Expression v_gt = BinaryExpressionExp(
-      ColumnValueExp("v"), BinaryOperation::kGreaterThan,
-      ConstantValueExp(Value(int64_t{7})));
+  Expression v_gt =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{7})));
   Plan fact_sel = std::make_shared<SelectionPlan>(
       fact_scan, v_gt, MakeStats(fact_->GetSchema(), 50000));
   Plan d1_scan =
@@ -596,11 +632,11 @@ TEST_F(RptTransferPassTest,
       std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 2000));
   Plan d2_scan =
       std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 20));
-  Expression flag_eq = BinaryExpressionExp(
-      ColumnValueExp("flag"), BinaryOperation::kEquals,
-      ConstantValueExp(Value(int64_t{1})));
-  Plan d2_sel = std::make_shared<SelectionPlan>(
-      d2_scan, flag_eq, MakeStats(d2_->GetSchema(), 1));
+  Expression flag_eq =
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  Plan d2_sel = std::make_shared<SelectionPlan>(d2_scan, flag_eq,
+                                                MakeStats(d2_->GetSchema(), 1));
 
   Plan join1 = std::make_shared<ProductPlan>(
       fact_scan, std::vector<ColumnName>{ColumnName("fact", "d2_k")}, d2_sel,
@@ -629,8 +665,7 @@ TEST_F(RptTransferPassTest,
         << "Expected standalone Forward stage feeding Backward source";
     EXPECT_LT(bwd_idx, graph.stages.size())
         << "Expected standalone Backward stage RptTransferBuildBwd";
-    EXPECT_LT(fwd_idx, bwd_idx)
-        << "Forward stage must precede Backward stage";
+    EXPECT_LT(fwd_idx, bwd_idx) << "Forward stage must precede Backward stage";
   }
   {
     ResetRuntimeFilterPushdownTelemetry();
@@ -720,10 +755,9 @@ class RptEndToEndSqlTest : public ::testing::Test {
           d1.Insert(setup.txn_, Row({Value(i), d2_id, code})).GetStatus());
     }
     // Duplicate d1.id to verify multi-match semantics.
-    ASSERT_SUCCESS(
-        d1.Insert(setup.txn_,
-                  Row({Value(int64_t{5}), Value(int64_t{5}), Value("c5")}))
-            .GetStatus());
+    ASSERT_SUCCESS(d1.Insert(setup.txn_, Row({Value(int64_t{5}),
+                                              Value(int64_t{5}), Value("c5")}))
+                       .GetStatus());
 
     ASSIGN_OR_ASSERT_FAIL(
         Table, fact,
@@ -735,9 +769,8 @@ class RptEndToEndSqlTest : public ::testing::Test {
       const Value d1_id = (i % 97 == 0) ? Value() : Value(i % 1000);
       const Value code =
           (i % 97 == 0) ? Value() : Value("c" + std::to_string(i % 100));
-      ASSERT_SUCCESS(
-          fact.Insert(setup.txn_, Row({d1_id, code, Value(i % 17)}))
-              .GetStatus());
+      ASSERT_SUCCESS(fact.Insert(setup.txn_, Row({d1_id, code, Value(i % 17)}))
+                         .GetStatus());
     }
 
     ASSERT_SUCCESS(setup.txn_.PreCommit());

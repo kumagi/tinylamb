@@ -5193,7 +5193,18 @@ Status PaxChunk::CountNonNull(slot_t col_idx, const Schema& sc,
       col_idx >= footer_.column_count ||
       !IsSignedInt64PushdownColumn(sc, col_idx) ||
       col_idx >= footer_.col_counts.size() ||
-      col_idx >= footer_.col_nulls.size()) {
+      col_idx >= footer_.col_nulls.size() ||
+      col_idx >= footer_.col_sum_valid.size() ||
+      col_idx >= footer_.col_mins.size() ||
+      col_idx >= footer_.col_maxs.size()) {
+    return Status::kNotImplemented;
+  }
+  // A non-all-null int64 column always records col_mins <= col_maxs even when
+  // its sum overflowed, while an all-null int64 column has col_sum_valid == 1.
+  // Declining the sentinel [INT64_MAX, INT64_MIN] with col_sum_valid == 0
+  // prevents unvalidated non-i64 placeholders from forging non-null counts.
+  if (footer_.col_sum_valid[col_idx] == 0U &&
+      footer_.col_mins[col_idx] > footer_.col_maxs[col_idx]) {
     return Status::kNotImplemented;
   }
   uint64_t nulls = footer_.col_nulls[col_idx];
@@ -5666,6 +5677,35 @@ struct WalkResult {
   size_t footer_start{0};
   size_t footer_len{0};
 };
+
+bool VerifyDeltaCompositeCheckpoints(const char* region, uint64_t have,
+                                     uint64_t n, uint64_t ncp,
+                                     Scheme inner_scheme, uint64_t inner_prm,
+                                     uint64_t need) {
+  if (need > have) {
+    return false;
+  }
+  if (n == 0) {
+    return true;
+  }
+  const char* ck = region + 2;
+  const char* inner = ck + (8 * ncp);
+  const char* inner_end = region + need;
+  uint64_t v = ReadBE64(ck);
+  for (uint64_t j = 1; j < n; ++j) {
+    const int64_t d = Int64RegionAt(
+        inner, inner_scheme, static_cast<uint32_t>(inner_prm),
+        static_cast<uint32_t>(n), static_cast<uint32_t>(j), inner_end);
+    v += static_cast<uint64_t>(d);
+    if (j % kDeltaCheckpointEvery == 0) {
+      const uint64_t blk = j / kDeltaCheckpointEvery;
+      if (ReadBE64(ck + (blk * 8)) != v) {
+        return false;
+      }
+    }
+  }
+  return ReadBE64(ck + ((ncp - 1) * 8)) == v;
+}
 
 WalkResult ValidateWalk(const std::vector<char>& b) {
   const bool dbg = ::tinylamb::platform::GetEnv("TINYLAMB_VALDBG") != nullptr;
@@ -7201,7 +7241,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 9 + (W * ((n + 7) / 8));
           break;
         }
-        case 11:  // Delta-For: [ncp u16][checkpoints][FOR-BA inner]
+        case 11: {  // Delta-For: [ncp u16][checkpoints][FOR-BA inner]
           if (prm == 0 || prm > 8) {
             trace(89, prm);
             return w;
@@ -7215,15 +7255,23 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           // could declare ncp=0 (or fewer checkpoints than the highest block
           // index), and the decoders would read `base` out of the inner
           // payload for idx >= 128.
-          if (rd(off, 2) !=
+          const uint64_t ncp = rd(off, 2);
+          if (ncp !=
               ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1) {
-            trace(89, rd(off, 2));
+            trace(89, ncp);
             return w;
           }
           region_need =
-              2 + (8 * rd(off, 2)) + 8 + (n * prm);  // inner = [base 8B][n*bpv]
+              2 + (8 * ncp) + 8 + (n * prm);  // inner = [base 8B][n*bpv]
+          if (!VerifyDeltaCompositeCheckpoints(b.data() + off, have, n, ncp,
+                                               Scheme::kForBp, prm,
+                                               region_need)) {
+            trace(89, ncp);
+            return w;
+          }
           break;
-        case 12:  // Delta-BitWeave: [ncp u16][checkpoints][BitWeave inner]
+        }
+        case 12: {  // Delta-BitWeave: [ncp u16][checkpoints][BitWeave inner]
           if (prm == 0 || prm > 64) {
             trace(90, prm);
             return w;
@@ -7233,24 +7281,29 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           // Same checkpoint-count pin as case 11.
-          if (rd(off, 2) !=
+          const uint64_t ncp = rd(off, 2);
+          if (ncp !=
               ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1) {
-            trace(90, rd(off, 2));
+            trace(90, ncp);
             return w;
           }
           // Cross-check the inner BitWeave width byte against the footer
           // param (the decoder walks n*header_w bits driven by the header,
           // so a mismatch over-reads the region; cf. cases 8/9/13).
-          {
-            const uint64_t ncp = rd(off, 2);
-            const uint64_t inner_off = off + 2 + (ncp * 8) + 8;
-            if (inner_off >= off + have || rd(inner_off, 1) != prm) {
-              trace(90, inner_off);
-              return w;
-            }
+          const uint64_t inner_off = off + 2 + (ncp * 8) + 8;
+          if (inner_off >= off + have || rd(inner_off, 1) != prm) {
+            trace(90, inner_off);
+            return w;
           }
-          region_need = 2 + (8 * rd(off, 2)) + 9 + ((n * prm + 7) / 8);
+          region_need = 2 + (8 * ncp) + 9 + ((n * prm + 7) / 8);
+          if (!VerifyDeltaCompositeCheckpoints(b.data() + off, have, n, ncp,
+                                               Scheme::kBitWeave, prm,
+                                               region_need)) {
+            trace(90, ncp);
+            return w;
+          }
           break;
+        }
         case 54: {  // DELTA-SIMD: [ncp u16][ckpt ncp x 8B BE]
                     //         [inner: a complete kSimdFor region over the n
                     //         deltas]
@@ -7270,14 +7323,21 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             trace(158, have);
             return w;
           }
-          if (rd(off, 2) !=
+          const uint64_t ncp = rd(off, 2);
+          if (ncp !=
               ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1) {
-            trace(158, rd(off, 2));
+            trace(158, ncp);
             return w;
           }
-          region_need = 2 + (8 * rd(off, 2)) +
+          region_need = 2 + (8 * ncp) +
                         SimdForExtent(static_cast<uint32_t>(n),
                                       static_cast<uint32_t>(prm));
+          if (!VerifyDeltaCompositeCheckpoints(b.data() + off, have, n, ncp,
+                                               Scheme::kSimdFor, prm,
+                                               region_need)) {
+            trace(158, ncp);
+            return w;
+          }
           break;
         }
         // NOTE: the guard below MUST stay on its OWN line, never merged into
@@ -9837,8 +9897,10 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
     }
   }
 
-  // 2. All-column zone maps, col_sums, and rg_sums.
-  if (f.col_stats_present || f.all_zm_present || f.rg_sums_present) {
+  // 2. All-column zone maps, col_sums, rg_sums, and extended column stats.
+  if (f.col_stats_present || f.all_zm_present || f.rg_sums_present ||
+      f.ext_stats_present) {
+    constexpr int kHistBins = PaxChunk::Footer::ColumnStats::HIST_BINS;
     if (f.all_zm_present && (f.all_zone_mins.size() != cell_count ||
                              f.all_zone_maxs.size() != cell_count)) {
       return false;
@@ -9851,14 +9913,24 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
          f.col_sums.size() != cc)) {
       return false;
     }
+    if (f.ext_stats_present &&
+        (f.col_mins.size() != cc || f.col_maxs.size() != cc ||
+         f.col_nulls.size() != cc || f.col_modes.size() != cc ||
+         f.col_mode_counts.size() != cc ||
+         f.col_hists.size() !=
+             static_cast<size_t>(cc) * static_cast<size_t>(kHistBins))) {
+      return false;
+    }
     for (slot_t c = 0; c < cc; ++c) {
+      if (f.col_stats_present && f.col_counts[c] != total_rows) {
+        return false;
+      }
       bool is_varchar_col = false;
       bool check_azm = false;
       for (uint32_t g = 0; g < rg; ++g) {
         const size_t zi = (static_cast<size_t>(g) * cc) + c;
         if (IsVarcharOnlySchemeByte(f.encodings[zi])) {
           is_varchar_col = true;
-          break;
         }
         if (f.all_zm_present && (f.all_zone_mins[zi] != INT64_MIN ||
                                  f.all_zone_maxs[zi] != INT64_MAX)) {
@@ -9866,17 +9938,42 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
         }
       }
       const bool check_sum = f.col_stats_present && (f.col_sum_valid[c] != 0U);
+      if (f.all_zm_present && check_sum) {
+        check_azm = true;
+      }
+      bool has_ext_stats = false;
+      if (f.ext_stats_present) {
+        const bool non_sentinel_minmax =
+            f.col_mins[c] != INT64_MAX || f.col_maxs[c] != INT64_MIN;
+        bool has_hist = false;
+        const size_t hbase =
+            static_cast<size_t>(c) * static_cast<size_t>(kHistBins);
+        for (int b = 0; b < kHistBins; ++b) {
+          if (f.col_hists[hbase + static_cast<size_t>(b)] != 0) {
+            has_hist = true;
+            break;
+          }
+        }
+        has_ext_stats = non_sentinel_minmax || f.col_nulls[c] != 0 ||
+                        f.col_modes[c] != 0 || f.col_mode_counts[c] != 0 ||
+                        has_hist;
+      }
       if (is_varchar_col) {
-        if (check_sum || check_azm) {
+        if (check_sum || check_azm || has_ext_stats) {
           return false;
         }
         continue;
       }
-      if (!check_sum && !check_azm) {
+      if (!check_sum && !check_azm && !has_ext_stats) {
         continue;
       }
       int64_t col_sum = 0;
       uint64_t col_nulls = 0;
+      bool col_has_non_null = false;
+      int64_t col_min = INT64_MAX;
+      int64_t col_max = INT64_MIN;
+      uint64_t mode_val_actual_count = 0;
+      std::array<uint64_t, kHistBins> actual_hist{};
       for (uint32_t g = 0; g < rg; ++g) {
         const uint32_t rc = f.row_counts[g];
         const size_t zi = (static_cast<size_t>(g) * cc) + c;
@@ -9898,6 +9995,20 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
           has_non_null = true;
           mn = std::min(mn, v);
           mx = std::max(mx, v);
+          col_has_non_null = true;
+          col_min = std::min(col_min, v);
+          col_max = std::max(col_max, v);
+          if (f.ext_stats_present) {
+            if (v == f.col_modes[c]) {
+              ++mode_val_actual_count;
+            }
+            if (f.col_mins[c] <= f.col_maxs[c] && v >= f.col_mins[c] &&
+                v <= f.col_maxs[c]) {
+              const uint64_t bin =
+                  HistogramBin(v, f.col_mins[c], f.col_maxs[c], kHistBins);
+              ++actual_hist[static_cast<size_t>(bin)];
+            }
+          }
           if (check_sum && !rg_overflow) {
             int64_t next_s = 0;
             if (__builtin_add_overflow(rg_sum, v, &next_s)) {
@@ -9911,7 +10022,7 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
           const int64_t stored_mn = f.all_zone_mins[zi];
           const int64_t stored_mx = f.all_zone_maxs[zi];
           if (has_non_null) {
-            if (stored_mn > stored_mx || stored_mn > mn || stored_mx < mx) {
+            if (stored_mn != mn || stored_mx != mx) {
               return false;
             }
           } else {
@@ -9942,9 +10053,43 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
         if (f.col_sums[c] != col_sum || f.col_counts[c] != total_rows) {
           return false;
         }
-        if (f.ext_stats_present && c < f.col_nulls.size() &&
-            f.col_nulls[c] != col_nulls) {
+      }
+      if (f.ext_stats_present) {
+        if (f.col_nulls[c] != col_nulls) {
           return false;
+        }
+        const size_t hbase =
+            static_cast<size_t>(c) * static_cast<size_t>(kHistBins);
+        if (col_has_non_null) {
+          if (f.col_mins[c] != col_min || f.col_maxs[c] != col_max) {
+            return false;
+          }
+          if (f.col_mode_counts[c] == 0 ||
+              f.col_mode_counts[c] != mode_val_actual_count) {
+            return false;
+          }
+          uint64_t stored_hist_sum = 0;
+          for (int b = 0; b < kHistBins; ++b) {
+            const uint64_t stored_bin =
+                f.col_hists[hbase + static_cast<size_t>(b)];
+            if (stored_bin > actual_hist[static_cast<size_t>(b)]) {
+              return false;
+            }
+            stored_hist_sum += stored_bin;
+          }
+          if (stored_hist_sum == 0) {
+            return false;
+          }
+        } else {
+          if (f.col_mins[c] != INT64_MAX || f.col_maxs[c] != INT64_MIN ||
+              f.col_modes[c] != 0 || f.col_mode_counts[c] != 0) {
+            return false;
+          }
+          for (int b = 0; b < kHistBins; ++b) {
+            if (f.col_hists[hbase + static_cast<size_t>(b)] != 0) {
+              return false;
+            }
+          }
         }
       }
     }

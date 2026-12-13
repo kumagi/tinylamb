@@ -48,6 +48,10 @@ struct OptimizerOptions {
   // degrades gracefully: Explore stops adding alternatives and Optimize
   // returns the best plan found so far.
   size_t search_step_budget{0};
+  // PARQO-style bounded minimax-regret candidate selection across alternative
+  // cardinality scenarios (overfit.md §5.4).
+  bool enable_robust_selection{false};
+  double max_nominal_regret_overhead{0.25};
 
   [[nodiscard]] static const OptimizerOptions& Default() {
     static const OptimizerOptions options = [] {

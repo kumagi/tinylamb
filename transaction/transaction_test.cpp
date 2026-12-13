@@ -1582,6 +1582,37 @@ TEST_F(TransactionP6aTest,
   EXPECT_EQ(tm_->RuntimeStats().version_payload_resident_bytes, 0U);
 }
 
+TEST_F(TransactionP6aTest, VisitLiveVersionImagesPropagatesSpillReadFailure) {
+  tm_->SetVersionSpillThresholdBytesForTest(512);
+  Transaction writer = tm_->Begin();
+  for (int i = 0; i < 20; ++i) {
+    const RowPosition rp(301, static_cast<slot_t>(i));
+    const std::string before = std::string(512, 'A') + std::to_string(i);
+    const std::string after = std::string(512, 'B') + std::to_string(i);
+    ASSERT_TRUE(writer.AddWriteSet(rp, before));
+    ASSERT_EQ(writer.RegisterVersionWrite(rp, before, after), Status::kSuccess);
+  }
+  ASSERT_GT(tm_->RuntimeStats().version_spills, 0U);
+  struct FailGuard {
+    ~FailGuard() {
+      ProcessMemoryBudget::Global().SetTestSpillIoFailCountdown(0);
+    }
+  } guard;
+
+  size_t visited_ok = 0;
+  const Status ok_status =
+      tm_->VisitLiveVersionImages([&](std::string_view) { ++visited_ok; });
+  ProcessMemoryBudget::Global().SetTestSpillIoFailCountdown(1);
+  const Status fail_status =
+      tm_->VisitLiveVersionImages([](std::string_view) {});
+  ProcessMemoryBudget::Global().SetTestSpillIoFailCountdown(0);
+  ASSERT_SUCCESS(writer.Abort());
+
+  EXPECT_EQ(ok_status, Status::kSuccess);
+  EXPECT_GE(visited_ok, 20U);
+  EXPECT_NE(fail_status, Status::kSuccess);
+}
+
 TEST_F(TransactionP6aTest,
        StatementTimeoutAndGcPinWarningFireDeterministically) {
   struct TimeoutGuard {
@@ -1985,6 +2016,16 @@ TEST_F(TransactionTest,
     ddl_txn.RecordDurabilityDependence(target_lsn);
     ddl_status = ddl_txn.PreCommit();
   });
+  const ScopeExit release_and_join([&]() {
+    {
+      std::scoped_lock lk(hook_mu);
+      allow_sync = true;
+    }
+    hook_cv.notify_all();
+    if (ddl_thread.joinable()) {
+      ddl_thread.join();
+    }
+  });
 
   {
     std::unique_lock lk(hook_mu);
@@ -2038,6 +2079,37 @@ TEST_F(TransactionTest, BisectMode5KeepsDiscountOnAndDisablesDrainRetry) {
   EXPECT_EQ(waiter.WaitAllIndexReservationsDrain(std::chrono::seconds(5)),
             Status::kSuccess);
   ASSERT_SUCCESS(waiter.Abort());
+}
+
+TEST_F(TransactionTest,
+       GcRetainsUnpublishedVersionChainForFutureBeginSnapshot) {
+  const RowPosition rp(777, 0);
+  const uint64_t pinned_commit = tm_->PinPendingCommitForTest();
+  const uint64_t stable_before = tm_->StableTimestamp();
+  {
+    Transaction writer = tm_->Begin();
+    ASSERT_TRUE(writer.AddWriteSet(rp, "before"));
+    ASSERT_SUCCESS(writer.RegisterVersionWrite(rp, "before", "after"));
+    ASSERT_SUCCESS(writer.PreCommit());
+    ASSERT_SUCCESS(writer.CommitWait());
+  }
+
+  tm_->SweepCommittedVersionChains();
+
+  EXPECT_TRUE(tm_->HasVersionChain(rp));
+  {
+    Transaction reader = tm_->Begin(/*read_only=*/true);
+    EXPECT_EQ(reader.SnapshotTimestamp(), stable_before);
+    ASSERT_SUCCESS_AND_EQ(
+        tm_->ReadVersion(reader, rp, std::string_view("after")),
+        std::optional<std::string>("before"));
+    ASSERT_SUCCESS(reader.PreCommit());
+  }
+
+  tm_->ReleasePendingCommitForTest(pinned_commit);
+  tm_->SweepCommittedVersionChains();
+
+  EXPECT_FALSE(tm_->HasVersionChain(rp));
 }
 
 }  // namespace

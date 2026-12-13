@@ -251,9 +251,10 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
             }
           }
         }
+        Status first_decode_error = Status::kSuccess;
         const auto try_hydrate_from =
             [&](const std::vector<TlcsRecoveryEntry>& pool)
-            -> std::optional<StatusOr<std::vector<std::string>>> {
+            -> std::optional<std::vector<std::string>> {
           for (const TlcsRecoveryEntry& item : pool) {
             const uint32_t bidx = item.file->FindBlockIndex(pid);
             if (bidx == LSTableStore::kInvalidBlockIndex) {
@@ -267,7 +268,13 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
             Status st =
                 item.file->DecodeBlockEncodedRowsByPid(pid, item.schema, &rows);
             if (!st.ok()) {
-              return st;
+              LOG(LogLevel::kWarn)
+                  << "recovery: failed to decode stub page " << pid
+                  << " from TLCS file " << item.file->Path() << ": " << st;
+              if (first_decode_error.ok()) {
+                first_decode_error = st;
+              }
+              continue;
             }
             return rows;
           }
@@ -278,6 +285,9 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
         }
         if (auto res = try_hydrate_from(tlcs_backup_entries); res.has_value()) {
           return std::move(*res);
+        }
+        if (!first_decode_error.ok()) {
+          return first_decode_error;
         }
         return StatusError(
             StatusCode::kNotExists,
@@ -292,6 +302,7 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
     storage->pm_->GetPool()->DropAllPages();
     return recovered;
   }
+  storage->pm_->GetOutOfLineStore().SweepOrphanSegments();
   RETURN_IF_FAIL(PageManager::InitializeMetaPage());
   // End-of-recovery checkpoint: anchor the replayed state durably before the
   // first user transaction. Without this, the whole recovery window replays

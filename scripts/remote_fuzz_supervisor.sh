@@ -17,6 +17,7 @@
 #                             + googlesql_ast_fuzzer
 #                             + postgres_protocol_fuzzer
 #                             + postgres_session_fuzzer
+#                             + plan_quality_fuzzer_libfuzzer
 #   3. One out-of-core campaign worker (worker-5, sql_ooc): scripts/ooc_fuzz.py
 #      drives one sql_ooc_fuzz process per session (so a crash or a hang
 #      costs one session), buckets the findings by signature under
@@ -483,6 +484,7 @@ worker_4_loop() {
     run_one_slice 4 "googlesql_ast" "googlesql_ast_fuzzer" "$((SLICE_SECONDS / 2))"
     run_one_slice 4 "postgres_protocol" "postgres_protocol_fuzzer" "$((SLICE_SECONDS / 2))"
     run_one_slice 4 "postgres_session" "postgres_session_fuzzer" "$((SLICE_SECONDS / 2))"
+    run_one_slice 4 "plan_quality" "plan_quality_fuzzer_libfuzzer" "$((SLICE_SECONDS / 2))"
     sleep 1
   done
 }

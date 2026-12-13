@@ -62,11 +62,14 @@ TransactionWriteSet::TransactionWriteSet(TransactionWriteSet&& o) noexcept
       spill_store_(std::move(o.spill_store_)),
       segment_writer_(std::move(o.segment_writer_)),
       spill_segment_id_(o.spill_segment_id_),
+      flushed_bytes_(o.flushed_bytes_),
+      disk_tombstones_(std::move(o.disk_tombstones_)),
       mem_charge_(std::move(o.mem_charge_)),
       total_count_(o.total_count_),
       spilled_(o.spilled_),
       disk_spilled_(o.disk_spilled_) {
   o.spill_segment_id_ = kInvalidSpillSegmentId;
+  o.flushed_bytes_ = 0;
   o.total_count_ = 0;
   o.spilled_ = false;
   o.disk_spilled_ = false;
@@ -84,11 +87,14 @@ TransactionWriteSet& TransactionWriteSet::operator=(
   spill_store_ = std::move(o.spill_store_);
   segment_writer_ = std::move(o.segment_writer_);
   spill_segment_id_ = o.spill_segment_id_;
+  flushed_bytes_ = o.flushed_bytes_;
+  disk_tombstones_ = std::move(o.disk_tombstones_);
   mem_charge_ = std::move(o.mem_charge_);
   total_count_ = o.total_count_;
   spilled_ = o.spilled_;
   disk_spilled_ = o.disk_spilled_;
   o.spill_segment_id_ = kInvalidSpillSegmentId;
+  o.flushed_bytes_ = 0;
   o.total_count_ = 0;
   o.spilled_ = false;
   o.disk_spilled_ = false;
@@ -101,6 +107,7 @@ Status TransactionWriteSet::FlushTailToWriter(uint64_t* spilled_bytes_out) {
   }
   const size_t bytes = spill_tail_.size() * sizeof(RowPosition);
   RETURN_IF_FAIL(segment_writer_->Write(spill_tail_.data(), bytes));
+  flushed_bytes_ += bytes;
   spill_tail_.clear();
   if (spilled_bytes_out != nullptr) {
     *spilled_bytes_out += bytes;
@@ -124,6 +131,11 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     *error_out = Status::kSuccess;
   }
   if (disk_spilled_) {
+    if (std::ranges::any_of(spill_tail_, [&value](const RowPosition& rp) {
+          return rp == value;
+        })) {
+      return true;
+    }
     if (spill_tail_.size() >= kSpillTailCapacity) {
       const Status flush_st = FlushTailToWriter(spilled_bytes_out);
       if (flush_st != Status::kSuccess) {
@@ -141,7 +153,12 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
       }
       return false;
     }
-    ++total_count_;
+    if (auto tomb = disk_tombstones_.find(value);
+        tomb != disk_tombstones_.end() && tomb->second.uncounted_erase) {
+      tomb->second.uncounted_erase = false;
+    } else {
+      ++total_count_;
+    }
     return true;
   }
 
@@ -246,6 +263,7 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     // Move assignment releases the now-obsolete entry charges and takes over
     // the already-reserved spill-buffer charge in one step.
     mem_charge_ = std::move(spill_charge);
+    flushed_bytes_ = written;
     spilled_ = false;
     disk_spilled_ = true;
     if (initial_spill_out != nullptr) {
@@ -358,8 +376,15 @@ TransactionWriteSet::size_type TransactionWriteSet::erase(
       total_count_ = total_count_ >= n ? total_count_ - n : 0;
       return n;
     }
-    // The value may already be in a flushed spill segment, which this
-    // in-memory erase cannot reach; report 0 instead of lying to the caller.
+    // The value may already be in a flushed spill segment. Record a tombstone
+    // up to the current flushed byte frontier so ForEach skips the stale disk
+    // copy and a subsequent re-insert neither duplicates ForEach delivery nor
+    // inflates total_count_.
+    if (flushed_bytes_ > 0) {
+      auto& tomb = disk_tombstones_[value];
+      tomb.offset = flushed_bytes_;
+      tomb.uncounted_erase = true;
+    }
     return 0;
   }
   if (spilled_) {
@@ -426,6 +451,7 @@ Status TransactionWriteSet::ForEach(
     // retry semantics.
     RETURN_IF_FAIL(reader.Open());
     std::array<RowPosition, 512> batch{};
+    uint64_t entry_offset = 0;
     while (!reader.Eof()) {
       ASSIGN_OR_RETURN(size_t, bytes,
                        reader.ReadUpTo(batch.data(), sizeof(batch)));
@@ -434,6 +460,15 @@ Status TransactionWriteSet::ForEach(
       }
       const size_t count = bytes / sizeof(RowPosition);
       for (size_t i = 0; i < count; ++i) {
+        const uint64_t current_offset = entry_offset;
+        entry_offset += sizeof(RowPosition);
+        if (!disk_tombstones_.empty()) {
+          const auto tomb = disk_tombstones_.find(batch[i]);
+          if (tomb != disk_tombstones_.end() &&
+              current_offset < tomb->second.offset) {
+            continue;
+          }
+        }
         RETURN_IF_FAIL(fn(batch[i]));
       }
     }
@@ -458,6 +493,8 @@ void TransactionWriteSet::clear() {
     spill_store_->DropSegment(spill_segment_id_);
   }
   spill_segment_id_ = kInvalidSpillSegmentId;
+  flushed_bytes_ = 0;
+  std::unordered_map<RowPosition, DiskTombstone>().swap(disk_tombstones_);
   spill_store_.reset();
   mem_charge_.ReleaseAll();
   total_count_ = 0;

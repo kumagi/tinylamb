@@ -236,10 +236,14 @@ class Coordinator {
   // Acquire a numbered slot, preferring the machine that is proportionally
   // less busy. Local slots get stable ids so the timeline viewer can render
   // one row per core on each machine. Returns std::nullopt without consuming
-  // a slot if client_fd disconnects while queued.
+  // a slot if client_fd disconnects or shutdown is requested while queued.
   std::optional<SlotAssign> AcquireSlot(int client_fd = -1) {
     std::unique_lock lk(mu_);
     for (;;) {
+      if (g_stop_requested.load(std::memory_order_acquire)) {
+        cv_any_.notify_all();
+        return std::nullopt;
+      }
       if (client_fd >= 0 && !IsClientAlive(client_fd)) {
         // Forward any wakeup that may have targeted this now-dead waiter.
         cv_any_.notify_one();
@@ -270,11 +274,7 @@ class Coordinator {
         ++remote_active_;
         return SlotAssign{.local = false, .idx = idx};
       }
-      if (client_fd >= 0) {
-        cv_any_.wait_for(lk, std::chrono::milliseconds(200));
-      } else {
-        cv_any_.wait(lk);
-      }
+      cv_any_.wait_for(lk, std::chrono::milliseconds(200));
     }
   }
 
@@ -284,6 +284,10 @@ class Coordinator {
     }
     std::unique_lock lk(mu_);
     for (;;) {
+      if (g_stop_requested.load(std::memory_order_acquire)) {
+        cv_local_.notify_all();
+        return -1;
+      }
       if (client_fd >= 0 && !IsClientAlive(client_fd)) {
         cv_local_.notify_one();
         return -1;
@@ -294,12 +298,14 @@ class Coordinator {
         ++local_active_;
         return lidx;
       }
-      if (client_fd >= 0) {
-        cv_local_.wait_for(lk, std::chrono::milliseconds(200));
-      } else {
-        cv_local_.wait(lk);
-      }
+      cv_local_.wait_for(lk, std::chrono::milliseconds(200));
     }
+  }
+
+  void NotifyStop() {
+    std::scoped_lock lk(mu_);
+    cv_any_.notify_all();
+    cv_local_.notify_all();
   }
 
   void ReleaseLocal(int idx) {
@@ -785,7 +791,8 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     }
     int lidx = coord.AcquireLocalSlot(ufd);
     if (lidx < 0) {
-      if (!IsClientAlive(ufd)) {
+      if (g_stop_requested.load(std::memory_order_acquire) ||
+          !IsClientAlive(ufd)) {
         ::close(ufd);
         return;
       }
@@ -1110,6 +1117,7 @@ int main(int argc, char** argv) {
     }
   }
   ::close(srv);
+  coord.NotifyStop();
   // HandleLocalClient keeps a reference to coord and may still emit trace
   // events. Join every accepted request before either object leaves scope.
   for (ClientThread& entry : client_threads) {

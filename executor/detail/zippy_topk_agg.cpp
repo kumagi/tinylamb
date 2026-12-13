@@ -218,8 +218,10 @@ void ZippyTopKAggregator::AddNullValKey(int64_t key) noexcept {
       if (hot_count_ >= kHotCap) {
         frozen_ = true;
       }
+      return;
     }
   }
+  cold_used_ = true;
 }
 
 void ZippyTopKAggregator::AddNullKeySum(int64_t val) noexcept {
@@ -237,9 +239,7 @@ void ZippyTopKAggregator::AddNullKeySum(int64_t val) noexcept {
   null_key_has_val_ = true;
 }
 
-void ZippyTopKAggregator::AddNullKeyNullVal() noexcept {
-  has_null_key_ = true;
-}
+void ZippyTopKAggregator::AddNullKeyNullVal() noexcept { has_null_key_ = true; }
 
 void ZippyTopKAggregator::AddSumBatch(const int64_t* keys, const int64_t* vals,
                                       size_t n) noexcept {
@@ -336,7 +336,7 @@ bool ZippyTopKAggregator::TryExtractExactTopK(size_t topk_cap,
   }
 
   const int64_t max_cold = MaxColdUpper();
-  if (!cold_used_ || max_cold == 0) {
+  if (!cold_used_) {
     std::sort(out->begin(), out->end(), [](const Entry& a, const Entry& b) {
       if (a.agg_is_null != b.agg_is_null) {
         return !a.agg_is_null;
@@ -377,9 +377,8 @@ bool ZippyTopKAggregator::TryExtractExactTopK(size_t topk_cap,
     return false;
   }
 
-  std::erase_if(*out, [tau](const Entry& e) {
-    return e.agg_is_null || e.agg < tau;
-  });
+  std::erase_if(*out,
+                [tau](const Entry& e) { return e.agg_is_null || e.agg < tau; });
   std::sort(out->begin(), out->end(), [](const Entry& a, const Entry& b) {
     if (a.agg != b.agg) {
       return a.agg > b.agg;

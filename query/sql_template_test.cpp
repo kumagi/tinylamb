@@ -669,22 +669,21 @@ TEST(SqlTemplateTest, BindsWithQueriesBeforeMainSelect) {
   EXPECT_EQ(select.SelectList()[0].expression->ToString(), "(x + 8)");
 }
 
-TEST(SqlTemplateTest, FingerprintIgnoresQuoteInsideQuotedIdentifier) {
-  // Regression: the apostrophe inside the quoted
-  // identifier used to start a bogus string literal, polluting both the
-  // fingerprint and the parameter list.
+TEST(SqlTemplateTest, FingerprintExtractsDoubleQuotedStringLiterals) {
   const SqlTemplate extracted =
       ExtractSqlTemplate("SELECT \"it's\" FROM t WHERE a = 1;");
-  ASSERT_TRUE(extracted.templatable);
-  ASSERT_EQ(extracted.parameters.size(), 1U);
-  EXPECT_EQ(extracted.parameters[0], Value(1));
-  EXPECT_EQ(extracted.fingerprint, "SELECT \"it's\" FROM t WHERE a = 0;");
   const SqlTemplate other =
-      ExtractSqlTemplate("SELECT \"it's\" FROM t WHERE a = 2;");
+      ExtractSqlTemplate("SELECT \"other\" FROM t WHERE a = 2;");
+
+  ASSERT_TRUE(extracted.templatable);
+  ASSERT_EQ(extracted.parameters.size(), 2U);
+  EXPECT_EQ(extracted.parameters[0], Value("it's"));
+  EXPECT_EQ(extracted.parameters[1], Value(1));
+  EXPECT_EQ(extracted.fingerprint, "SELECT '?' FROM t WHERE a = 0;");
   EXPECT_EQ(extracted.fingerprint, other.fingerprint);
-  const SqlTemplate doubled = ExtractSqlTemplate(R"(SELECT "a""b";)");
-  EXPECT_EQ(doubled.fingerprint, "SELECT \"a\"\"b\";");
-  EXPECT_TRUE(doubled.parameters.empty());
+  ASSERT_EQ(other.parameters.size(), 2U);
+  EXPECT_EQ(other.parameters[0], Value("other"));
+  EXPECT_EQ(other.parameters[1], Value(2));
 }
 
 TEST(SqlTemplateTest, FingerprintIgnoresQuoteInsideBacktickIdentifier) {
@@ -725,7 +724,7 @@ TEST(SqlTemplateTest, FingerprintIgnoresQuotesInsideComments) {
 TEST(SqlTemplateTest, FingerprintSeparatesIdentifierFromLiteralShapes) {
   // Same parameter count but different identifiers must not collide.
   const SqlTemplate quoted =
-      ExtractSqlTemplate("SELECT \"it's\" FROM t WHERE a = 1;");
+      ExtractSqlTemplate("SELECT `it's` FROM t WHERE a = 1;");
   const SqlTemplate bare = ExtractSqlTemplate("SELECT its FROM t WHERE a = 1;");
   ASSERT_EQ(quoted.parameters.size(), bare.parameters.size());
   EXPECT_NE(quoted.fingerprint, bare.fingerprint);
@@ -1142,23 +1141,29 @@ TEST(SqlTemplateTest, BindsCachedMergeTree) {
             std::string::npos);
 }
 
-// T2547: inside a raw (r'...'/br'...') literal a backslash is a plain
-// character; the scanner used to consume `\'` pairs, so a trailing
-// backslash ate the closing quote and the statement was forever excluded
-// from template caching.
-TEST(SqlTemplateRawLiteralTest, TrailingBackslashClosesRawLiteral) {
+TEST(SqlTemplateRawLiteralTest, RawSingleAndTripleQuotedBackslashRules) {
   const SqlTemplate plain = ExtractSqlTemplate(R"(SELECT 'ab\' AS x)");
-  // Non-raw keeps the escape behaviour: \' does not close the literal.
+  const SqlTemplate unclosed_raw = ExtractSqlTemplate(R"(SELECT r'ab\' AS x)");
+  const SqlTemplate escaped_raw =
+      ExtractSqlTemplate(R"(SELECT r'a\'b' FROM t WHERE k = 5;)");
+  const SqlTemplate raw_triple =
+      ExtractSqlTemplate(R"(SELECT r'''ab\''' AS x)");
+  const SqlTemplate raw_b_triple =
+      ExtractSqlTemplate(R"(SELECT br'''ab\''' AS x)");
+
   EXPECT_FALSE(plain.templatable);
-  const SqlTemplate raw = ExtractSqlTemplate(R"(SELECT r'ab\' AS x)");
-  EXPECT_FALSE(raw.parameters.empty());
-  ASSERT_EQ(raw.parameters.size(),
-            1u);  // NOLINT(readability-uppercase-literal-suffix)
-  EXPECT_EQ(raw.parameters[0].value.varchar_value, "ab\\");
-  const SqlTemplate raw_b = ExtractSqlTemplate(R"(SELECT br'ab\' AS x)");
-  ASSERT_EQ(raw_b.parameters.size(),
-            1u);  // NOLINT(readability-uppercase-literal-suffix)
-  EXPECT_EQ(raw_b.parameters[0].value.varchar_value, "ab\\");
+  EXPECT_FALSE(unclosed_raw.templatable);
+  ASSERT_TRUE(escaped_raw.templatable);
+  ASSERT_EQ(escaped_raw.parameters.size(), 2U);
+  EXPECT_EQ(escaped_raw.parameters[0], Value(std::string(R"(a\'b)")));
+  EXPECT_EQ(escaped_raw.parameters[1], Value(int64_t{5}));
+  EXPECT_EQ(escaped_raw.fingerprint, "SELECT r'?' FROM t WHERE k = 0;");
+  ASSERT_TRUE(raw_triple.templatable);
+  ASSERT_EQ(raw_triple.parameters.size(), 1U);
+  EXPECT_EQ(raw_triple.parameters[0].value.varchar_value, "ab\\");
+  ASSERT_TRUE(raw_b_triple.templatable);
+  ASSERT_EQ(raw_b_triple.parameters.size(), 1U);
+  EXPECT_EQ(raw_b_triple.parameters[0].value.varchar_value, "ab\\");
 }
 
 // T2541: an undecodable escape must decline templating WITHOUT truncating
@@ -1274,6 +1279,28 @@ TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
         *original, {Value("2026-02-01 07:00:00+02:00"), Value("not-a-ts")});
     EXPECT_FALSE(invalid.HasValue());
   }
+}
+
+TEST(SqlTemplateTest, HashLineCommentsPreserveQuotesAndParameters) {
+  const std::string_view sql_a =
+      "# don't\nSELECT a FROM t WHERE s='x' AND b=5 # '\n";
+  const std::string_view sql_b =
+      "# don't\nSELECT a FROM t WHERE s='y' AND b=6 # '\n";
+
+  const SqlTemplate tmpl_a = ExtractSqlTemplate(sql_a);
+  const SqlTemplate tmpl_b = ExtractSqlTemplate(sql_b);
+
+  ASSERT_TRUE(tmpl_a.templatable);
+  ASSERT_TRUE(tmpl_b.templatable);
+  EXPECT_EQ(tmpl_a.fingerprint, tmpl_b.fingerprint);
+  EXPECT_EQ(tmpl_a.fingerprint,
+            "# don't\nSELECT a FROM t WHERE s='?' AND b=0 # '\n");
+  ASSERT_EQ(tmpl_a.parameters.size(), 2U);
+  EXPECT_EQ(tmpl_a.parameters[0], Value(std::string("x")));
+  EXPECT_EQ(tmpl_a.parameters[1], Value(int64_t{5}));
+  ASSERT_EQ(tmpl_b.parameters.size(), 2U);
+  EXPECT_EQ(tmpl_b.parameters[0], Value(std::string("y")));
+  EXPECT_EQ(tmpl_b.parameters[1], Value(int64_t{6}));
 }
 
 }  // namespace

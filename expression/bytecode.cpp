@@ -687,77 +687,120 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
 
 namespace {
 
-int PredicateOrderCost(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const Schema& schema, int* tie_col_out) {
+int PredicateOrderCost(const Expression& expr, const Schema& schema,
+                       int* tie_col_out) {
   *tie_col_out = std::numeric_limits<int>::max();
-  if (!expr) {
-    return 100;
-  }
-  switch (expr->Type()) {
-    case TypeTag::kUnaryExp: {
-      const UnaryExpression& u = expr->AsUnaryExpression();
-      if (u.Op() == UnaryOperation::kIsNull ||
-          u.Op() == UnaryOperation::kIsNotNull) {
-        if (u.Child() && u.Child()->Type() == TypeTag::kColumnValue) {
-          *tie_col_out =
-              schema.Offset(u.Child()->AsColumnValue().GetColumnName());
-        }
-        return 1;
-      }
-      return PredicateOrderCost(u.Child(), schema, tie_col_out) + 1;
+  auto leaf_cost = [&](const Expression& node, int* tie_out) -> int {
+    if (!node) {
+      return 100;
     }
-    case TypeTag::kBinaryExp: {
-      const BinaryExpression& bin = expr->AsBinaryExpression();
-      if (bin.Op() == BinaryOperation::kLike ||
-          bin.Op() == BinaryOperation::kNotLike) {
-        return 25;
-      }
-      if (bin.Op() == BinaryOperation::kOr) {
-        int dummy_l = 0;
-        int dummy_r = 0;
-        return std::min(55,
-                        PredicateOrderCost(bin.Left(), schema, &dummy_l) +
-                            PredicateOrderCost(bin.Right(), schema, &dummy_r));
-      }
-      const ValueType lt = ValueTypeFor(bin.Left()->ResultType(schema));
-      const ValueType rt = ValueTypeFor(bin.Right()->ResultType(schema));
-      if (lt == ValueType::kInt64 || lt == ValueType::kDate ||
-          rt == ValueType::kInt64 || rt == ValueType::kDate) {
-        if (bin.Left()->Type() == TypeTag::kColumnValue) {
-          *tie_col_out =
-              schema.Offset(bin.Left()->AsColumnValue().GetColumnName());
-        } else if (bin.Right()->Type() == TypeTag::kColumnValue) {
-          *tie_col_out =
-              schema.Offset(bin.Right()->AsColumnValue().GetColumnName());
+    switch (node->Type()) {
+      case TypeTag::kBinaryExp: {
+        const BinaryExpression& bin = node->AsBinaryExpression();
+        if (bin.Op() == BinaryOperation::kLike ||
+            bin.Op() == BinaryOperation::kNotLike) {
+          return 25;
         }
-        return 2;
+        const ValueType lt = ValueTypeFor(bin.Left()->ResultType(schema));
+        const ValueType rt = ValueTypeFor(bin.Right()->ResultType(schema));
+        if (lt == ValueType::kInt64 || lt == ValueType::kDate ||
+            rt == ValueType::kInt64 || rt == ValueType::kDate) {
+          if (tie_out != nullptr) {
+            if (bin.Left()->Type() == TypeTag::kColumnValue) {
+              *tie_out =
+                  schema.Offset(bin.Left()->AsColumnValue().GetColumnName());
+            } else if (bin.Right()->Type() == TypeTag::kColumnValue) {
+              *tie_out =
+                  schema.Offset(bin.Right()->AsColumnValue().GetColumnName());
+            }
+          }
+          return 2;
+        }
+        if (lt == ValueType::kDouble || rt == ValueType::kDouble) {
+          return 3;
+        }
+        return 6;
       }
-      if (lt == ValueType::kDouble || rt == ValueType::kDouble) {
-        return 3;
-      }
-      return 6;
+      case TypeTag::kInExp:
+        return 8;
+      case TypeTag::kFunctionCallExp:
+        if (node->AsFunctionCallExpression().FuncName() == "regexp_contains") {
+          return 60;
+        }
+        return 30;
+      default:
+        return 10;
     }
-    case TypeTag::kInExp:
-      return 8;
-    case TypeTag::kFunctionCallExp:
-      if (expr->AsFunctionCallExpression().FuncName() == "regexp_contains") {
-        return 60;
+  };
+
+  Expression cur = expr;
+  int unary_cost = 0;
+  while (cur && cur->Type() == TypeTag::kUnaryExp) {
+    const UnaryExpression& u = cur->AsUnaryExpression();
+    if (u.Op() == UnaryOperation::kIsNull ||
+        u.Op() == UnaryOperation::kIsNotNull) {
+      if (u.Child() && u.Child()->Type() == TypeTag::kColumnValue) {
+        *tie_col_out =
+            schema.Offset(u.Child()->AsColumnValue().GetColumnName());
       }
-      return 30;
-    default:
-      return 10;
+      return unary_cost + 1;
+    }
+    ++unary_cost;
+    cur = u.Child();
   }
+
+  if (cur && cur->Type() == TypeTag::kBinaryExp &&
+      cur->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+    int or_cost = 0;
+    std::vector<Expression> stack;
+    stack.push_back(cur->AsBinaryExpression().Right());
+    stack.push_back(cur->AsBinaryExpression().Left());
+    while (!stack.empty() && or_cost < 55) {
+      Expression node = std::move(stack.back());
+      stack.pop_back();
+      bool is_null_check = false;
+      while (node && node->Type() == TypeTag::kUnaryExp) {
+        const UnaryExpression& u = node->AsUnaryExpression();
+        if (u.Op() == UnaryOperation::kIsNull ||
+            u.Op() == UnaryOperation::kIsNotNull) {
+          or_cost += 1;
+          is_null_check = true;
+          break;
+        }
+        or_cost += 1;
+        node = u.Child();
+      }
+      if (is_null_check) {
+        continue;
+      }
+      if (node && node->Type() == TypeTag::kBinaryExp &&
+          node->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+        stack.push_back(node->AsBinaryExpression().Right());
+        stack.push_back(node->AsBinaryExpression().Left());
+        continue;
+      }
+      or_cost += leaf_cost(node, nullptr);
+    }
+    return unary_cost + std::min(55, or_cost);
+  }
+
+  return unary_cost + leaf_cost(cur, tie_col_out);
 }
 
-void FlattenAndConjuncts(  // NOLINT(misc-no-recursion)
-    const Expression& expr, std::vector<Expression>* out) {
-  if (expr && expr->Type() == TypeTag::kBinaryExp &&
-      expr->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
-    FlattenAndConjuncts(expr->AsBinaryExpression().Left(), out);
-    FlattenAndConjuncts(expr->AsBinaryExpression().Right(), out);
-    return;
+void FlattenAndConjuncts(const Expression& expr, std::vector<Expression>* out) {
+  std::vector<Expression> stack;
+  stack.push_back(expr);
+  while (!stack.empty()) {
+    Expression cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur && cur->Type() == TypeTag::kBinaryExp &&
+        cur->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+      stack.push_back(cur->AsBinaryExpression().Right());
+      stack.push_back(cur->AsBinaryExpression().Left());
+      continue;
+    }
+    out->push_back(std::move(cur));
   }
-  out->push_back(expr);
 }
 
 // Lean proof: lean/TinylambOpt/SimdInRange.lean
@@ -3763,7 +3806,6 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
               break;
           }
           return true;
-
         };
         bool ok = false;
         if (!left.is_scalar && !right.is_scalar) {

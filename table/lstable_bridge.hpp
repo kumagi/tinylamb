@@ -848,6 +848,9 @@ struct LSTableStore {
     const std::vector<slot_t>* projection = nullptr,
     bool allow_block_lazy = false);
 
+// Assembles an LSTableStore view from `layout` and per-column cache entries.
+// When `projection` is non-null, only columns listed in `*projection` are
+// attached to the returned view (out-of-range column indices return nullptr).
 [[nodiscard]] std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
     uint64_t generation, size_t col_count,
     const std::shared_ptr<const LSTableBlockLayout>& layout,

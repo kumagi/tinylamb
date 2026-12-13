@@ -69,6 +69,10 @@ void ReleaseTlsSharedPageLatch(std::shared_mutex* page_lock) noexcept {
       return;
     }
   }
+  // Shared page latches are thread-affine and tracked in the acquiring
+  // thread's TLS. Reaching here means a latched shared PageRef was released or
+  // destroyed on a different thread than the one that acquired it.
+  assert(false && "PageRef shared latch released on non-acquiring thread");
 }
 
 }  // namespace
@@ -102,6 +106,8 @@ RowPage& PageRef::GetRowPage() {
 void PageRef::PageReleaseLatch() {
   if (exclusive_page_lock_.owns_lock()) {
     if (page_ != nullptr) {
+      assert(page_->IsExclusivelyOwnedByCurrentThread() &&
+             "PageRef exclusive latch released on non-acquiring thread");
       page_->ClearExclusiveOwner();
     }
     exclusive_page_lock_.unlock();

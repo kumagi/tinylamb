@@ -158,6 +158,7 @@ class Stack:
             self.ports['oracle'] = args.oracle_port
         self.log = None
         self.port_reservations = {}
+        self.containers = {}
 
     def reserve_port(self, name):
         """Hold a port bound until the matching server is about to start.
@@ -184,6 +185,30 @@ class Stack:
         if probe is not None:
             probe.close()
 
+    def _assert_engine_alive(self, engine):
+        if engine == 'tinylamb':
+            if self.process is not None and self.process.poll() is not None:
+                raise RuntimeError(
+                    f"tinylamb server exited during startup (rc={self.process.returncode})"
+                )
+        elif engine == 'duckdb':
+            proc = getattr(self.duckdb, 'process', None)
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"duckdb server exited during startup (rc={proc.returncode})"
+                )
+        elif engine in self.containers:
+            cname = self.containers[engine]
+            res = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", cname],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0 or res.stdout.strip() != "true":
+                raise RuntimeError(
+                    f"{engine} container {cname} is not running "
+                    f"(rc={res.returncode}, state={res.stdout.strip()!r})"
+                )
+
     def start(self):
         a = self.args
         cache_mib = getattr(a, 'data_cache_mib', 512)
@@ -205,6 +230,7 @@ class Stack:
               "--skip-log-bin", "--max-connections=128"]),
         ]:
             self.names.append(name)
+            self.containers[engine] = name
             self.release_port(engine)
             invocation = ["docker", "run", "-d", "--name", name, *common, *env, image, *settings]
             append_json(self.output / "commands.jsonl", {"argv": invocation})
@@ -231,6 +257,7 @@ class Stack:
             from oracle_support import Container
             self.oracle = Container(a, self.work, lambda argv: append_json(self.output / "commands.jsonl", {"argv": argv}))
             self.names.append(self.oracle.name)
+            self.containers['oracle'] = self.oracle.name
             self.release_port('oracle')
             self.oracle.start()
         if getattr(a, 'include_duckdb', False):
@@ -242,12 +269,15 @@ class Stack:
             deadline = time.monotonic() + 120
             first_failure = True
             while True:
+                self._assert_engine_alive(engine)
                 try:
                     client = Client(engine, self.ports)
                     client.execute("SELECT 1")
                     client.close()
+                    self._assert_engine_alive(engine)
                     break
                 except Exception as error:
+                    self._assert_engine_alive(engine)
                     if first_failure:
                         print(f"waiting for {engine}: {error}", flush=True)
                         first_failure = False

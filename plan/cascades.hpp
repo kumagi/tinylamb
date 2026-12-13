@@ -695,6 +695,8 @@ struct RuleContext {
   std::unordered_map<std::string, std::vector<NamedExpression>>
       scan_projections;
   const ImplementationRuleSet* implementation_rules{nullptr};
+  bool enable_robust_selection{false};
+  double max_nominal_regret_overhead{0.25};
 
   static const RuleContext& Empty();
 };
@@ -773,6 +775,10 @@ struct PlanAlternative {
   std::string rule_name{};
   PhysicalProperties required_properties{};
   PhysicalProperties provided_properties{};
+  std::string cardinality_provenance{};
+  double scenario_low_rows{-1.0};
+  double scenario_high_rows{-1.0};
+  double variable_cost_per_output_row{0.0};
 };
 
 void AttachPlanExplainInfo(PlanAlternative& alternative,

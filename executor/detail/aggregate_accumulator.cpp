@@ -76,53 +76,14 @@ bool ContainsAggregate(  // NOLINT(misc-no-recursion)
   if (!expression) {
     return false;
   }
-  switch (expression->Type()) {
-    case TypeTag::kAggregateExp:
-      return true;
-    case TypeTag::kBinaryExp:
-      return ContainsAggregate(expression->AsBinaryExpression().Left()) ||
-             ContainsAggregate(expression->AsBinaryExpression().Right());
-    case TypeTag::kUnaryExp:
-      return ContainsAggregate(expression->AsUnaryExpression().Child());
-    case TypeTag::kInExp: {
-      const auto& value = expression->AsInExpression();
-      if (ContainsAggregate(value.child_)) {
-        return true;
-      }
-      return std::ranges::any_of(
-          value.list_,
-          [](const Expression& item) {  // NOLINT(misc-no-recursion)
-            return ContainsAggregate(item);
-          });
-    }
-    case TypeTag::kCaseExp: {
-      const auto& value = expression->AsCaseExpression();
-      for (const auto& [condition, result] : value.when_clauses_) {
-        if (ContainsAggregate(condition) || ContainsAggregate(result)) {
-          return true;
-        }
-      }
-      return ContainsAggregate(value.else_clause_);
-    }
-    case TypeTag::kFunctionCallExp:
-      for (const Expression& argument :
-           expression->AsFunctionCallExpression().Args()) {
-        if (ContainsAggregate(argument)) {
-          return true;
-        }
-      }
-      return false;
-    case TypeTag::kCastExp:
-      return ContainsAggregate(expression->AsCastExpression().Child());
-    case TypeTag::kArrayExp:
-      return std::ranges::any_of(
-          expression->AsArrayExpression().Elements(),
-          [](const Expression& element) {  // NOLINT(misc-no-recursion)
-            return ContainsAggregate(element);
-          });
-    default:
-      return false;
+  if (expression->Type() == TypeTag::kAggregateExp) {
+    return true;
   }
+  return std::ranges::any_of(
+      ExpressionChildren(expression),
+      [](const Expression& child) {  // NOLINT(misc-no-recursion)
+        return ContainsAggregate(child);
+      });
 }
 
 void CollectAggregates(  // NOLINT(misc-no-recursion)
@@ -1202,7 +1163,11 @@ bool DecodeSketch(std::string_view bytes, int* typecode, int64_t* precision,
   *typecode = static_cast<unsigned char>(raw[5]);
   *precision = static_cast<int64_t>(ReadU64(raw, 6));
   const uint64_t count = ReadU64(raw, 14);
-  size_t pos = 22;
+  const uint64_t max_possible_entries = (raw.size() - kHeader) / 4;
+  if (count > max_possible_entries) {
+    return false;
+  }
+  size_t pos = kHeader;
   entries->clear();
   entries->reserve(static_cast<size_t>(std::min<uint64_t>(count, 1U << 20)));
   for (uint64_t i = 0; i < count; ++i) {

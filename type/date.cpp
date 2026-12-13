@@ -13,6 +13,30 @@
 
 namespace tinylamb {
 
+namespace {
+
+bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    const unsigned char ca = static_cast<unsigned char>(a[i]);
+    const unsigned char cb = static_cast<unsigned char>(b[i]);
+    const unsigned char la = (ca >= 'A' && ca <= 'Z')
+                                 ? static_cast<unsigned char>(ca + ('a' - 'A'))
+                                 : ca;
+    const unsigned char lb = (cb >= 'A' && cb <= 'Z')
+                                 ? static_cast<unsigned char>(cb + ('a' - 'A'))
+                                 : cb;
+    if (la != lb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 StatusOr<int> TryTimeZoneOffsetAtLocalTime(std::string_view zone, int year,
                                            unsigned month, unsigned day,
                                            int hour, int minute, int second,
@@ -24,14 +48,15 @@ StatusOr<int> TryTimeZoneOffsetAtLocalTime(std::string_view zone, int year,
   if (zone.empty()) {
     return invalid();
   }
-  if (zone == "UTC" || zone == "GMT" || zone == "utc" || zone == "gmt" ||
-      zone == "Z" || zone == "z" || zone == "Etc/Greenwich" ||
-      zone == "Etc/UTC" || zone == "Etc/GMT") {
+  if (AsciiEqualsIgnoreCase(zone, "utc") ||
+      AsciiEqualsIgnoreCase(zone, "gmt") || AsciiEqualsIgnoreCase(zone, "z") ||
+      zone == "Etc/Greenwich" || zone == "Etc/UTC" || zone == "Etc/GMT") {
     return 0;
   }
   std::string_view offset = zone;
-  if (offset.starts_with("UTC+") || offset.starts_with("UTC-") ||
-      offset.starts_with("GMT+") || offset.starts_with("GMT-")) {
+  if (offset.size() >= 4 && (offset[3] == '+' || offset[3] == '-') &&
+      (AsciiEqualsIgnoreCase(offset.substr(0, 3), "utc") ||
+       AsciiEqualsIgnoreCase(offset.substr(0, 3), "gmt"))) {
     offset.remove_prefix(3);
   }
   if (offset.front() == '+' || offset.front() == '-') {

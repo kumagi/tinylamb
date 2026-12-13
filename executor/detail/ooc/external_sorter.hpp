@@ -171,6 +171,7 @@ class ExternalSorter {
   std::unique_ptr<LoserMerge> final_merge_;  // stream-idx loser tree
   std::vector<Row> next_chunk_pushback_;
   size_t next_chunk_pushback_idx_{0};
+  std::optional<Row> next_chunk_pushback_tail_;
 
   size_t in_mem_cursor_{0};
   uint64_t total_rows_{0};

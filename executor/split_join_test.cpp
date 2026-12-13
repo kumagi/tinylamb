@@ -1,4 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "executor/detail/split_join.hpp"
+
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -13,7 +15,6 @@
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
-#include "executor/detail/split_join.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 
@@ -85,8 +86,8 @@ TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
       r_vals += ", (0, 0, " + std::to_string(1000 + i) + ")";
     }
     for (int i = 1; i <= 120; ++i) {
-      r_vals += ", (" + std::to_string(i) + ", 0, " + std::to_string(i * 10) +
-                ")";
+      r_vals +=
+          ", (" + std::to_string(i) + ", 0, " + std::to_string(i * 10) + ")";
     }
     for (int i = 500; i < 520; ++i) {
       r_vals += ", (" + std::to_string(i) + ", " + std::to_string(i) + ", " +
@@ -101,8 +102,8 @@ TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
       s_vals += ", (0, 1001, 'hh_" + std::to_string(i) + "')";
     }
     for (int i = 1; i <= 120; ++i) {
-      s_vals += ", (0, " + std::to_string(i) + ", 'hub_" + std::to_string(i) +
-                "')";
+      s_vals +=
+          ", (0, " + std::to_string(i) + ", 'hub_" + std::to_string(i) + "')";
     }
     for (int i = 500; i < 520; ++i) {
       s_vals += ", (" + std::to_string(i) + ", " + std::to_string(i) +
@@ -112,8 +113,9 @@ TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
     Exec(s_vals);
   }
   {
-    std::string t_vals = "INSERT INTO t VALUES (1, 1, 1.5), (50, 50, 2.5), "
-                         "(120, 120, 3.5)";
+    std::string t_vals =
+        "INSERT INTO t VALUES (1, 1, 1.5), (50, 50, 2.5), "
+        "(120, 120, 3.5)";
     for (int i = 1; i <= 20; ++i) {
       t_vals += ", (1001, 0, 0.25)";
     }
@@ -147,7 +149,8 @@ TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
   }
 
   ASSERT_EQ(split_rows.size(), baseline_rows.size());
-  EXPECT_EQ(split_rows.size(), 8023U);  // 20*20*20 (0,0,1001) + 3 hub + 20 light
+  EXPECT_EQ(split_rows.size(),
+            8023U);  // 20*20*20 (0,0,1001) + 3 hub + 20 light
   for (size_t i = 0; i < split_rows.size(); ++i) {
     EXPECT_EQ(split_rows[i], baseline_rows[i]) << "Mismatch at row " << i;
   }
@@ -269,7 +272,8 @@ TEST_F(SplitJoinTest, SkewedManyToManyBinaryJoinCsrParity) {
 }
 
 TEST_F(SplitJoinTest, TriangleMicrobenchmark) {
-  // 500x500 hub skew -> 250,000 pairwise R ⋈ S intermediates vs 5 real triangles.
+  // 500x500 hub skew -> 250,000 pairwise R ⋈ S intermediates vs 5 real
+  // triangles.
   Exec("CREATE TABLE br (a BIGINT, b BIGINT)");
   Exec("CREATE TABLE bs (b BIGINT, c BIGINT)");
   Exec("CREATE TABLE bt (c BIGINT, a BIGINT)");
@@ -283,8 +287,9 @@ TEST_F(SplitJoinTest, TriangleMicrobenchmark) {
     }
     Exec(r_sql);
     Exec(s_sql);
-    Exec("INSERT INTO bt VALUES (1, 1), (100, 100), (250, 250), (400, 400), "
-         "(500, 500)");
+    Exec(
+        "INSERT INTO bt VALUES (1, 1), (100, 100), (250, 250), (400, 400), "
+        "(500, 500)");
   }
 
   const std::string sql =
@@ -428,6 +433,68 @@ TEST_F(SplitJoinTest, PerSplitChainJoinSymmetricSkewParityAndMicrobench) {
   for (size_t i = 0; i < per_split_rows.size(); ++i) {
     EXPECT_EQ(per_split_rows[i], mono_rows[i]) << "Mismatch at row " << i;
   }
+}
+
+TEST_F(SplitJoinTest, CyclicTriangleDoesNotMatchSignedMinusOneWithUint64Max) {
+  Exec("CREATE TABLE su_r (a INT64, b INT64)");
+  Exec("CREATE TABLE su_s (b INT64, c INT64)");
+  Exec("CREATE TABLE su_t (c INT64, a INT64)");
+  Exec("INSERT INTO su_r VALUES (-1, 1), (2, 2)");
+  Exec("INSERT INTO su_s VALUES (1, 10), (2, 20)");
+  Exec("INSERT INTO su_t VALUES (10, -1), (20, 2)");
+  const std::string sql =
+      "SELECT r.a, s.b, t.c "
+      "FROM (SELECT CASE WHEN a = -1 THEN CAST(18446744073709551615 AS UINT64) "
+      "                  ELSE CAST(a AS UINT64) END AS a, b FROM su_r) r "
+      "JOIN su_s s ON r.b = s.b "
+      "JOIN su_t t ON s.c = t.c AND r.a = t.a "
+      "ORDER BY s.b";
+
+  const auto rows = QueryRows(sql);
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][1], Value(int64_t{2}));
+  EXPECT_EQ(rows[0][2], Value(int64_t{20}));
+}
+
+TEST_F(SplitJoinTest, RejectsAmbiguousUnqualifiedColumnPairing) {
+  auto make_rel = [](const std::string& name) {
+    relational_detail::Relation rel;
+    rel.schema = Schema(
+        name, {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+    for (int64_t i = 0; i < 40; ++i) {
+      rel.AddRow(Row({Value(i), Value(i + 100)}));
+    }
+    return rel;
+  };
+  std::vector<relational_detail::Relation> relations;
+  relations.push_back(make_rel("r"));
+  relations.push_back(make_rel("s"));
+  relations.push_back(make_rel("t"));
+  std::vector<uint8_t> absorbed(3, 0);
+  const Expression eq_xy = BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp(ColumnName("y")));
+  std::vector<relational_detail::PredicateInfo> predicates{
+      {.expression = eq_xy, .sources = {0, 1}},
+      {.expression = eq_xy, .sources = {1, 2}},
+      {.expression = eq_xy, .sources = {0, 2}},
+  };
+  std::vector<Expression> residual{eq_xy, eq_xy, eq_xy};
+  TransactionContext ctx = db_->BeginReadOnlyContext();
+
+  const auto cyclic = relational_detail::TryCyclicSplitJoin(
+      ctx, relations, absorbed, predicates, residual,
+      /*all_inner_equi_sources=*/true, /*non_absorbed_count=*/3);
+  const auto chain = relational_detail::TryPerSplitChainJoin(
+      ctx, relations, absorbed, predicates, residual,
+      /*all_inner_equi_sources=*/true, /*non_absorbed_count=*/3);
+
+  ASSERT_TRUE(cyclic.HasValue());
+  EXPECT_FALSE(cyclic.Value().has_value());
+  ASSERT_TRUE(chain.HasValue());
+  EXPECT_FALSE(chain.Value().has_value());
+  EXPECT_EQ(residual.size(), 3U);
 }
 
 }  // namespace

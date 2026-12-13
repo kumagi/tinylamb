@@ -51,6 +51,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -391,8 +392,16 @@ void CountStatementTablesImpl(  // NOLINT(misc-no-recursion)
     visible_ctes.insert(name);
   }
   for (const auto& [name, query] : statement.WithQueries()) {
-    (void)name;
-    CountStatementTablesImpl(*query, counts, visible_ctes);
+    if (query == nullptr) {
+      continue;
+    }
+    if (!statement.IsRecursiveWith(name) && !inherited_ctes.contains(name)) {
+      std::unordered_set<std::string> body_ctes = visible_ctes;
+      body_ctes.erase(name);
+      CountStatementTablesImpl(*query, counts, body_ctes);
+    } else {
+      CountStatementTablesImpl(*query, counts, visible_ctes);
+    }
   }
   for (const SelectSource& source : statement.Sources()) {
     if (source.query) {
@@ -2516,15 +2525,14 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         StatementUsesOnlyScopes(context, *statement.Sources()[0].query, {},
                                 ctes);
     if (statement.Sources().empty() ||
-        std::ranges::any_of(statement.Sources(),
-                            [allow_derived_unnest](const SelectSource& source) {
-                              return (!allow_derived_unnest &&
-                                      source.query != nullptr) ||
-                                     source.unnest != nullptr ||
-                                     source.is_lateral ||
-                                     source.sample.has_value() ||
-                                     source.vector_search.has_value();
-                            }) ||
+        std::ranges::any_of(
+            statement.Sources(),
+            [allow_derived_unnest](const SelectSource& source) {
+              return (!allow_derived_unnest && source.query != nullptr) ||
+                     source.unnest != nullptr || source.is_lateral ||
+                     source.sample.has_value() ||
+                     source.vector_search.has_value();
+            }) ||
         !statement.UnionAll().empty() ||
         statement.GetSetOperationTree() != nullptr || statement.Qualify() ||
         HasWindowFunctions(statement) ||
@@ -2943,8 +2951,11 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         // BuildInput already evaluated join_condition against the first outer
         // row's scope; if it references an outer column, this materialized
         // source cannot be reused across different outer rows.
-        for (const ColumnName& column : src.join_condition->TouchedColumns()) {
-          if (column.name != "*" && !LocalColumnOffset(source.schema, column)) {
+        std::unordered_set<ColumnName> join_columns;
+        CollectExpressionColumns(src.join_condition, &join_columns);
+        for (const ColumnName& column : join_columns) {
+          if (column.name != "*" && !LocalColumnOffset(source.schema, column) &&
+              TryLookup(column, outer).HasValue()) {
             return std::nullopt;
           }
         }
@@ -2958,10 +2969,16 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       correlated_expressions.push_back(item.expression);
     }
     correlated_expressions.insert(correlated_expressions.end(),
+                                  statement.DistinctOn().begin(),
+                                  statement.DistinctOn().end());
+    correlated_expressions.insert(correlated_expressions.end(),
                                   statement.GroupBy().begin(),
                                   statement.GroupBy().end());
     if (statement.Having()) {
       correlated_expressions.push_back(statement.Having());
+    }
+    if (statement.Qualify()) {
+      correlated_expressions.push_back(statement.Qualify());
     }
     for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
       correlated_expressions.push_back(term.expression);
@@ -2970,11 +2987,16 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       if (!expression) {
         continue;
       }
-      for (const ColumnName& column : expression->TouchedColumns()) {
+      std::unordered_set<ColumnName> expr_columns;
+      CollectExpressionColumns(expression, &expr_columns);
+      for (const ColumnName& column : expr_columns) {
         if (column.name == "*") {
           continue;
         }
         if (LocalColumnOffset(source.schema, column)) {
+          continue;
+        }
+        if (!TryLookup(column, outer).HasValue()) {
           continue;
         }
         if (std::ranges::find(created->cache_outer_columns, column) ==
@@ -3116,11 +3138,14 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       if (!expression) {
         return;
       }
-      for (const ColumnName& column : expression->TouchedColumns()) {
+      std::unordered_set<ColumnName> cols;
+      CollectExpressionColumns(expression, &cols);
+      for (const ColumnName& column : cols) {
         if (column.name == "*") {
           continue;
         }
-        if (!LocalColumnOffset(source.schema, column)) {
+        if (!LocalColumnOffset(source.schema, column) &&
+            TryLookup(column, outer).HasValue()) {
           references_outer = true;
         }
       }
@@ -3128,8 +3153,11 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     for (const Expression& predicate : local_predicates) {
       bool predicate_references_outer = false;
       if (predicate) {
-        for (const ColumnName& column : predicate->TouchedColumns()) {
-          if (column.name != "*" && !LocalColumnOffset(source.schema, column)) {
+        std::unordered_set<ColumnName> cols;
+        CollectExpressionColumns(predicate, &cols);
+        for (const ColumnName& column : cols) {
+          if (column.name != "*" && !LocalColumnOffset(source.schema, column) &&
+              TryLookup(column, outer).HasValue()) {
             predicate_references_outer = true;
             break;
           }
@@ -3147,6 +3175,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         check(item.expression);
       }
       check(statement.Having());
+      check(statement.Qualify());
       for (const auto& term : statement.OrderBy()) {
         check(term.expression);
       }
@@ -4212,8 +4241,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       }
       created->exists_key_set = true;
     } else if (!generalized_residual_unnest && quantified_probe != nullptr &&
-               quantified_answer != nullptr &&
-               !exists_only &&
+               quantified_answer != nullptr && !exists_only &&
                !SubqueryEnvDisabled(
                    "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY") &&
                !aggregate_only &&
@@ -4293,8 +4321,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       created->quantified_value_type = proj_type;
       created->has_quantified_int_summaries = true;
     } else if (!generalized_residual_unnest && scalar_answer != nullptr &&
-               scalar_error != nullptr &&
-               !exists_only && quantified_probe == nullptr &&
+               scalar_error != nullptr && !exists_only &&
+               quantified_probe == nullptr &&
                !SubqueryEnvDisabled("TINYLAMB_DISABLE_DEMAND_SCALAR") &&
                !aggregate_only &&
                std::ranges::all_of(
@@ -5103,6 +5131,52 @@ bool ExpressionUsesOnlyScopes(  // NOLINT(misc-no-recursion)
     return ExpressionUsesOnlyScopes(context, query.Test(), sources, ctes) &&
            StatementUsesOnlyScopes(context, *query.Query(), sources, ctes);
   }
+  if (expression->Type() == TypeTag::kAggregateExp) {
+    const AggregateExpression& agg = expression->AsAggregateExpression();
+    if (!ExpressionUsesOnlyScopes(context, agg.Child(), sources, ctes) ||
+        !ExpressionUsesOnlyScopes(context, agg.WhereFilter(), sources, ctes) ||
+        !ExpressionUsesOnlyScopes(context, agg.HavingCondition(), sources,
+                                  ctes) ||
+        !ExpressionUsesOnlyScopes(context, agg.SecondaryArg(), sources, ctes)) {
+      return false;
+    }
+    for (const Expression& arg : agg.TrailingArgs()) {
+      if (!ExpressionUsesOnlyScopes(context, arg, sources, ctes)) {
+        return false;
+      }
+    }
+    for (const auto& term : agg.InnerOrderBy()) {
+      if (!ExpressionUsesOnlyScopes(context, term.expression, sources, ctes)) {
+        return false;
+      }
+    }
+    for (const Expression& key : agg.InnerGroupBy()) {
+      if (!ExpressionUsesOnlyScopes(context, key, sources, ctes)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (expression->Type() == TypeTag::kLambdaExp) {
+    const LambdaExpression& lambda = expression->AsLambdaExpression();
+    std::vector<Relation> extended_sources;
+    extended_sources.reserve(sources.size() + 1);
+    for (const Relation& src : sources) {
+      Relation schema_only;
+      schema_only.schema = src.schema;
+      extended_sources.push_back(std::move(schema_only));
+    }
+    std::vector<Column> param_columns;
+    param_columns.reserve(lambda.Parameters().size());
+    for (const std::string& param : lambda.Parameters()) {
+      param_columns.emplace_back(param, ValueType::kNull);
+    }
+    Relation param_scope;
+    param_scope.schema = Schema("", std::move(param_columns));
+    extended_sources.push_back(std::move(param_scope));
+    return ExpressionUsesOnlyScopes(context, lambda.Body(), extended_sources,
+                                    ctes);
+  }
   return std::ranges::all_of(
       ExpressionChildren(expression),
       [&](const Expression& child) {  // NOLINT(misc-no-recursion)
@@ -5113,6 +5187,9 @@ bool ExpressionUsesOnlyScopes(  // NOLINT(misc-no-recursion)
 bool StatementUsesOnlyScopes(  // NOLINT(misc-no-recursion)
     TransactionContext& context, const SelectStatement& statement,
     const std::vector<Relation>& outer_sources, const CteMap& ctes) {
+  if (!statement.WithQueries().empty()) {
+    return false;
+  }
   std::vector<Relation> scopes;
   scopes.reserve(outer_sources.size());
   for (const Relation& source : outer_sources) {
@@ -5184,11 +5261,32 @@ bool StatementUsesOnlyScopes(  // NOLINT(misc-no-recursion)
   for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
     expressions.push_back(term.expression);
   }
-  return std::ranges::all_of(
-      expressions,
-      [&](const Expression& expression) {  // NOLINT(misc-no-recursion)
-        return ExpressionUsesOnlyScopes(context, expression, scopes, ctes);
-      });
+  if (!std::ranges::all_of(
+          expressions,
+          [&](const Expression& expression) {  // NOLINT(misc-no-recursion)
+            return ExpressionUsesOnlyScopes(context, expression, scopes, ctes);
+          })) {
+    return false;
+  }
+  for (const auto& branch : statement.UnionAll()) {
+    if (branch != nullptr && branch.get() != &statement &&
+        !StatementUsesOnlyScopes(context, *branch, outer_sources, ctes)) {
+      return false;
+    }
+  }
+  if (const auto& tree = statement.GetSetOperationTree(); tree != nullptr) {
+    if (tree->first != nullptr && tree->first.get() != &statement &&
+        !StatementUsesOnlyScopes(context, *tree->first, outer_sources, ctes)) {
+      return false;
+    }
+    for (const auto& branch : tree->branches) {
+      if (branch != nullptr && branch.get() != &statement &&
+          !StatementUsesOnlyScopes(context, *branch, outer_sources, ctes)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool ExpressionsAreLocal(TransactionContext& context,

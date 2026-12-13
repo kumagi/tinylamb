@@ -17,6 +17,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/decision_trace.hpp"
+#include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -183,7 +185,8 @@ TEST(RptDynamicExecutionTest, MicrobenchmarkStaticRptVsDynamicRptPlus) {
       "  Dynamic RPT+: time=%.2f ms, probes=%llu (saved=%llu, aborted=%zu), "
       "surviving=%zu\n"
       "  Speedup=%.2fx, probe_reduction=%.2fx\n",
-      static_ms, static_cast<unsigned long long>(static_res.probe_checks_performed),
+      static_ms,
+      static_cast<unsigned long long>(static_res.probe_checks_performed),
       static_res.surviving_rows[0].size(), dyn_ms,
       static_cast<unsigned long long>(dyn_res.probe_checks_performed),
       static_cast<unsigned long long>(dyn_res.probe_checks_saved),
@@ -258,8 +261,8 @@ TEST(RptDynamicExecutionTest, RuntimeFilterGroupDynamicBypassAndRealSqlParity) {
     ASSIGN_OR_ASSERT_FAIL(Table, d_sel, db->GetTable(ctx, "d_sel"));
     for (int64_t i = 0; i < 6000; ++i) {
       ASSERT_SUCCESS(
-          fact.Insert(ctx.txn_, Row({Value(i % 1000), Value(i % 1000),
-                                     Value(i % 17)}))
+          fact.Insert(ctx.txn_,
+                      Row({Value(i % 1000), Value(i % 1000), Value(i % 17)}))
               .GetStatus());
     }
     for (int64_t k = 0; k < 950; ++k) {
@@ -305,6 +308,209 @@ TEST(RptDynamicExecutionTest, RuntimeFilterGroupDynamicBypassAndRealSqlParity) {
     ASSERT_EQ(rows.size(), 1U);
     EXPECT_EQ(rows[0][0].value.int_value, expected_cnt);
     EXPECT_EQ(rows[0][1].value.int_value, expected_sum);
+  }
+
+  db->DeleteAll();
+}
+
+TEST(RptDynamicExecutionTest,
+     BlockHysteresisRecoversOnClusteredPrefixThenNonMatchingTail) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 50; ++k) {
+    builder.Observe(k);
+  }
+  auto rf = builder.Build();
+  ASSERT_NE(rf, nullptr);
+
+  PlanDecisionTrace trace;
+  rf->EnableDynamicBypass(/*sample_window=*/256,
+                          /*max_useful_pass_rate=*/0.80,
+                          /*reengage_pass_rate=*/0.60,
+                          /*cooldown_blocks=*/3);
+
+  // Prefix block (256 rows): 96% matching keys -> transitions to kBypassed.
+  for (int64_t i = 0; i < 256; ++i) {
+    const int64_t key = (i % 25 == 0) ? 999 : (i % 50);
+    const bool rej = rf->Reject(key);
+    if (key < 50) {
+      ASSERT_FALSE(rej);
+    }
+  }
+  EXPECT_TRUE(rf->IsDynamicallyBypassed());
+  EXPECT_EQ(rf->AdaptiveTransitionCount(), 1U);
+
+  // Cooldown (3 * 256 = 768 bypassed rows) + 1 resample block (256 rows) +
+  // 2048 tail rows where 0% of keys match (key = 5000 + i).
+  size_t tail_rejected = 0;
+  for (int64_t i = 0; i < (3 * 256) + 256 + 2048; ++i) {
+    if (rf->Reject(5000 + i)) {
+      ++tail_rejected;
+    }
+  }
+
+  EXPECT_FALSE(rf->IsDynamicallyBypassed());
+  EXPECT_EQ(rf->CurrentAdaptiveMode(),
+            RuntimeFilterGroup::AdaptiveMode::kActive);
+  EXPECT_EQ(rf->AdaptiveTransitionCount(), 2U);
+  EXPECT_GE(tail_rejected, 2048U);
+  ASSERT_GE(trace.Filters().size(), 2U);
+  EXPECT_EQ(trace.Filters()[0].outcome, "bypassed");
+  EXPECT_EQ(trace.Filters()[1].outcome, "reengaged");
+
+  // Also verify ExecuteDynamicRpt recovers on a clustered matching prefix
+  // followed by a non-matching tail.
+  constexpr size_t kPrefix = 2048;
+  constexpr size_t kTail = 30000;
+  RptRelationColumnar fact;
+  fact.num_rows = kPrefix + kTail;
+  fact.key_columns.resize(1);
+  fact.key_columns[0].resize(fact.num_rows);
+  for (size_t i = 0; i < kPrefix; ++i) {
+    fact.key_columns[0][i] = i % 50;
+  }
+  for (size_t i = kPrefix; i < fact.num_rows; ++i) {
+    fact.key_columns[0][i] = 100000 + i;
+  }
+  RptRelationColumnar dim;
+  dim.num_rows = 50;
+  dim.key_columns.resize(1);
+  for (uint64_t k = 0; k < 50; ++k) {
+    dim.key_columns[0].push_back(k);
+  }
+
+  const std::vector<RptGraphNode> nodes = {
+      {fact.num_rows, false, true, true},
+      {dim.num_rows, true, true, true},
+  };
+  const std::vector<RptGraphEdge> edges = {
+      {0, 1, {0}, {0}, {ValueType::kInt64}, false, false, false, false},
+  };
+  RptGraphSolveOptions solve_opts;
+  solve_opts.enable_backward = false;
+  const auto plan = SolveRptTransferGraph(nodes, edges, solve_opts);
+
+  RptDynamicOptions dyn_opts;
+  dyn_opts.probe_sample_rows = 1024;
+  dyn_opts.cooldown_blocks = 3;
+  const auto dyn_res = ExecuteDynamicRpt({fact, dim}, plan, dyn_opts);
+
+  EXPECT_EQ(dyn_res.filters_aborted_unselective, 1U);
+  EXPECT_GE(dyn_res.filters_reengaged, 1U);
+  EXPECT_LT(dyn_res.surviving_rows[0].size(), 8000U);
+  for (size_t i = 0; i < kPrefix; ++i) {
+    ASSERT_LT(dyn_res.surviving_rows[0][i], kPrefix);
+  }
+}
+
+TEST(RptDynamicExecutionTest,
+     BlockHysteresisBypassesMatchingTailAndAvoidsDeadBandThrashing) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 100; ++k) {
+    builder.Observe(k);
+  }
+  auto rf = builder.Build();
+  ASSERT_NE(rf, nullptr);
+  rf->EnableDynamicBypass(/*sample_window=*/256,
+                          /*max_useful_pass_rate=*/0.80,
+                          /*reengage_pass_rate=*/0.60,
+                          /*cooldown_blocks=*/3);
+
+  // 1. Selective prefix (10% pass) -> stays kActive; then 100%-matching tail ->
+  // transitions kActive -> kBypassed at block boundary.
+  EXPECT_EQ(rf->ObserveBlockBoundary(/*block_probed=*/256, /*block_passed=*/25,
+                                     /*remaining_rows=*/4096),
+            RuntimeFilterGroup::AdaptiveMode::kActive);
+  EXPECT_EQ(rf->AdaptiveTransitionCount(), 0U);
+
+  EXPECT_EQ(rf->ObserveBlockBoundary(/*block_probed=*/256, /*block_passed=*/256,
+                                     /*remaining_rows=*/4096),
+            RuntimeFilterGroup::AdaptiveMode::kBypassed);
+  EXPECT_EQ(rf->AdaptiveTransitionCount(), 1U);
+
+  // 2. Noisy 70%..78% dead-band stream: once active, never oscillates to
+  // bypassed; once bypassed, never oscillates back to active.
+  auto active_band_rf = builder.Build();
+  active_band_rf->EnableDynamicBypass(256, 0.80, 0.60, 2);
+  for (int blk = 0; blk < 20; ++blk) {
+    const size_t passed = (blk % 2 == 0) ? 180 : 199;  // 70.3% .. 77.7%
+    EXPECT_EQ(active_band_rf->ObserveBlockBoundary(256, passed, 4096),
+              RuntimeFilterGroup::AdaptiveMode::kActive);
+  }
+  EXPECT_EQ(active_band_rf->AdaptiveTransitionCount(), 0U);
+
+  auto bypassed_band_rf = builder.Build();
+  bypassed_band_rf->EnableDynamicBypass(256, 0.80, 0.60, 2);
+  EXPECT_EQ(bypassed_band_rf->ObserveBlockBoundary(256, 240, 8192),
+            RuntimeFilterGroup::AdaptiveMode::kBypassed);
+  ASSERT_EQ(bypassed_band_rf->AdaptiveTransitionCount(), 1U);
+  for (int blk = 0; blk < 18; ++blk) {
+    if (bypassed_band_rf->CurrentAdaptiveMode() ==
+        RuntimeFilterGroup::AdaptiveMode::kBypassed) {
+      (void)bypassed_band_rf->ObserveBlockBoundary(256, 0, 8192);
+    } else {
+      // 72% pass rate is inside [60%, 80%] dead-band -> returns to kBypassed.
+      EXPECT_EQ(bypassed_band_rf->ObserveBlockBoundary(256, 185, 8192),
+                RuntimeFilterGroup::AdaptiveMode::kBypassed);
+    }
+  }
+  EXPECT_EQ(bypassed_band_rf->AdaptiveTransitionCount(), 1U);
+}
+
+TEST(RptDynamicExecutionTest, EarlyCursorCloseAndEmptyInputsStaySafe) {
+  const std::string db_path = "rpt_early_close-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(db_path).MoveValue();
+  SqlEngine engine(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    auto exec_stmt = [&](const std::string& stmt_sql) {
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, engine.Execute(ctx, stmt_sql));
+      qr.Drain();
+      ASSERT_SUCCESS(qr.GetStatus());
+    };
+    exec_stmt("CREATE TABLE probe_t(k INT64, v INT64)");
+    exec_stmt("CREATE TABLE build_t(k INT64, w INT64)");
+    exec_stmt("CREATE TABLE empty_t(k INT64, w INT64)");
+
+    std::string ins_probe = "INSERT INTO probe_t VALUES ";
+    for (int64_t i = 0; i < 400; ++i) {
+      if (i > 0) {
+        ins_probe += ", ";
+      }
+      ins_probe +=
+          "(" + std::to_string(i % 40) + ", " + std::to_string(i) + ")";
+    }
+    exec_stmt(ins_probe);
+    exec_stmt(
+        "INSERT INTO build_t VALUES (0, 10), (1, 10), (2, 10), (3, 10), "
+        "(4, 10)");
+    exec_stmt("ANALYZE");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    // Early cursor close: pull a single row via QueryResult::Next and destroy
+    // the live streaming cursor before exhausting the join probe.
+    {
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryResult, partial_res,
+          engine.Execute(rctx,
+                         "SELECT probe_t.v FROM probe_t JOIN build_t "
+                         "ON probe_t.k = build_t.k"));
+      Row first_row;
+      EXPECT_TRUE(partial_res.Next(&first_row));
+      ASSERT_SUCCESS(partial_res.GetStatus());
+    }
+
+    // Empty build table short-circuits cleanly to 0 rows.
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, empty_res,
+        engine.Execute(rctx,
+                       "SELECT probe_t.v FROM probe_t JOIN empty_t "
+                       "ON probe_t.k = empty_t.k"));
+    const std::vector<Row> empty_rows = empty_res.Collect();
+    ASSERT_SUCCESS(empty_res.GetStatus());
+    EXPECT_TRUE(empty_rows.empty());
   }
 
   db->DeleteAll();

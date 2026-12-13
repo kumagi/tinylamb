@@ -119,8 +119,45 @@ def run_rsync(src_root: Path, build_dir: str, remote_host: str, remote_root: str
     )
 
 
+def _terminate_process_group(proc: subprocess.Popen, grace_sec: float = 2.0) -> None:
+    import signal as _signal
+    try:
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, _signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace_sec)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, _signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
 def stream_process(name: str, cmd: list[str], cwd: Path | None = None,
-                   timeout: float = 6 * 3600) -> int:
+                   timeout: float = 6 * 3600,
+                   stop_event: threading.Event | None = None) -> int:
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -129,6 +166,7 @@ def stream_process(name: str, cmd: list[str], cwd: Path | None = None,
         start_new_session=True,
     )
     if proc.stdout is None:
+        _terminate_process_group(proc)
         raise RuntimeError(f"{name}: failed to capture child output")
     # Use raw os.read() with select() so buffered TextIOWrapper data never
     # stalls behind select() readiness.
@@ -139,6 +177,9 @@ def stream_process(name: str, cmd: list[str], cwd: Path | None = None,
     buf = b""
     deadline = _time.monotonic() + timeout
     while True:
+        if stop_event is not None and stop_event.is_set():
+            _terminate_process_group(proc)
+            return 130
         remaining = deadline - _time.monotonic()
         if remaining <= 0:
             try:
@@ -147,8 +188,12 @@ def stream_process(name: str, cmd: list[str], cwd: Path | None = None,
                 proc.kill()
             proc.wait()
             raise TimeoutError(f"{name}: exceeded {timeout:.0f}s")
-        ready, _, _ = select.select([fd], [], [], min(remaining, 30.0))
+        poll_cap = 0.25 if stop_event is not None else 30.0
+        ready, _, _ = select.select([fd], [], [], min(remaining, poll_cap))
         if not ready:
+            if stop_event is not None and stop_event.is_set():
+                _terminate_process_group(proc)
+                return 130
             if proc.poll() is not None:
                 # Child exited; drain all remaining bytes from the pipe until
                 # EOF (b"") so trailing ctest failure summaries are never lost.
@@ -182,6 +227,9 @@ def stream_process(name: str, cmd: list[str], cwd: Path | None = None,
     if buf:
         sys.stdout.write(f"[{name}] {buf.decode('utf-8', errors='replace')}\n")
         sys.stdout.flush()
+    if stop_event is not None and stop_event.is_set():
+        _terminate_process_group(proc)
+        return 130
     remaining = deadline - _time.monotonic()
     if remaining <= 0:
         try:
@@ -267,26 +315,53 @@ def main() -> int:
         remote_ctest_cmd,
     ]
 
+    import signal as _signal
+
     results: dict[str, int] = {}
+    stop_event = threading.Event()
+
+    def _handle_stop(signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    prev_sigint = _signal.getsignal(_signal.SIGINT)
+    prev_sigterm = _signal.getsignal(_signal.SIGTERM)
+    _signal.signal(_signal.SIGINT, _handle_stop)
+    _signal.signal(_signal.SIGTERM, _handle_stop)
 
     def worker(role: str, label: str, cmd: list[str], cwd: Path | None) -> None:
         try:
-            results[role] = stream_process(label, cmd, cwd=cwd)
+            results[role] = stream_process(
+                label, cmd, cwd=cwd, stop_event=stop_event
+            )
         except Exception as exc:  # missing ctest/ssh, connection failure, ...
             print(f"Error running {label}: {exc}", file=sys.stderr, flush=True)
             results[role] = 1
 
     remote_label = args.remote_host
     t_local = threading.Thread(
-        target=worker, args=("local", "local", local_cmd, src_root)
+        target=worker, args=("local", "local", local_cmd, src_root), daemon=True
     )
     t_remote = threading.Thread(
-        target=worker, args=("remote", remote_label, remote_cmd, None)
+        target=worker, args=("remote", remote_label, remote_cmd, None), daemon=True
     )
     t_local.start()
     t_remote.start()
-    t_local.join()
-    t_remote.join()
+    try:
+        while t_local.is_alive() or t_remote.is_alive():
+            t_local.join(timeout=0.25)
+            t_remote.join(timeout=0.25)
+    except KeyboardInterrupt:
+        stop_event.set()
+        t_local.join(timeout=5.0)
+        t_remote.join(timeout=5.0)
+    finally:
+        _signal.signal(_signal.SIGINT, prev_sigint)
+        _signal.signal(_signal.SIGTERM, prev_sigterm)
+
+    if stop_event.is_set():
+        print("\nInterrupted; terminated distributed ctest workers.",
+              file=sys.stderr, flush=True)
+        return 130
 
     rc_local = results["local"]
     rc_remote = results["remote"]

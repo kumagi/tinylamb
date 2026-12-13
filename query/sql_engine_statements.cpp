@@ -64,6 +64,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -742,23 +743,13 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
         continue;
       }
       if (value.starts_with("/*")) {
-        size_t pos = 2;
-        int depth = 1;
-        while (pos + 1 < value.size() && depth > 0) {
-          if (value[pos] == '/' && value[pos + 1] == '*') {
-            ++depth;
-            pos += 2;
-          } else if (value[pos] == '*' && value[pos + 1] == '/') {
-            --depth;
-            pos += 2;
-          } else {
-            ++pos;
-          }
-        }
-        if (depth > 0) {
+        // GoogleSQL block comments do not nest: the first `*/` closes the
+        // comment even if `/*` appears inside the body.
+        const size_t close = value.find("*/", 2);
+        if (close == std::string_view::npos) {
           return std::string_view{};
         }
-        value.remove_prefix(pos);
+        value.remove_prefix(close + 2);
         continue;
       }
       break;
@@ -963,23 +954,13 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
         continue;
       }
       if (value.starts_with("/*")) {
-        size_t pos = 2;
-        int depth = 1;
-        while (pos + 1 < value.size() && depth > 0) {
-          if (value[pos] == '/' && value[pos + 1] == '*') {
-            ++depth;
-            pos += 2;
-          } else if (value[pos] == '*' && value[pos + 1] == '/') {
-            --depth;
-            pos += 2;
-          } else {
-            ++pos;
-          }
-        }
-        if (depth > 0) {
+        // GoogleSQL block comments do not nest: the first `*/` closes the
+        // comment even if `/*` appears inside the body.
+        const size_t close = value.find("*/", 2);
+        if (close == std::string_view::npos) {
           return std::string_view{};
         }
-        value.remove_prefix(pos);
+        value.remove_prefix(close + 2);
         continue;
       }
       break;
@@ -1894,8 +1875,6 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
   };
   std::vector<FieldTarget> field_targets;
   field_targets.reserve(update.SetClause().size());
-  std::vector<std::pair<ColumnName, const Expression*>> plain_targets;
-  plain_targets.reserve(update.SetClause().size());
   for (const auto& [target, expression] : update.SetClause()) {
     if (!target.schema.empty() && !target.name.empty()) {
       const int base = column_index(target.schema);
@@ -1916,26 +1895,11 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
         continue;
       }
     }
-    int offset = -1;
-    if (!target.name.empty()) {
-      offset = column_index(target.name);
-    }
-    if (offset < 0) {
-      return Status(Status::kInvalidArgument,
-                    "UPDATE SET target not found: " + target.ToString());
-    }
-    plain_targets.emplace_back(
-        ColumnName(update.TableName(),
-                   schema.GetColumn(static_cast<size_t>(offset)).Name().name),
-        &expression);
-  }
-  // A qualifier that names neither the table, the alias, nor a column does
-  // not address any target of this table; applying the bare-name match
-  // would silently update a different column than the one addressed.
-  if (!plain_targets.empty()) {
+    // A qualifier that names neither the table, the alias, nor a column does
+    // not address any target of this table; report the original target text
+    // rather than an unrelated bare column name.
     return Status(Status::kInvalidArgument,
-                  "UPDATE SET target not found: " +
-                      plain_targets.front().first.ToString());
+                  "UPDATE SET target not found: " + target.ToString());
   }
 
   // Dotted references inside the predicate resolve as STRUCT field access
@@ -5688,6 +5652,63 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
               " is a session-local TEMP table; a persistent view cannot "
               "reference it");
     }
+    const auto first_session_constant =
+        [](const auto& self,
+           const GoogleSqlAstNode& node) -> std::optional<std::string> {
+      if (node.kind == "SimpleType" || node.kind == "NamedType" ||
+          node.kind == "ArrayType" || node.kind == "StructType" ||
+          node.kind == "RangeType") {
+        return std::nullopt;
+      }
+      if (node.kind == "PathExpression") {
+        StatusOr<std::vector<std::string>> parts =
+            ast_visitor_detail::PathParts(node);
+        if (parts.HasValue() && !parts.Value().empty()) {
+          std::string path_name;
+          for (size_t i = 0; i < parts.Value().size(); ++i) {
+            if (i > 0) {
+              path_name += '.';
+            }
+            path_name += parts.Value()[i];
+          }
+          const std::string lowered = AsciiToLower(path_name);
+          if (const auto* constants =
+                  ast_visitor_detail::FindSessionConstantExpressions();
+              constants != nullptr && constants->contains(lowered)) {
+            return lowered;
+          }
+          if (HasSessionConstant(path_name)) {
+            return lowered;
+          }
+        }
+        return std::nullopt;
+      }
+      const GoogleSqlAstNode* skip_path = nullptr;
+      if (node.kind == "TablePathExpression" || node.kind == "TVF") {
+        skip_path = node.Child("PathExpression");
+      } else if (node.kind == "FunctionCall" && !node.children.empty() &&
+                 node.children.front()->kind == "PathExpression") {
+        skip_path = node.children.front().get();
+      }
+      for (const auto& child : node.children) {
+        if (child.get() == skip_path) {
+          continue;
+        }
+        if (auto hit = self(self, *child); hit.has_value()) {
+          return hit;
+        }
+      }
+      return std::nullopt;
+    };
+    if (std::optional<std::string> session_const =
+            first_session_constant(first_session_constant, *query_node);
+        session_const.has_value()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "CREATE VIEW: constant " + *session_const +
+              " is a session-local constant; a persistent view cannot "
+              "reference it");
+    }
   }
   // Validate the defining query at creation time (GoogleSQL/PostgreSQL
   // semantics) so missing base tables or unknown columns fail immediately
@@ -6054,6 +6075,10 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
               database_->GetTable(ctx, source_physical).GetStatus();
           !table_st.ok()) {
         if (table_st == Status::kNotExists) {
+          if (action.if_exists) {
+            return Executor(std::make_shared<ConstantExecutor>(
+                Row({Value("ALTER TABLE"), Value(0)})));
+          }
           last_error_ = "table " + alter.TableName() + " not found";
           return StatusError(StatusCode::kNotExists, last_error_);
         }
@@ -6117,6 +6142,10 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
       StatusOr<Table> target_table = database_->GetTable(ctx, target_physical);
       if (!target_table.HasValue()) {
         if (target_table.GetStatus() == Status::kNotExists) {
+          if (action.if_exists) {
+            return Executor(std::make_shared<ConstantExecutor>(
+                Row({Value("ALTER TABLE"), Value(0)})));
+          }
           last_error_ = "table " + alter.TableName() + " not found";
           return StatusError(StatusCode::kNotExists, last_error_);
         }

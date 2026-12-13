@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_PARACHUTE_FILTER_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_PARACHUTE_FILTER_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +40,9 @@ struct ParachuteBinSpec {
   std::vector<int64_t> boundaries;
 
   [[nodiscard]] size_t NumBins() const noexcept {
-    return boundaries.size() + 1;
+    const size_t max_bins =
+        std::clamp<size_t>(static_cast<size_t>(width), 1, 16);
+    return std::min(boundaries.size() + 1, max_bins);
   }
 
   // Build evenly-spaced equi-width bin boundaries across [min_val, max_val].
@@ -87,8 +90,7 @@ class ParachuteFingerprintColumn {
   // Rows with NULL FK (null_flags[i] != 0) or unmatched PK receive bitmask 0
   // (safely pruned by any inner-join predicate).
   void BuildFromForeignKeys(
-      std::span<const int64_t> fk_keys,
-      std::span<const uint8_t> fk_nulls,
+      std::span<const int64_t> fk_keys, std::span<const uint8_t> fk_nulls,
       const std::unordered_map<int64_t, int64_t>& pk_to_attr);
 
   [[nodiscard]] ParachuteBitWidth Width() const noexcept { return spec_.width; }

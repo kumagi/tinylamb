@@ -3006,4 +3006,39 @@ TEST(BytecodeTest, SubstrHandlesRuntimeBytesCellUnderStaticVarcharSchema) {
   EXPECT_EQ(vm_res.Value(), ast_res.Value());
 }
 
+TEST(BytecodeTest, DeepAndOrPredicateChainCompilesIteratively) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  Expression or_chain =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(0)));
+  for (int i = 1; i <= 200; ++i) {
+    or_chain = BinaryExpressionExp(
+        std::move(or_chain), BinaryOperation::kOr,
+        BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{i}))));
+  }
+  Expression and_chain = or_chain;
+  for (int i = 0; i < 200; ++i) {
+    and_chain = BinaryExpressionExp(
+        std::move(and_chain), BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))));
+  }
+  const Row hit_row({Value(int64_t{42})});
+  const Row miss_row({Value(int64_t{-1})});
+
+  const auto prog = BytecodeCompiler::Compile(
+      and_chain, schema, BytecodeCompiler::Context::kFilter);
+  if (!prog.has_value()) {
+    FAIL() << "Expected a value for prog";
+  }
+  const auto hit_res = prog->TryEvaluateRow(hit_row);
+  const auto miss_res = prog->TryEvaluateRow(miss_row);
+
+  ASSERT_TRUE(hit_res.HasValue());
+  EXPECT_EQ(hit_res.Value(), Value(true));
+  ASSERT_TRUE(miss_res.HasValue());
+  EXPECT_EQ(miss_res.Value(), Value(false));
+}
+
 }  // namespace tinylamb

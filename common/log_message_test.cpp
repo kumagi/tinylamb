@@ -197,8 +197,15 @@ TEST(LogMessageTest, ParseLogLevelIsAsciiCaseInsensitiveAcrossLocales) {
 
   check_all();
 
-  if (const tinylamb::ScopedTestLocale turkish("tr_TR.UTF-8");
-      turkish.Active()) {
+  const tinylamb::ScopedTestLocale turkish_upper("tr_TR.UTF-8");
+  if (turkish_upper.Active()) {
     check_all();
+    return;
   }
+  const tinylamb::ScopedTestLocale turkish_lower("tr_TR.utf8");
+  if (turkish_lower.Active()) {
+    check_all();
+    return;
+  }
+  GTEST_SKIP() << "tr_TR.UTF-8 / tr_TR.utf8 locale is not installed";
 }

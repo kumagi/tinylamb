@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -73,10 +74,14 @@ TEST(FusedCsvParserTest, CorrectnessQuotedEscapedAndMultiline) {
   });
 
   ASSERT_EQ(rows.size(), 5U);
-  EXPECT_EQ(rows[0], (std::vector<std::string>{"1", "Alice", "line1\nline2", "12.50"}));
-  EXPECT_EQ(rows[1], (std::vector<std::string>{"2", "Bob \"The Builder\"", "comma,inside", "3.25"}));
-  EXPECT_EQ(rows[2], (std::vector<std::string>{"3", "", "trailing empty", "0.0"}));
-  EXPECT_EQ(rows[3], (std::vector<std::string>{"4", "Carol", "multi\n\nline \"quoted\"", "100.75"}));
+  EXPECT_EQ(rows[0],
+            (std::vector<std::string>{"1", "Alice", "line1\nline2", "12.50"}));
+  EXPECT_EQ(rows[1], (std::vector<std::string>{"2", "Bob \"The Builder\"",
+                                               "comma,inside", "3.25"}));
+  EXPECT_EQ(rows[2],
+            (std::vector<std::string>{"3", "", "trailing empty", "0.0"}));
+  EXPECT_EQ(rows[3], (std::vector<std::string>{
+                         "4", "Carol", "multi\n\nline \"quoted\"", "100.75"}));
   EXPECT_EQ(rows[4], (std::vector<std::string>{"5", "Dave", "", ""}));
 }
 
@@ -214,10 +219,75 @@ TEST(FusedCsvParserTest, MicrobenchmarkFusedParallelVsSequential) {
   par_ms /= kRuns;
   const double mb = static_cast<double>(csv.size()) / (1024.0 * 1024.0);
   std::cout << "[BENCH FusedCSV] size=" << mb << " MB, seq_1t=" << seq_ms
-            << " ms (" << (mb / (seq_ms / 1000.0)) << " MB/s), par_fused="
-            << par_ms << " ms (" << (mb / (par_ms / 1000.0))
+            << " ms (" << (mb / (seq_ms / 1000.0))
+            << " MB/s), par_fused=" << par_ms << " ms ("
+            << (mb / (par_ms / 1000.0))
             << " MB/s), speedup=" << (seq_ms / par_ms) << "x\n";
   EXPECT_LT(par_ms, seq_ms);
+}
+
+TEST(FusedCsvParserTest,
+     ParallelMatchesSequentialWithStrayQuoteInUnquotedField) {
+  std::string csv;
+  csv.reserve(std::size_t{64} * 1024);
+  for (int i = 0; i < 4000; ++i) {
+    csv += std::to_string(i);
+    csv += ",a\"b,x\n";
+  }
+
+  auto collect = [](std::vector<std::string>& out, const CsvRowView& row) {
+    std::string line;
+    for (std::size_t i = 0; i < row.Size(); ++i) {
+      if (i > 0) {
+        line.push_back('|');
+      }
+      line.append(row[i]);
+    }
+    out.push_back(std::move(line));
+  };
+  auto merge = [](std::vector<std::string>& dst,
+                  const std::vector<std::string>& src) {
+    dst.insert(dst.end(), src.begin(), src.end());
+  };
+
+  CsvParseOptions seq_opts;
+  seq_opts.num_threads = 1;
+  const auto seq = FusedCsvParser::ParseFused<std::vector<std::string>>(
+      csv, seq_opts, []() { return std::vector<std::string>{}; }, collect,
+      merge);
+
+  CsvParseOptions par_opts;
+  par_opts.num_threads = 8;
+  par_opts.min_parallel_bytes = 4096;
+  const auto par = FusedCsvParser::ParseFused<std::vector<std::string>>(
+      csv, par_opts, []() { return std::vector<std::string>{}; }, collect,
+      merge);
+
+  ASSERT_EQ(seq.size(), 4000U);
+  EXPECT_EQ(par, seq);
+}
+
+TEST(FusedCsvParserTest, ParseDoubleRejectsNonFiniteHexAndIsCorrectlyRounded) {
+  double val = 0.0;
+
+  EXPECT_FALSE(CsvRowView::ParseDouble("inf", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("-inf", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("+inf", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("nan", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("-nan", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("0x1p4", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("1e999", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("1e-999", &val));
+  EXPECT_FALSE(CsvRowView::ParseDouble("+-1.0", &val));
+
+  ASSERT_TRUE(CsvRowView::ParseDouble(" 51159071319749524.2 ", &val));
+  EXPECT_DOUBLE_EQ(val, std::strtod("51159071319749524.2", nullptr));
+
+  ASSERT_TRUE(CsvRowView::ParseDouble("+1.25e2", &val));
+  EXPECT_DOUBLE_EQ(val, 125.0);
+
+  ASSERT_TRUE(CsvRowView::ParseDouble("-.5", &val));
+  EXPECT_DOUBLE_EQ(val, -0.5);
 }
 
 }  // namespace

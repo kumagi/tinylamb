@@ -458,7 +458,20 @@ double VectorColumnStatistics::EstimateCosineRangeSelectivity(
 }
 
 Status VectorColumnStatistics::Serialize(std::string* out) const {
+  if (out == nullptr) {
+    return Status::kInvalidArgument;
+  }
   out->clear();
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid VectorColumnStatistics dimension");
+  }
+  for (const VectorCentroidStats& cs : centroids) {
+    if (cs.center.size() != dim) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "centroid center dimension mismatch");
+    }
+  }
   out->reserve(SerializedBytes());
   AppendPod(out, kFormatMagic);
   AppendPod(out, kFormatVersion);

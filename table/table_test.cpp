@@ -1452,9 +1452,11 @@ TEST_F(TableTest, Serialize_TooLargeRow_Aborts) {
   // default "fast" death-test style forks that multi-threaded child and
   // intermittently loses the CHECK message. threadsafe re-executes in a
   // single-threaded child (same fix as table_statistics_test.cpp).
+  const std::string saved_death_test_style =
+      testing::FLAGS_gtest_death_test_style;
   testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH((void)huge_row.Serialize(buf.data()), "too long");
-  testing::FLAGS_gtest_death_test_style = "fast";
+  testing::FLAGS_gtest_death_test_style = saved_death_test_style;
 }
 
 TEST_F(TableTest,
@@ -2378,6 +2380,51 @@ TEST_F(TableTest, FailedRelocationUpdatePreservesVectorDeltaAndSearchPostings) {
     }
     EXPECT_TRUE(found_row1);
   }
+}
+
+TEST_F(TableTest, DeleteVacantSlotWithoutIndexesLogsCapturedImage) {
+  const Schema schema(
+      "no_idx_vacant_del_tbl",
+      {Column("id", ValueType::kInt64), Column("name", ValueType::kVarChar)});
+  const Row expected({Value(int64_t{42}), Value("alice")});
+  RowPosition pos;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          rs_->GetTable(ctx, "no_idx_vacant_del_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(RowPosition, inserted,
+                          tbl.Insert(ctx.txn_, expected));
+    pos = inserted;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext pin_ctx = rs_->BeginReadOnlyContext();
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                          ctx.txn_.GetPageManager()->GetPage(pos.page_id));
+    ASSERT_FALSE(page.IsNull());
+    page->body.row_page.DeleteRow(pos.slot);
+    page.PageUnlock();
+    ASSERT_SUCCESS(ctx.txn_.Abort());
+  }
+
+  {
+    TransactionContext del_ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          rs_->GetTable(del_ctx, "no_idx_vacant_del_tbl"));
+    ASSERT_SUCCESS(tbl.Delete(del_ctx.txn_, pos));
+    ASSERT_SUCCESS(del_ctx.txn_.Abort());
+  }
+  ASSERT_SUCCESS(pin_ctx.PreCommit());
+
+  Recover();
+  TransactionContext read_ctx = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                        rs_->GetTable(read_ctx, "no_idx_vacant_del_tbl"));
+  ASSIGN_OR_ASSERT_FAIL(Row, got, tbl.Read(read_ctx.txn_, pos));
+  EXPECT_EQ(got, expected);
 }
 
 }  // namespace tinylamb

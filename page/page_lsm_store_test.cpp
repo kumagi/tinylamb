@@ -391,5 +391,96 @@ TEST(LsmBlockCacheTest,
   EXPECT_EQ(budget.StorageUsed(), baseline_storage);
 }
 
+TEST(LsmBlockCacheTest, RejectsV2BlockExceedingMaxEntriesOrDecodedPayloadCap) {
+  struct TempRun {  // NOLINT(cppcoreguidelines-special-member-functions):
+                    // scope-owned cleanup.
+    int fd = platform::OpenUnlinkedTempFile();
+    ~TempRun() {
+      if (fd >= 0) {
+        platform::CloseFile(fd);
+      }
+    }
+  } run;
+  ASSERT_GE(run.fd, 0);
+  auto append_le32 = [](std::string* out, uint32_t v) {
+    out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  auto append_varint = [](std::string* out, uint64_t v) {
+    while (v >= 0x80U) {
+      out->push_back(static_cast<char>((v & 0x7FU) | 0x80U));
+      v >>= 7U;
+    }
+    out->push_back(static_cast<char>(v));
+  };
+  constexpr uint32_t kMagicV2 = 0x544C5232U;
+
+  std::string too_many_entries;
+  append_le32(&too_many_entries, kMagicV2);
+  const uint32_t over_count = LsmRunBlockMeta::kMaxEntries + 1;
+  append_le32(&too_many_entries, over_count);
+  for (uint32_t i = 0; i < over_count; ++i) {
+    append_varint(&too_many_entries, 0);
+    append_varint(&too_many_entries, 0);
+    append_varint(&too_many_entries, 0);
+    append_varint(&too_many_entries, 0);
+  }
+  append_le32(&too_many_entries,
+              Crc32C(too_many_entries.data(), too_many_entries.size()));
+
+  std::string expanded_prefix;
+  append_le32(&expanded_prefix, kMagicV2);
+  constexpr uint32_t kSharedEntries = 80;
+  constexpr size_t kBaseKeyLen = size_t{1} << 20;
+  append_le32(&expanded_prefix, kSharedEntries);
+  append_varint(&expanded_prefix, 0);
+  append_varint(&expanded_prefix, kBaseKeyLen);
+  expanded_prefix.append(kBaseKeyLen, 'a');
+  append_varint(&expanded_prefix, 0);
+  append_varint(&expanded_prefix, 0);
+  for (uint32_t i = 1; i < kSharedEntries; ++i) {
+    append_varint(&expanded_prefix, kBaseKeyLen);
+    append_varint(&expanded_prefix, 0);
+    append_varint(&expanded_prefix, 0);
+    append_varint(&expanded_prefix, 0);
+  }
+  append_le32(&expanded_prefix,
+              Crc32C(expanded_prefix.data(), expanded_prefix.size()));
+
+  ASSERT_EQ(platform::Pwrite(run.fd, too_many_entries.data(),
+                             too_many_entries.size(), 0),
+            static_cast<ssize_t>(too_many_entries.size()));
+  const uint64_t second_offset = too_many_entries.size();
+  ASSERT_EQ(
+      platform::Pwrite(run.fd, expanded_prefix.data(), expanded_prefix.size(),
+                       static_cast<int64_t>(second_offset)),
+      static_cast<ssize_t>(expanded_prefix.size()));
+  std::mutex file_mu;
+  LsmBlockCache cache;
+  const LsmRunBlockMeta meta_count{
+      .last_key = "",
+      .offset = 0,
+      .length = static_cast<uint32_t>(too_many_entries.size()),
+      .entry_count = over_count,
+  };
+  const LsmRunBlockMeta meta_expand{
+      .last_key = "",
+      .offset = second_offset,
+      .length = static_cast<uint32_t>(expanded_prefix.size()),
+      .entry_count = kSharedEntries,
+  };
+
+  const auto res_count =
+      cache.GetOrLoad(run.fd, file_mu, 1, 0, meta_count, size_t{64} << 20,
+                      /*populate_cache=*/true);
+  const auto res_expand =
+      cache.GetOrLoad(run.fd, file_mu, 1, 1, meta_expand, size_t{64} << 20,
+                      /*populate_cache=*/true);
+
+  EXPECT_FALSE(res_count.HasValue());
+  EXPECT_EQ(res_count.GetStatus(), Status::kCorrupt);
+  EXPECT_FALSE(res_expand.HasValue());
+  EXPECT_EQ(res_expand.GetStatus(), Status::kCorrupt);
+}
+
 }  // namespace
 }  // namespace tinylamb

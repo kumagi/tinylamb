@@ -18,6 +18,8 @@
 
 #include "common/platform/process.hpp"
 #include "executor/executor_test.hpp"
+#include "executor/late_materialization_join.hpp"
+#include "executor/parallel_merge_join.hpp"
 
 namespace tinylamb {
 TEST_F(ExecutorTest, OptimizerAndRelationalPathsAgree) {
@@ -1567,6 +1569,152 @@ TEST_F(ExecutorTest, RelationalAndGroupedFinishNextBatchStreamSpilledRelation) {
     }
     ASSERT_SUCCESS(ctx.PreCommit());
   }
+}
+
+TEST_F(ExecutorTest, HashMarkJoinCompositeNullAndNaNPreservesUnknown) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  Executor probe = std::make_shared<ConstantExecutor>(std::vector<Row>{
+      Row({Value(), Value(nan)}),
+      Row({Value(int64_t{1}), Value(1.0)}),
+      Row({Value(int64_t{2}), Value(nan)}),
+  });
+  Executor build = std::make_shared<ConstantExecutor>(std::vector<Row>{
+      Row({Value(int64_t{1}), Value(1.0)}),
+  });
+  HashJoin join(std::move(probe), std::vector<slot_t>{0, 1}, std::move(build),
+                std::vector<slot_t>{0, 1}, HashJoinMode::kInMemory,
+                JoinKind::kMark, /*worker_count=*/1);
+
+  std::vector<Row> rows;
+  Row row;
+  while (join.Next(&row, nullptr)) {
+    rows.push_back(std::move(row));
+    row = Row();
+  }
+
+  ASSERT_SUCCESS(join.GetStatus());
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_TRUE(rows[0][2].IsNull());
+  EXPECT_EQ(rows[1][2], Value(true));
+  EXPECT_EQ(rows[2][2], Value(false));
+}
+
+TEST_F(ExecutorTest, LookupJoinPollsStatementDeadline) {
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "SampleTable"));
+  ASSERT_GT(tbl.IndexCount(), 0U);
+  const std::vector<slot_t> index_cols = tbl.GetIndex(0).sc_.key_;
+  std::vector<Row> null_rows;
+  null_rows.reserve(64);
+  for (int i = 0; i < 64; ++i) {
+    null_rows.emplace_back(std::vector<Value>(index_cols.size(), Value()));
+  }
+  std::vector<slot_t> left_cols(index_cols.size());
+  std::iota(left_cols.begin(), left_cols.end(), slot_t{0});
+  Executor left = std::make_shared<ConstantExecutor>(std::move(null_rows));
+  LookupJoin join(ctx.txn_, std::move(left), left_cols, tbl, tbl.GetIndex(0),
+                  index_cols);
+
+  DataChunk out;
+  {
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(join.NextBatch(&out), 0U);
+  }
+
+  EXPECT_EQ(join.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST_F(ExecutorTest, LateMaterializationJoinPollsStatementDeadline) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema rschema("lm_tbl", {Column("k", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, rschema));
+  ASSERT_SUCCESS(
+      rs_->CreateIndex(ctx, "lm_tbl", IndexSchema("lm_idx", {0})));
+  ASSIGN_OR_ASSERT_FAIL(Table, idx_tbl, rs_->GetTable(ctx, "lm_tbl"));
+  std::vector<Row> null_rows;
+  null_rows.reserve(64);
+  for (int i = 0; i < 64; ++i) {
+    null_rows.emplace_back(std::vector<Value>{Value()});
+  }
+  Executor left = std::make_shared<ConstantExecutor>(std::move(null_rows));
+  Schema out_schema(
+      "out", {Column("lk", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  LateMaterializationJoin join(ctx.txn_, std::move(left), std::vector<slot_t>{0},
+                               idx_tbl, idx_tbl.GetIndex(0),
+                               std::vector<slot_t>{0}, out_schema, nullptr,
+                               false, std::vector<slot_t>{0});
+
+  DataChunk out;
+  {
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(join.NextBatch(&out), 0U);
+  }
+
+  EXPECT_EQ(join.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST_F(ExecutorTest, HashJoinConsumePollsStatementDeadline) {
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 64; ++i) {
+    left_rows.emplace_back(std::vector<Value>{Value(i)});
+    right_rows.emplace_back(std::vector<Value>{Value(i)});
+  }
+  Executor left = std::make_shared<ConstantExecutor>(std::move(left_rows));
+  Executor right = std::make_shared<ConstantExecutor>(std::move(right_rows));
+  HashJoin join(std::move(left), std::vector<slot_t>{0}, std::move(right),
+                std::vector<slot_t>{0}, HashJoinMode::kInMemory,
+                JoinKind::kInner, /*worker_count=*/1);
+
+  DataChunk out;
+  {
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(join.NextBatch(&out), 0U);
+  }
+
+  EXPECT_EQ(join.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST_F(ExecutorTest, BitmapHeapScanPollsStatementDeadline) {
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "SampleTable"));
+  std::vector<RowPosition> positions;
+  for (auto it = tbl.BeginFullScan(ctx.txn_); it.IsValid(); ++it) {
+    positions.push_back(it.Position());
+  }
+  ASSERT_FALSE(positions.empty());
+  BitmapHeapScan scan(ctx.txn_, tbl, std::move(positions), nullptr,
+                      tbl.GetSchema(), "BitmapScan");
+
+  DataChunk out;
+  {
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(scan.NextBatch(&out), 0U);
+  }
+
+  EXPECT_EQ(scan.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST_F(ExecutorTest, ParallelMergeJoinPollsStatementDeadlineInMergeWorkers) {
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 64; ++i) {
+    left_rows.emplace_back(std::vector<Value>{Value(i)});
+    right_rows.emplace_back(std::vector<Value>{Value(i)});
+  }
+  Executor left = std::make_shared<ConstantExecutor>(std::move(left_rows));
+  Executor right = std::make_shared<ConstantExecutor>(std::move(right_rows));
+  ParallelMergeJoin join(std::move(left), std::vector<slot_t>{0},
+                         std::move(right), std::vector<slot_t>{0},
+                         /*worker_count=*/2);
+
+  DataChunk out;
+  {
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(join.NextBatch(&out), 0U);
+  }
+
+  EXPECT_EQ(join.GetStatus().GetCode(), StatusCode::kQueryCanceled);
 }
 
 }  // namespace tinylamb

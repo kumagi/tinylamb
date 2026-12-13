@@ -619,13 +619,18 @@ TEST_F(SqlEngineCoverageTest, QueryResultNullExecutorIsSafe) {
   EXPECT_EQ(empty.GetStatus(), Status::kSuccess);
 }
 
-TEST_F(SqlEngineCoverageTest, ExplainAndAnalyzeSkipNestedBlockComments) {
+TEST_F(SqlEngineCoverageTest, ExplainAndAnalyzeSkipNonNestedBlockComments) {
   const auto explain_rows =
-      Rows("/* outer /* inner */ tail */ EXPLAIN SELECT a FROM t LIMIT 1");
-  const auto analyze_rows = Rows("/* outer /* inner */ tail */ ANALYZE t");
+      Rows("/* outer /* inner */ EXPLAIN SELECT a FROM t LIMIT 1");
+  const auto analyze_rows = Rows("/* outer /* inner */ ANALYZE t");
 
   EXPECT_FALSE(explain_rows.empty());
   EXPECT_FALSE(analyze_rows.empty());
+
+  const StatusOr<QueryResult> trailing_close = engine_->Execute(
+      *context_,
+      "/* outer /* inner */ tail */ EXPLAIN SELECT a FROM t LIMIT 1");
+  EXPECT_FALSE(trailing_close.HasValue());
 }
 
 TEST_F(SqlEngineCoverageTest, SelectForUpdateLimitZeroSucceeds) {

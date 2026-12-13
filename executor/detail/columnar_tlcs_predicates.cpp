@@ -1489,7 +1489,7 @@ bool CompilePredicatesFromExpressions(
   out->nulls.clear();
   out->derived_compares.clear();
 
-  static const bool dbg_pred =
+  const bool dbg_pred =
       ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr;
   for (const Expression& raw_predicate : predicates) {
     if (!raw_predicate) {

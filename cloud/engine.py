@@ -48,11 +48,16 @@ class Engine:
             if manifest:
                 store.restore(self.path, manifest)
             password = secrets.token_urlsafe(24)
+            stmt_timeout_ms = os.environ.get("TINYLAMB_STATEMENT_TIMEOUT_MS")
+            if not stmt_timeout_ms:
+                stmt_sec = float(os.environ.get("CLOUD_SQL_STATEMENT_TIMEOUT", "300"))
+                stmt_timeout_ms = str(max(0, int(stmt_sec * 1000)))
             env = dict(
                 os.environ,
                 TINYLAMB_SERVER_PASSWORD=password,
                 TINYLAMB_CHECKPOINT_SECONDS="0",
                 TINYLAMB_LOG_SEGMENT_BYTES="262144",
+                TINYLAMB_STATEMENT_TIMEOUT_MS=stmt_timeout_ms,
             )
             last_output = ""
             for attempt in range(_MAX_BIND_ATTEMPTS):
@@ -74,9 +79,11 @@ class Engine:
                         stdout=log,
                         stderr=log,
                     )
+                connect_timeout = max(1, min(int(timeout), 5))
                 info = (
                     f"host=127.0.0.1 port={self.port} user=cloud dbname=data "
-                    f"password={password} sslmode=disable"
+                    f"password={password} sslmode=disable "
+                    f"connect_timeout={connect_timeout}"
                 )
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline:

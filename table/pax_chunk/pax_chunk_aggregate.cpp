@@ -3099,7 +3099,14 @@ uint64_t ApproxCountDistinct(const PaxChunk& chunk, slot_t col) {
   if (E < 2.5 * m && zeros > 0) {  // small-range (linear counting) correction
     E = static_cast<double>(m) * std::log(static_cast<double>(m) / zeros);
   }
-  return static_cast<uint64_t>(std::llround(E));
+  if (!std::isfinite(E) || E <= 0.0) {
+    return 0;
+  }
+  const double rounded = std::round(E);
+  if (rounded >= std::ldexp(1.0, 64)) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return static_cast<uint64_t>(rounded);
 }
 
 // Forward declaration: defined below next to the compressed-domain predicate
@@ -6098,6 +6105,7 @@ Status PaxChunk::ColumnMinMax(slot_t col_idx, int64_t* min_out,
     return Status::kNotExists;
   }
   int64_t mn = INT64_MAX, mx = INT64_MIN;
+  bool all_unbounded = true;
   for (uint32_t g = 0; g < footer_.row_group_count; ++g) {
     if (footer_.row_counts[g] == 0) {
       continue;
@@ -6107,10 +6115,20 @@ Status PaxChunk::ColumnMinMax(slot_t col_idx, int64_t* min_out,
         zi >= footer_.all_zone_maxs.size()) {
       return Status::kNotExists;  // incomplete bounds cannot prove the column
     }
+    if (footer_.all_zone_mins[zi] != INT64_MIN ||
+        footer_.all_zone_maxs[zi] != INT64_MAX) {
+      all_unbounded = false;
+    }
     mn = std::min(footer_.all_zone_mins[zi], mn);
     mx = std::max(footer_.all_zone_maxs[zi], mx);
   }
   if (mn > mx) {
+    return Status::kNotExists;
+  }
+  const bool sum_valid = footer_.col_stats_present &&
+                         col_idx < footer_.col_sum_valid.size() &&
+                         footer_.col_sum_valid[col_idx] != 0U;
+  if (all_unbounded && !sum_valid) {
     return Status::kNotExists;
   }
   *min_out = mn;
@@ -7532,7 +7550,7 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
                              &lo, &span, &clamp_pass);
       if (span == 0 && !clamp_pass) {
         // Wholly outside: the bracket skips the tile's codes entirely.
-      } else if (lo == 0 && span == c.d) {
+      } else if (lo == 0 && span == c.d && (c.w == 0 || clamp_pass)) {
         SvSetRangeRaw(out, c.tile_start, c.tile_start + c.rows);
       } else {
         for (uint32_t j = 0; j < c.rows; ++j) {

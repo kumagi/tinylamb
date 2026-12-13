@@ -2,9 +2,11 @@
 #include "executor/parallel_merge_join.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <mutex>
@@ -225,8 +227,35 @@ void ParallelMergeJoin::ComputeSteeringPartitions() {
 void ParallelMergeJoin::ExecuteParallelMerge() {
   std::vector<std::vector<std::pair<Row, RowPosition>>> part_outputs(
       partitions_.size());
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::atomic<bool> cancelled{false};
+  Status worker_failure{Status::kSuccess};
+  std::mutex failure_mutex;
+  auto record_failure = [&](const Status& st) {
+    std::scoped_lock guard(failure_mutex);
+    if (worker_failure == Status::kSuccess) {
+      worker_failure = st;
+    }
+    cancelled.store(true, std::memory_order_relaxed);
+  };
 
   auto worker_func = [&](size_t part_idx) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    uint64_t poll_steps = 0;
+    auto check_timeout = [&]() -> bool {
+      if ((poll_steps++ & 255U) != 0) {
+        return false;
+      }
+      if (cancelled.load(std::memory_order_relaxed)) {
+        return true;
+      }
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        record_failure(st);
+        return true;
+      }
+      return false;
+    };
     const auto& range = partitions_[part_idx];
     auto& out = part_outputs[part_idx];
 
@@ -263,6 +292,9 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
     size_t r = range.right_start;
 
     while (l < range.left_end && r < range.right_end) {
+      if (check_timeout()) {
+        return;
+      }
       if (KeyCannotMatch(left_rows_[l].first, left_cols_)) {
         if (kind_ == JoinKind::kAnti) {
           out.emplace_back(left_rows_[l].first, left_rows_[l].second);
@@ -303,12 +335,18 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
         while (l_end < range.left_end &&
                CompareKeys(left_rows_[l].first, left_cols_,
                            left_rows_[l_end].first, left_cols_) == 0) {
+          if (check_timeout()) {
+            return;
+          }
           ++l_end;
         }
         size_t r_end = r + 1;
         while (r_end < range.right_end &&
                CompareKeys(right_rows_[r].first, right_cols_,
                            right_rows_[r_end].first, right_cols_) == 0) {
+          if (check_timeout()) {
+            return;
+          }
           ++r_end;
         }
 
@@ -316,6 +354,9 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
         std::vector<char> matched_right(r_end - r, 0);
         for (size_t li = l; li < l_end; ++li) {
           for (size_t ri = r; ri < r_end; ++ri) {
+            if (check_timeout()) {
+              return;
+            }
             if (!PairPasses(left_rows_[li].first, right_rows_[ri].first)) {
               continue;
             }
@@ -382,6 +423,9 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
 
     // Trailing left rows
     while (l < range.left_end) {
+      if (check_timeout()) {
+        return;
+      }
       if (kind_ == JoinKind::kAnti) {
         out.emplace_back(left_rows_[l].first, left_rows_[l].second);
       } else if (pads_left) {
@@ -391,6 +435,9 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
     }
     // Trailing right rows (RIGHT/FULL outer keep unmatched right rows).
     while (r < range.right_end) {
+      if (check_timeout()) {
+        return;
+      }
       if (pads_right) {
         emit_padded_right(r);
       }
@@ -409,9 +456,11 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
       FailWith(StatusFromCurrentException("parallel merge worker failed"));
       return;
     }
+    if (worker_failure != Status::kSuccess) {
+      FailWith(worker_failure);
+      return;
+    }
   } else {
-    Status worker_failure{Status::kSuccess};
-    std::mutex failure_mutex;
     std::vector<std::jthread> workers;
     workers.reserve(partitions_.size());
     for (size_t p = 0; p < partitions_.size(); ++p) {
@@ -422,19 +471,13 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
           } catch (...) {
             // An exception escaping a raw std::thread terminates the process;
             // latch the first failure as a Status for the joining thread.
-            std::scoped_lock guard(failure_mutex);
-            if (worker_failure == Status::kSuccess) {
-              worker_failure =
-                  StatusFromCurrentException("parallel merge worker failed");
-            }
+            record_failure(
+                StatusFromCurrentException("parallel merge worker failed"));
           }
         });
       } catch (...) {
-        std::scoped_lock guard(failure_mutex);
-        if (worker_failure == Status::kSuccess) {
-          worker_failure =
-              StatusFromCurrentException("parallel merge worker failed");
-        }
+        record_failure(
+            StatusFromCurrentException("parallel merge worker failed"));
         break;
       }
     }

@@ -2051,10 +2051,14 @@ class SlidingMinMax {
       return "NUMERIC";
     case ValueType::kVarChar:
       return value.IsInterval() ? "INTERVAL" : "STRING";
+    case ValueType::kBytes:
+      return "BYTES";
     case ValueType::kDate:
       return "DATE";
     case ValueType::kArray:
       return "ARRAY<" + value.ArrayElementSqlType() + ">";
+    case ValueType::kStruct:
+      return "STRUCT";
     default:
       return {};
   }
@@ -2088,6 +2092,8 @@ class SlidingMinMax {
             return col.IsUnsigned() ? "UINT64" : "INT64";
           case ValueType::kDouble:
             return "FLOAT64";
+          case ValueType::kNumeric:
+            return "NUMERIC";
           case ValueType::kVarChar:
             if (col.IsInterval()) {
               return "INTERVAL";
@@ -2096,8 +2102,12 @@ class SlidingMinMax {
               return "TIMESTAMP";
             }
             return "STRING";
+          case ValueType::kBytes:
+            return "BYTES";
           case ValueType::kDate:
             return "DATE";
+          case ValueType::kStruct:
+            return "STRUCT";
           default:
             break;
         }
@@ -2107,11 +2117,15 @@ class SlidingMinMax {
   return "INT64";
 }
 
+bool IsRawStringAggType(ValueType type) noexcept {
+  return type == ValueType::kVarChar || type == ValueType::kBytes;
+}
+
 void AppendStringAggText(const Value& element, std::string* out) {
   if (element.IsNull()) {
     return;
   }
-  if (element.type == ValueType::kVarChar) {
+  if (IsRawStringAggType(element.type)) {
     out->append(element.value.varchar_value);
   } else {
     out->append(element.AsString());
@@ -2121,7 +2135,7 @@ void AppendStringAggText(const Value& element, std::string* out) {
 Status ValidateStringAggDelimiter(const Value& delim, bool has_secondary_arg,
                                   std::string* out) {
   if (!delim.IsNull()) {
-    if (delim.type == ValueType::kVarChar) {
+    if (IsRawStringAggType(delim.type)) {
       *out = std::string(delim.value.varchar_value);
     } else {
       *out = delim.AsString();
@@ -2269,16 +2283,18 @@ class CollectionWindowAggState {
     switch (storage_mode_) {
       case StorageMode::kDirectString: {
         std::string piece;
-        if (val.type != ValueType::kVarChar) {
+        if (!IsRawStringAggType(val.type)) {
           piece = val.AsString();
         }
-        const std::string_view text = val.type == ValueType::kVarChar
+        const std::string_view text = IsRawStringAggType(val.type)
                                           ? val.value.varchar_value
                                           : std::string_view(piece);
         const size_t sep_bytes =
             direct_str_count_ > 0 ? resolved_direct_delim_.size() : 0;
         RETURN_IF_FAIL(ChargeDelta(SaturatingAddSize(sep_bytes, text.size())));
-        if (direct_str_count_ > 0) {
+        if (direct_str_count_ == 0) {
+          direct_str_is_bytes_ = (val.type == ValueType::kBytes);
+        } else {
           direct_str_.append(resolved_direct_delim_);
         }
         direct_str_.append(text);
@@ -2423,7 +2439,8 @@ class CollectionWindowAggState {
         if (direct_str_count_ == 0) {
           return Value();
         }
-        return Value(std::string(direct_str_));
+        return direct_str_is_bytes_ ? Value::Bytes(std::string(direct_str_))
+                                    : Value(std::string(direct_str_));
       }
       case StorageMode::kDirectArray: {
         if (direct_arr_.empty()) {
@@ -2569,6 +2586,13 @@ class CollectionWindowAggState {
       return Value();
     }
     if (is_string_agg_) {
+      bool is_bytes = false;
+      for (const Value& v : vals) {
+        if (!v.IsNull()) {
+          is_bytes = (v.type == ValueType::kBytes);
+          break;
+        }
+      }
       std::string out;
       for (size_t i = 0; i < vals.size(); ++i) {
         if (i != 0U) {
@@ -2581,7 +2605,7 @@ class CollectionWindowAggState {
             StatusCode::kTooBigData,
             "STRING_AGG window result exceeds operator memory budget");
       }
-      return Value(std::move(out));
+      return is_bytes ? Value::Bytes(std::move(out)) : Value(std::move(out));
     }
     std::string elem_type =
         InferWindowArrayElementType(window_, input_schema_, vals);
@@ -2594,6 +2618,13 @@ class CollectionWindowAggState {
       return Value();
     }
     if (is_string_agg_) {
+      bool is_bytes = false;
+      for (const OrderedEntry* p : ptrs) {
+        if (!p->val.IsNull()) {
+          is_bytes = (p->val.type == ValueType::kBytes);
+          break;
+        }
+      }
       std::string out;
       for (size_t i = 0; i < ptrs.size(); ++i) {
         if (i != 0U) {
@@ -2606,7 +2637,7 @@ class CollectionWindowAggState {
               "STRING_AGG window result exceeds operator memory budget");
         }
       }
-      return Value(std::move(out));
+      return is_bytes ? Value::Bytes(std::move(out)) : Value(std::move(out));
     }
     std::vector<Value> elems;
     elems.reserve(ptrs.size());
@@ -2646,6 +2677,7 @@ class CollectionWindowAggState {
   // Mode-specific accumulators:
   std::string direct_str_;
   size_t direct_str_count_{0};
+  bool direct_str_is_bytes_{false};
   std::vector<Value> direct_arr_;
   std::vector<Value> limited_vals_;
   std::deque<Value> limited_deque_;
@@ -3072,8 +3104,9 @@ class SkewCallStream {
           return Status::kSuccess;
         }
         if (!have_elem_type && !v.IsNull()) {
-          elem_type = v.IsArray() ? ("ARRAY<" + v.ArrayElementSqlType() + ">")
-                                  : std::string(ElementSqlTypeName(v.type));
+          std::string inferred = ElementSqlTypeForWindowArray(v);
+          elem_type = inferred.empty() ? std::string(ElementSqlTypeName(v.type))
+                                       : std::move(inferred);
           have_elem_type = true;
         }
         RETURN_IF_FAIL(sorter.AddRow(Row({std::move(v)})));
@@ -3241,8 +3274,8 @@ class SkewCallStream {
           peer_reader_ = std::make_unique<SegmentRowReader>(
               store_, seg_id_, std::max<size_t>(4096, budget_bytes_ / 4));
           RETURN_IF_FAIL(peer_reader_->Open());
-          // Pre-advance `off` rows into prefix_agg_ (rows 0..min(total_rows_-1,
-          // off)).
+          // Pre-advance up to `off` rows into prefix_agg_ (rows
+          // 0..min(total_rows_, off) - 1).
           Row ahead;
           for (uint64_t i = 0; i < lag_lead_offset_ && i < total_rows_; ++i) {
             ASSIGN_OR_RETURN(bool, got, peer_reader_->Next(&ahead));
@@ -3270,7 +3303,6 @@ class SkewCallStream {
         call_.exclusion == WindowFrameExclusion::kNone &&
         StreamingWindowAggState::SupportsInvertibleSubtract(call_)) {
       int64_t start_delta = 0;  // lo = clamp(k + start_delta)
-      bool clamped_empty_on_huge = false;
       if (call_.frame_start.type == WindowFrameBoundType::kOffsetPreceding) {
         ASSIGN_OR_RETURN(
             int64_t, off,
@@ -3292,7 +3324,6 @@ class SkewCallStream {
                 "Window frame offset for PRECEDING or FOLLOWING must be "
                 "non-negative"));
         start_delta = off;
-        clamped_empty_on_huge = true;
       }
       prefix_agg_ =
           std::make_unique<StreamingWindowAggState>(call_, input_schema_, txn_);
@@ -3324,9 +3355,6 @@ class SkewCallStream {
           break;
         }
         RETURN_IF_FAIL(prefix_agg_->AddRow(r));
-      }
-      if (clamped_empty_on_huge && start_delta > 0) {
-        // start_delta rows already skipped before initial accumulation.
       }
       sliding_start_delta_ = start_delta;
       mode_ = Mode::kSuffixInvertibleRows;
@@ -4773,6 +4801,7 @@ class SkewCallStream {
         if (!call_.distinct || has_limit) {
           std::string out;
           size_t count = 0;
+          bool is_bytes = false;
           relational_detail::DistinctValueSet seen;
           Row sr;
           while (true) {
@@ -4797,16 +4826,18 @@ class SkewCallStream {
               seen.insert(std::move(canon));
             }
             std::string piece;
-            if (sr[0].type != ValueType::kVarChar) {
+            if (!IsRawStringAggType(sr[0].type)) {
               piece = sr[0].AsString();
             }
-            const std::string_view text = sr[0].type == ValueType::kVarChar
+            const std::string_view text = IsRawStringAggType(sr[0].type)
                                               ? sr[0].value.varchar_value
                                               : std::string_view(piece);
             const size_t sep_bytes = count > 0 ? resolved_delim.size() : 0;
             RETURN_IF_FAIL(
                 charge_out(SaturatingAddSize(sep_bytes, text.size())));
-            if (count > 0) {
+            if (count == 0) {
+              is_bytes = (sr[0].type == ValueType::kBytes);
+            } else {
               out.append(resolved_delim);
             }
             out.append(text);
@@ -4815,7 +4846,11 @@ class SkewCallStream {
               break;
             }
           }
-          return count == 0 ? Value() : Value(std::move(out));
+          if (count == 0) {
+            return Value();
+          }
+          return is_bytes ? Value::Bytes(std::move(out))
+                          : Value(std::move(out));
         }
 
         // Unbounded STRING_AGG(DISTINCT ... ORDER BY ...):
@@ -4876,27 +4911,33 @@ class SkewCallStream {
 
         std::string out;
         size_t count = 0;
+        bool is_bytes = false;
         while (true) {
           ASSIGN_OR_RETURN(bool, got, sorter3.NextRow(&sr));
           if (!got) {
             break;
           }
           std::string piece;
-          if (sr[1].type != ValueType::kVarChar) {
+          if (!IsRawStringAggType(sr[1].type)) {
             piece = sr[1].AsString();
           }
-          const std::string_view text = sr[1].type == ValueType::kVarChar
+          const std::string_view text = IsRawStringAggType(sr[1].type)
                                             ? sr[1].value.varchar_value
                                             : std::string_view(piece);
           const size_t sep_bytes = count > 0 ? resolved_delim.size() : 0;
           RETURN_IF_FAIL(charge_out(SaturatingAddSize(sep_bytes, text.size())));
-          if (count > 0) {
+          if (count == 0) {
+            is_bytes = (sr[1].type == ValueType::kBytes);
+          } else {
             out.append(resolved_delim);
           }
           out.append(text);
           ++count;
         }
-        return count == 0 ? Value() : Value(std::move(out));
+        if (count == 0) {
+          return Value();
+        }
+        return is_bytes ? Value::Bytes(std::move(out)) : Value(std::move(out));
       }
 
       // Unbounded STRING_AGG(DISTINCT x) without inner ORDER BY:
@@ -4977,27 +5018,33 @@ class SkewCallStream {
 
       std::string out;
       size_t count = 0;
+      bool is_bytes = false;
       while (true) {
         ASSIGN_OR_RETURN(bool, got, sorter2.NextRow(&sr));
         if (!got) {
           break;
         }
         std::string piece;
-        if (sr[1].type != ValueType::kVarChar) {
+        if (!IsRawStringAggType(sr[1].type)) {
           piece = sr[1].AsString();
         }
-        const std::string_view text = sr[1].type == ValueType::kVarChar
+        const std::string_view text = IsRawStringAggType(sr[1].type)
                                           ? sr[1].value.varchar_value
                                           : std::string_view(piece);
         const size_t sep_bytes = count > 0 ? resolved_delim.size() : 0;
         RETURN_IF_FAIL(charge_out(SaturatingAddSize(sep_bytes, text.size())));
-        if (count > 0) {
+        if (count == 0) {
+          is_bytes = (sr[1].type == ValueType::kBytes);
+        } else {
           out.append(resolved_delim);
         }
         out.append(text);
         ++count;
       }
-      return count == 0 ? Value() : Value(std::move(out));
+      if (count == 0) {
+        return Value();
+      }
+      return is_bytes ? Value::Bytes(std::move(out)) : Value(std::move(out));
     }
 
     // ARRAY_AGG via ExternalSorter:

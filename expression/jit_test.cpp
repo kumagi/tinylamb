@@ -2361,9 +2361,9 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
 }
 
 TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
-  Schema schema("tpde", {Column("a", ValueType::kInt64),
-                         Column("b", ValueType::kInt64),
-                         Column("c", ValueType::kInt64)});
+  Schema schema("tpde",
+                {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+                 Column("c", ValueType::kInt64)});
   // Test arithmetic, comparisons, range, NULL propagation, and overflow check.
   const Expression expr = BinaryExpressionExp(
       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
@@ -2393,8 +2393,8 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   std::array<int64_t, 5> out_v{};
   std::array<uint8_t, 5> out_n{};
   bool any_null = false;
-  ASSERT_TRUE(prog->Evaluate(eval_cols, 5, out_v.data(), out_n.data(),
-                             &any_null));
+  ASSERT_TRUE(
+      prog->Evaluate(eval_cols, 5, out_v.data(), out_n.data(), &any_null));
   EXPECT_TRUE(any_null);
   EXPECT_EQ(out_n[0], 0);
   EXPECT_EQ(out_v[0], 5);
@@ -2406,7 +2406,8 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   EXPECT_EQ(out_n[4], 0);
   EXPECT_EQ(out_v[4], 7);
 
-  // Overflow check must trip when a * 3 overflows signed INT64 on a non-null row.
+  // Overflow check must trip when a * 3 overflows signed INT64 on a non-null
+  // row.
   const std::array<int64_t, 2> ov_a{std::numeric_limits<int64_t>::max(), 1};
   const std::array<int64_t, 2> ov_b{0, 2};
   const std::array<JitColumnInput, 2> ov_cols{
@@ -2434,10 +2435,9 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   auto build_distinct_expr = [](int k) -> Expression {
     Expression cur = ColumnValueExp("a");
     for (int i = 0; i < k; ++i) {
-      cur = BinaryExpressionExp(cur,
-                                i % 2 == 0 ? BinaryOperation::kAdd
-                                           : BinaryOperation::kSubtract,
-                                ColumnValueExp(i % 3 == 0 ? "b" : "c"));
+      cur = BinaryExpressionExp(
+          cur, i % 2 == 0 ? BinaryOperation::kAdd : BinaryOperation::kSubtract,
+          ColumnValueExp(i % 3 == 0 ? "b" : "c"));
     }
     return BinaryExpressionExp(cur, BinaryOperation::kGreaterThan,
                                ConstantValueExp(Value(int64_t{42 + k})));
@@ -2469,6 +2469,89 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
 #if defined(__APPLE__) && defined(__aarch64__)
   EXPECT_LT(tpde_total_ms, llvm_total_ms);
 #endif
+}
+
+TEST(JitTest, BranchlessJitHandlesMoreThan4096ConstPoolSlots) {
+#if !defined(__APPLE__) || !defined(__aarch64__)
+  GTEST_SKIP() << "TPDE ARM64 const-pool limit only applies on Apple ARM64";
+#endif
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT not available";
+  }
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  BytecodeProgram program;
+  program.SetResultType(ValueType::kInt64);
+  program.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  constexpr int64_t kNumConsts = 4100;
+  int64_t expected_sum = 0;
+  for (int64_t i = 1; i <= kNumConsts; ++i) {
+    uint16_t const_idx = 0;
+    ASSERT_TRUE(program.AddConstant(Value(i), &const_idx));
+    program.AddInstruction(
+        {.opcode = BytecodeOp::kLoadConstant, .operand = const_idx});
+    program.AddInstruction(
+        {.opcode = BytecodeOp::kBinaryInt64, .binary = BinaryOperation::kAdd});
+    expected_sum += i;
+  }
+
+  auto compiled = JitBranchlessProgram::Compile(program, schema);
+  ASSERT_TRUE(compiled.has_value());
+  const std::array<int64_t, 2> a = {10, 20};
+  const std::array<JitColumnInput, 1> cols = {{{.values = a.data()}}};
+  std::array<int64_t, 2> out{};
+  std::array<uint8_t, 2> out_null{};
+  bool has_any_null = false;
+  ASSERT_TRUE(
+      compiled->Evaluate(cols, 2, out.data(), out_null.data(), &has_any_null));
+
+  EXPECT_EQ(out[0], 10 + expected_sum);
+  EXPECT_EQ(out[1], 20 + expected_sum);
+  EXPECT_EQ(out_null[0], 0);
+  EXPECT_EQ(out_null[1], 0);
+}
+
+TEST(JitTest, BranchlessJitRejectsInconsistentReciprocalDivModSpec) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT not available";
+  }
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+
+  BytecodeProgram bad_recip;
+  bad_recip.SetResultType(ValueType::kInt64);
+  bad_recip.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  uint16_t bad_idx = 0;
+  ASSERT_TRUE(bad_recip.AddReciprocal({.divisor = 7, .abs_d = 7, .recip = 0},
+                                      &bad_idx));
+  bad_recip.AddInstruction(
+      {.opcode = BytecodeOp::kDivInt64Const, .operand = bad_idx});
+
+  BytecodeProgram bad_abs;
+  bad_abs.SetResultType(ValueType::kInt64);
+  bad_abs.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  uint16_t bad_abs_idx = 0;
+  ReciprocalDivModSpec wrong_abs = ReciprocalDivModSpec::FromDivisor(7);
+  wrong_abs.abs_d = 9;
+  ASSERT_TRUE(bad_abs.AddReciprocal(wrong_abs, &bad_abs_idx));
+  bad_abs.AddInstruction(
+      {.opcode = BytecodeOp::kModInt64Const, .operand = bad_abs_idx});
+
+  BytecodeProgram good_prog;
+  good_prog.SetResultType(ValueType::kInt64);
+  good_prog.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  uint16_t good_idx = 0;
+  ASSERT_TRUE(
+      good_prog.AddReciprocal(ReciprocalDivModSpec::FromDivisor(7), &good_idx));
+  good_prog.AddInstruction(
+      {.opcode = BytecodeOp::kDivInt64Const, .operand = good_idx});
+
+  const auto compiled_bad_recip =
+      JitBranchlessProgram::Compile(bad_recip, schema);
+  const auto compiled_bad_abs = JitBranchlessProgram::Compile(bad_abs, schema);
+  const auto compiled_good = JitBranchlessProgram::Compile(good_prog, schema);
+
+  EXPECT_FALSE(compiled_bad_recip.has_value());
+  EXPECT_FALSE(compiled_bad_abs.has_value());
+  EXPECT_TRUE(compiled_good.has_value());
 }
 
 }  // namespace tinylamb

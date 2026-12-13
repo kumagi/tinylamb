@@ -1743,10 +1743,34 @@ StatusOr<std::optional<int64_t>> Row::TryPeekInteger(const char* src,
       return Status::kCorrupt;
     }
     ool_cols.reserve(ref_count);
+    bool has_prev = false;
+    slot_t prev_col = 0;
     for (slot_t r = 0; r < ref_count; ++r) {
-      slot_t ref_col = 0;
-      DeserializeSlot(src, &ref_col);
-      ool_cols.push_back(ref_col);
+      OutOfLineRef ref;
+      size_t off = DeserializeSlot(src, &ref.column);
+      std::memcpy(ref.id.bytes.data(), src + off, OutOfLineValueId::kByteSize);
+      off += OutOfLineValueId::kByteSize;
+      DeserializeU64(src + off, &ref.logical_length);
+      if (ref.column >= count) {
+        return Status::kCorrupt;
+      }
+      if (has_prev && ref.column <= prev_col) {
+        return Status::kCorrupt;
+      }
+      if (has_null && (bitmap[ref.column / 8] &
+                       static_cast<char>(1U << (ref.column % 8))) != 0) {
+        return Status::kCorrupt;
+      }
+      if (ref.id.IsZero() || ref.logical_length == 0) {
+        return Status::kCorrupt;
+      }
+      const Column& col = sc.GetColumn(ref.column);
+      if (!IsOutOfLineEligible(col.Type(), col.IsInterval())) {
+        return Status::kCorrupt;
+      }
+      has_prev = true;
+      prev_col = ref.column;
+      ool_cols.push_back(ref.column);
       src += OutOfLineRef::kWireBytes;
     }
   } else {

@@ -30,6 +30,8 @@
 
 #include "common/constants.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
+#include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -366,6 +368,12 @@ TEST(WriteIntentWaitTest, DurabilityBarrierExtendsTheEscapeHatch) {
               Transaction::IntentWaitFailure::kNone);
     EXPECT_EQ(Status::kSuccess, t2.PreCommit());
   });
+  const ScopeExit waiter_guard([&] {
+    if (waiter.joinable()) {
+      (void)tm.Abort(holder);
+      waiter.join();
+    }
+  });
   {
     TransactionManager::DurabilityBarrierGuard barrier(tm);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -387,41 +395,56 @@ TEST(WriteIntentWaitTest, HandoverProgressResetsTheWaitDeadline) {
   CHECK(logger_holder != nullptr);
   Logger& logger = *logger_holder;
   TransactionManager tm(nullptr, &logger, nullptr);
-  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWoundWait);
-  // Two holders at ~60 ms each outlive the 90 ms limit together but not
+  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kDeadlockDetect);
+  // Two holders at ~65 ms each outlive the 90 ms limit together but not
   // singly: without the handover reset the waiter dies at 90 ms while the
   // second holder still owns the row; with it, the wait is granted.
   tm.SetWriteIntentWaitLimit(std::chrono::milliseconds(90));
 
   const RowPosition contested(74, 3);
-  Transaction holder1 = tm.Begin();
-  ASSERT_TRUE(holder1.AddWriteSet(contested));
+  bool observed_handover = false;
+  for (int attempt = 0; attempt < 20 && !observed_handover; ++attempt) {
+    Transaction holder1 = tm.Begin();
+    Transaction holder2 = tm.Begin();
+    ASSERT_TRUE(holder1.AddWriteSet(contested));
 
-  std::thread waiter([&] {
-    Transaction t2 = tm.Begin();
-    EXPECT_TRUE(t2.AddWriteSet(contested));
-    // The hatch must never have fired: the grant came from a release, not
-    // from giving up.
-    EXPECT_EQ(t2.LastIntentWaitFailure(),
-              Transaction::IntentWaitFailure::kNone);
-    EXPECT_EQ(Status::kSuccess, t2.PreCommit());
-  });
+    std::atomic<bool> waiter_started{false};
+    std::atomic<bool> waiter_acquired{false};
+    std::thread waiter([&] {
+      Transaction t2 = tm.Begin();
+      waiter_started.store(true, std::memory_order_release);
+      const bool ok = t2.AddWriteSet(contested);
+      waiter_acquired.store(ok, std::memory_order_release);
+      EXPECT_TRUE(ok);
+      EXPECT_EQ(t2.LastIntentWaitFailure(),
+                Transaction::IntentWaitFailure::kNone);
+      EXPECT_EQ(Status::kSuccess, t2.PreCommit());
+    });
+    const ScopeExit waiter_guard([&] {
+      if (waiter.joinable()) {
+        (void)tm.Abort(holder1);
+        (void)tm.Abort(holder2);
+        waiter.join();
+      }
+    });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
-  ASSERT_EQ(Status::kSuccess, holder1.PreCommit());
-  // Second holder: usually wins the wake-up race against the parked waiter
-  // (this thread acts inline); if the waiter is granted first, its wait was
-  // short and the handover chain never formed -- both outcomes prove the
-  // contract, so the second holder simply stands down.
-  Transaction holder2 = tm.Begin();
-  if (holder2.AddWriteSet(contested)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    ASSERT_EQ(Status::kSuccess, holder2.PreCommit());
-  } else {
-    ASSERT_EQ(Status::kSuccess, holder2.Abort());
+    while (!waiter_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(65));
+    holder1.ReleaseWriteIntent(contested);
+    if (holder2.TryAddWriteSet(contested) &&
+        !waiter_acquired.load(std::memory_order_acquire)) {
+      observed_handover = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(65));
+      EXPECT_EQ(Status::kSuccess, holder2.PreCommit());
+    } else {
+      EXPECT_EQ(Status::kSuccess, holder2.Abort());
+    }
+    waiter.join();
+    EXPECT_EQ(tm.Abort(holder1), Status::kSuccess);
   }
-  waiter.join();
-  EXPECT_EQ(tm.Abort(holder1), Status::kSuccess);
+  EXPECT_TRUE(observed_handover);
   RemoveLogAndSegments(log_name);
 }
 
@@ -1209,19 +1232,14 @@ TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
   tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWaitDie);
 
   const RowPosition rp{7, 0};
-  Transaction t1 = tm.Begin();  // oldest (id 1)
-  Transaction t2 = tm.Begin();  // middle (id 2)
-  Transaction t3 = tm.Begin();  // youngest (id 3)
-  ASSERT_LT(t1.ID(), t2.ID());
-  ASSERT_LT(t2.ID(), t3.ID());
 
   // T3 (youngest) holds rp; T2 (older than T3) is allowed to wait under
-  // Wait-Die. Then T3 aborts and T1 (older than T2) immediately acquires rp
-  // (handover). Whenever T1 wins the handover before T2 re-checks, T2 must
-  // re-evaluate Wait-Die and die promptly with kConflicts rather than waiting
-  // for the 5s escape hatch.
+  // Wait-Die. Then T3 releases rp and T1 (older than T2) immediately acquires
+  // rp on the same thread (handover). Whenever T1 wins the handover before T2
+  // re-checks, T2 must re-evaluate Wait-Die and die promptly with kConflicts
+  // rather than waiting for the 5s escape hatch.
   bool observed_handover_conflict = false;
-  for (int attempt = 0; attempt < 20 && !observed_handover_conflict;
+  for (int attempt = 0; attempt < 100 && !observed_handover_conflict;
        ++attempt) {
     Transaction a1 = tm.Begin();
     Transaction a2 = tm.Begin();
@@ -1242,9 +1260,9 @@ TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
     while (!a2_started.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-    ASSERT_EQ(tm.Abort(a3), Status::kSuccess);
+    a3.ReleaseWriteIntent(rp);
     ASSERT_TRUE(a1.TryAddWriteSet(rp));
     waiter.join();
     const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -1256,14 +1274,11 @@ TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
       observed_handover_conflict = true;
     }
 
+    EXPECT_EQ(tm.Abort(a3), Status::kSuccess);
     EXPECT_EQ(tm.Abort(a2), Status::kSuccess);
     EXPECT_EQ(tm.Abort(a1), Status::kSuccess);
   }
   EXPECT_TRUE(observed_handover_conflict);
-
-  EXPECT_EQ(tm.Abort(t3), Status::kSuccess);
-  EXPECT_EQ(tm.Abort(t2), Status::kSuccess);
-  EXPECT_EQ(tm.Abort(t1), Status::kSuccess);
   RemoveLogAndSegments(log_name);
 }
 
@@ -1293,6 +1308,81 @@ TEST(TransactionExtraTest,
 
   EXPECT_NE(st, Status::kSuccess);
   EXPECT_EQ(hook->observed, TransactionStatus::kCommitted);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest, SpilledWriteSetReleaseAndReacquireDoesNotDuplicate) {
+  auto store = std::make_shared<SpillStore>();
+  TransactionWriteSet ws;
+  uint64_t spilled_bytes = 0;
+  bool initial_spill = false;
+  Status err = Status::kSuccess;
+
+  const RowPosition target(1, 0);
+  for (slot_t s = 0; s < 16; ++s) {
+    ASSERT_TRUE(ws.TryInsert(RowPosition(1, s), store, /*max_in_memory=*/8,
+                             &spilled_bytes, &initial_spill, &err));
+    ASSERT_EQ(err, Status::kSuccess);
+  }
+  ASSERT_TRUE(ws.IsDiskSpilled());
+  ASSERT_EQ(ws.size(), 16U);
+
+  (void)ws.erase(target);
+  ASSERT_TRUE(ws.TryInsert(target, store, /*max_in_memory=*/8, &spilled_bytes,
+                           &initial_spill, &err));
+  ASSERT_EQ(err, Status::kSuccess);
+  EXPECT_EQ(ws.size(), 16U);
+
+  size_t target_seen = 0;
+  size_t total_seen = 0;
+  ASSERT_EQ(ws.ForEach([&](const RowPosition& rp) {
+    ++total_seen;
+    if (rp == target) {
+      ++target_seen;
+    }
+    return Status::kSuccess;
+  }),
+            Status::kSuccess);
+
+  EXPECT_EQ(target_seen, 1U);
+  EXPECT_EQ(total_seen, 16U);
+}
+
+TEST(TransactionExtraTest,
+     WoundWaitOlderWounderWaitsInsteadOfSelfKillingOnCycle) {
+  const std::string log_name = "wound_wait_cycle-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWoundWait);
+
+  const RowPosition r1(91, 1);
+  const RowPosition r2(91, 2);
+  Transaction older = tm.Begin();
+  Transaction younger = tm.Begin();
+  ASSERT_LT(older.ID(), younger.ID());
+  ASSERT_TRUE(older.TryAddWriteSet(r1));
+
+  std::atomic<bool> younger_waiting{false};
+  std::thread younger_thread([&] {
+    ASSERT_TRUE(younger.TryAddWriteSet(r2));
+    younger_waiting.store(true, std::memory_order_release);
+    (void)tm.WaitForRowWriteIntent(younger, r1);
+    EXPECT_TRUE(younger.IsWounded());
+    EXPECT_EQ(tm.Abort(younger), Status::kSuccess);
+  });
+
+  while (!younger_waiting.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  const Status older_st = tm.WaitForRowWriteIntent(older, r2);
+  younger_thread.join();
+
+  EXPECT_EQ(older_st, Status::kSuccess);
+  EXPECT_FALSE(older.IsWounded());
+  EXPECT_EQ(tm.Abort(older), Status::kSuccess);
   RemoveLogAndSegments(log_name);
 }
 

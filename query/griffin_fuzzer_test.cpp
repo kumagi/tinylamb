@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -46,6 +47,10 @@ void RunSeededGriffinRange(uint32_t first_seed, uint32_t end_seed) {
   EXPECT_GT(ran_select, count / 2);
 }
 
+// Keep unit-test overrides within the 60s add_simple_test budget; longer
+// campaigns belong in the standalone griffin_fuzzer_libfuzzer binary.
+constexpr uint32_t kMaxUnitGriffinFuzzIters = 64;
+
 bool GriffinItersEnvValid(uint32_t* out = nullptr) {
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
   if (scale == nullptr) {
@@ -57,7 +62,7 @@ bool GriffinItersEnvValid(uint32_t* out = nullptr) {
   if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
       parsed <= std::numeric_limits<int>::max()) {
     if (out != nullptr) {
-      *out = static_cast<uint32_t>(parsed);
+      *out = std::min(static_cast<uint32_t>(parsed), kMaxUnitGriffinFuzzIters);
     }
     return true;
   }

@@ -60,8 +60,8 @@ constexpr uint32_t kLsmDataBlockMagicV2 = 0x544C5232U;  // 'TLR2'
 constexpr size_t kLsmBlockTargetBytes = 32U << 10;      // 32 KiB
 // v2 packs small entries densely; cap the entry count so a decoded block
 // (one std::string pair per entry) stays near the v1 footprint.
-constexpr uint32_t kLsmBlockMaxEntries = 1024;
-constexpr size_t kMaxDecodedBlockBytes = 64U << 20;
+constexpr uint32_t kLsmBlockMaxEntries = LsmRunBlockMeta::kMaxEntries;
+constexpr size_t kMaxDecodedBlockBytes = LsmRunBlockMeta::kMaxDecodedBytes;
 constexpr size_t kWriteBatchBytes = 512U << 10;  // 512 KiB
 
 Status PwriteAllFd(int fd, const void* data, size_t len, uint64_t offset) {
@@ -403,12 +403,14 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
   // v2: four varints of at least one byte each.
   const size_t minimum_entry_bytes =
       v2 ? 4 : sizeof(uint64_t) + sizeof(uint8_t) + (2 * sizeof(uint32_t));
-  if (count > (payload_size - off) / minimum_entry_bytes) {
+  if (count == 0 || count > kLsmBlockMaxEntries ||
+      count > (payload_size - off) / minimum_entry_bytes) {
     return Status::kCorrupt;
   }
   auto blk = std::make_shared<DecodedLsmBlock>();
   blk->entries.resize(count);
   size_t bytes = sizeof(DecodedLsmBlock) + (count * sizeof(LsmRunEntry));
+  size_t decoded_payload_bytes = 0;
   if (v2) {
     int64_t lsn = 0;
     const char* const data = raw.data();
@@ -421,7 +423,9 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
       if (!ConsumeVarint(data, payload_size, &off, &shared) ||
           !ConsumeVarint(data, payload_size, &off, &suffix) ||
           (i == 0 ? shared != 0 : shared > blk->entries[i - 1].key.size()) ||
-          suffix > payload_size - off) {
+          suffix > payload_size - off || shared > kMaxDecodedBlockBytes ||
+          suffix > kMaxDecodedBlockBytes - shared ||
+          decoded_payload_bytes > kMaxDecodedBlockBytes - (shared + suffix)) {
         return Status::kCorrupt;
       }
       if (i > 0) {
@@ -429,12 +433,15 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
       }
       entry.key.append(data + off, suffix);
       off += suffix;
+      decoded_payload_bytes += entry.key.size();
       if (!ConsumeVarint(data, payload_size, &off, &value_len) ||
-          value_len > payload_size - off) {
+          value_len > payload_size - off ||
+          value_len > kMaxDecodedBlockBytes - decoded_payload_bytes) {
         return Status::kCorrupt;
       }
       entry.value.assign(data + off, value_len);
       off += value_len;
+      decoded_payload_bytes += entry.value.size();
       if (!ConsumeVarint(data, payload_size, &off, &packed)) {
         return Status::kCorrupt;
       }
@@ -464,9 +471,15 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
                        &blk->entries[i].value)) {
       return Status::kCorrupt;
     }
+    const size_t entry_bytes =
+        blk->entries[i].key.size() + blk->entries[i].value.size();
+    if (entry_bytes > kMaxDecodedBlockBytes - decoded_payload_bytes) {
+      return Status::kCorrupt;
+    }
+    decoded_payload_bytes += entry_bytes;
     blk->entries[i].committed_lsn = elsn;
     blk->entries[i].deleted = (del != 0);
-    bytes += blk->entries[i].key.size() + blk->entries[i].value.size();
+    bytes += entry_bytes;
   }
   if (off != payload_size) {
     return Status::kCorrupt;

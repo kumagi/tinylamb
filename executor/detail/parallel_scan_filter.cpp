@@ -2158,7 +2158,7 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
                            Relation* movable_source) {
   constexpr size_t kMinParallelFilterRows = 16384;
   constexpr size_t kMaxParallelFilterWorkers = 16;
-  static const bool parallel_filter_disabled =
+  const bool parallel_filter_disabled =
       ::tinylamb::platform::GetEnv(
           "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER") != nullptr;
   if (source.HasSpill() ||

@@ -1,0 +1,9 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1797102561954678
+-- profile: pool=0 columnar=0 opmem=0 spill=0 temp=0 route=0
+-- regression: dense-key double-agg TLCS fast path must not bit_cast INT64
+--   columns as double when ColAggKind::kAvgDouble is bound to an INT64 column.
+create t0 58 7048 5172
+ins_bulk t0 1 456 156
+compact t0
+q ord=1 heavy=0 take=1 nv=2 vs=964531977 ex=0 snap=0 :: SELECT g AS c1, AVG(v) AS c2, COUNT(*) AS c3 FROM t0 GROUP BY 1 ORDER BY 1

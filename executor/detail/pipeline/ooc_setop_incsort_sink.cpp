@@ -1334,6 +1334,11 @@ Status IncrementalSortSource::Open(PipelineContext* ctx) {
   lookahead_row_ = Row();
   lookahead_prefix_ = Row();
   group_sorter_.reset();
+  building_sorter_.reset();
+  building_group_prefix_ = Row();
+  building_group_complete_ = false;
+  pending_add_row_.reset();
+  pending_second_row_.reset();
   singleton_row_.reset();
   singleton_runs_ = 0;
   if (upstream_source_ != nullptr) {
@@ -1436,38 +1441,6 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     return true;
   };
 
-  if (!has_lookahead_) {
-    Row first;
-    ASSIGN_OR_RETURN(bool, got, next_upstream_row(&first));
-    if (!got) {
-      return Status::kSuccess;
-    }
-    ASSIGN_OR_RETURN(Row, fp, ExtractPrefix(first));
-    lookahead_row_ = std::move(first);
-    lookahead_prefix_ = std::move(fp);
-    has_lookahead_ = true;
-  }
-
-  const Row group_prefix = std::move(lookahead_prefix_);
-  Row first_row = std::move(lookahead_row_);
-  has_lookahead_ = false;
-
-  // Peek second row: if it belongs to a different prefix run, fast-emit
-  // singleton without touching ExternalSorter!
-  Row second_row;
-  ASSIGN_OR_RETURN(bool, got_second, next_upstream_row(&second_row));
-  if (!got_second) {
-    ++singleton_runs_;
-    singleton_row_ = std::move(first_row);
-    return Status::kSuccess;
-  }
-  ASSIGN_OR_RETURN(Row, sp, ExtractPrefix(second_row));
-  // The upstream prefix sort uses each prefix key's own collation (see the
-  // OocSortKey built from prefix_keys_), so peer equality for run boundaries
-  // must resolve the same collation. EqualUnderCollation alone only looks at
-  // the operands' tags: a COLLATE('und:ci') key's static collation is not
-  // visible there, which can split ci-equivalent prefixes into separate runs
-  // and sort their suffixes independently.
   auto prefix_equal = [this](const Row& a, const Row& b) {
     if (a.Count() != b.Count() || a.Count() != prefix_keys_.size()) {
       return false;
@@ -1480,45 +1453,96 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     }
     return true;
   };
-  if (!prefix_equal(group_prefix, sp)) {
-    ++singleton_runs_;
-    singleton_row_ = std::move(first_row);
-    lookahead_row_ = std::move(second_row);
-    lookahead_prefix_ = std::move(sp);
-    has_lookahead_ = true;
-    return Status::kSuccess;
+
+  if (building_sorter_ == nullptr) {
+    if (!has_lookahead_) {
+      Row first;
+      ASSIGN_OR_RETURN(bool, got, next_upstream_row(&first));
+      if (!got) {
+        return Status::kSuccess;
+      }
+      ASSIGN_OR_RETURN(Row, fp, ExtractPrefix(first));
+      lookahead_row_ = std::move(first);
+      lookahead_prefix_ = std::move(fp);
+      has_lookahead_ = true;
+    }
+
+    // Peek second row while keeping `lookahead_row_` intact so an upstream
+    // failure before the group starts never drops the first row.
+    Row second_row;
+    ASSIGN_OR_RETURN(bool, got_second, next_upstream_row(&second_row));
+    if (!got_second) {
+      ++singleton_runs_;
+      singleton_row_ = std::move(lookahead_row_);
+      has_lookahead_ = false;
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(Row, sp, ExtractPrefix(second_row));
+    // The upstream prefix sort uses each prefix key's own collation (see the
+    // OocSortKey built from prefix_keys_), so peer equality for run boundaries
+    // must resolve the same collation. EqualUnderCollation alone only looks at
+    // the operands' tags: a COLLATE('und:ci') key's static collation is not
+    // visible there, which can split ci-equivalent prefixes into separate runs
+    // and sort their suffixes independently.
+    if (!prefix_equal(lookahead_prefix_, sp)) {
+      ++singleton_runs_;
+      singleton_row_ = std::move(lookahead_row_);
+      lookahead_row_ = std::move(second_row);
+      lookahead_prefix_ = std::move(sp);
+      has_lookahead_ = true;
+      return Status::kSuccess;
+    }
+
+    // Group has >= 2 rows: sort suffix inside bounded ExternalSorter kept in
+    // member state so AddRow/Finish failures remain retryable without losing
+    // already-consumed group rows.
+    ExternalSorter::Options opts;
+    opts.spill_store = &ctx->spill_store;
+    opts.memory_budget_bytes = budget_bytes_;
+    opts.grant = &ctx->grant;
+    opts.keys = sort_keys;
+    opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    building_sorter_ = std::make_unique<ExternalSorter>(std::move(opts));
+    building_group_prefix_ = std::move(lookahead_prefix_);
+    building_group_complete_ = false;
+    pending_add_row_ = std::move(lookahead_row_);
+    has_lookahead_ = false;
+    pending_second_row_ = std::move(second_row);
   }
 
-  // Group has >= 2 rows: sort suffix inside bounded ExternalSorter.
-  ExternalSorter::Options opts;
-  opts.spill_store = &ctx->spill_store;
-  opts.memory_budget_bytes = budget_bytes_;
-  opts.grant = &ctx->grant;
-  opts.keys = sort_keys;
-  opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
+  if (pending_add_row_.has_value()) {
+    RETURN_IF_FAIL(building_sorter_->AddRow(*pending_add_row_));
+    pending_add_row_.reset();
+  }
+  if (pending_second_row_.has_value()) {
+    RETURN_IF_FAIL(building_sorter_->AddRow(*pending_second_row_));
+    pending_second_row_.reset();
+  }
 
-  RETURN_IF_FAIL(sorter->AddRow(std::move(first_row)));
-  RETURN_IF_FAIL(sorter->AddRow(std::move(second_row)));
-
-  while (true) {
+  while (!building_group_complete_) {
     Row nxt;
     ASSIGN_OR_RETURN(bool, got, next_upstream_row(&nxt));
     if (!got) {
+      building_group_complete_ = true;
       break;
     }
     ASSIGN_OR_RETURN(Row, np, ExtractPrefix(nxt));
-    if (!prefix_equal(group_prefix, np)) {
+    if (!prefix_equal(building_group_prefix_, np)) {
       lookahead_row_ = std::move(nxt);
       lookahead_prefix_ = std::move(np);
       has_lookahead_ = true;
+      building_group_complete_ = true;
       break;
     }
-    RETURN_IF_FAIL(sorter->AddRow(std::move(nxt)));
+    pending_add_row_ = std::move(nxt);
+    RETURN_IF_FAIL(building_sorter_->AddRow(*pending_add_row_));
+    pending_add_row_.reset();
   }
 
-  RETURN_IF_FAIL(sorter->Finish());
-  group_sorter_ = std::move(sorter);
+  RETURN_IF_FAIL(building_sorter_->Finish());
+  group_sorter_ = std::move(building_sorter_);
+  building_group_prefix_ = Row();
+  building_group_complete_ = false;
   return Status::kSuccess;
 }
 
@@ -1641,7 +1665,6 @@ StatusOr<bool> MinMaxIndexSource::NextBatch(PipelineContext* ctx,
   if (max_rows == 0 || emitted_) {
     return false;
   }
-  emitted_ = true;
   out->Reset(out_schema_, 1);
 
   bool eof = false;
@@ -1657,11 +1680,13 @@ StatusOr<bool> MinMaxIndexSource::NextBatch(PipelineContext* ctx,
       const Row r = batch.RowAt(i);
       if (value_slot_ < r.Count() && !r[value_slot_].IsNull()) {
         out->Append(Row({r[value_slot_]}), RowPosition());
+        emitted_ = true;
         return true;
       }
     }
   }
   out->Append(Row({Value()}), RowPosition());
+  emitted_ = true;
   return true;
 }
 

@@ -2251,16 +2251,15 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
     // logically AND append a kDeleteRow WAL record (whose replay is idempotent
     // on a vacant slot via ApplyCommittedSlot({}, lsn)) so a crash before
     // checkpoint cannot resurrect the row from an earlier kInsertRow.
-    std::string image(original_row.Size(), '\0');
-    original_row.Serialize(image.data());
-    Status reg_status = txn.RegisterVersionWrite(pos, image, std::nullopt);
+    Status reg_status =
+        txn.RegisterVersionWrite(pos, delete_image, std::nullopt);
     if (reg_status != Status::kSuccess) {
       source_page.PageUnlock();
       reinstate_indexes();
       txn.MarkFailed();
       return reg_status;
     }
-    StatusOr<lsn_t> append = txn.DeleteLog(pos.page_id, pos.slot, image);
+    StatusOr<lsn_t> append = txn.DeleteLog(pos.page_id, pos.slot, delete_image);
     if (!append.HasValue()) {
       (void)txn.CancelStagedVersion(pos);
       source_page.PageUnlock();
@@ -2753,7 +2752,7 @@ Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,
                                  page_id_t* hint_leaf) {
   BPlusTree bpt(idx.pid_);
   const std::string key = idx.GenerateKey(original_row);
-  page_id_t cursor = 0;
+  page_id_t cursor = (hint_leaf != nullptr) ? *hint_leaf : 0;
   if (idx.RetainsDeletedEntries()) {
     // Keep the key -> RowPosition edge.  RowPage MVCC decides whether the
     // pointed version is visible, which makes the same index usable by both

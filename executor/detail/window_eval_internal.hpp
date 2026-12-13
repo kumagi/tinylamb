@@ -61,18 +61,37 @@ struct WindowOrderValues {
   [[nodiscard]] bool empty() const { return row_count == 0; }
   std::span<Value> operator[](size_t row) {
     if (source != nullptr) {
-      return {&(*source)[ordered[row]].values_[source_column], 1};
+      if (row >= row_count || row >= ordered.size()) {
+        return {};
+      }
+      const size_t src_row = ordered[row];
+      if (src_row >= source->size() ||
+          source_column >= (*source)[src_row].values_.size()) {
+        return {};
+      }
+      return {&(*source)[src_row].values_[source_column], 1};
     }
-    return width == 0 ? std::span<Value>{}
-                      : std::span<Value>(values.data() + (row * width), width);
+    if (width == 0 || row >= row_count || row >= values.size() / width) {
+      return {};
+    }
+    return {values.data() + (row * width), width};
   }
   std::span<const Value> operator[](size_t row) const {
     if (source != nullptr) {
-      return {&(*source)[ordered[row]].values_[source_column], 1};
+      if (row >= row_count || row >= ordered.size()) {
+        return {};
+      }
+      const size_t src_row = ordered[row];
+      if (src_row >= source->size() ||
+          source_column >= (*source)[src_row].values_.size()) {
+        return {};
+      }
+      return {&(*source)[src_row].values_[source_column], 1};
     }
-    return width == 0
-               ? std::span<const Value>{}
-               : std::span<const Value>(values.data() + (row * width), width);
+    if (width == 0 || row >= row_count || row >= values.size() / width) {
+      return {};
+    }
+    return {values.data() + (row * width), width};
   }
   size_t row_count{0};
   size_t width{0};

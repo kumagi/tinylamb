@@ -86,24 +86,6 @@ namespace ast_visitor_detail {
 // can slice `SetOperationType` / `SetOperationAllOrDistinct` text out.
 thread_local const std::string* t_visit_source = nullptr;
 
-class VisitSourceScope {
- public:
-  explicit VisitSourceScope(std::string source)
-      : previous_(t_visit_source), owned_source_(std::move(source)) {
-    t_visit_source = &owned_source_;
-  }
-  ~VisitSourceScope() { t_visit_source = previous_; }
-
-  VisitSourceScope(const VisitSourceScope&) = delete;
-  VisitSourceScope& operator=(const VisitSourceScope&) = delete;
-  VisitSourceScope(VisitSourceScope&&) = delete;
-  VisitSourceScope& operator=(VisitSourceScope&&) = delete;
-
- private:
-  const std::string* previous_;
-  std::string owned_source_;
-};
-
 std::string SliceSource(const GoogleSqlAstNode* node) {
   if (node == nullptr || t_visit_source == nullptr) {
     return {};
@@ -149,6 +131,106 @@ void SkipSqlTrivia(std::string_view text, size_t* position) {
 }
 
 namespace {
+
+std::optional<std::string> DecodeHexString(std::string_view hex) {
+  if (hex.size() % 2 != 0) {
+    return std::nullopt;
+  }
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+      return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+      return 10 + (c - 'A');
+    }
+    return -1;
+  };
+  std::string out;
+  out.reserve(hex.size() / 2);
+  for (size_t i = 0; i < hex.size(); i += 2) {
+    const int hi = nibble(hex[i]);
+    const int lo = nibble(hex[i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    out.push_back(static_cast<char>((hi << 4) | lo));
+  }
+  return out;
+}
+
+// Reconstructs view-defining SQL from the parser's source slice while
+// restoring frontend-stripped DISTINCT ON (<keys>) and WITH TIES clauses
+// recorded in injected AST nodes so persisting and re-parsing the view
+// preserves the exact query semantics.
+std::string SliceQueryWithRewrites(const GoogleSqlAstNode* query) {
+  std::string text = SliceSource(query);
+  if (query == nullptr || t_visit_source == nullptr || text.empty()) {
+    return text;
+  }
+  const size_t base_start = query->start;
+  const size_t base_end = query->end;
+  std::vector<std::pair<size_t, std::string>> insertions;
+  auto collect = [&](const auto& self, const GoogleSqlAstNode& node) -> void {
+    if (node.kind == "Select" && node.start >= base_start &&
+        node.end <= base_end && node.start < node.end) {
+      if (const GoogleSqlAstNode* distinct_on = node.Child("DistinctOn")) {
+        if (const GoogleSqlAstNode* src =
+                distinct_on->Child("DistinctOnSource")) {
+          if (std::optional<std::string> keys = DecodeHexString(src->detail);
+              keys.has_value() && !keys->empty()) {
+            size_t pos = node.start;
+            auto matches_kw = [&](size_t at, std::string_view kw) {
+              if (at + kw.size() > base_end) {
+                return false;
+              }
+              for (size_t i = 0; i < kw.size(); ++i) {
+                if (AsciiToUpper((*t_visit_source)[at + i]) != kw[i]) {
+                  return false;
+                }
+              }
+              return at + kw.size() == base_end ||
+                     !IsLateralIdentifierChar(
+                         (*t_visit_source)[at + kw.size()]);
+            };
+            if (matches_kw(pos, "SELECT")) {
+              pos += 6;
+              SkipSqlTrivia(*t_visit_source, &pos);
+              if (matches_kw(pos, "DISTINCT")) {
+                insertions.emplace_back((pos + 8) - base_start,
+                                        " ON (" + *keys + ")");
+              }
+            }
+          }
+        }
+      }
+    } else if (node.kind == "LimitOffset" && node.start >= base_start &&
+               node.end <= base_end && node.start < node.end) {
+      if (node.Child("WithTies") != nullptr ||
+          node.detail.find("with_ties") != std::string::npos ||
+          node.detail.find("WITH TIES") != std::string::npos) {
+        insertions.emplace_back(node.end - base_start, " WITH TIES");
+      }
+    }
+    for (const auto& child : node.children) {
+      self(self, *child);
+    }
+  };
+  collect(collect, *query);
+  if (!insertions.empty()) {
+    std::ranges::sort(insertions, [](const auto& a, const auto& b) {
+      return a.first > b.first;
+    });
+    for (const auto& [offset, snippet] : insertions) {
+      if (offset <= text.size()) {
+        text.insert(offset, snippet);
+      }
+    }
+  }
+  return text;
+}
 
 bool IsLateralAt(std::string_view text, size_t position) {
   if (position + kLateralKeyword.size() > text.size()) {
@@ -796,17 +878,19 @@ StatusOr<TableSampleSpec> VisitTableSample(
 
   std::string size_text = UpperCopy(SliceSource(size_node));
   // Comments inside the size expression must not decide the sample unit.
-  // Skip over string literals so a quoted '--' or '/*' is not mistaken for a
-  // comment opener.
-  for (size_t i = 0; i + 1 < size_text.size();) {
-    if (size_text[i] == '\'') {
-      const size_t end = size_text.find('\'', i + 1);
+  // Skip over string literals so a quoted '--', '#', or '/*' is not mistaken
+  // for a comment opener.
+  for (size_t i = 0; i < size_text.size();) {
+    if (size_text[i] == '\'' || size_text[i] == '"') {
+      const char quote = size_text[i];
+      const size_t end = size_text.find(quote, i + 1);
       // Doubled quotes are consumed as two adjacent literals below.
       if (end == std::string::npos) {
         break;
       }
       i = end + 1;
-    } else if (size_text[i] == '/' && size_text[i + 1] == '*') {
+    } else if (i + 1 < size_text.size() && size_text[i] == '/' &&
+               size_text[i + 1] == '*') {
       const size_t end = size_text.find("*/", i + 2);
       if (end == std::string::npos) {
         // Unterminated comment: do not erase from here to the end of the
@@ -815,10 +899,15 @@ StatusOr<TableSampleSpec> VisitTableSample(
         break;
       }
       size_text.erase(i, end + 2 - i);
-    } else if (size_text[i] == '-' && size_text[i + 1] == '-') {
+    } else if (i + 1 < size_text.size() && size_text[i] == '-' &&
+               size_text[i + 1] == '-') {
       // GoogleSQL line comment: drop up to (but not including) the newline so
       // a PERCENT/ROWS keyword on the following line still decides the unit.
       const size_t end = size_text.find('\n', i + 2);
+      size_text.erase(i, end == std::string::npos ? end : end - i);
+    } else if (size_text[i] == '#') {
+      // GoogleSQL `#` line comment: drop up to (but not including) the newline.
+      const size_t end = size_text.find('\n', i + 1);
       size_text.erase(i, end == std::string::npos ? end : end - i);
     } else {
       ++i;
@@ -1489,7 +1578,7 @@ StatusOr<SelectSource> VisitTableSource(
                                       tvf.parameters[arg_index].first +
                                       " for table function " + function_name);
       }
-      const VisitSourceScope defining_source(tvf.table_function_source);
+      const VisitSourceScope defining_source(tvf.source_sql);
       ASSIGN_OR_RETURN(Expression, hv244003_0,
                        (VisitExpression(*default_expr)));
       Row dummy_row;
@@ -1510,7 +1599,7 @@ StatusOr<SelectSource> VisitTableSource(
                                     function_name);
     }
     const auto visit_body = [&] {
-      const VisitSourceScope defining_source(tvf.table_function_source);
+      const VisitSourceScope defining_source(tvf.source_sql);
       return VisitQuery(*tvf.body);
     };
     ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, hv244004_0,
@@ -1872,6 +1961,7 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
       ++pipe_index;
       continue;
     }
+    const bool had_pending_alias = !pending_alias.empty();
     auto wrapper = WrapPipeInput(statement, wrapper_alias());
     if (pipe.kind == "PipeWhere") {
       const GoogleSqlAstNode* where = pipe.Child("WhereClause");
@@ -2072,11 +2162,31 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
         }
         offset = static_cast<size_t>(parsed_offset);
       }
-      if (limit.has_value()) {
-        wrapper->SetLimit(limit);
+      const bool with_ties =
+          limit_offset->Child("WithTies") != nullptr ||
+          limit_offset->detail.find("with_ties") != std::string::npos ||
+          limit_offset->detail.find("WITH TIES") != std::string::npos;
+      if (with_ties && !statement->OrderBy().empty() &&
+          !statement->HasLimit() && statement->Offset() == 0 &&
+          !statement->WithTies()) {
+        if (limit.has_value()) {
+          statement->SetLimit(limit);
+        }
+        statement->SetOffset(offset);
+        statement->SetWithTies(true);
+        if (had_pending_alias) {
+          pending_alias = wrapper->Sources().front().alias;
+        }
+      } else {
+        if (limit.has_value()) {
+          wrapper->SetLimit(limit);
+        }
+        wrapper->SetOffset(offset);
+        if (with_ties) {
+          wrapper->SetWithTies(true);
+        }
+        adopt_wrapper(std::move(wrapper));
       }
-      wrapper->SetOffset(offset);
-      adopt_wrapper(std::move(wrapper));
     } else if (pipe.kind == "PipeJoin") {
       const GoogleSqlAstNode* join = pipe.Child("Join");
       if (join == nullptr) {
@@ -2383,24 +2493,62 @@ bool HasUdfDefinitionsForCurrentScope() {
 // reach a UDF at read time, so shadowing those is not a capture.
 std::optional<std::string> FirstSessionLocalUdfReference(
     const GoogleSqlAstNode& node) {  // NOLINT(misc-no-recursion)
-  static const std::unordered_set<std::string> kRewrittenBeforeRegistry = {
-      "ucase",        "lcase",          "median",         "array_transform",
-      "array_filter", "array_includes", "generate_series"};
-  if (node.kind == "FunctionCall" || node.kind == "TVF") {
+  if (node.kind == "TVF") {
+    if (const GoogleSqlAstNode* path = node.Child("PathExpression")) {
+      StatusOr<std::string> name = Path(*path);
+      if (name.HasValue()) {
+        std::string lowered = Lower(name.MoveValue());
+        if (lowered != "generate_series" && FindUdf(lowered) != nullptr) {
+          return lowered;
+        }
+      }
+    }
+  } else if (node.kind == "FunctionCall") {
     const GoogleSqlAstNode* path =
-        node.kind == "TVF"
-            ? node.Child("PathExpression")
-            : (!node.children.empty() &&
-                       node.children.front()->kind == "PathExpression"
-                   ? node.children.front().get()
-                   : nullptr);
+        (!node.children.empty() &&
+         node.children.front()->kind == "PathExpression")
+            ? node.children.front().get()
+            : nullptr;
     if (path != nullptr) {
       StatusOr<std::string> name = Path(*path);
       if (name.HasValue()) {
         std::string lowered = Lower(name.MoveValue());
-        if (!kRewrittenBeforeRegistry.contains(lowered) &&
-            FindUdf(lowered) != nullptr) {
-          return lowered;
+        static const std::unordered_set<std::string> kAlwaysRewritten = {
+            "ucase",      "safe.ucase", "lcase",
+            "safe.lcase", "median",     "safe.median"};
+        bool rewritten = kAlwaysRewritten.contains(lowered);
+        if (!rewritten &&
+            (lowered == "array_transform" || lowered == "array_filter" ||
+             lowered == "array_includes")) {
+          // VisitFunction only desugars these to array-lambda rewrites when
+          // both an array argument and a Lambda child are present; otherwise
+          // it falls through to FindUdf.
+          bool has_array_arg = false;
+          bool has_lambda = false;
+          for (size_t i = 1; i < node.children.size(); ++i) {
+            const GoogleSqlAstNode& child = *node.children[i];
+            if (child.kind == "Location") {
+              continue;
+            }
+            if (child.kind == "Lambda" && !has_lambda) {
+              has_lambda = true;
+            } else if (!has_array_arg) {
+              has_array_arg = true;
+            }
+          }
+          rewritten = has_lambda && has_array_arg;
+        }
+        if (!rewritten) {
+          if (FindUdf(lowered) != nullptr) {
+            return lowered;
+          }
+          if (lowered.starts_with("safe.") && lowered.size() > 5) {
+            std::string base = lowered.substr(5);
+            if (base != "cast" && base != "extract" && base != "if" &&
+                FindUdf(base) != nullptr) {
+              return base;
+            }
+          }
         }
       }
     }
@@ -3883,6 +4031,9 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
   if (const GoogleSqlAstNode* distinct_on = select->Child("DistinctOn")) {
     size_t distinct_keys = 0;
     for (const auto& child : distinct_on->children) {
+      if (child->kind == "DistinctOnSource") {
+        continue;
+      }
       distinct_keys +=
           child->kind == "ExpressionList" || child->kind == "GroupingItem"
               ? child->children.size()
@@ -3890,6 +4041,9 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
     }
     distinct_on_expressions.reserve(distinct_keys);
     for (const auto& child : distinct_on->children) {
+      if (child->kind == "DistinctOnSource") {
+        continue;
+      }
       if (child->kind == "ExpressionList" || child->kind == "GroupingItem") {
         for (const auto& grandchild : child->children) {
           ASSIGN_OR_RETURN(Expression, hv204471_0,
@@ -4497,6 +4651,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreateFunction(
   }
   bool has_pending_udf = false;
   SqlUdf pending_udf;
+  if (t_visit_source != nullptr) {
+    udf.source_sql = *t_visit_source;
+  }
   if (root.kind != "CreateTableFunctionStatement") {
     const GoogleSqlAstNode* body = FindSqlFunctionBody(root);
     if (body != nullptr) {
@@ -4514,9 +4671,6 @@ StatusOr<std::unique_ptr<Statement>> VisitCreateFunction(
     // expand it with the call-site arguments (see the TVF table-source
     // branch).  Body references whose names match a parameter substitute
     // the argument value at expansion time.
-    if (t_visit_source != nullptr) {
-      udf.table_function_source = *t_visit_source;
-    }
     const GoogleSqlAstNode* body = root.Child("Query");
     if (body == nullptr) {
       return AstError<std::unique_ptr<Statement>>(
@@ -5070,19 +5224,9 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
           ++i;
         }
       } else if (header.compare(i, 2, "/*") == 0) {
-        int depth = 1;
-        i += 2;
-        while (i < header.size() && depth > 0) {
-          if (header.compare(i, 2, "/*") == 0) {
-            ++depth;
-            i += 2;
-          } else if (header.compare(i, 2, "*/") == 0) {
-            --depth;
-            i += 2;
-          } else {
-            ++i;
-          }
-        }
+        // GoogleSQL block comments do not nest: close at the first `*/`.
+        const size_t close = header.find("*/", i + 2);
+        i = close == std::string::npos ? header.size() : close + 2;
       } else {
         const size_t begin = i;
         while (i < header.size() &&
@@ -5190,8 +5334,9 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
     const bool if_not_exists =
         root.detail.find("is_if_not_exists") != std::string::npos;
     const bool is_temp = root.detail.find("is_temp") != std::string::npos;
-    return std::make_unique<CreateViewStatement>(
-        view_name, or_replace, SliceSource(query), if_not_exists, is_temp);
+    return std::make_unique<CreateViewStatement>(view_name, or_replace,
+                                                 SliceQueryWithRewrites(query),
+                                                 if_not_exists, is_temp);
   }
   if (root.kind == "CreateMaterializedViewStatement") {
     // Materialized views are catalog objects: materialize the query into a
@@ -5209,7 +5354,7 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
     ASSIGN_OR_RETURN(std::string, hv243002_0, (Path(*path)));
     const bool if_not_exists =
         root.detail.find("is_if_not_exists") != std::string::npos;
-    std::string query_text = SliceSource(query);
+    std::string query_text = SliceQueryWithRewrites(query);
     return std::make_unique<CreateMaterializedViewStatement>(
         std::move(hv243002_0), if_not_exists, std::move(hv243001_0),
         std::move(query_text));

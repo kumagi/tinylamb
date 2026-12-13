@@ -554,32 +554,35 @@ class DistinctOutputSource final : public PipelineSource {
       if (!sk_or.HasValue()) {
         return fail_open(sk_or.GetStatus());
       }
-      auto sk = sk_or.MoveValue();
-      Row row;
-      Row prev_key;
-      bool have_prev = false;
-      while (true) {
-        auto has_or = sk->NextRow(&row);
-        if (!has_or.HasValue()) {
-          return fail_open(has_or.GetStatus());
-        }
-        if (!has_or.Value()) {
-          break;
-        }
-        if (Status st = CheckOrderSequence(row); !st.ok()) {
-          return fail_open(std::move(st));
-        }
-        auto key_or = ExtractKey(row);
-        if (!key_or.HasValue()) {
-          return fail_open(key_or.GetStatus());
-        }
-        Row key = key_or.MoveValue();
-        if (!have_prev || !relational_detail::GroupKeyEqual{}(prev_key, key)) {
-          prev_key = std::move(key);
-          have_prev = true;
-          row.values_.resize(payload_width_ + 1);
-          if (Status st = order_sorter->AddRow(std::move(row)); !st.ok()) {
+      SkewSorterState sk = sk_or.MoveValue();
+      if (sk.sorter != nullptr) {
+        Row row;
+        Row prev_key;
+        bool have_prev = false;
+        while (true) {
+          auto has_or = sk.sorter->NextRow(&row);
+          if (!has_or.HasValue()) {
+            return fail_open(has_or.GetStatus());
+          }
+          if (!has_or.Value()) {
+            break;
+          }
+          if (Status st = CheckOrderSequence(row); !st.ok()) {
             return fail_open(std::move(st));
+          }
+          auto key_or = ExtractTrailingKey(row, sk.key_base, sk.key_count);
+          if (!key_or.HasValue()) {
+            return fail_open(key_or.GetStatus());
+          }
+          Row key = key_or.MoveValue();
+          if (!have_prev ||
+              !relational_detail::GroupKeyEqual{}(prev_key, key)) {
+            prev_key = std::move(key);
+            have_prev = true;
+            row.values_.resize(payload_width_ + 1);
+            if (Status st = order_sorter->AddRow(std::move(row)); !st.ok()) {
+              return fail_open(std::move(st));
+            }
           }
         }
       }
@@ -620,21 +623,23 @@ class DistinctOutputSource final : public PipelineSource {
       return !out->Empty();
     }
     while (out->Empty()) {
-      if (skew_sorter_ != nullptr) {
+      if (skew_sorter_.sorter != nullptr) {
         Row row;
         while (out->Size() < max_rows) {
-          ASSIGN_OR_RETURN(bool, has, skew_sorter_->NextRow(&row));
+          ASSIGN_OR_RETURN(bool, has, skew_sorter_.sorter->NextRow(&row));
           if (!has) {
-            skew_sorter_.reset();
+            skew_sorter_ = {};
             leaves_.DropLeaf(leaf_idx_ - 1);
             break;
           }
-          ASSIGN_OR_RETURN(Row, key, ExtractKey(row));
+          ASSIGN_OR_RETURN(Row, key,
+                           ExtractTrailingKey(row, skew_sorter_.key_base,
+                                              skew_sorter_.key_count));
           if (!have_prev_key_ ||
               !relational_detail::GroupKeyEqual{}(prev_key_, key)) {
             prev_key_ = std::move(key);
             have_prev_key_ = true;
-            StripTrailingKeyCols(&row);
+            row.values_.resize(skew_sorter_.payload_width);
             out->Append(std::move(row));
           }
         }
@@ -651,9 +656,12 @@ class DistinctOutputSource final : public PipelineSource {
       // Dedup EVERY spilled leaf through ExternalSorter, which streams under
       // this source's query grant and removes consecutive equal keys during
       // emission, so no leaf-sized resident containers are needed here.
-      ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sk,
-                       BuildSkewSorter(leaf));
+      ASSIGN_OR_RETURN(SkewSorterState, sk, BuildSkewSorter(leaf));
       ++leaf_idx_;
+      if (sk.sorter == nullptr) {
+        leaves_.DropLeaf(leaf_idx_ - 1);
+        continue;
+      }
       skew_sorter_ = std::move(sk);
       have_prev_key_ = false;
     }
@@ -674,113 +682,105 @@ class DistinctOutputSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  StatusOr<std::unique_ptr<ExternalSorter>> BuildSkewSorter(
+  struct SkewSorterState {
+    std::unique_ptr<ExternalSorter> sorter;
+    size_t payload_width{0};
+    size_t key_base{0};
+    size_t key_count{0};
+  };
+
+  [[nodiscard]] static StatusOr<Row> ExtractTrailingKey(const Row& row,
+                                                        size_t key_base,
+                                                        size_t key_count) {
+    if (row.Count() < key_base || row.Count() - key_base != key_count) {
+      return StatusError(StatusCode::kCorrupt,
+                         "distinct spill row key width mismatch");
+    }
+    Row key;
+    key.values_.assign(
+        row.values_.begin() + static_cast<ptrdiff_t>(key_base),
+        row.values_.begin() + static_cast<ptrdiff_t>(key_base + key_count));
+    return key;
+  }
+
+  StatusOr<SkewSorterState> BuildSkewSorter(
       const PartitionLeaf& leaf,
       std::optional<size_t> budget_override = std::nullopt) {
     const size_t sorter_budget = budget_override.value_or(budget_bytes_);
-    if (!distinct_on_exprs_.empty()) {
-      const size_t max_slot = std::numeric_limits<slot_t>::max();
-      if (payload_width_ > max_slot) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "distinct spill key column index out of range");
-      }
-      const size_t key_base = payload_width_ + (has_seq_suffix_ ? 1U : 0U);
-      if (key_base > max_slot ||
-          distinct_on_exprs_.size() - 1 > max_slot - key_base) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "distinct spill key column index out of range");
-      }
-      std::vector<OocSortKey> keys;
-      keys.reserve(distinct_on_exprs_.size() + (has_seq_suffix_ ? 1U : 0U));
-      for (size_t i = 0; i < distinct_on_exprs_.size(); ++i) {
-        keys.push_back(
-            OocSortKey{.column_index = static_cast<slot_t>(key_base + i),
-                       .ignore_collation_tags = true});
-      }
-      if (has_seq_suffix_) {
-        keys.push_back(
-            OocSortKey{.column_index = static_cast<slot_t>(payload_width_)});
-      }
-      ExternalSorter::Options opts;
-      opts.spill_store = store_;
-      opts.memory_budget_bytes = sorter_budget;
-      opts.grant = grant_;
-      opts.keys = std::move(keys);
-      auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
-      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-          store_, leaf, [&](Row&& r) -> Status {
-            if (has_seq_suffix_) {
-              RETURN_IF_FAIL(CheckOrderSequence(r));
-            }
-            ASSIGN_OR_RETURN(Row, k, ExtractKey(r));
-            if (has_seq_suffix_) {
-              r.values_.resize(payload_width_ + 1);
-            } else {
-              r.values_.resize(payload_width_);
-            }
-            for (Value& kv : k.values_) {
-              r.values_.push_back(std::move(kv));
-            }
-            return sorter->AddRow(std::move(r));
-          }));
-      RETURN_IF_FAIL(sorter->Finish());
-      return sorter;
+    const size_t max_slot = std::numeric_limits<slot_t>::max();
+    if (has_seq_suffix_ && payload_width_ > max_slot) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "distinct spill key column index out of range");
     }
-
-    std::vector<OocSortKey> sort_keys;
-    if (!key_cols_.empty()) {
-      for (slot_t c : key_cols_) {
-        sort_keys.push_back(
-            OocSortKey{.column_index = c, .ignore_collation_tags = true});
-      }
-    }
-    ExternalSorter::Options opts;
-    opts.spill_store = store_;
-    opts.memory_budget_bytes = sorter_budget;
-    opts.grant = grant_;
-    opts.keys = sort_keys;
-    auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
-    bool rebuilt_keys = sort_keys.empty();
+    // Always append canonicalized distinct keys (CanonicalDistinctValue:
+    // CI-folded strings, canonical NaN, +0.0) as trailing columns and sort on
+    // those columns. Sorting directly on raw payload columns with
+    // ignore_collation_tags=true would separate CI peers (e.g. 'A', 'B', 'a')
+    // and break consecutive deduplication while leaving raw payload intact.
+    SkewSorterState state;
+    bool initialized = false;
     RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
         store_, leaf, [&](Row&& r) -> Status {
           if (has_seq_suffix_) {
             RETURN_IF_FAIL(CheckOrderSequence(r));
           }
-          if (rebuilt_keys) {
-            rebuilt_keys = false;
-            const size_t arity = has_seq_suffix_ ? payload_width_ : r.Count();
-            if (arity != 0 && arity - 1 > std::numeric_limits<slot_t>::max()) {
-              return StatusError(StatusCode::kInvalidArgument,
-                                 "distinct spill row is too wide to sort");
+          ASSIGN_OR_RETURN(Row, k, ExtractKey(r));
+          if (!initialized) {
+            const size_t raw_width =
+                (has_seq_suffix_ || !distinct_on_exprs_.empty())
+                    ? payload_width_
+                    : r.Count();
+            const size_t key_base = raw_width + (has_seq_suffix_ ? 1U : 0U);
+            const size_t key_count = k.Count();
+            if (key_count != 0 &&
+                (key_base > max_slot || key_count - 1 > max_slot - key_base)) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "distinct spill key column index out of range");
             }
             std::vector<OocSortKey> keys;
-            keys.reserve(arity + (has_seq_suffix_ ? 1U : 0U));
-            for (size_t c = 0; c < arity; ++c) {
-              keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(c),
-                                        .ignore_collation_tags = true});
+            keys.reserve(key_count + (has_seq_suffix_ ? 1U : 0U));
+            for (size_t i = 0; i < key_count; ++i) {
+              keys.push_back(
+                  OocSortKey{.column_index = static_cast<slot_t>(key_base + i),
+                             .ignore_collation_tags = true});
             }
             if (has_seq_suffix_) {
               keys.push_back(OocSortKey{
                   .column_index = static_cast<slot_t>(payload_width_)});
             }
-            ExternalSorter::Options o2;
-            o2.spill_store = store_;
-            o2.memory_budget_bytes = sorter_budget;
-            o2.grant = grant_;
-            o2.keys = std::move(keys);
-            sorter = std::make_unique<ExternalSorter>(std::move(o2));
+            ExternalSorter::Options opts;
+            opts.spill_store = store_;
+            opts.memory_budget_bytes = sorter_budget;
+            opts.grant = grant_;
+            opts.keys = std::move(keys);
+            state.sorter = std::make_unique<ExternalSorter>(std::move(opts));
+            state.payload_width = raw_width;
+            state.key_base = key_base;
+            state.key_count = key_count;
+            initialized = true;
+          } else {
+            if (!has_seq_suffix_ && distinct_on_exprs_.empty() &&
+                r.Count() != state.payload_width) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "inconsistent distinct spill row width");
+            }
+            if (k.Count() != state.key_count) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "inconsistent distinct spill key width");
+            }
           }
-          return sorter->AddRow(std::move(r));
+          r.values_.resize(state.key_base);
+          r.values_.reserve(state.key_base + state.key_count);
+          for (Value& kv : k.values_) {
+            r.values_.push_back(std::move(kv));
+          }
+          return state.sorter->AddRow(std::move(r));
         }));
-    RETURN_IF_FAIL(sorter->Finish());
-    return sorter;
-  }
-
-  void StripTrailingKeyCols(Row* r) const {
-    if ((!distinct_on_exprs_.empty() || has_seq_suffix_) &&
-        r->Count() > payload_width_) {
-      r->values_.resize(payload_width_);
+    if (state.sorter != nullptr) {
+      RETURN_IF_FAIL(state.sorter->Finish());
     }
+    return state;
   }
 
   [[nodiscard]] StatusOr<Row> ExtractKey(const Row& r) const {
@@ -824,7 +824,7 @@ class DistinctOutputSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
 
   size_t leaf_idx_{0};
-  std::unique_ptr<ExternalSorter> skew_sorter_;
+  SkewSorterState skew_sorter_;
   std::unique_ptr<ExternalSorter> restored_order_sorter_;
   Row prev_key_;
   bool have_prev_key_{false};
@@ -890,6 +890,7 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
   output_rows_ = 0;
   spilled_ = false;
   finalized_ = false;
+  next_seq_.store(0, std::memory_order_relaxed);
   worker_count_ = std::max<size_t>(1, worker_count);
   columnar_batches_.clear();
   columnar_memory_.reset();
@@ -1094,10 +1095,14 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
   const bool can_fast_skip_topk =
       limit_.has_value() && computed_key_indices_.empty();
   const size_t sql_key_count = keys_.size();
+  int64_t seq = limit_.has_value()
+                    ? next_seq_.fetch_add(static_cast<int64_t>(input.Size()),
+                                          std::memory_order_relaxed)
+                    : 0;
   for (size_t r = 0; r < input.Size(); ++r) {
     if (can_fast_skip_topk &&
         w.sorter->ShouldSkipTopKChunkRow(input, r, sql_key_count)) {
-      ++w.seq;
+      ++seq;
       w.sorter->RecordSkippedRow();
       continue;
     }
@@ -1115,7 +1120,7 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
       row.values_.push_back(std::move(kv));
     }
     if (limit_.has_value()) {
-      row.values_.emplace_back(w.seq++);
+      row.values_.emplace_back(seq++);
     }
     RETURN_IF_FAIL(w.sorter->AddRow(std::move(row)));
   }
@@ -1146,26 +1151,38 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
   std::vector<std::unique_ptr<ExternalSorter>> active_sorters;
   std::vector<OocSortKey> merge_keys;
   bool have_payload_cols = false;
-  input_rows_ = 0;
-  spilled_ = false;
+  size_t total_input_rows = 0;
+  bool any_spilled = false;
+  size_t resolved_payload_cols = payload_cols_;
   for (WorkerState& w : workers_) {
-    input_rows_ += w.input_rows;
+    total_input_rows += w.input_rows;
     if (w.sorter == nullptr) {
       continue;
     }
     if (!have_payload_cols) {
-      payload_cols_ = w.payload_cols;
+      resolved_payload_cols = w.payload_cols;
       merge_keys = w.sorter_keys;
       have_payload_cols = true;
-    } else if (w.payload_cols != payload_cols_) {
+    } else if (w.payload_cols != resolved_payload_cols) {
       return StatusError(StatusCode::kInvalidArgument,
                          "sort input column count changed between workers");
     }
-    RETURN_IF_FAIL(w.sorter->Finish());
-    if (w.sorter->Spilled()) {
-      spilled_ = true;
+    if (!w.finished) {
+      RETURN_IF_FAIL(w.sorter->Finish());
+      w.finished = true;
     }
-    active_sorters.push_back(std::move(w.sorter));
+    if (w.sorter->Spilled()) {
+      any_spilled = true;
+    }
+  }
+  payload_cols_ = resolved_payload_cols;
+  input_rows_ = total_input_rows;
+  spilled_ = any_spilled;
+  active_sorters.reserve(workers_.size());
+  for (WorkerState& w : workers_) {
+    if (w.sorter != nullptr) {
+      active_sorters.push_back(std::move(w.sorter));
+    }
   }
   workers_.clear();
   finalized_ = true;
@@ -1454,10 +1471,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
           std::move(rows), label_ + "Output", std::move(out_guard),
           std::move(out_cache));
     }
-    PartitionLeafSet leaves;
     RETURN_IF_FAIL(only.partition_key_status);
-    RETURN_IF_FAIL(only.partitioner->Finalize(&leaves));
-    only.partitioner.reset();
+    if (!only.finalized_leaves.has_value()) {
+      PartitionLeafSet leaves;
+      RETURN_IF_FAIL(only.partitioner->Finalize(&leaves));
+      only.finalized_leaves = std::move(leaves);
+      only.partitioner.reset();
+    }
+    PartitionLeafSet leaves = std::move(*only.finalized_leaves);
+    only.finalized_leaves.reset();
     workers_.clear();
     consumer_guard_.reset();
     return std::make_shared<DistinctOutputSource>(
@@ -1500,8 +1522,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     base.unique_rows.clear();
     base.mem_bytes = 0;
 
+    auto restore_in_memory = [&](WorkerState* cur_w, size_t consumed_prefix) {
+      base.index_map = std::move(merged_map);
+      base.unique_rows = std::move(merged_rows);
+      base.mem_bytes = merged_mem;
+      base.grant_cache = std::move(merged_cache);
+      if (cur_w != nullptr && consumed_prefix > 0) {
+        if (consumed_prefix >= cur_w->unique_rows.size()) {
+          std::vector<Row>().swap(cur_w->unique_rows);
+        } else {
+          cur_w->unique_rows.erase(cur_w->unique_rows.begin(),
+                                   cur_w->unique_rows.begin() +
+                                       static_cast<ptrdiff_t>(consumed_prefix));
+        }
+      }
+    };
+
     bool overflowed = false;
-    for (size_t idx = 1; idx < active_workers.size(); ++idx) {
+    size_t overflow_worker_idx = active_workers.size();
+    size_t overflow_row_idx = 0;
+    for (size_t idx = 1; idx < active_workers.size() && !overflowed; ++idx) {
       WorkerState& w = workers_[active_workers[idx]];
       // Release this worker's grant share before reserving into merged_cache so
       // rows being moved are never double-charged.
@@ -1510,46 +1550,35 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
         w.grant_cache.reset();
       }
       w.index_map.clear();
-      for (auto& unique_row : w.unique_rows) {
-        Row row = std::move(unique_row);
-        if (overflowed) {
-          RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(row)));
-          RETURN_IF_FAIL(merged_key_status);
-          continue;
+      for (size_t ri = 0; ri < w.unique_rows.size(); ++ri) {
+        StatusOr<Row> key_or = ExtractKey(w.unique_rows[ri]);
+        if (!key_or.HasValue()) {
+          restore_in_memory(&w, ri);
+          return key_or.GetStatus();
         }
-        ASSIGN_OR_RETURN(Row, key, ExtractKey(row));
+        Row key = std::move(key_or.Value());
         if (merged_map.contains(key)) {
           continue;
         }
-        const size_t add_bytes =
-            EstimateRowMemoryBytes(row) + EstimateRowMemoryBytes(key) + 64;
+        const size_t add_bytes = EstimateRowMemoryBytes(w.unique_rows[ri]) +
+                                 EstimateRowMemoryBytes(key) + 64;
         if ((budget_bytes_ > 0 && merged_mem + add_bytes > budget_bytes_) ||
             (merged_cache.has_value() && !merged_cache->Reserve(add_bytes))) {
-          merged_partitioner = make_merged_partitioner();
-          for (Row& mr : merged_rows) {
-            RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(mr)));
-            RETURN_IF_FAIL(merged_key_status);
-          }
-          std::vector<Row>().swap(merged_rows);
-          merged_map.clear();
-          merged_mem = 0;
-          if (merged_cache.has_value()) {
-            merged_cache->ReleaseAll();
-            merged_cache.reset();
-          }
           overflowed = true;
-          RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(row)));
-          RETURN_IF_FAIL(merged_key_status);
-          continue;
+          overflow_worker_idx = idx;
+          overflow_row_idx = ri;
+          break;
         }
         const size_t new_index = merged_rows.size();
-        merged_rows.push_back(std::move(row));
+        merged_rows.push_back(std::move(w.unique_rows[ri]));
         merged_map.emplace(std::move(key), new_index);
         merged_mem += add_bytes;
         ProcessMemoryBudget::Global().RecordOperatorPeakBytes(merged_mem);
       }
-      std::vector<Row>().swap(w.unique_rows);
-      w.mem_bytes = 0;
+      if (!overflowed) {
+        std::vector<Row>().swap(w.unique_rows);
+        w.mem_bytes = 0;
+      }
     }
 
     if (!overflowed) {
@@ -1561,33 +1590,86 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
           std::move(merged_rows), label_ + "Output", std::move(out_guard),
           std::move(merged_cache));
     }
+
+    if (merged_cache.has_value()) {
+      merged_cache->ReleaseAll();
+    }
+    merged_partitioner = make_merged_partitioner();
+    auto fail_overflow = [&](Status st) -> Status {
+      merged_partitioner.reset();
+      restore_in_memory(&workers_[active_workers[overflow_worker_idx]],
+                        overflow_row_idx);
+      return st;
+    };
+    uint64_t merged_seq = 0;
+    for (const Row& mr : merged_rows) {
+      Row copy = mr;
+      if (const Status st =
+              SpillRow(*merged_partitioner, std::move(copy), merged_seq);
+          !st.ok()) {
+        return fail_overflow(st);
+      }
+      merged_seq += static_cast<uint64_t>(preserve_input_order_);
+      if (!merged_key_status.ok()) {
+        return fail_overflow(merged_key_status);
+      }
+    }
+    for (size_t idx = overflow_worker_idx; idx < active_workers.size(); ++idx) {
+      WorkerState& w = workers_[active_workers[idx]];
+      const size_t start_ri =
+          (idx == overflow_worker_idx) ? overflow_row_idx : 0;
+      for (size_t ri = start_ri; ri < w.unique_rows.size(); ++ri) {
+        Row copy = w.unique_rows[ri];
+        if (const Status st =
+                SpillRow(*merged_partitioner, std::move(copy), merged_seq);
+            !st.ok()) {
+          return fail_overflow(st);
+        }
+        merged_seq += static_cast<uint64_t>(preserve_input_order_);
+        if (!merged_key_status.ok()) {
+          return fail_overflow(merged_key_status);
+        }
+      }
+    }
+    PartitionLeafSet leaves;
+    if (!merged_key_status.ok()) {
+      return fail_overflow(merged_key_status);
+    }
+    if (const Status st = merged_partitioner->Finalize(&leaves); !st.ok()) {
+      return fail_overflow(st);
+    }
+    merged_partitioner.reset();
+    workers_.clear();
+    consumer_guard_.reset();
+    return std::make_shared<DistinctOutputSource>(
+        &ctx->spill_store, std::move(leaves), input_schema_, key_cols_,
+        distinct_on_exprs_, preserve_input_order_, budget_bytes_, label_,
+        &ctx->grant);
   } else {
     merged_partitioner = make_merged_partitioner();
     for (const size_t wi : active_workers) {
       WorkerState& w = workers_[wi];
       if (w.spilled) {
-        PartitionLeafSet w_leaves;
-        RETURN_IF_FAIL(w.partitioner->Finalize(&w_leaves));
-        w.partitioner.reset();
-        for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
+        if (!w.finalized_leaves.has_value()) {
+          PartitionLeafSet w_leaves;
+          RETURN_IF_FAIL(w.partitioner->Finalize(&w_leaves));
+          w.finalized_leaves = std::move(w_leaves);
+          w.partitioner.reset();
+        }
+        for (const PartitionLeaf& leaf : w.finalized_leaves->leaves) {
           RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-              &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
+              &ctx->spill_store, leaf, [&](Row&& r) -> Status {
                 RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(r)));
                 return merged_key_status;
               }));
-          w_leaves.DropLeaf(li);
         }
       } else {
-        for (Row& r : w.unique_rows) {
-          RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(r)));
+        uint64_t seq = 0;
+        for (const Row& r : w.unique_rows) {
+          Row copy = r;
+          RETURN_IF_FAIL(SpillRow(*merged_partitioner, std::move(copy), seq));
+          seq += static_cast<uint64_t>(preserve_input_order_);
           RETURN_IF_FAIL(merged_key_status);
-        }
-        std::vector<Row>().swap(w.unique_rows);
-        w.index_map.clear();
-        w.mem_bytes = 0;
-        if (w.grant_cache.has_value()) {
-          w.grant_cache->ReleaseAll();
-          w.grant_cache.reset();
         }
       }
     }

@@ -2130,6 +2130,10 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
               }
               result.AddRow(std::move(dst_row));
             }
+            RETURN_IF_FAIL(result.FinishSpill());
+            RETURN_IF_FAIL(result.GetStatus());
+            result.peak_intermediate_rows =
+                std::max(result.peak_intermediate_rows, result.TotalRows());
             ++context.execution_runtime()->base_scan_cache_hits;
             if (!source.alias.empty()) {
               result.schema = QualifySchema(result.schema, source.alias);
@@ -2211,15 +2215,23 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
             result = std::move(filtered);
           } else {
             size_t out = 0;
+            size_t dropped_bytes = 0;
             for (size_t i = 0; i < result.rows.size(); ++i) {
               if (keep_row(result.rows[i])) {
                 if (out != i) {
                   result.rows[out] = std::move(result.rows[i]);
                 }
                 ++out;
+              } else {
+                dropped_bytes += EstimateRowBytes(result.rows[i]);
               }
             }
             result.rows.resize(out);
+            if (out == 0) {
+              result.ReleaseCharge();
+            } else {
+              result.ReleaseBytes(dropped_bytes);
+            }
           }
         } else {
           for (const ScanRuntimeFilter& ext : int_runtime_filter->extra) {

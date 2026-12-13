@@ -1,9 +1,16 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace tinylamb::pax_jit_detail {
+
+// Runs `nworkers` indexed worker tasks; propagates any worker exception or
+// parallel-dispatch error instead of silently returning partial results.
+void RunPaxParallelWorkers(size_t nworkers,
+                           const std::function<void(size_t)>& run_worker);
 
 enum class ColReadKind : uint8_t {
   kForBp = 0,

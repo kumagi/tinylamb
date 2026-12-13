@@ -459,21 +459,30 @@ def _walk_canon(s, scopes, state, collect_free):
                 parsed = _parse_bracket_binder(inner)
                 if parsed is not None and (in_binder_head or _is_binder_follower(s, j + 1)):
                     names_part, type_part, toks = parsed
-                    # Evaluate binder type in the outer scope BEFORE binding toks.
-                    walked_type = _walk_canon(type_part, scopes, state, collect_free)
-                    cns = [alloc(nm) for nm in toks]
-                    for nm, cn in zip(toks, cns):
+                    # Evaluate binder type in the outer scope BEFORE binding toks,
+                    # walking type_part once per binder variable so inner binders
+                    # inside type_part advance the counter identically to ungrouped
+                    # binder spellings `(x : T) (y : T)`.
+                    bound = []
+                    for nm in toks:
+                        scopes.append({})
+                        walked_type = _walk_canon(type_part, scopes, state, collect_free)
+                        scopes.pop()
+                        cn = alloc(nm)
+                        bound.append((nm, cn, walked_type))
+                    for nm, cn, _ in bound:
                         bind(nm, cn)
                     if not collect_free:
-                        if len(cns) > 1:
+                        if len(bound) > 1:
                             # Split grouped binders `(x y : T)` -> `(b0 : T) (b1 : T)`
                             # so grouped and ungrouped binder spellings canonicalize identically.
-                            out.append(' '.join(f'{c}{cn} :{walked_type}{s[j]}' for cn in cns))
+                            out.append(' '.join(f'{c}{cn} :{wt}{s[j]}' for _, cn, wt in bound))
                         else:
+                            _, cn, wt = bound[0]
                             out.append(c)
-                            out.append(rename_names_span(names_part, cns))
+                            out.append(rename_names_span(names_part, [cn]))
                             out.append(':')
-                            out.append(walked_type)
+                            out.append(wt)
                             out.append(s[j])
                     i = j + 1
                     continue

@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -107,13 +108,28 @@ struct RankPageMeta {
 [[nodiscard]] inline std::optional<int64_t> RollupNullableLeafPartitions(
     std::span<const std::pair<std::optional<uint64_t>, std::optional<int64_t>>>
         leaves) noexcept {
-  std::optional<int64_t> acc;
+  bool has_any = false;
+  platform::Int128 acc = 0;
   for (const auto& [_, val] : leaves) {
     if (val.has_value()) {
-      acc = acc.value_or(0) + *val;
+      has_any = true;
+      acc += static_cast<platform::Int128>(*val);
     }
   }
-  return acc;
+  if (!has_any) {
+    return std::nullopt;
+  }
+  constexpr auto kMin64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+  constexpr auto kMax64 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  if (acc > kMax64) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (acc < kMin64) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return static_cast<int64_t>(acc);
 }
 
 // SharedDimensionFilterBeforeTimeSplit (TPC-DS Q90): apply shared dimension

@@ -355,8 +355,13 @@ RptDynamicResult ExecuteDynamicRpt(
     size_t dst_slot{0};
     RptBlockedBloom bloom;
     size_t src_rows{0};
-    size_t sample_pass{0};
+    size_t block_tested{0};
+    size_t block_pass{0};
+    double last_pass_rate{0.0};
+    size_t cooldown_remaining{0};
     bool active{true};
+    bool resampling{false};
+    bool ever_aborted{false};
   };
 
   size_t ei = 0;
@@ -438,82 +443,168 @@ RptDynamicResult ExecuteDynamicRpt(
       continue;
     }
 
-    const size_t sample_n = std::min(dst_rows.size(), options.probe_sample_rows);
-    for (size_t i = 0; i < sample_n; ++i) {
-      const uint32_t r = dst_rows[i];
-      bool keep = true;
-      for (PendingFilter& f : filters) {
-        ++res.probe_checks_performed;
-        const bool hit =
-            f.bloom.MayContain(relations[dst].key_columns[f.dst_slot][r]);
-        if (hit) {
-          ++f.sample_pass;
-        } else {
-          keep = false;
-        }
-      }
-      if (keep) {
-        next_rows.push_back(r);
-      }
-    }
+    const size_t block_size = std::max<size_t>(1U, options.probe_sample_rows);
+    const size_t cooldown_blocks =
+        std::max<size_t>(1U, options.cooldown_blocks);
+    const double max_pass = std::clamp(options.max_useful_pass_rate, 0.01, 1.0);
+    const double reengage_pass =
+        options.reengage_pass_rate <= max_pass
+            ? std::clamp(options.reengage_pass_rate, 0.0, max_pass)
+            : std::max(0.0, max_pass - 0.05);
 
-    if (sample_n == dst_rows.size()) {
-      res.surviving_rows[dst].swap(next_rows);
-      ei = group_end;
-      continue;
-    }
-
-    std::vector<size_t> active_order;
-    active_order.reserve(filters.size());
-    const size_t remaining_rows = dst_rows.size() - sample_n;
+    std::vector<size_t> active_order(filters.size());
     for (size_t fi = 0; fi < filters.size(); ++fi) {
-      const double pass_rate = static_cast<double>(filters[fi].sample_pass) /
-                               static_cast<double>(sample_n);
-      if (pass_rate > options.max_useful_pass_rate) {
-        filters[fi].active = false;
-        ++res.filters_aborted_unselective;
-        res.probe_checks_saved += remaining_rows;
-      } else {
-        active_order.push_back(fi);
-      }
+      active_order[fi] = fi;
     }
+    std::vector<size_t> resample_indices;
+    resample_indices.reserve(filters.size());
 
-    std::sort(active_order.begin(), active_order.end(), [&](size_t a, size_t b) {
-      return filters[a].sample_pass < filters[b].sample_pass;
-    });
+    for (size_t blk_begin = 0; blk_begin < dst_rows.size();) {
+      const size_t blk_end = std::min(dst_rows.size(), blk_begin + block_size);
+      const size_t blk_len = blk_end - blk_begin;
 
-    if (active_order.empty()) {
-      next_rows.insert(next_rows.end(),
-                       dst_rows.begin() + static_cast<std::ptrdiff_t>(sample_n),
-                       dst_rows.end());
-    } else if (active_order.size() == 1) {
-      const PendingFilter& f0 = filters[active_order[0]];
-      const auto& col0 = relations[dst].key_columns[f0.dst_slot];
-      for (size_t i = sample_n; i < dst_rows.size(); ++i) {
-        const uint32_t r = dst_rows[i];
-        ++res.probe_checks_performed;
-        if (f0.bloom.MayContain(col0[r])) {
-          next_rows.push_back(r);
-        }
-      }
-    } else {
-      const size_t kNumActive = active_order.size();
-      for (size_t i = sample_n; i < dst_rows.size(); ++i) {
-        const uint32_t r = dst_rows[i];
-        bool keep = true;
-        for (size_t ai = 0; ai < kNumActive; ++ai) {
-          const PendingFilter& f = filters[active_order[ai]];
-          ++res.probe_checks_performed;
-          if (!f.bloom.MayContain(relations[dst].key_columns[f.dst_slot][r])) {
-            keep = false;
-            res.probe_checks_saved += (kNumActive - 1 - ai);
-            break;
+      resample_indices.clear();
+      size_t pure_bypassed = 0;
+      for (size_t fi = 0; fi < filters.size(); ++fi) {
+        filters[fi].block_tested = 0;
+        filters[fi].block_pass = 0;
+        if (!filters[fi].active) {
+          if (filters[fi].resampling) {
+            resample_indices.push_back(fi);
+          } else {
+            ++pure_bypassed;
           }
         }
-        if (keep) {
-          next_rows.push_back(r);
+      }
+      res.probe_checks_saved += blk_len * pure_bypassed;
+
+      if (blk_begin == 0) {
+        // Initial block: measure every filter cleanly across the first block.
+        for (size_t i = blk_begin; i < blk_end; ++i) {
+          const uint32_t r = dst_rows[i];
+          bool keep = true;
+          for (PendingFilter& f : filters) {
+            ++res.probe_checks_performed;
+            ++f.block_tested;
+            if (f.bloom.MayContain(relations[dst].key_columns[f.dst_slot][r])) {
+              ++f.block_pass;
+            } else {
+              keep = false;
+            }
+          }
+          if (keep) {
+            next_rows.push_back(r);
+          }
+        }
+      } else if (active_order.empty() && resample_indices.empty()) {
+        next_rows.insert(
+            next_rows.end(),
+            dst_rows.begin() + static_cast<std::ptrdiff_t>(blk_begin),
+            dst_rows.begin() + static_cast<std::ptrdiff_t>(blk_end));
+      } else if (active_order.size() == 1 && resample_indices.empty()) {
+        PendingFilter& f0 = filters[active_order[0]];
+        const auto& col0 = relations[dst].key_columns[f0.dst_slot];
+        size_t passed = 0;
+        for (size_t i = blk_begin; i < blk_end; ++i) {
+          const uint32_t r = dst_rows[i];
+          if (f0.bloom.MayContain(col0[r])) {
+            ++passed;
+            next_rows.push_back(r);
+          }
+        }
+        res.probe_checks_performed += blk_len;
+        f0.block_tested = blk_len;
+        f0.block_pass = passed;
+      } else {
+        const size_t num_active = active_order.size();
+        for (size_t i = blk_begin; i < blk_end; ++i) {
+          const uint32_t r = dst_rows[i];
+          bool keep = true;
+          for (size_t ai = 0; ai < num_active; ++ai) {
+            PendingFilter& f = filters[active_order[ai]];
+            ++res.probe_checks_performed;
+            ++f.block_tested;
+            if (f.bloom.MayContain(relations[dst].key_columns[f.dst_slot][r])) {
+              ++f.block_pass;
+            } else {
+              keep = false;
+              res.probe_checks_saved +=
+                  (num_active - 1 - ai) + resample_indices.size();
+              break;
+            }
+          }
+          if (keep && !resample_indices.empty()) {
+            for (size_t ri = 0; ri < resample_indices.size(); ++ri) {
+              PendingFilter& rf = filters[resample_indices[ri]];
+              ++res.probe_checks_performed;
+              ++rf.block_tested;
+              if (rf.bloom.MayContain(
+                      relations[dst].key_columns[rf.dst_slot][r])) {
+                ++rf.block_pass;
+              } else {
+                keep = false;
+                res.probe_checks_saved += (resample_indices.size() - 1 - ri);
+                break;
+              }
+            }
+          }
+          if (keep) {
+            next_rows.push_back(r);
+          }
         }
       }
+
+      if (blk_end < dst_rows.size()) {
+        active_order.clear();
+        for (size_t fi = 0; fi < filters.size(); ++fi) {
+          PendingFilter& f = filters[fi];
+          if (f.active) {
+            if (f.block_tested >= 64 || blk_begin == 0) {
+              f.last_pass_rate = static_cast<double>(f.block_pass) /
+                                 static_cast<double>(f.block_tested);
+              if (f.last_pass_rate > max_pass) {
+                f.active = false;
+                f.resampling = false;
+                f.cooldown_remaining = cooldown_blocks;
+                ++res.filter_state_transitions;
+                if (!f.ever_aborted) {
+                  f.ever_aborted = true;
+                  ++res.filters_aborted_unselective;
+                }
+                continue;
+              }
+            }
+            active_order.push_back(fi);
+          } else if (f.resampling) {
+            f.resampling = false;
+            if (f.block_tested > 0) {
+              f.last_pass_rate = static_cast<double>(f.block_pass) /
+                                 static_cast<double>(f.block_tested);
+              if (f.last_pass_rate <= reengage_pass) {
+                f.active = true;
+                ++res.filters_reengaged;
+                ++res.filter_state_transitions;
+                active_order.push_back(fi);
+                continue;
+              }
+            }
+            f.cooldown_remaining = cooldown_blocks;
+          } else {
+            if (f.cooldown_remaining > 1) {
+              --f.cooldown_remaining;
+            } else {
+              f.cooldown_remaining = 0;
+              f.resampling = true;
+            }
+          }
+        }
+        std::sort(
+            active_order.begin(), active_order.end(), [&](size_t a, size_t b) {
+              return filters[a].last_pass_rate < filters[b].last_pass_rate;
+            });
+      }
+
+      blk_begin = blk_end;
     }
 
     res.surviving_rows[dst].swap(next_rows);

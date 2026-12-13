@@ -1,0 +1,83 @@
+# TinylambIR — 圧縮列を直接扱う実行用の中間表現
+
+状態: **設計中（未実装）**。2026-12-06 時点の調査・計測・決定事項をまとめたもの。実装に合わせて更新する。
+
+## 目的
+
+圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現（TinylambIR）を置く。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
+
+現状の問題（`table/pax_chunk/` と `expression/pax_jit.cpp`）:
+
+- PAX の圧縮方式は 68 通り（`PaxChunk::Scheme` の 0〜67）。圧縮したままの述語評価や集約は、方式 × 演算子ごとに手書きのカーネル（`XxxRegionCountSum`、`XxxCompareMask` など）になっている。
+- `pax_jit.cpp` の LLVM JIT も、圧縮したまま直接処理できるのは一部の方式だけで、式の形（`PaxDoubleAggShape`）や TPC-H Q1 専用の結果（`PaxJitQ1DoubleResult`）まで列挙している。
+- 方式の多くは、少数の部品を重ねがけしたものを個別の番号として固めたもの（[20-codec-primitives.md](20-codec-primitives.md)）。
+
+## 層の構成
+
+```
+Cascades の物理プラン
+  ↓ （Tidy Tuples 型の生成器: 1 パス、生成しながら畳み込む）
+TinylambIR-High
+  ├ 圧縮列の層      … 1 ブロック × 1 列の圧縮データの型・部品・演算・書き換え規則（v0.1 で仕様化）
+  └ パイプラインの層 … 状態（ハッシュ表など）・融合範囲・ステージング点（作りながら決める）
+  ↓ （パターンで下ろす）
+TinylambIR-Low（Umbra IR 型の平らな SSA。ベクタ型・マスク・検査付き算術・Status 出口）
+  ↓
+バックエンド: LLVM-IR（既存の ORC JIT を流用）／将来は高速側（インタプリタ・TPDE など）／WASM（任意）
+```
+
+最適化は High に集め、Low は「生成しながら畳み込む＋DCE」だけにする。理由と先行例は [10-background-survey.md](10-background-survey.md)。
+
+## 文書の構成
+
+| ファイル | 内容 |
+|---|---|
+| [10-background-survey.md](10-background-survey.md) | 先行研究の調査（MLIR/LingoDB、Umbra、Data Blocks、Relaxed Operator Fusion、White-box Compression、F3/AnyBlox/Vortex）と、何を取り入れるか |
+| [20-codec-primitives.md](20-codec-primitives.md) | 68 方式を約 21 個の部品に分解した表と、部品ごとの圧縮実行の規則。コーデックとの 3 段の契約 |
+| [30-scheme-census.md](30-scheme-census.md) | TPC-DS / TPC-H / ClickBench / Public BI で実際に選ばれる方式と部品の計測 |
+| [40-high-spec-v0.1.md](40-high-spec-v0.1.md) | **TinylambIR-High の圧縮列の層 v0.1 の仕様**（型・部品・演算・書き換え規則・正しさの規約） |
+| [50-pipeline-layer.md](50-pipeline-layer.md) | TinylambIR-High のパイプラインの層の方針（コンパイル範囲、シンクとの境界、状態の型、スピルと再開、融合、コンパイルの判断とキャッシュ） |
+| [60-operator-inventory.md](60-operator-inventory.md) | 12 ベンチの演算子・状態・式の棚卸し（実行経路、時間の配分、状態の型の優先順位、IR の入口の選択肢） |
+| [70-pipeline-ir-v0.1.md](70-pipeline-ir-v0.1.md) | **パイプライン IR v0.1**（案 1: RelationalExecutor の経路を入口にした `RelProgram`。型・命令・TPC-H Q1/Q3/Q6 の IR の例・Low への下ろし方） |
+| [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **TinylambIR-Low v0.1**（平らな SSA。型・命令・C ABI・LLVM への下ろし方・Low のインタプリタ） |
+
+## 決定事項
+
+| 日付 | 決定 | 根拠・参照 |
+|---|---|---|
+| 2026-12-06 | LLVM-IR の手前に独自 IR を置く。MLIR は使わず、小さな自前の IR にする | コンパイル遅延、依存の重さ、Linux（LLVM 18）と macOS（LLVM 23）の版の違いを変換層 1 か所に閉じ込めるため。[10](10-background-survey.md) |
+| 2026-12-06 | High（宣言的・最適化する層）と Low（平らな SSA・ほぼ最適化しない層）の 2 層にする | LingoDB と Umbra の構成。[10](10-background-survey.md) |
+| 2026-12-06 | 圧縮方式は「方式番号」ではなく「部品の木」として扱い、圧縮実行の規則は部品ごとに書く | 68 方式 × 演算子の手書きを、約 20 部品 × 2 種類の規則に減らす。[20](20-codec-primitives.md) |
+| 2026-12-06 | 最初の部品は 8 個（Const、Raw/BitPack、For、Dict、Rle、Patch、Alp、Str）＋展開しかできない葉（Opaque） | 4 データセットでセルの 89〜99%、バイトの 93〜99% を部品で扱える。[30](30-scheme-census.md) |
+| 2026-12-06 | 方式を増やすのは後回しにし、まず IR の仕様を固める | 68 方式のうち 4 データセットで使われたのは 27 方式だけ。[30](30-scheme-census.md) |
+| 2026-12-06 | `SUM(DOUBLE)` は「正確な和を最後に 1 回だけ丸めた値」と定義する（案 B）。AVG も同様 | 並列度・圧縮実行・加算の順序によらず同じ結果になる。[40 §6.2](40-high-spec-v0.1.md) |
+| 2026-12-06 | VarChar の `=`, `≠`, `<`, `≤`, `>`, `≥`, `In` を v0.1 の範囲に含める。照合順序は既存の `type/collation.hpp` に従う | [40 §2.7, §4.1](40-high-spec-v0.1.md) |
+| 2026-12-06 | 選択はビットマスクを正規形とし、選ばれた行が少ない行単位の演算では行番号リストを併用する | [40 §1.1](40-high-spec-v0.1.md) |
+| 2026-12-06 | Str の部品化は Template → FrontCode → DStream の順に試す | [40 §5.2](40-high-spec-v0.1.md) |
+| 2026-12-07 | パイプラインの 1 段（スキャン → 演算子 → シンクの Consume）を 1 本にコンパイルする。Combine / Finalize / スピルは Proxy のまま | 頻度が低くネイティブ化の得が小さい。[50 §1](50-pipeline-layer.md) |
+| 2026-12-07 | シンクの状態の更新は、まずベクタ単位の Proxy で呼び、呼び出しの計測を常備して遅いものからインライン化する | [50 §2](50-pipeline-layer.md) |
+| 2026-12-07 | 生成コードはベクタの区切りでしか止まらない。更新型の状態は予約先払い、追記型の状態は水位までの巻き戻しで再開する。スピルは予算より手前で保守的に始める | [50 §4](50-pipeline-layer.md) |
+| 2026-12-07 | ランタイムフィルタとモーセル並列は現行の仕組みのまま | [50 §7](50-pipeline-layer.md) |
+| 2026-12-07 | コンパイルは、オプティマイザのコストで先に裏で始め、処理行数で確定させる 2 段構え。モーセル単位で生成コードに切り替える | [50 §8](50-pipeline-layer.md) |
+| 2026-12-07 | IR の入口は RelationalExecutor の経路（案 1）。経路の選択は今のコードに残し、選んだ経路を `RelProgram` として書き出してコンパイルする。後処理（ソート・LIMIT・窓関数など）は IR の外のまま。後に Cascades に段を直接出させる形（案 2）へ寄せる | [60 §7](60-operator-inventory.md)、[70](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | 結合の一致は、ビルド側のキーが一意なら「探索側の選択＋ビルド行の参照」、そうでなければ（探索行, ビルド行）の組の列 | [70 §8.1](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | `agg.dense` は、キーの組の数 × 集約状態のバイト数が L2 の予算（初期値 256KB）に収まるときに使う。辞書のキーと、値域の狭い整数・日付のキーが対象 | [70 §8.2](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | 導出表と 1 回だけ参照される CTE は外側のパイプラインに展開し、展開できないものだけ実体化して `scan.relation` で読む | [70 §8.3](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | IR のテキスト表記はパーサを用意して往復で一致させ、ゴールデン試験・IR の単体試験・fuzzer の入力に使う | [70 §8.4](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | perf の結果、TPC-H・TPC-DS の SF100 で時間の 26〜27% が展開、8〜14% がコピー。IR の最初の狙いは圧縮のままの絞り込みと遅延実体化 | [60 §3.1](60-operator-inventory.md) |
+| 2026-12-10 | Low: ベクタはターゲットの自然な幅、制御は基本ブロック＋φ、Low のインタプリタを作る、LLVM のパスは O2 相当（コンパイル時間を計測して閾値に反映） | [80 §10](80-low-spec-v0.1.md) |
+| 2026-12-10 | `RelProgram` のデータ構造・検証器・正規のテキスト形式を `ir/` 層に実装（ブランチ `ir/relprogram-core`） | [70 §8.5](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | 参照インタプリタで IR の意味を定義（NULL、f64 の NaN と -0.0、i64 のエラー出口、集約、出力の順序）。SQL エンジンとの差分試験は Q1・Q3・Q6 で一致 | [70 §8.6](70-pipeline-ir-v0.1.md) |
+| 2026-12-10 | SQL → `RelProgram` の組み立て（R1・R2、導出表と CTE は実体化）、エンジンの 2 か所の入口へのつなぎ込み、Low・Low のインタプリタ・LLVM（O2）への下ろし、型付きの実行時と Proxy。TPC-H SF1 の 22 問で結果が一致。速さは今の経路に届かない | [70 §8.7・§8.9](70-pipeline-ir-v0.1.md)、[80 §11](80-low-spec-v0.1.md) |
+| 2026-12-10 | IR の意味をエンジンの行の順序の約束に合わせる: SUM(INT64) は途中の和の溢れでエラー、SUM(DOUBLE)・AVG は行の順に 1 つずつ足す（1 ワーカー）、グループは最初に現れた順、述語の f64 は IEEE、溢れは `kIsInfinity`、CASE は選んだ腕だけ、WHERE は寛容。ワーカーは連続した範囲を受け持ち、範囲の順に併合する | [70 §8.8](70-pipeline-ir-v0.1.md) |
+
+| 2026-12-11 | SUM(DOUBLE) は正確さにこだわらない（範囲ごとの部分和を並列に）。連続した塊の動的な割り当て、集約表の区画ごとの並列併合、整数キーの `agg.upsert` と文字列の比較のインライン化、CASE の腕のマスクつき算術、結合をまたぐ例外を出しうる WHERE、LIKE、辞書符号化された文字列の上での絞り込み。evo-x2 の TPC-H SF1・SF30 で 22 問の結果が一致 | [70 §8.10](70-pipeline-ir-v0.1.md)、[80 §11](80-low-spec-v0.1.md) |
+
+## 未決・実測待ち
+
+- 行番号リストに切り替える閾値（初期値 N/32）。
+- 正確な累積器（superaccumulator）の実装方式と、SUM(DOUBLE) の速度への影響。
+- 符号化器のヒント（直前の方式の使い回し）を止めたとき、選ばれる方式がどう変わるか（[30](30-scheme-census.md) の注意点）。
+- `agg.dense` の L2 予算、行番号リストへの切り替えの閾値などの実測による調整。
+- 時間の 46% を分解するための計測（perf の利用、または RelationalExecutor の経路ごとのタイマー。[60 §8](60-operator-inventory.md)）。
+- ベクタの大きさの式、プリフェッチの距離、コンパイル開始のコスト閾値 `C_hi` の実測。

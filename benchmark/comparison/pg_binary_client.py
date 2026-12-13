@@ -76,10 +76,21 @@ class PgExtendedBinaryClient:
                 raise EOFError("PostgreSQL server closed connection")
             self._buf.extend(chunk)
 
+    _DEFAULT_MAX_MSG_BYTES = 256 * 1024 * 1024  # 256 MiB
+
     def _next_msg(self):
         self._fill(5)
         tag = self._buf[self._pos]
         length = _UNPACK_U32(self._buf, self._pos + 1)[0]
+        if length < 4:
+            raise ValueError(
+                f"invalid PostgreSQL frame length {length} (< 4) for tag {tag!r}"
+            )
+        max_bytes = getattr(self, "_max_msg_bytes", self._DEFAULT_MAX_MSG_BYTES)
+        if length > max_bytes:
+            raise ValueError(
+                f"PostgreSQL frame length {length} exceeds limit {max_bytes}"
+            )
         total = 1 + length
         self._fill(total)
         start = self._pos + 5
@@ -179,11 +190,15 @@ class PgExtendedBinaryClient:
             tag, start, end = self._next_msg()
             if tag == 84:  # 'T' RowDescription
                 buf = self._buf
+                if end - start < 2:
+                    raise ValueError("truncated RowDescription frame")
                 ncols = _UNPACK_U16(buf, start)[0]
                 off = start + 2
                 col_oids = []
                 for _ in range(ncols):
                     off = buf.index(0, off, end) + 1
+                    if off + 18 > end:
+                        raise ValueError("truncated RowDescription field")
                     oid = unpack_u32(buf, off + 6)[0]
                     off += 18
                     col_oids.append(oid)
@@ -201,16 +216,26 @@ class PgExtendedBinaryClient:
                     str_num_mode = 0
             elif tag == 68:  # 'D' DataRow (generic binary / NULL / text)
                 buf = self._buf
+                if end - start < 2:
+                    raise ValueError("truncated DataRow frame")
                 ncols = _UNPACK_U16(buf, start)[0]
                 off = start + 2
                 vals = []
                 for c in range(ncols):
+                    if off + 4 > end:
+                        raise ValueError("truncated DataRow column length")
                     clen = _UNPACK_I32(buf, off)[0]
                     off += 4
                     if clen == -1:
                         vals.append(None)
+                    elif clen < -1:
+                        raise ValueError(f"invalid DataRow column length {clen}")
                     else:
-                        oid = col_oids[c]
+                        if off + clen > end:
+                            raise ValueError(
+                                f"DataRow column length {clen} exceeds frame boundary"
+                            )
+                        oid = col_oids[c] if c < len(col_oids) else 0
                         if oid == 20 and clen == 8:
                             vals.append(_UNPACK_I64(buf, off)[0])
                         elif oid == 701 and clen == 8:
@@ -221,6 +246,10 @@ class PgExtendedBinaryClient:
                         else:
                             vals.append(buf[off:off + clen].decode("utf-8"))
                         off += clen
+                if off != end:
+                    raise ValueError(
+                        f"DataRow has trailing bytes: parsed={off - start}, body={end - start}"
+                    )
                 rows_append(tuple(vals))
             elif tag == 69:  # 'E' ErrorResponse
                 error_msg = bytes(self._buf[start:end]).decode("utf-8", errors="replace")

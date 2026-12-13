@@ -80,6 +80,7 @@ SMALL_FUZZ_TARGETS=(
   ooc_pipeline_sinks_fuzzer
   window_eval_fuzzer
   table_fuzzer
+  plan_quality_fuzzer_libfuzzer
 )
 
 RSYNC_RSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"

@@ -22,11 +22,55 @@ import TinylambOpt.ResearchProofs.S3Durability.AllGoalProofs
 import Lean.Util.CollectAxioms
 import Lean.Elab.Command
 
-/-! Global coverage audit for every research and proposed `…Goal` in the
-project. Reports proven/refuted/missing counts grouped by top-level domain and
-lists missing goals. -/
+/-! Coverage and axiom audit for every `TinylambOpt.ResearchGoals.*…Goal` and
+`TinylambOpt.ProposedGoals.*…Goal` in the transitive import closure of this
+file (`TinylambOpt` plus the `AllGoalProofs` aggregations imported above).
+Reports proven/refuted/missing/conflicting counts and verifies that every
+registered goal proof/refutation uses only Lean's standard sound axioms
+(`propext`, `Classical.choice`, `Quot.sound`) plus compiler-generated
+`_native.native_decide.ax_*` / `_native.bv_decide.ax_*` axioms.
+
+Scope boundary:
+- Goal modules outside this import closure (such as open research goal sets or
+  proof modules kept outside the umbrella) are not covered here; their
+  declaration-level axiom hygiene is checked by
+  `scripts/check_unimported_proofs.py` (invoked by `scripts/verify_lean_goals.sh`).
+- Non-goal helper declarations in modules imported only by `CheckAllGoals.lean`
+  (outside `CheckProofs.lean`'s import closure) are audited transitively when
+  used by a registered goal proof/refutation rather than scanned directly. -/
 
 open Lean
+
+private def isDigitGroups : List Char → Bool
+  | [] => false
+  | c :: cs =>
+    if !c.isDigit then false
+    else
+      let rec go (prevUnderscore : Bool) : List Char → Bool
+        | [] => !prevUnderscore
+        | '_' :: rest => if prevUnderscore then false else go true rest
+        | ch :: rest => if ch.isDigit then go false rest else false
+      go false cs
+
+private def isNativeDecideAxiom (env : Environment) (ax : Name) : Bool :=
+  match ax with
+  | .str (.str (.str parent "_native") kind) leaf =>
+    if parent == .anonymous then false
+    else if kind != "native_decide" && kind != "bv_decide" then false
+    else
+      let validLeaf := match leaf.toList with
+        | 'a' :: 'x' :: '_' :: rest => isDigitGroups rest
+        | _ => false
+      if !validLeaf then false
+      else
+        match env.find? ax with
+        | some (.axiomInfo ai) =>
+          ai.type.isAppOfArity ``Eq 3 &&
+          (ai.type.getArg! 0).isConstOf ``Bool &&
+          (ai.type.getArg! 2).isConstOf ``Bool.true &&
+          (kind != "native_decide" || (ai.type.getArg! 1).isAppOf ``decide)
+        | _ => false
+  | _ => false
 
 run_cmd do
   let env ← getEnv
@@ -56,8 +100,7 @@ run_cmd do
         let mut hasBad := false
         let mut hasNative := false
         for ax in axs do
-          if ax.toString.contains "_native.native_decide.ax_" ||
-             ax.toString.contains "_native.bv_decide.ax_" then
+          if isNativeDecideAxiom env ax then
             hasNative := true
           else unless allowedAxioms.contains ax do
             hasBad := true

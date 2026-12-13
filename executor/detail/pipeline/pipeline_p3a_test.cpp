@@ -42,6 +42,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 
@@ -1257,6 +1258,226 @@ TEST(PipelineP3aTest, ParallelBlockingStageStaysSerialForDistinctOnAndLimitOp) {
     EXPECT_EQ(sink->WorkerCount(), 1U);
     EXPECT_EQ(exec.Metrics().effective_dop, 1U);
   }
+}
+
+TEST(PipelineP3aTest,
+     OocGroupAggSinkUngroupedDoubleSumAvgMatchesSequentialOrder) {
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  const Schema out_schema("out", {Column("s", ValueType::kDouble),
+                                  Column("a", ValueType::kDouble)});
+
+  auto run_chunk = [&](const DataChunk& chunk) -> Row {
+    std::vector<Expression> aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+        AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("x")),
+    };
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(1ULL << 20, 0);
+    EXPECT_TRUE(grant_or.HasValue());
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), 1);
+    OocGroupAggSink sink(in_schema, {}, std::move(aggs), out_schema);
+    EXPECT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+    EXPECT_EQ(sink.Consume(&ctx, 0, chunk), Status::kSuccess);
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue());
+    auto src = src_or.MoveValue();
+    EXPECT_EQ(src->Open(&ctx), Status::kSuccess);
+    DataChunk out_chunk;
+    auto has_or = src->NextBatch(&ctx, &out_chunk, 16);
+    EXPECT_TRUE(has_or.HasValue());
+    EXPECT_TRUE(has_or.Value());
+    EXPECT_EQ(out_chunk.Size(), 1U);
+    return out_chunk.RowAt(0);
+  };
+
+  DataChunk no_null_chunk;
+  no_null_chunk.Initialize(in_schema, 1000);
+  for (int i = 0; i < 250; ++i) {
+    no_null_chunk.Append(Row({Value(1e16)}));
+    no_null_chunk.Append(Row({Value(1.0)}));
+    no_null_chunk.Append(Row({Value(-1e16)}));
+    no_null_chunk.Append(Row({Value(1.0)}));
+  }
+  DataChunk with_null_chunk;
+  with_null_chunk.Initialize(in_schema, 65);
+  for (int i = 0; i < 16; ++i) {
+    with_null_chunk.Append(Row({Value(1e16)}));
+    with_null_chunk.Append(Row({Value(1.0)}));
+    with_null_chunk.Append(Row({Value(-1e16)}));
+    with_null_chunk.Append(Row({Value(1.0)}));
+  }
+  with_null_chunk.Append(Row({Value()}));
+
+  const Row no_null_out = run_chunk(no_null_chunk);
+  const Row with_null_out = run_chunk(with_null_chunk);
+
+  EXPECT_DOUBLE_EQ(no_null_out[0].AsDouble(), 1.0);
+  EXPECT_DOUBLE_EQ(no_null_out[1].AsDouble(), 0.001);
+  EXPECT_DOUBLE_EQ(with_null_out[0].AsDouble(), 1.0);
+  EXPECT_DOUBLE_EQ(with_null_out[1].AsDouble(), 1.0 / 64.0);
+}
+
+TEST(PipelineP3aTest,
+     OocGroupAggSinkSkewDistinctDoublePreservesFirstSeenOrder) {
+  const Schema in_schema(
+      "t", {Column("g", ValueType::kInt64), Column("x", ValueType::kDouble)});
+
+  {
+    const Schema out_schema(
+        "out",
+        {Column("g", ValueType::kInt64), Column("sx", ValueType::kDouble),
+         Column("sdx", ValueType::kDouble), Column("adx", ValueType::kDouble)});
+    std::vector<Expression> group_keys = {ColumnValueExp("g")};
+    std::vector<Expression> aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"),
+                               /*distinct=*/false),
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"),
+                               /*distinct=*/true),
+        AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("x"),
+                               /*distinct=*/true),
+    };
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(4096, 0));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_schema, std::move(group_keys), std::move(aggs),
+                         out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk;
+    chunk.Initialize(in_schema, 601);
+    for (int64_t g = 1; g <= 2; ++g) {
+      for (int rep = 0; rep < 100; ++rep) {
+        chunk.Append(Row({Value(g), Value(1e16)}));
+        chunk.Append(Row({Value(g), Value(-1e16)}));
+        chunk.Append(Row({Value(g), Value(1.0)}));
+      }
+    }
+    chunk.Append(Row({Value(int64_t{3}), Value()}));
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(out_src->Open(&ctx));
+    std::vector<Row> rows;
+    DataChunk out_chunk;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has,
+                            out_src->NextBatch(&ctx, &out_chunk, 64));
+      if (!has) {
+        break;
+      }
+      for (size_t r = 0; r < out_chunk.Size(); ++r) {
+        rows.push_back(out_chunk.RowAt(r));
+      }
+    }
+
+    std::ranges::sort(rows, [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    ASSERT_EQ(rows.size(), 3U);
+    for (size_t i = 0; i < 2; ++i) {
+      EXPECT_EQ(rows[i][0].AsInt64(), static_cast<int64_t>(i + 1));
+      EXPECT_DOUBLE_EQ(rows[i][1].AsDouble(), 1.0);
+      EXPECT_DOUBLE_EQ(rows[i][2].AsDouble(), 1.0);
+      EXPECT_DOUBLE_EQ(rows[i][3].AsDouble(), 1.0 / 3.0);
+    }
+    EXPECT_EQ(rows[2][0].AsInt64(), 3);
+    EXPECT_TRUE(rows[2][1].IsNull());
+    EXPECT_TRUE(rows[2][2].IsNull());
+    EXPECT_TRUE(rows[2][3].IsNull());
+  }
+
+  {
+    const Schema out_schema("out", {Column("sx", ValueType::kDouble),
+                                    Column("sdx", ValueType::kDouble),
+                                    Column("adx", ValueType::kDouble)});
+    std::vector<Expression> aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"),
+                               /*distinct=*/false),
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"),
+                               /*distinct=*/true),
+        AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("x"),
+                               /*distinct=*/true),
+    };
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(4096, 0));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_schema, {}, std::move(aggs), out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk;
+    chunk.Initialize(in_schema, 300);
+    for (int rep = 0; rep < 100; ++rep) {
+      chunk.Append(Row({Value(int64_t{1}), Value(1e16)}));
+      chunk.Append(Row({Value(int64_t{1}), Value(-1e16)}));
+      chunk.Append(Row({Value(int64_t{1}), Value(1.0)}));
+    }
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(out_src->Open(&ctx));
+    DataChunk out_chunk;
+    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 16));
+
+    ASSERT_TRUE(has);
+    ASSERT_EQ(out_chunk.Size(), 1U);
+    EXPECT_DOUBLE_EQ(out_chunk.RowAt(0)[0].AsDouble(), 1.0);
+    EXPECT_DOUBLE_EQ(out_chunk.RowAt(0)[1].AsDouble(), 1.0);
+    EXPECT_DOUBLE_EQ(out_chunk.RowAt(0)[2].AsDouble(), 1.0 / 3.0);
+  }
+}
+
+TEST(PipelineP3aTest,
+     OocDistinctSinkSpilledCaseInsensitiveColumnDeduplicatesPeers) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {ci_col});
+  auto ci_val = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  DataChunk chunk;
+  chunk.Initialize(schema, 6);
+  for (const char* s : {"A", "B", "a", "b", "A", "c"}) {
+    chunk.Append(Row({ci_val(s)}));
+  }
+
+  auto run_distinct = [&](std::vector<slot_t> key_cols,
+                          bool preserve_order) -> std::vector<std::string> {
+    auto grant_or = QueryMemoryCoordinator::Global().AcquireGrant(64, 0);
+    EXPECT_TRUE(grant_or.HasValue());
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), 1);
+    OocDistinctSink sink(schema, std::move(key_cols), "DistinctCI", {},
+                         preserve_order);
+    EXPECT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+    EXPECT_EQ(sink.Consume(&ctx, 0, chunk), Status::kSuccess);
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue());
+    auto src = src_or.MoveValue();
+    EXPECT_EQ(src->Open(&ctx), Status::kSuccess);
+    std::vector<std::string> out;
+    DataChunk out_chunk;
+    while (true) {
+      auto has_or = src->NextBatch(&ctx, &out_chunk, 16);
+      EXPECT_TRUE(has_or.HasValue());
+      if (!has_or.Value()) {
+        break;
+      }
+      for (size_t r = 0; r < out_chunk.Size(); ++r) {
+        out.emplace_back(out_chunk.RowAt(r)[0].value.varchar_value);
+      }
+    }
+    return out;
+  };
+
+  std::vector<std::string> plain_out = run_distinct({}, false);
+  std::vector<std::string> ordered_out = run_distinct({0}, true);
+
+  ASSERT_EQ(plain_out.size(), 3U);
+  std::ranges::sort(plain_out);
+  EXPECT_EQ(plain_out, (std::vector<std::string>{"A", "B", "c"}));
+  EXPECT_EQ(ordered_out, (std::vector<std::string>{"A", "B", "c"}));
 }
 
 }  // namespace

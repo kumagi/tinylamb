@@ -391,8 +391,10 @@ struct KeyValueRows {
 // Materializes `value_col` and the key column of the rows that survive the
 // fragment's filter. Returns kNotImplemented when the key column or the value
 // column is not an int64 column (the v1 IR's join surface is the integer
-// domain), or when any conjunct in `fragment` is not supported by `runtime`
-// and `schema` (KeyValueRows carries no residual conjunct list).
+// domain), when any conjunct in `fragment` is not supported by `runtime` and
+// `schema` (KeyValueRows carries no residual conjunct list), or when the
+// fragment contains keyless rows (NULL key) that cannot be represented
+// distinctly from key 0 in `KeyValueRows::keys`.
 [[nodiscard]] StatusOr<KeyValueRows> MaterializeKeyValue(
     Runtime runtime, const ArtifactSet& artifacts, const Fragment& fragment,
     const Schema& schema, slot_t value_col);

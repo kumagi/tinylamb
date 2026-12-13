@@ -2487,11 +2487,28 @@ StatusOr<KeyValueRows> MaterializeKeyValue(Runtime runtime,
         StatusCode::kNotImplemented,
         "fragment tombstone resolution requires an int64 key column");
   }
+  if (state.key_dedup_possible && artifacts.size() > 1 &&
+      std::any_of(state.rows.begin(), state.rows.end(),
+                  [](const SurvivingRow& r) { return !r.has_key; })) {
+    return StatusError(
+        StatusCode::kNotImplemented,
+        "fragment multi-artifact deduplication cannot resolve keyless rows");
+  }
   std::vector<SurvivingRow> rows =
       ResolveDuplicates(std::move(state.rows), state.key_dedup_possible);
 
   const int key_idx = NeededIndex(needed, key_col);
   const int value_idx = NeededIndex(needed, value_col);
+  for (const SurvivingRow& row : rows) {
+    const uint32_t base = row.value_offset;
+    if (!row.has_key ||
+        (key_idx >= 0 &&
+         state.nulls[base + static_cast<uint32_t>(key_idx)] != 0)) {
+      return StatusError(
+          StatusCode::kNotImplemented,
+          "MaterializeKeyValue cannot represent rows with NULL key");
+    }
+  }
   KeyValueRows out;
   out.keys.reserve(rows.size());
   out.values.reserve(rows.size());

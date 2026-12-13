@@ -18,6 +18,8 @@ namespace tinylamb {
 
 TEST(SqlPlanCacheFuzzer, SeededPhasesAgree) {
   int compared = 0;
+  // Keep unit-test overrides within the 60s add_simple_test budget.
+  constexpr int kMaxUnitPlanCacheFuzzIters = 64;
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
   int kIterations = 32;
   if (scale != nullptr) {
@@ -26,7 +28,8 @@ TEST(SqlPlanCacheFuzzer, SeededPhasesAgree) {
     const long parsed = std::strtol(scale, &end, 10);
     if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
         parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
+      kIterations =
+          std::min(static_cast<int>(parsed), kMaxUnitPlanCacheFuzzIters);
     }
   }
   for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {

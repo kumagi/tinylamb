@@ -205,6 +205,18 @@ TEST(ValueExtraTest, DateParseFormatIntervalsAndTimeZones) {
       TryTimeZoneOffsetAtLocalTime("GMT-0530", 2024, 6, 1, 12, 0, 0);
   ASSERT_TRUE(tz_compact.HasValue());
   EXPECT_EQ(tz_compact.Value(), -((5 * 3600) + (30 * 60)));
+  auto tz_lower_utc =
+      TryTimeZoneOffsetAtLocalTime("utc+5", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_lower_utc.HasValue());
+  EXPECT_EQ(tz_lower_utc.Value(), 5 * 3600);
+  auto tz_mixed_utc =
+      TryTimeZoneOffsetAtLocalTime("Utc-02:30", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_mixed_utc.HasValue());
+  EXPECT_EQ(tz_mixed_utc.Value(), -((2 * 3600) + (30 * 60)));
+  auto tz_lower_gmt =
+      TryTimeZoneOffsetAtLocalTime("gmt-5", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_lower_gmt.HasValue());
+  EXPECT_EQ(tz_lower_gmt.Value(), -5 * 3600);
   auto tz_lmt = TryTimeZoneOffsetAtLocalTime("+09:18:59", 1900, 1, 1, 0, 0, 0);
   ASSERT_TRUE(tz_lmt.HasValue());
   EXPECT_EQ(tz_lmt.Value(), (9 * 3600) + (18 * 60) + 59);

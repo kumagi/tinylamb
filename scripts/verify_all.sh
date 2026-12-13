@@ -23,4 +23,5 @@ cmake --build "$build_dir" -j"$jobs"
     -j"${CTEST_JOBS:-$jobs}" -LE scale
   python3 "$root/scripts/check_layering.py" --root "$root"
   python3 "$root/scripts/check_ooc_invariants.py" --root "$root"
+  python3 "$root/scripts/check_overfit_invariants.py" --root "$root"
 } 2>&1 | tee "$log_file"

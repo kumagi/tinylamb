@@ -205,13 +205,13 @@ struct TypedCellBatch {
 // once no active snapshot needs anything older than the physical image.
 // Pages with chains fall back to ReadVersion as before.
 //
-// Lifetime contract: table_ and txn_ must outlive the iterator. If
-// key_filter_ / runtime_filter_ / extra runtime filter groups /
-// peek_compares_ are supplied, those objects must also outlive the iterator --
-// they are held as raw pointers, so passing the address of a temporary is a
-// dangling-pointer bug. Rows handed out via
-// operator* own their data and stay valid after the iterator's page latch is
-// dropped.
+// Lifetime contract: table_ and txn_ must be non-null and outlive the
+// iterator (passing nullptr leaves the iterator invalid with
+// Status::kInvalidArgument). If key_filter_ / runtime_filter_ / extra runtime
+// filter groups / peek_compares_ are supplied, those objects must also outlive
+// the iterator -- they are held as raw pointers, so passing the address of a
+// temporary is a dangling-pointer bug. Rows handed out via operator* own their
+// data and stay valid after the iterator's page latch is dropped.
 // Each worker has its own cursor. Dereferencing a cursor may materialize its
 // current row, so operations on the same cursor must be serialized.
 class FullScanIterator : public IteratorBase {
@@ -247,8 +247,9 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] bool IsValid() const override;
   [[nodiscard]] Status GetStatus() const override { return status_; }
   [[nodiscard]] RowPosition Position() const override { return pos_; }
-  // Dynamic join filter, installed after construction and before the scan has
-  // produced its first row (IteratorBase::SetRuntimeFilter).
+  // Dynamic join filter; may be installed after construction (including while
+  // positioned on a row), re-seeking from the current position so the current
+  // row is also checked (IteratorBase::SetRuntimeFilter).
   void SetRuntimeFilter(const RuntimeFilterGroup* group, slot_t column,
                         ValueType type) override;
   void AddExtraRuntimeFilter(const RuntimeFilterGroup* group, slot_t column,

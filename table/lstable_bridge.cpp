@@ -3087,9 +3087,20 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
     const std::shared_ptr<const LSTableBlockLayout>& layout,
     const std::vector<std::shared_ptr<const LSTableColumnCacheEntry>>& columns,
     const std::vector<slot_t>* projection) {
-  (void)projection;
   if (!layout || columns.size() != col_count) {
     return nullptr;
+  }
+  std::vector<std::shared_ptr<const LSTableColumnCacheEntry>> projected_columns;
+  const auto* active_columns = &columns;
+  if (projection != nullptr) {
+    projected_columns.resize(col_count);
+    for (const slot_t c : *projection) {
+      if (c >= col_count) {
+        return nullptr;
+      }
+      projected_columns[c] = columns[c];
+    }
+    active_columns = &projected_columns;
   }
   auto store = std::make_shared<LSTableStore>();
   store->layout_generation = generation;
@@ -3103,7 +3114,7 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   store->serialized_column_stats = layout->serialized_column_stats;
   store->backing_mmap = layout->backing_mmap;
   if (!store->backing_mmap) {
-    for (const auto& entry : columns) {
+    for (const auto& entry : *active_columns) {
       if (entry && entry->backing_mmap) {
         store->backing_mmap = entry->backing_mmap;
         break;
@@ -3115,7 +3126,7 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   const size_t nblocks = layout->block_row_counts.size();
   size_t view_bytes = nblocks * sizeof(LSTablePageBlock);
   for (size_t c = 0; c < col_count; ++c) {
-    const auto& entry = columns[c];
+    const auto& entry = (*active_columns)[c];
     if (!entry) {
       continue;
     }
@@ -3141,11 +3152,11 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   store->flat_page_to_block = layout->flat_page_to_block;
   store->page_to_block = layout->page_to_block;
   store->layout_owner = layout;
-  store->column_owners = columns;
+  store->column_owners = *active_columns;
 
   size_t kept = 0;
   for (size_t c = 0; c < col_count; ++c) {
-    if (columns[c] != nullptr) {
+    if ((*active_columns)[c] != nullptr) {
       ++kept;
     }
   }
@@ -3154,7 +3165,7 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
     store->column_offsets.assign(col_count, SIZE_MAX);
     size_t off = 0;
     for (size_t c = 0; c < col_count; ++c) {
-      if (columns[c] != nullptr) {
+      if ((*active_columns)[c] != nullptr) {
         store->loaded_columns[c] = 1;
         store->column_offsets[c] = off++;
       }
@@ -3173,7 +3184,7 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   store->column_max_int.assign(col_count, std::numeric_limits<int64_t>::min());
 
   for (size_t c = 0; c < col_count; ++c) {
-    const auto& entry = columns[c];
+    const auto& entry = (*active_columns)[c];
     if (!entry) {
       continue;
     }
@@ -3213,7 +3224,7 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
       dst_b.columns.Project(store->column_offsets, kept);
     }
     for (size_t c = 0; c < col_count; ++c) {
-      const auto& entry = columns[c];
+      const auto& entry = (*active_columns)[c];
       if (!entry) {
         continue;
       }

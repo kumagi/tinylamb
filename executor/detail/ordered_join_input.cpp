@@ -98,7 +98,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
   // must not change how often they evaluate.
   // TINYLAMB_DISABLE_JOIN_REORDER=1 restores the strict syntactic visit
   // order (A/B hatch; results must be identical either way).
-  static const bool disable_join_reorder =
+  const bool disable_join_reorder =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_REORDER") != nullptr;
   const Schema ordered_all_schema = ConcatRelationSchemas(relations);
   std::vector<PredicateInfo> ordered_predicates =
@@ -181,7 +181,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
   ordered_predicates.insert(ordered_predicates.end(),
                             std::make_move_iterator(disjunct_edges.begin()),
                             std::make_move_iterator(disjunct_edges.end()));
-  static const bool debug_ordered =
+  const bool debug_ordered =
       ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_ORDERED") != nullptr;
   if (debug_ordered) {
     for (size_t p = 0; p < ordered_predicates.size(); ++p) {
@@ -272,7 +272,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
   // another preserved source makes its key domain a necessary condition;
   // no predicate is pushed through a null-supplying boundary.
   std::vector<bool> loaded(relations.size(), false);
-  static const bool relative_filters_disabled =
+  const bool relative_filters_disabled =
       ::tinylamb::platform::GetEnv(
           "TINYLAMB_DISABLE_RELATIVE_ORDERED_FILTERS") != nullptr;
   std::vector<size_t> ordered_rows(relations.size());
@@ -1010,7 +1010,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
   }
   Relation result = std::move(relations.front());
   std::unordered_set<size_t> available{0};
-  static const bool prune_columns_disabled =
+  const bool prune_columns_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ORDERED_COLUMN_PRUNE") !=
       nullptr;
   const bool can_prune_columns =

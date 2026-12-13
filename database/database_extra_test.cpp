@@ -44,6 +44,7 @@
 #include "common/incarnation.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/unwind_guard.hpp"
@@ -53,6 +54,7 @@
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
 #include "table/iterator.hpp"
+#include "table/tlcs_file.hpp"
 #include "table/tlcs_import.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -341,18 +343,31 @@ TEST_F(DatabaseExtraTest, CommittedRowsSurviveCrashDuringCheckpointStorm) {
       }
     });
   }
+  const ScopeExit stop_and_join_writers([&] {
+    stop.store(true, std::memory_order_relaxed);
+    for (std::thread& w : writers) {
+      if (w.joinable()) {
+        w.join();
+      }
+    }
+  });
   // Interleave checkpoints with the commit stream: each one snapshots the
   // active-transaction table while commits are in flight.
   SqlEngine engine(*db_);
+  Status checkpoint_status = Status::kSuccess;
   for (int i = 0; i < 200 && acknowledged.load(std::memory_order_relaxed) < 50;
        ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
+    checkpoint_status = db_->WriteCheckpoint().GetStatus();
+    if (checkpoint_status != Status::kSuccess) {
+      break;
+    }
   }
   stop.store(true, std::memory_order_relaxed);
   for (std::thread& w : writers) {
     w.join();
   }
+  ASSERT_SUCCESS(checkpoint_status);
   // The storm must actually overlap at least one commit, otherwise the ATT
   // classification race this test targets was never stressed.  The exact count
   // is scheduling dependent: under loaded ctest -j / Debug or TSan builds the
@@ -1602,7 +1617,8 @@ TEST_F(DatabaseExtraTest, DropTempTableByPhysicalNameClearsLogicalCache) {
       db_->CreateTable(ctx, Schema(physical, {Column("id", ValueType::kInt64)}))
           .HasValue());
   TempTableRegistry(db_id)["temp_cached"] = physical;
-  const auto cleanup = [&]() { TempTableRegistry(db_id).erase("temp_cached"); };
+  const ScopeExit cleanup(
+      [&] { TempTableRegistry(db_id).erase("temp_cached"); });
 
   auto cached_tbl = ctx.GetTable("temp_cached");
   auto cached_stats = ctx.GetStats("temp_cached");
@@ -1613,7 +1629,6 @@ TEST_F(DatabaseExtraTest, DropTempTableByPhysicalNameClearsLogicalCache) {
   auto after_tbl = ctx.GetTable("temp_cached");
   auto after_exists = ctx.TableExists("temp_cached");
   auto after_stats = ctx.GetStats("temp_cached");
-  cleanup();
   ASSERT_SUCCESS(ctx.PreCommit());
 
   EXPECT_EQ(after_tbl.GetStatus(), Status::kNotExists);
@@ -1921,6 +1936,132 @@ TEST_F(DatabaseExtraTest, CollectOutOfLineGarbagePreservesTempTableValues) {
     ASSERT_SUCCESS(iter.GetStatus());
     EXPECT_EQ(count, 3);
   }
+}
+
+TEST_F(DatabaseExtraTest,
+       TlcsStubHydrationFallsBackToBackupOnPrimaryDecodeFailure) {
+  SqlEngine engine(*db_);
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "CREATE TABLE tlcs_bak_hyd (id INT64, s STRING)"));
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    for (int i = 0; i < 300; ++i) {
+      std::string payload;
+      payload.reserve(400);
+      for (int j = 0; j < 400; ++j) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        payload.push_back(static_cast<char>('a' + ((rng >> 33U) % 26U)));
+      }
+      ASSERT_TRUE(RunStatement(&engine, &ctx,
+                               "INSERT INTO tlcs_bak_hyd VALUES (" +
+                                   std::to_string(i) + ", '" + payload + "')"));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_bak_hyd", true, true));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "tlcs_bak_hyd"));
+    first_pid = tbl.FirstPageId();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NE(first_pid, 0U);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx,
+                     "UPDATE tlcs_bak_hyd SET s = 'updated_bak' WHERE id = 1"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string primary_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  const std::string backup_path = primary_path + ".bak.1";
+  ASSERT_TRUE(std::filesystem::exists(primary_path));
+  std::error_code copy_ec;
+  std::filesystem::copy_file(primary_path, backup_path,
+                             std::filesystem::copy_options::overwrite_existing,
+                             copy_ec);
+  ASSERT_FALSE(copy_ec) << copy_ec.message();
+  const UnwindGuard remove_backup([&] {
+    std::error_code ec;
+    std::filesystem::remove(backup_path, ec);
+  });
+
+  // Corrupt the entire primary TLCS block payload region [72, dir_offset)
+  // while leaving the 72-byte file header and trailing directory intact so
+  // OpenWithStoredSchema, FindBlockIndex, and BlockRowCount succeed while
+  // DecodeBlockEncodedRowsByPid fails.
+  {
+    std::fstream primary_io(primary_path,
+                            std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(primary_io.good());
+    uint64_t dir_offset = 0;
+    primary_io.seekg(48);
+    primary_io.read(reinterpret_cast<char*>(&dir_offset), sizeof(dir_offset));
+    ASSERT_EQ(primary_io.gcount(),
+              static_cast<std::streamsize>(sizeof(dir_offset)));
+    ASSERT_GT(dir_offset, 2048U);
+    std::array<char, 256> bytes{};
+    bytes.fill(static_cast<char>(0xFF));
+    primary_io.seekp(72 + 512);
+    primary_io.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(primary_io.good());
+  }
+  {
+    Schema stored_schema;
+    auto opened_primary_or =
+        TlcsFile::OpenWithStoredSchema(primary_path, &stored_schema);
+    ASSERT_TRUE(opened_primary_or.HasValue()) << opened_primary_or.GetStatus();
+    auto opened_primary = opened_primary_or.MoveValue();
+    std::vector<std::string> decoded;
+    ASSERT_FALSE(
+        opened_primary
+            ->DecodeBlockEncodedRowsByPid(first_pid, stored_schema, &decoded)
+            .ok());
+  }
+
+  db_->EmulateCrash();
+  db_.reset();
+  auto reopened = Database::Create(prefix_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  db_ = reopened.MoveValue();
+
+  SqlEngine after(*db_);
+  TransactionContext ctx = db_->BeginReadOnlyContext();
+  std::vector<Row> rows;
+  ASSERT_TRUE(RunStatement(&after, &ctx,
+                           "SELECT s FROM tlcs_bak_hyd WHERE id = 1", &rows));
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].value.varchar_value, "updated_bak");
+}
+
+TEST_F(DatabaseExtraTest, CollectOutOfLineGarbageRejectsCyclicPageChain) {
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(
+            ctx, Schema("ool_cycle_tbl", {Column("id", ValueType::kInt64)})));
+    first_pid = tbl.FirstPageId();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        PageRef, ref,
+        ctx.txn_.GetPageManager()->GetPage(first_pid, /*shared=*/false));
+    ref->body.row_page.next_page_id_ = first_pid;
+    ref->body.row_page.committed_next_page_id_ = first_pid;
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  const auto gc_or = db_->CollectOutOfLineGarbage();
+
+  EXPECT_EQ(gc_or.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
 }  // namespace tinylamb

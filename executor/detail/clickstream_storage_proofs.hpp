@@ -157,13 +157,69 @@ struct DictAdmissionNode {
   if (root < 0 || static_cast<size_t>(root) >= tree.size()) {
     return 0;
   }
-  const auto& node = tree[static_cast<size_t>(root)];
-  if (node.is_frame) {
-    return std::max<int64_t>(0, node.frame_saved);
+  const size_t n = tree.size();
+  // 0 = unvisited, 1 = on stack (cycle guard), 2 = evaluated.
+  std::vector<uint8_t> state(n, 0);
+  std::vector<int64_t> memo(n, 0);
+  struct Frame {
+    size_t idx;
+    bool expanded;
+  };
+  std::vector<Frame> stack;
+  stack.push_back(Frame{.idx = static_cast<size_t>(root), .expanded = false});
+  while (!stack.empty()) {
+    const Frame top = stack.back();
+    stack.pop_back();
+    const size_t u = top.idx;
+    if (!top.expanded) {
+      if (state[u] != 0) {
+        continue;
+      }
+      const auto& node = tree[u];
+      if (node.is_frame) {
+        memo[u] = std::max<int64_t>(0, node.frame_saved);
+        state[u] = 2;
+        continue;
+      }
+      state[u] = 1;
+      stack.push_back(Frame{.idx = u, .expanded = true});
+      if (node.right >= 0 && static_cast<size_t>(node.right) < n &&
+          state[static_cast<size_t>(node.right)] == 0) {
+        stack.push_back(
+            Frame{.idx = static_cast<size_t>(node.right), .expanded = false});
+      }
+      if (node.left >= 0 && static_cast<size_t>(node.left) < n &&
+          state[static_cast<size_t>(node.left)] == 0) {
+        stack.push_back(
+            Frame{.idx = static_cast<size_t>(node.left), .expanded = false});
+      }
+    } else {
+      const auto& node = tree[u];
+      const int64_t l = (node.left >= 0 && static_cast<size_t>(node.left) < n &&
+                         state[static_cast<size_t>(node.left)] == 2)
+                            ? memo[static_cast<size_t>(node.left)]
+                            : 0;
+      const int64_t r =
+          (node.right >= 0 && static_cast<size_t>(node.right) < n &&
+           state[static_cast<size_t>(node.right)] == 2)
+              ? memo[static_cast<size_t>(node.right)]
+              : 0;
+      const platform::Int128 net =
+          static_cast<platform::Int128>(l) + static_cast<platform::Int128>(r) -
+          static_cast<platform::Int128>(node.activation_fee);
+      constexpr auto kMax64 =
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+      if (net <= 0) {
+        memo[u] = 0;
+      } else if (net > kMax64) {
+        memo[u] = std::numeric_limits<int64_t>::max();
+      } else {
+        memo[u] = static_cast<int64_t>(net);
+      }
+      state[u] = 2;
+    }
   }
-  const int64_t l = BestDictionaryAdmissionSavings(tree, node.left);
-  const int64_t r = BestDictionaryAdmissionSavings(tree, node.right);
-  return std::max<int64_t>(0, l + r - node.activation_fee);
+  return memo[static_cast<size_t>(root)];
 }
 
 // HashExceptions.Goal: store per-dictionary-code mode hash + sparse exception

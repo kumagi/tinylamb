@@ -1,6 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/spill_file.hpp"
 
+#include <fcntl.h>
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -8,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <ios>
 #include <limits>
 #include <random>
@@ -16,8 +19,16 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
@@ -31,10 +42,20 @@
 namespace tinylamb {
 namespace {
 std::string RandomSuffix() {
-  static thread_local std::mt19937_64 rng{std::random_device{}()};
+  const int pid = ::tinylamb::platform::GetPid();
+  static thread_local int rng_pid = 0;
+  static thread_local std::mt19937_64 rng;
+  if (rng_pid != pid) {
+    std::random_device rd;
+    const auto tid_hash = static_cast<unsigned int>(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    std::seed_seq seed{rd(), rd(), static_cast<unsigned int>(pid), tid_hash};
+    rng.seed(seed);
+    rng_pid = pid;
+  }
   std::uniform_int_distribution<uint64_t> dist;
   std::ostringstream oss;
-  oss << std::hex << dist(rng);
+  oss << pid << "-" << std::hex << dist(rng);
   return oss.str();
 }
 }  // namespace
@@ -65,7 +86,8 @@ SpillFile::SpillFile(SpillFile&& other) noexcept
       finish_error_(std::move(other.finish_error_)),
       writing_(other.writing_),
       finished_(other.finished_),
-      has_positions_(other.has_positions_) {
+      has_positions_(other.has_positions_),
+      file_created_(other.file_created_) {
   // Clear the moved-from state so this object exclusively owns the file:
   // otherwise destroying `other` would delete the file still in use here.
   other.count_ = 0;
@@ -75,6 +97,7 @@ SpillFile::SpillFile(SpillFile&& other) noexcept
   other.writing_ = false;
   other.finished_ = false;
   other.has_positions_ = false;
+  other.file_created_ = false;
 }
 
 SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
@@ -86,7 +109,7 @@ SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
     // remove() treats "not found" as a normal result, so the throwing
     // exists() probe is unnecessary — and it could not throw inside this
     // noexcept function anyway without calling std::terminate.
-    if (!path_.empty()) {
+    if (file_created_ && !path_.empty()) {
       std::error_code ec;
       std::filesystem::remove(path_, ec);
     }
@@ -98,6 +121,7 @@ SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
     writing_ = other.writing_;
     finished_ = other.finished_;
     has_positions_ = other.has_positions_;
+    file_created_ = other.file_created_;
     other.count_ = 0;
     other.file_bytes_ = 0;
     other.finish_error_ = Status::kSuccess;
@@ -105,6 +129,7 @@ SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
     other.writing_ = false;
     other.finished_ = false;
     other.has_positions_ = false;
+    other.file_created_ = false;
   }
   return *this;
 }
@@ -113,7 +138,7 @@ SpillFile::~SpillFile() {
   if (stream_.is_open()) {
     stream_.close();
   }
-  if (!path_.empty()) {
+  if (file_created_ && !path_.empty()) {
     std::error_code ec;
     std::filesystem::remove(path_, ec);
   }
@@ -276,7 +301,41 @@ Status SpillFile::OpenForWrite() {
     return StatusError(StatusCode::kIOError,
                        "temporary spill directory is unavailable");
   }
-  stream_.open(path_, std::ios::binary | std::ios::out | std::ios::trunc);
+  // Exclusively create the spill file with O_CREAT | O_EXCL so a pre-planted
+  // symlink or filename collision in a shared temp directory can never be
+  // followed or truncated. On EEXIST, retry with a fresh PID+random suffix.
+  constexpr int kMaxCreateAttempts = 16;
+  const std::filesystem::path dir = path_.parent_path();
+  std::filesystem::path candidate = path_;
+  int created_fd = -1;
+  for (int attempt = 0; attempt < kMaxCreateAttempts; ++attempt) {
+#ifdef _WIN32
+    created_fd =
+        ::_wopen(candidate.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
+                 _S_IREAD | _S_IWRITE);
+#else
+    created_fd = ::open(candidate.c_str(),
+                        O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+#endif
+    if (created_fd >= 0) {
+      break;
+    }
+    if (errno != EEXIST) {
+      return SpillWriteStatus("failed to create spill file", candidate);
+    }
+    candidate = dir / ("tinylamb-spill-" + RandomSuffix() + ".bin");
+  }
+  if (created_fd < 0) {
+    return SpillWriteStatus("failed to create spill file", candidate);
+  }
+#ifdef _WIN32
+  ::_close(created_fd);
+#else
+  ::close(created_fd);
+#endif
+  path_ = std::move(candidate);
+  file_created_ = true;
+  stream_.open(path_, std::ios::binary | std::ios::in | std::ios::out);
   if (!stream_) {
     const Status err = SpillWriteStatus("failed to create spill file", path_);
     stream_.clear();

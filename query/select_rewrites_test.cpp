@@ -24,6 +24,7 @@
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "query/statement.hpp"
+#include "table/lstable_bridge.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -2828,6 +2829,218 @@ TEST_F(SelectRewritesTest, FlattenDerivedSourceRewritesOuterDistinctOn) {
   const auto rows = res.Value().Collect();
   EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1), Value(1)}),
                                     Row({Value(2), Value(3)})}));
+}
+
+TEST_F(SelectRewritesTest,
+       FuseSiblingDerivedAggregatesRebindsOuterAggregateChildren) {
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE events_39869 (g INT64, v INT64);")
+          .HasValue());
+  auto ins = engine_->Execute(
+      *ctx_,
+      "INSERT INTO events_39869 VALUES (1, 10), (1, 20), (2, 5), (3, 7);");
+  ASSERT_TRUE(ins.HasValue());
+  ins.Value().Drain();
+  ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+
+  const std::string sql =
+      "SELECT SUM(a.n), SUM(b.total) "
+      "FROM (SELECT g, COUNT(*) AS n FROM events_39869 GROUP BY g) a "
+      "JOIN (SELECT g, SUM(v) AS total FROM events_39869 GROUP BY g) b "
+      "ON a.g = b.g";
+  auto stmt = ParseSelect(sql);
+  ASSERT_NE(stmt, nullptr);
+
+  const size_t fused = FuseSiblingDerivedAggregates(stmt.get());
+  auto res = engine_->Execute(*ctx_, sql);
+
+  EXPECT_EQ(fused, 1U);
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  const auto rows = res.Value().Collect();
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(4), Value(42)})}));
+}
+
+TEST_F(SelectRewritesTest,
+       PushTransitiveGroupedSubqueryDimSemiFilterRejectsMixedTypeChain) {
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE fact_39870 (k INT64, v INT64);")
+          .HasValue());
+  ASSERT_TRUE(
+      engine_
+          ->Execute(*ctx_, "CREATE TABLE bridge_39870 (ik INT64, dbl FLOAT64);")
+          .HasValue());
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE dim_39870 (pk INT64 PRIMARY KEY);")
+          .HasValue());
+  auto fact_tbl = ctx_->GetTable("fact_39870");
+  ASSERT_TRUE(fact_tbl.HasValue());
+  auto ls = std::make_shared<LSTableStore>();
+  ls->total_rows = 250000;
+  fact_tbl.Value()->SetLSTableStore(ls);
+
+  auto mixed_stmt = ParseSelect(
+      "SELECT gg.k, gg.sv FROM "
+      "(SELECT k, SUM(v) AS sv FROM fact_39870 GROUP BY k) gg, "
+      "bridge_39870 x, dim_39870 d "
+      "WHERE gg.k = x.dbl AND x.dbl = d.pk AND d.pk > 0");
+  auto same_type_stmt = ParseSelect(
+      "SELECT gg.k, gg.sv FROM "
+      "(SELECT k, SUM(v) AS sv FROM fact_39870 GROUP BY k) gg, "
+      "bridge_39870 x, dim_39870 d "
+      "WHERE gg.k = x.ik AND x.ik = d.pk AND d.pk > 0");
+  ASSERT_NE(mixed_stmt, nullptr);
+  ASSERT_NE(same_type_stmt, nullptr);
+
+  const bool pushed_mixed =
+      PushTransitiveGroupedSubqueryDimSemiFilter(mixed_stmt.get(), *ctx_);
+  const bool pushed_same =
+      PushTransitiveGroupedSubqueryDimSemiFilter(same_type_stmt.get(), *ctx_);
+  fact_tbl.Value()->SetLSTableStore(nullptr);
+
+  EXPECT_FALSE(pushed_mixed);
+  EXPECT_TRUE(pushed_same);
+}
+
+TEST_F(SelectRewritesTest,
+       CollapseSharedUniqueDimRejectsMixedTypeTransitiveEquality) {
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE f1_39871 (fk INT64, v INT64);")
+          .HasValue());
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE f2_39871 (fk INT64, v INT64);")
+          .HasValue());
+  ASSERT_TRUE(engine_
+                  ->Execute(*ctx_,
+                            "CREATE TABLE dim_39871 (pk INT64 PRIMARY KEY, "
+                            "uk INT64 NOT NULL);")
+                  .HasValue());
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE bridge_39871 (dbl FLOAT64);")
+          .HasValue());
+  auto ins_d =
+      engine_->Execute(*ctx_,
+                       "INSERT INTO dim_39871 VALUES "
+                       "(1, 9007199254740992), (2, 9007199254740993);");
+  ASSERT_TRUE(ins_d.HasValue());
+  ins_d.Value().Drain();
+  auto ins_f1 = engine_->Execute(*ctx_, "INSERT INTO f1_39871 VALUES (1, 10);");
+  ASSERT_TRUE(ins_f1.HasValue());
+  ins_f1.Value().Drain();
+  auto ins_f2 = engine_->Execute(*ctx_, "INSERT INTO f2_39871 VALUES (2, 20);");
+  ASSERT_TRUE(ins_f2.HasValue());
+  ins_f2.Value().Drain();
+  auto ins_b = engine_->Execute(
+      *ctx_, "INSERT INTO bridge_39871 VALUES (9007199254740992.0);");
+  ASSERT_TRUE(ins_b.HasValue());
+  ins_b.Value().Drain();
+
+  const std::string mixed_sql =
+      "SELECT s1.uk, s2.uk FROM "
+      "(SELECT p1.fk, d1.uk FROM "
+      "(SELECT fk, SUM(v) AS sv FROM f1_39871 GROUP BY fk) p1, dim_39871 d1 "
+      "WHERE p1.fk = d1.pk) s1, "
+      "(SELECT p2.fk, d2.uk FROM "
+      "(SELECT fk, SUM(v) AS sv FROM f2_39871 GROUP BY fk) p2, dim_39871 d2 "
+      "WHERE p2.fk = d2.pk) s2, "
+      "bridge_39871 b "
+      "WHERE s1.uk = b.dbl AND b.dbl = s2.uk";
+  const std::string same_sql =
+      "SELECT s1.uk, s2.uk FROM "
+      "(SELECT p1.fk, d1.uk FROM "
+      "(SELECT fk, SUM(v) AS sv FROM f1_39871 GROUP BY fk) p1, dim_39871 d1 "
+      "WHERE p1.fk = d1.pk) s1, "
+      "(SELECT p2.fk, d2.uk FROM "
+      "(SELECT fk, SUM(v) AS sv FROM f2_39871 GROUP BY fk) p2, dim_39871 d2 "
+      "WHERE p2.fk = d2.pk) s2 "
+      "WHERE s1.uk = s2.uk";
+  auto mixed_stmt = ParseSelect(mixed_sql);
+  auto same_stmt = ParseSelect(same_sql);
+  ASSERT_NE(mixed_stmt, nullptr);
+  ASSERT_NE(same_stmt, nullptr);
+
+  const bool collapsed_mixed =
+      CollapseSharedUniqueDimAcrossJoinedSubqueries(mixed_stmt.get(), *ctx_);
+  const bool collapsed_same =
+      CollapseSharedUniqueDimAcrossJoinedSubqueries(same_stmt.get(), *ctx_);
+  auto res = engine_->Execute(*ctx_, mixed_sql);
+
+  EXPECT_FALSE(collapsed_mixed);
+  EXPECT_TRUE(collapsed_same);
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  const auto rows = res.Value().Collect();
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(int64_t{9007199254740992}),
+                                         Value(int64_t{9007199254740993})})}));
+}
+
+TEST_F(SelectRewritesTest, TryNarrowCteBodyRespectsCaseInsensitiveCollation) {
+  ASSERT_TRUE(
+      engine_
+          ->Execute(
+              *ctx_,
+              "CREATE TABLE ci_39872 (k INT64, s STRING COLLATE 'und:ci');")
+          .HasValue());
+  auto ins = engine_->Execute(
+      *ctx_, "INSERT INTO ci_39872 VALUES (1, 'a'), (2, 'B'), (3, 'c');");
+  ASSERT_TRUE(ins.HasValue());
+  ins.Value().Drain();
+  ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+
+  const std::string lower_sql =
+      "WITH c AS (SELECT s FROM ci_39872) "
+      "SELECT x.s, y.s FROM c x, c y "
+      "WHERE x.s >= 'B' AND y.s >= 'a' "
+      "ORDER BY x.s, y.s";
+  const std::string upper_sql =
+      "WITH c AS (SELECT s FROM ci_39872) "
+      "SELECT x.s, y.s FROM c x, c y "
+      "WHERE x.s <= 'a' AND y.s <= 'B' "
+      "ORDER BY x.s, y.s";
+  auto lower_stmt = ParseSelect(lower_sql);
+  ASSERT_NE(lower_stmt, nullptr);
+  SelectStatement lower_body = *lower_stmt->WithQueries().at("c");
+
+  const bool narrowed =
+      TryNarrowCteBody(&lower_body, *lower_stmt, {"x", "y"}, ctx_.get());
+  auto lower_res = engine_->Execute(*ctx_, lower_sql);
+  auto upper_res = engine_->Execute(*ctx_, upper_sql);
+
+  EXPECT_TRUE(narrowed);
+  ASSERT_NE(lower_body.WhereClause(), nullptr);
+  const std::string lower_where = lower_body.WhereClause()->ToString();
+  EXPECT_NE(lower_where.find('a'), std::string::npos) << lower_where;
+  EXPECT_EQ(lower_where.find('B'), std::string::npos) << lower_where;
+
+  ASSERT_TRUE(lower_res.HasValue()) << engine_->LastError();
+  const auto lower_rows = lower_res.Value().Collect();
+  ASSERT_EQ(lower_rows.size(), 6U);
+
+  ASSERT_TRUE(upper_res.HasValue()) << engine_->LastError();
+  const auto upper_rows = upper_res.Value().Collect();
+  ASSERT_EQ(upper_rows.size(), 2U);
+}
+
+TEST_F(SelectRewritesTest,
+       HoistDuplicateDerivedTablesFingerprintIsLengthPrefixed) {
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE fp_39874 (k INT64, s STRING);")
+          .HasValue());
+  auto ins = engine_->Execute(*ctx_, "INSERT INTO fp_39874 VALUES (1, 'a');");
+  ASSERT_TRUE(ins.HasValue());
+  ins.Value().Drain();
+  ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+
+  const std::string sql =
+      "SELECT d1.k, d2.k FROM "
+      "(SELECT k, MAX('a|H:b') AS m FROM fp_39874 WHERE s = 'x' GROUP BY k) d1 "
+      "JOIN "
+      "(SELECT k, MAX('a') AS m FROM fp_39874 WHERE s = 'x' GROUP BY k "
+      "HAVING MAX('b') IS NOT NULL) d2 ON d1.k = d2.k";
+  auto stmt = ParseSelect(sql);
+  ASSERT_NE(stmt, nullptr);
+
+  const bool hoisted = HoistDuplicateDerivedTablesToCte(stmt.get());
+
+  EXPECT_FALSE(hoisted);
 }
 
 }  // namespace

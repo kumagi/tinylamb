@@ -892,9 +892,9 @@ def run_campaign(args: argparse.Namespace) -> int:
     stop_at = (time.monotonic() + args.minutes * 60) if args.minutes else None
 
     def fresh_totals() -> dict:
-        return {"sessions": 0, "worker_errors": 0, "seconds": 0.0,
-                "last_seed": None, "buckets": {}, "counts": {}, "stats": {},
-                "shapes": {}, "operators": {}, "routes": {}}
+        return {"sessions": 0, "worker_errors": 0, "disk_full_skips": 0,
+                "seconds": 0.0, "last_seed": None, "buckets": {}, "counts": {},
+                "stats": {}, "shapes": {}, "operators": {}, "routes": {}}
 
     tot = fresh_totals()
     if args.resume:
@@ -955,7 +955,7 @@ def run_campaign(args: argparse.Namespace) -> int:
                     f"[worker] skipping host disk-space failure on seed {seed}: "
                     f"{outcome.signature}",
                     file=sys.stderr, flush=True)
-                return seed, None
+                return seed, outcome
             if not outcome.ok:
                 dest = findings_root / slug(outcome.signature)
                 dest.mkdir(parents=True, exist_ok=True)
@@ -1017,6 +1017,9 @@ def run_campaign(args: argparse.Namespace) -> int:
                     continue
                 if outcome is None:
                     continue
+                if not outcome.ok and outcome.host_disk_full:
+                    tot["disk_full_skips"] = tot.get("disk_full_skips", 0) + 1
+                    continue
                 tot["sessions"] += 1
                 # `done` is an unordered set; keep last_seed monotonic so a
                 # late-finishing low seed cannot rewind the reported head.
@@ -1071,11 +1074,18 @@ def run_campaign(args: argparse.Namespace) -> int:
         print(f"\ntraces: {findings_root}/<bucket>/  (next: "
               f"{Path(sys.argv[0]).name} triage --bin {args.bin} {out_dir})")
     worker_errors = tot.get("worker_errors", 0)
+    disk_full_skips = tot.get("disk_full_skips", 0)
     if worker_errors > 0:
         print(f"error: {worker_errors} worker session(s) failed with exceptions",
               file=sys.stderr)
+    all_disk_full = disk_full_skips > 0 and tot["sessions"] == 0
+    if all_disk_full:
+        print(
+            f"error: all {disk_full_skips} session(s) skipped due to host "
+            "disk-space failure",
+            file=sys.stderr)
     lock_file.close()
-    return 1 if (fresh or worker_errors > 0) else 0
+    return 1 if (fresh or worker_errors > 0 or all_disk_full) else 0
 
 
 def minimize_bucket(runner: Runner, bucket_dir: Path,

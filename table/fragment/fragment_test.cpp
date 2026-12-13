@@ -174,11 +174,8 @@ TEST_F(FragmentAuditTest, NonIntegerNullPredicateIsEvaluatedOrResidual) {
   for (const auto& artifact : Artifacts()) {
     auto result = Execute(Runtime::kNative, {artifact}, fragment, schema_);
     ASSERT_TRUE(result.HasValue());
-    if (result.Value().coverage == Coverage::kFull) {
-      EXPECT_EQ(result.Value().rows_proved_pass, 1U);
-    } else {
-      EXPECT_EQ(result.Value().residual_conjuncts, std::vector<size_t>({0}));
-    }
+    EXPECT_EQ(result.Value().coverage, Coverage::kPartial);
+    EXPECT_EQ(result.Value().residual_conjuncts, std::vector<size_t>({0}));
   }
 }
 
@@ -1109,6 +1106,26 @@ TEST(FragmentTest, ScanChunkClampsHandCraftedRowGroupCountWithoutThrowing) {
   const StatusOr<ExecResult> res = Execute(Runtime::kNative, {ref}, frag, sc);
 
   ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+}
+
+TEST(FragmentTest, MaterializeKeyValueDeclinesNullKeyRows) {
+  const Schema sc("kv_null_key", {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)});
+  std::vector<std::pair<std::string, RowEntry>> mem;
+  mem.emplace_back("k0", RowEntry(Row({Value(), Value(int64_t{7})})));
+  mem.emplace_back("k1", RowEntry(Row({Value(int64_t{0}), Value(int64_t{8})})));
+  const ArtifactRef ref{.kind = ArtifactRef::Kind::kMemSnapshot,
+                        .mem_rows = &mem,
+                        .generation = 1,
+                        .schema = &sc};
+  Fragment frag;
+  frag.access = AccessMode::kFilterScan;
+
+  const StatusOr<KeyValueRows> res =
+      MaterializeKeyValue(Runtime::kNative, {ref}, frag, sc, 1);
+
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kNotImplemented);
 }
 
 }  // namespace tinylamb

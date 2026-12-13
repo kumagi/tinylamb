@@ -54,13 +54,11 @@ uint64_t HashBytesKey(std::string_view key) noexcept {
 }
 
 bool ContainsUnmatchableNaN(const Value& value) {
-  if (value.type == ValueType::kDouble) {
-    return std::isnan(value.value.double_value);
-  }
-  if (value.type != ValueType::kArray) {
-    return false;
-  }
-  return std::ranges::any_of(value.ArrayElements(), ContainsUnmatchableNaN);
+  // Only a scalar DOUBLE key with NaN is unmatchable under SQL `=`. Array
+  // equality recurses with Value::operator==, where identical NaN payloads
+  // ARE equal; excluding array keys at intake would drop valid matches.
+  return value.type == ValueType::kDouble &&
+         std::isnan(value.value.double_value);
 }
 
 uint64_t BSwap64(uint64_t v) { return __builtin_bswap64(v); }
@@ -659,8 +657,7 @@ Status AppendToGraceBuckets(
     std::vector<uint64_t>& row_counts, std::vector<uint64_t>& est_bytes,
     size_t* total_batch_bytes, size_t batch_cap, size_t total_cap,
     QueryMemoryGrant::LocalBatchCache* grant_cache, size_t bucket, Row&& row,
-    RowPosition pos, size_t rb, std::string* codec_scratch,
-    bool already_resident = false) {
+    RowPosition pos, size_t rb, std::string* codec_scratch) {
   if (total_cap > 0 && *total_batch_bytes + rb > total_cap) {
     // Drain every non-empty bucket, not just the largest one: when the largest
     // is empty (all buckets empty, i.e. this single row alone exceeds the cap)
@@ -692,7 +689,6 @@ Status AppendToGraceBuckets(
       // sibling parallel workers holding grant bytes, or a single row larger
       // than remaining grant). Encode and write it directly without staging so
       // zero extra bytes remain resident.
-      (void)already_resident;
       DataChunk single;
       single.Append(std::move(row), pos);
       RETURN_IF_FAIL(WriteDataChunk(writers[bucket].get(), single,
@@ -1019,7 +1015,7 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
     RETURN_IF_FAIL(AppendToGraceBuckets(
         writers, chunks, batch_bytes, row_counts, estimated_bytes,
         &total_batch_bytes, batch_cap, total_cap, &staging, bucket, Row(row),
-        pos, rb, &codec_scratch_, true));
+        pos, rb, &codec_scratch_));
   }
 
   bucket_writers_ = std::move(writers);
@@ -1075,7 +1071,7 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
     RETURN_IF_FAIL(AppendToGraceBuckets(
         writers, chunks, batch_bytes, row_counts, estimated_bytes,
         &total_batch_bytes, batch_cap, total_cap, &staging, bucket, Row(row),
-        pos, rb, &w->codec_scratch, true));
+        pos, rb, &w->codec_scratch));
   }
 
   w->bucket_writers = std::move(writers);
@@ -1629,13 +1625,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   }
   const std::vector<slot_t>& probe_cols =
       spec.build_left ? spec.right_cols : spec.left_cols;
-  const bool rf_kind_ok =
-      spec.kind == JoinKind::kInner ||
-      (spec.kind == JoinKind::kSemi && !spec.build_left);
+  const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
+                          (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool collect_rf = spec.dynamic_filter && !join_ctx_->any_null_safe &&
-                          rf_kind_ok &&
-                          build_cols.size() == 1 && probe_cols.size() == 1 &&
-                          all_same_int;
+                          rf_kind_ok && build_cols.size() == 1 &&
+                          probe_cols.size() == 1 && all_same_int;
   if (collect_rf) {
     rf_builder.Reserve(join_ctx_->build_rows.size());
   }
@@ -1749,9 +1743,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       std::shared_ptr<const RuntimeFilterGroup> rf =
           str_builder.Build(/*allow_reject_all=*/true);
       if (rf != nullptr && !rf->empty()) {
-        bool pushed =
-            spec.runtime_filter_probe_target->AttachRuntimeFilter(
-                rf, *spec.runtime_filter_probe_col, ValueType::kVarChar);
+        bool pushed = spec.runtime_filter_probe_target->AttachRuntimeFilter(
+            rf, *spec.runtime_filter_probe_col, ValueType::kVarChar);
         for (const auto& binding : spec.runtime_filter_bindings) {
           if (binding.key_index != 0 || !binding.probe_target ||
               binding.probe_type != ValueType::kVarChar) {
@@ -1775,9 +1768,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     } else {
       join_ctx_->dynamic_filter_description = "skipped=incompatible_key_type";
     }
-  } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
-             rf_kind_ok && build_cols.size() > 1 &&
-             !spec.runtime_filter_bindings.empty()) {
+  } else if (spec.dynamic_filter && !join_ctx_->any_null_safe && rf_kind_ok &&
+             build_cols.size() > 1 && !spec.runtime_filter_bindings.empty()) {
     bool any_pushed = false;
     size_t total_keys = 0;
     std::string combined_desc;
@@ -1830,8 +1822,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         continue;
       }
       RuntimeFilterBuilder comp_builder;
-      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
-          nullptr) {
+      if (::tinylamb::platform::GetEnv(
+              "TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") == nullptr) {
         comp_builder.EnableDynamicFlatOnOverflow(true);
       }
       comp_builder.Reserve(join_ctx_->build_rows.size());
@@ -2155,8 +2147,8 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* /*ctx*/,
   return Status::kSuccess;
 }
 
-StatusOr<std::shared_ptr<PipelineSource>>
-OocTransferFilterBuildSink::Finalize(PipelineContext* /*ctx*/) {
+StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
+    PipelineContext* /*ctx*/) {
   if (targets_.empty()) {
     filter_description_ = "skipped=no_target";
     return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
@@ -4091,6 +4083,8 @@ struct OocFusedHashProbeAggSink::SpilledGraceState {
   std::vector<size_t> p_chunk_bytes;
   std::vector<uint64_t> p_row_counts;
   std::vector<uint64_t> p_est_bytes;
+  std::vector<SpillSegmentId> finished_probe_segs;
+  std::vector<uint8_t> bucket_done;
   size_t total_chunk_bytes{0};
   size_t batch_cap{kGraceWriteBatchBytes};
   size_t total_cap{kGraceWriteBatchBytes * 64};
@@ -4102,6 +4096,10 @@ struct OocFusedHashProbeAggSink::SpilledGraceState {
         w->Abort();
       }
     }
+    for (SpillSegmentId seg : finished_probe_segs) {
+      SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, seg);
+    }
+    finished_probe_segs.clear();
     p_writers.clear();
     p_chunks.clear();
   }
@@ -4117,6 +4115,7 @@ OocFusedHashProbeAggSink::OocFusedHashProbeAggSink(
       label_(std::move(label)) {}
 
 OocFusedHashProbeAggSink::~OocFusedHashProbeAggSink() {
+  retry_grace_probe_.reset();
   spilled_state_.reset();
   workers_.clear();
   if (grant_cache_.has_value()) {
@@ -4286,6 +4285,9 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
   }
 
   join_ctx_->probe_opened = true;
+  retry_grace_probe_.reset();
+  has_pending_joined_chunk_ = false;
+  grace_probe_done_ = false;
   if (spilled_build_) {
     const size_t op_budget = ctx->OperatorBudgetBytes();
     const size_t refill =
@@ -4310,6 +4312,9 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
       spilled_state_->p_chunk_bytes.assign(fanout, 0);
       spilled_state_->p_row_counts.assign(fanout, 0);
       spilled_state_->p_est_bytes.assign(fanout, 0);
+      spilled_state_->finished_probe_segs.assign(fanout,
+                                                 kInvalidSpillSegmentId);
+      spilled_state_->bucket_done.assign(fanout, 0);
       for (size_t b = 0; b < fanout; ++b) {
         spilled_state_->p_writers[b] =
             std::make_unique<SpillSegmentWriter>(&ctx->spill_store, wbuf);
@@ -4492,19 +4497,16 @@ Status OocFusedHashProbeAggSink::ConsumeFastScalar(WorkerState* w,
         }
         val = v.value.int_value;
       }
-      if (mult > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-        if (val != 0) {
-          return StatusError(StatusCode::kIsInfinity,
-                             "integer overflow in SUM");
-        }
-      } else {
-        int64_t prod = 0;
-        if (__builtin_mul_overflow(static_cast<int64_t>(mult), val, &prod) ||
-            __builtin_add_overflow(st.int_sum, prod, &st.int_sum)) {
-          return StatusError(StatusCode::kIsInfinity,
-                             "integer overflow in SUM");
-        }
+      const __int128_t next_sum =
+          static_cast<__int128_t>(st.int_sum) +
+          static_cast<__int128_t>(mult) * static_cast<__int128_t>(val);
+      if (next_sum <
+              static_cast<__int128_t>(std::numeric_limits<int64_t>::min()) ||
+          next_sum >
+              static_cast<__int128_t>(std::numeric_limits<int64_t>::max())) {
+        return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
       }
+      st.int_sum = static_cast<int64_t>(next_sum);
       st.count += mult;
     }
   }
@@ -4518,7 +4520,7 @@ Status OocFusedHashProbeAggSink::FlushJoinedChunk(PipelineContext* ctx,
     return Status::kSuccess;
   }
   DataChunk* target = &w->joined_scratch;
-  if (!w->post_ops.empty()) {
+  if (!w->post_ops.empty() && !w->post_ops_applied) {
     bool exhausted = false;
     for (const auto& op : w->post_ops) {
       if (target->Empty()) {
@@ -4532,11 +4534,13 @@ Status OocFusedHashProbeAggSink::FlushJoinedChunk(PipelineContext* ctx,
       std::swap(*target, w->post_scratch);
       w->post_scratch.Reset();
     }
+    w->post_ops_applied = true;
   }
   if (!target->Empty()) {
     RETURN_IF_FAIL(agg_sink_->Consume(ctx, worker_id, *target));
   }
   w->joined_scratch.Reset();
+  w->post_ops_applied = false;
   return Status::kSuccess;
 }
 
@@ -4777,130 +4781,124 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
       return StatusError(StatusCode::kInvalidArgument,
                          "spilled fused hash probe agg requires a context");
     }
-    const OocHashJoinSpec& spec = join_ctx_->spec;
-    const size_t fanout = join_ctx_->build_buckets.size();
-    std::vector<OocAdaptiveHashProbeSource::PendingJoinPair> pairs;
-    if (spilled_state_ != nullptr && fanout > 0) {
-      QueryMemoryGrant::LocalBatchCache* cache_ptr =
-          grant_cache_.has_value() ? &*grant_cache_ : nullptr;
-      std::vector<SpillSegmentId> finished_probe_segs(fanout,
-                                                      kInvalidSpillSegmentId);
-      struct ProbeSegGuard {
-        SpillStore* store{nullptr};
-        std::vector<SpillSegmentId>* segs{nullptr};
-        bool committed{false};
-        ProbeSegGuard(SpillStore* s, std::vector<SpillSegmentId>* sg)
-            : store(s), segs(sg) {}
-        ProbeSegGuard(const ProbeSegGuard&) = delete;
-        ProbeSegGuard& operator=(const ProbeSegGuard&) = delete;
-        ProbeSegGuard(ProbeSegGuard&&) = delete;
-        ProbeSegGuard& operator=(ProbeSegGuard&&) = delete;
-        ~ProbeSegGuard() {
-          if (!committed && store != nullptr && segs != nullptr) {
-            for (SpillSegmentId seg : *segs) {
-              if (seg != kInvalidSpillSegmentId) {
-                store->DropSegment(seg);
-              }
+    if (!grace_probe_done_ && retry_grace_probe_ == nullptr) {
+      const OocHashJoinSpec& spec = join_ctx_->spec;
+      const size_t fanout = join_ctx_->build_buckets.size();
+      std::vector<OocAdaptiveHashProbeSource::PendingJoinPair> pairs;
+      if (spilled_state_ != nullptr && fanout > 0) {
+        QueryMemoryGrant::LocalBatchCache* cache_ptr =
+            grant_cache_.has_value() ? &*grant_cache_ : nullptr;
+        for (size_t b = 0; b < fanout; ++b) {
+          if (spilled_state_->bucket_done[b] != 0) {
+            continue;
+          }
+          RETURN_IF_FAIL(FlushGraceBucket(
+              b, spilled_state_->p_writers, spilled_state_->p_chunks,
+              spilled_state_->p_chunk_bytes, &spilled_state_->total_chunk_bytes,
+              cache_ptr, &spilled_state_->codec_scratch));
+          const OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
+          if (spilled_state_->p_row_counts[b] == 0) {
+            spilled_state_->p_writers[b]->Abort();
+            spilled_state_->bucket_done[b] = 1;
+            continue;
+          }
+          if (bb.row_count == 0 &&
+              !ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
+            spilled_state_->p_writers[b]->Abort();
+            spilled_state_->bucket_done[b] = 1;
+            continue;
+          }
+          ASSIGN_OR_RETURN(SpillSegmentId, pseg,
+                           spilled_state_->p_writers[b]->Finish(false));
+          spilled_state_->finished_probe_segs[b] = pseg;
+          spilled_state_->bucket_done[b] = 1;
+        }
+
+        pairs.reserve(fanout);
+        for (size_t b = 0; b < fanout; ++b) {
+          OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
+          if (spilled_state_->p_row_counts[b] == 0) {
+            if (bb.segment_id != kInvalidSpillSegmentId) {
+              ctx->spill_store.DropSegment(bb.segment_id);
+              bb.segment_id = kInvalidSpillSegmentId;
             }
+            continue;
           }
+          if (bb.row_count == 0) {
+            if (ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
+              pairs.push_back(OocAdaptiveHashProbeSource::PendingJoinPair{
+                  .build_seg = kInvalidSpillSegmentId,
+                  .build_rows = 0,
+                  .build_bytes = 0,
+                  .build_parent_bytes = join_ctx_->total_build_bytes,
+                  .probe_seg = spilled_state_->finished_probe_segs[b],
+                  .probe_rows = spilled_state_->p_row_counts[b],
+                  .probe_bytes = spilled_state_->p_est_bytes[b],
+                  .depth = 0,
+                  .bit_offset = join_ctx_->root_fanout_bits,
+              });
+              spilled_state_->finished_probe_segs[b] = kInvalidSpillSegmentId;
+            }
+            continue;
+          }
+          pairs.push_back(OocAdaptiveHashProbeSource::PendingJoinPair{
+              .build_seg = bb.segment_id,
+              .build_rows = bb.row_count,
+              .build_bytes = bb.estimated_bytes,
+              .build_parent_bytes = join_ctx_->total_build_bytes,
+              .probe_seg = spilled_state_->finished_probe_segs[b],
+              .probe_rows = spilled_state_->p_row_counts[b],
+              .probe_bytes = spilled_state_->p_est_bytes[b],
+              .depth = 0,
+              .bit_offset = join_ctx_->root_fanout_bits,
+          });
+          bb.segment_id = kInvalidSpillSegmentId;
+          spilled_state_->finished_probe_segs[b] = kInvalidSpillSegmentId;
         }
-      } probe_seg_guard(&ctx->spill_store, &finished_probe_segs);
-
-      for (size_t b = 0; b < fanout; ++b) {
-        RETURN_IF_FAIL(FlushGraceBucket(
-            b, spilled_state_->p_writers, spilled_state_->p_chunks,
-            spilled_state_->p_chunk_bytes, &spilled_state_->total_chunk_bytes,
-            cache_ptr, &spilled_state_->codec_scratch));
-        const OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
-        if (spilled_state_->p_row_counts[b] == 0) {
-          spilled_state_->p_writers[b]->Abort();
-          continue;
-        }
-        if (bb.row_count == 0 &&
-            !ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
-          spilled_state_->p_writers[b]->Abort();
-          continue;
-        }
-        ASSIGN_OR_RETURN(SpillSegmentId, pseg,
-                         spilled_state_->p_writers[b]->Finish(false));
-        finished_probe_segs[b] = pseg;
+      }
+      spilled_state_.reset();
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
       }
 
-      pairs.reserve(fanout);
-      for (size_t b = 0; b < fanout; ++b) {
-        OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
-        if (spilled_state_->p_row_counts[b] == 0) {
-          if (bb.segment_id != kInvalidSpillSegmentId) {
-            ctx->spill_store.DropSegment(bb.segment_id);
-            bb.segment_id = kInvalidSpillSegmentId;
-          }
-          continue;
-        }
-        if (bb.row_count == 0) {
-          if (ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
-            pairs.push_back(OocAdaptiveHashProbeSource::PendingJoinPair{
-                .build_seg = kInvalidSpillSegmentId,
-                .build_rows = 0,
-                .build_bytes = 0,
-                .build_parent_bytes = join_ctx_->total_build_bytes,
-                .probe_seg = finished_probe_segs[b],
-                .probe_rows = spilled_state_->p_row_counts[b],
-                .probe_bytes = spilled_state_->p_est_bytes[b],
-                .depth = 0,
-                .bit_offset = join_ctx_->root_fanout_bits,
-            });
-            finished_probe_segs[b] = kInvalidSpillSegmentId;
-          }
-          continue;
-        }
-        pairs.push_back(OocAdaptiveHashProbeSource::PendingJoinPair{
-            .build_seg = bb.segment_id,
-            .build_rows = bb.row_count,
-            .build_bytes = bb.estimated_bytes,
-            .build_parent_bytes = join_ctx_->total_build_bytes,
-            .probe_seg = finished_probe_segs[b],
-            .probe_rows = spilled_state_->p_row_counts[b],
-            .probe_bytes = spilled_state_->p_est_bytes[b],
-            .depth = 0,
-            .bit_offset = join_ctx_->root_fanout_bits,
-        });
-        bb.segment_id = kInvalidSpillSegmentId;
-        finished_probe_segs[b] = kInvalidSpillSegmentId;
-      }
-      probe_seg_guard.committed = true;
+      retry_grace_probe_ = std::make_unique<OocAdaptiveHashProbeSource>(
+          join_ctx_, nullptr, std::vector<std::shared_ptr<PipelineOperator>>{},
+          label_ + "GraceProbe");
+      retry_grace_probe_->opened_ = true;
+      retry_grace_probe_->pending_pairs_ = std::move(pairs);
+      retry_grace_probe_->consumer_guard_ = std::move(consumer_guard_);
+      consumer_guard_.reset();
+      retry_grace_probe_->grant_cache_ = std::move(grant_cache_);
+      grant_cache_.reset();
     }
-    spilled_state_.reset();
-    if (grant_cache_.has_value()) {
-      grant_cache_->ReleaseAll();
-    }
-
-    OocAdaptiveHashProbeSource grace_probe(join_ctx_, nullptr, {},
-                                           label_ + "GraceProbe");
-    grace_probe.opened_ = true;
-    grace_probe.pending_pairs_ = std::move(pairs);
-    grace_probe.consumer_guard_ = std::move(consumer_guard_);
-    consumer_guard_.reset();
-    grace_probe.grant_cache_ = std::move(grant_cache_);
-    grant_cache_.reset();
 
     WorkerState* w = workers_.data();
-    while (true) {
-      w->joined_scratch.Reset();
-      ASSIGN_OR_RETURN(
-          bool, has,
-          grace_probe.NextBatch(ctx, &w->joined_scratch, kDefaultVectorSize));
-      if (!has) {
-        break;
+    while (!grace_probe_done_) {
+      if (!has_pending_joined_chunk_) {
+        w->joined_scratch.Reset();
+        w->post_ops_applied = false;
+        ASSIGN_OR_RETURN(bool, has,
+                         retry_grace_probe_->NextBatch(ctx, &w->joined_scratch,
+                                                       kDefaultVectorSize));
+        if (!has) {
+          grace_probe_done_ = true;
+          retry_grace_probe_.reset();
+          break;
+        }
+        has_pending_joined_chunk_ = true;
       }
       RETURN_IF_FAIL(FlushJoinedChunk(ctx, 0, w));
+      has_pending_joined_chunk_ = false;
       if (ctx->grant.SpillRequested()) {
         RETURN_IF_FAIL(agg_sink_->OnSpillRequested(ctx));
         (void)ctx->grant.ReleaseUnusedGrantForReclaim();
       }
     }
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out_src,
+                     agg_sink_->Finalize(ctx));
     workers_.clear();
     join_ctx_->ReleaseResidentMemory();
-    return agg_sink_->Finalize(ctx);
+    return out_src;
   }
 
   for (const WorkerState& w : workers_) {

@@ -263,7 +263,8 @@ void SetNonBlocking(int fd) {
 
 void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
                   std::chrono::steady_clock::time_point deadline,
-                  std::string* out_str, std::string* err_str, bool* timed_out) {
+                  std::string* out_str, std::string* err_str, bool* timed_out,
+                  bool* stopped) {
   // The coordinator controls which compiler runs on this worker; a wrapper
   // that loops emitting diagnostics must not be able to OOM the host. Keep a
   // bounded prefix and drain (but do not retain) the rest of each pipe.
@@ -271,6 +272,7 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
   out_str->clear();
   err_str->clear();
   *timed_out = false;
+  *stopped = false;
 
   SetNonBlocking(out_guard.fd);
   SetNonBlocking(err_guard.fd);
@@ -290,6 +292,10 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
   std::array<char, 16384> buf{};
 
   while (open_count > 0) {
+    if (g_stop_requested.load(std::memory_order_acquire)) {
+      *stopped = true;
+      break;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       *timed_out = true;
@@ -299,7 +305,7 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
             .count();
     const int poll_ms = static_cast<int>(
-        std::min<int64_t>(std::max<int64_t>(remaining_ms, 1), 1000));
+        std::min<int64_t>(std::max<int64_t>(remaining_ms, 1), 200));
 
     const int ready = ::poll(fds.data(), fds.size(), poll_ms);
     if (ready < 0) {
@@ -497,17 +503,18 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
   std::string out_str;
   std::string err_str;
   bool timed_out = false;
+  bool stopped = false;
   int status = 0;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(job_timeout_sec);
   ReadTwoPipes(std::move(out_read), std::move(err_read), deadline, &out_str,
-               &err_str, &timed_out);
+               &err_str, &timed_out, &stopped);
 
   // A compiler can close stdout/stderr early and still hang before exiting.
   // Poll waitpid(WNOHANG) up to the same job deadline before falling back to
   // SIGKILL so a silent hang after EOF cannot wedge the worker thread.
   pid_t waited = -1;
-  if (!timed_out) {
+  if (!timed_out && !stopped) {
     for (;;) {
       waited = ::waitpid(pid, &status, WNOHANG);
       if (waited == pid) {
@@ -519,6 +526,10 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
           continue;
         }
         child_guard.MarkReaped();
+        break;
+      }
+      if (g_stop_requested.load(std::memory_order_acquire)) {
+        stopped = true;
         break;
       }
       const auto now = std::chrono::steady_clock::now();
@@ -535,7 +546,7 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
     }
   }
 
-  if (timed_out) {
+  if (timed_out || stopped) {
     // Child has not been reaped yet, so pid and process group -pid cannot
     // have been recycled by the OS.
     ::kill(-pid, SIGKILL);
@@ -546,7 +557,10 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
     child_guard.MarkReaped();
   }
   int32_t exit_code = 1;
-  if (timed_out) {
+  if (stopped) {
+    exit_code = 128 + SIGTERM;
+    err_str.append("\n[distcomp: worker shutting down]\n");
+  } else if (timed_out) {
     exit_code = 124;
     err_str.append("\n[distcomp: compiler job timed out after " +
                    std::to_string(job_timeout_sec) + "s]\n");
@@ -629,7 +643,8 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
     distcomp::AppendStr(resp, o_bytes);
     distcomp::AppendStr(resp, d_bytes);
   }
-  return distcomp::JobResult{.response = std::move(resp), .cacheable = true};
+  return distcomp::JobResult{.response = std::move(resp),
+                             .cacheable = !stopped};
 }
 
 void HandleClient(int client_fd, const std::string& expected_token,

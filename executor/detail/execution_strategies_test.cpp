@@ -545,5 +545,26 @@ TEST(ExecutionStrategiesTest, FrontiersClaude1125AndAnalyticsProofs) {
   EXPECT_TRUE(CanSkipBlockForExtremum(10, 35, 40, /*is_min=*/false));
 }
 
+TEST(ExecutionStrategiesTest, OverflowSafeModels) {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+
+  const auto filtered = PatchedRangeFilter(kMax, 0, kMax, {1}, {});
+  const auto edited = ApplyRangeEdits({1, 2}, {{0, 2, kMax}, {0, 1, kMin}});
+  const auto decoded = SecondDifferencesDecode(kMin, kMax, {0});
+  const auto topk = RankedJoinTopKSums({kMax}, {1}, 1);
+  const auto delta_join =
+      DeltaJoinBatch({{1, kMax}}, {{1, kMax}}, {{1, kMax}}, {{1, kMax}});
+  const auto delta_outer =
+      DeltaOuterPadding({{1, kMax}}, {{1, kMax}}, {{1, 10}});
+
+  EXPECT_TRUE(filtered.empty());
+  EXPECT_EQ(edited, (std::vector<int64_t>{0, kMax}));
+  EXPECT_EQ(decoded, (std::vector<int64_t>{kMin, kMax, kMax}));
+  EXPECT_EQ(topk, (std::vector<int64_t>{kMax}));
+  EXPECT_EQ(delta_join.at(1), kMax);
+  EXPECT_EQ(delta_outer.at(1), kMax);
+}
+
 }  // namespace
 }  // namespace tinylamb::execution_strategies

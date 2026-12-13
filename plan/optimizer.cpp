@@ -1212,14 +1212,21 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
   // `edge.on_condition` (`outer_joins_.clear()`), so ON must be provably
   // non-throwing (matching types and compatible collations) before either arm
   // may eliminate the join.
+  struct OnColMeta {
+    ValueType type{ValueType::kNull};
+    uint8_t collation{0};
+    bool is_interval{false};
+  };
   const auto resolve_col_meta =
-      [&](const Expression& e) -> std::optional<std::pair<ValueType, uint8_t>> {
+      [&](const Expression& e) -> std::optional<OnColMeta> {
     if (!e) {
       return std::nullopt;
     }
     if (e->Type() == TypeTag::kConstantValue) {
       const Value& v = e->AsConstantValue().GetValue();
-      return std::make_pair(v.type, v.Collation());
+      return OnColMeta{.type = v.type,
+                       .collation = v.Collation(),
+                       .is_interval = v.IsInterval()};
     }
     if (e->Type() == TypeTag::kColumnValue) {
       const ColumnName& col = e->AsColumnValue().GetColumnName();
@@ -1238,28 +1245,42 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
       }
       const Column& c =
           tbl_it->second->GetSchema().GetColumn(static_cast<size_t>(off));
-      return std::make_pair(c.Type(), c.GetCollation());
+      return OnColMeta{.type = c.Type(),
+                       .collation = c.GetCollation(),
+                       .is_interval = c.IsInterval()};
     }
     return std::nullopt;
   };
-  const std::function<bool(const Expression&)> on_cannot_throw =
-      [&](const Expression& e) -> bool {
+  const std::function<bool(const Expression&, bool)> on_cannot_throw =
+      [&](const Expression& e, bool require_boolean) -> bool {
     if (!e) {
       return false;
     }
-    if (ExpressionCannotThrowForPlanner(e)) {
+    if (!require_boolean && ExpressionCannotThrowForPlanner(e)) {
       return true;
+    }
+    if (e->Type() == TypeTag::kConstantValue) {
+      if (ContainsParameterSlot(e)) {
+        return false;
+      }
+      if (!require_boolean) {
+        return true;
+      }
+      const Value& v = e->AsConstantValue().GetValue();
+      return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                            (v.value.int_value == 0 || v.value.int_value == 1));
+    }
+    if (e->Type() == TypeTag::kColumnValue) {
+      return !require_boolean;
     }
     if (e->Type() == TypeTag::kBinaryExp) {
       const auto& bin = e->AsBinaryExpression();
-      if (!on_cannot_throw(bin.Left()) || !on_cannot_throw(bin.Right())) {
-        return false;
-      }
       switch (bin.Op()) {
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
         case BinaryOperation::kXor:
-          return true;
+          return on_cannot_throw(bin.Left(), /*require_boolean=*/true) &&
+                 on_cannot_throw(bin.Right(), /*require_boolean=*/true);
         case BinaryOperation::kEquals:
         case BinaryOperation::kNotEquals:
         case BinaryOperation::kLessThan:
@@ -1268,23 +1289,30 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
         case BinaryOperation::kGreaterThanEquals:
         case BinaryOperation::kIsDistinctFrom:
         case BinaryOperation::kIsNotDistinctFrom: {
-          const auto lm = resolve_col_meta(bin.Left());
-          const auto rm = resolve_col_meta(bin.Right());
-          if (!lm || !rm || lm->first == ValueType::kArray ||
-              rm->first == ValueType::kArray) {
+          if (!on_cannot_throw(bin.Left(), /*require_boolean=*/false) ||
+              !on_cannot_throw(bin.Right(), /*require_boolean=*/false)) {
             return false;
           }
-          if (lm->first == ValueType::kNull || rm->first == ValueType::kNull) {
+          const auto lm = resolve_col_meta(bin.Left());
+          const auto rm = resolve_col_meta(bin.Right());
+          if (!lm || !rm || lm->type == ValueType::kArray ||
+              rm->type == ValueType::kArray) {
+            return false;
+          }
+          if (lm->type == ValueType::kNull || rm->type == ValueType::kNull) {
             return true;
           }
-          if (lm->first == rm->first) {
-            return lm->first != ValueType::kVarChar || lm->second == 0 ||
-                   rm->second == 0 || lm->second == rm->second;
+          if (lm->is_interval != rm->is_interval) {
+            return false;
           }
-          return (lm->first == ValueType::kInt64 ||
-                  lm->first == ValueType::kDouble) &&
-                 (rm->first == ValueType::kInt64 ||
-                  rm->first == ValueType::kDouble);
+          if (lm->type == rm->type) {
+            return lm->type != ValueType::kVarChar || lm->collation == 0 ||
+                   rm->collation == 0 || lm->collation == rm->collation;
+          }
+          return (lm->type == ValueType::kInt64 ||
+                  lm->type == ValueType::kDouble) &&
+                 (rm->type == ValueType::kInt64 ||
+                  rm->type == ValueType::kDouble);
         }
         default:
           return false;
@@ -1293,21 +1321,22 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
     if (e->Type() == TypeTag::kUnaryExp) {
       const auto& u = e->AsUnaryExpression();
       switch (u.Op()) {
-        case UnaryOperation::kNot:
         case UnaryOperation::kIsNull:
         case UnaryOperation::kIsNotNull:
+          return on_cannot_throw(u.Child(), /*require_boolean=*/false);
+        case UnaryOperation::kNot:
         case UnaryOperation::kIsTrue:
         case UnaryOperation::kIsFalse:
         case UnaryOperation::kIsNotTrue:
         case UnaryOperation::kIsNotFalse:
-          return on_cannot_throw(u.Child());
+          return on_cannot_throw(u.Child(), /*require_boolean=*/true);
         default:
           return false;
       }
     }
     return false;
   };
-  if (!on_cannot_throw(edge.on_condition)) {
+  if (!on_cannot_throw(edge.on_condition, /*require_boolean=*/false)) {
     return std::nullopt;
   }
 
@@ -3276,6 +3305,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   cascades::RuleContext rule_context;
   rule_context.transaction = &ctx;
   rule_context.query = &query;
+  rule_context.enable_robust_selection = options.enable_robust_selection;
+  rule_context.max_nominal_regret_overhead =
+      options.max_nominal_regret_overhead;
   // Catalog objects are keyed by relation identity (alias when given, else
   // table name); scans rename their output schemas to this identity so
   // self-joins of one physical table stay distinguishable end-to-end.

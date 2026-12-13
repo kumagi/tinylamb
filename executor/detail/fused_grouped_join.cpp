@@ -138,9 +138,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     JoinType join_type, const Scope* outer, const CteMap& ctes,
     GroupedJoinFusionSpec* fusion,
     const DeferredLSTableProbe* deferred_left_probe) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") !=
-      nullptr;
+  const bool disabled = ::tinylamb::platform::GetEnv(
+                            "TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") != nullptr;
   const bool debug_fusion =
       ::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr;
   const auto not_fusable = [&](const char* why) {
@@ -554,7 +553,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // entries are gone.  The throw-safe gate keeps the hoisted evaluation
   // from surfacing errors the per-pair path would only reach on
   // hash-matched rows.
-  static const bool hoist_disabled =
+  const bool hoist_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BUILD_RESIDUAL_HOIST") !=
       nullptr;
   if (!hoist_disabled && !residual_programs.empty() && right.TotalRows() > 0) {
@@ -1201,7 +1200,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // probe and one integer add per outer row.  The per-pair scratch fills,
   // flat-map probes and build-row dereferences all disappear (Q13's customer
   // LEFT JOIN orders COUNT(o_orderkey) walked ~915K pairs at ~330 ns each).
-  static const bool bulk_count_disabled =
+  const bool bulk_count_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BULK_COUNT") != nullptr;
   const bool anti_unmatched_only =
       join_type == JoinType::kLeft && fusion->anti_unmatched_only;
@@ -2605,10 +2604,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         }
         for (const LeftPackedIntCol& lpi : layout.left_pack_ints) {
           const Value& v = left_row->values_[lpi.col];
-          const uint64_t code =
-              v.IsNull()
-                  ? lpi.null_code
-                  : static_cast<uint64_t>(v.value.int_value - lpi.min_val);
+          const uint64_t code = v.IsNull()
+                                    ? lpi.null_code
+                                    : static_cast<uint64_t>(v.value.int_value) -
+                                          static_cast<uint64_t>(lpi.min_val);
           packed_u64 |= code << lpi.shift;
         }
         bool inserted = false;
@@ -4576,7 +4575,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // A proven unique build bounds the append log by the number of probe
   // rows. Charge vector growth slack before enabling it, and retain local
   // aggregation when the query memory budget cannot cover the log.
-  static const bool compact_log_disabled =
+  const bool compact_log_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_COUNT_LOG") !=
       nullptr;
   const size_t log_entry_bytes =
@@ -8088,7 +8087,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       const size_t merge_workers =
           std::min(locals.size(), ParallelWorkerCount(partial_count / 4096));
-      static const bool merge_disabled =
+      const bool merge_disabled =
           ::tinylamb::platform::GetEnv(
               "TINYLAMB_DISABLE_FUSED_PARTITION_MERGE") != nullptr;
       auto merge_charge = !merge_disabled && merge_workers > 1 &&
@@ -8096,7 +8095,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                               ? TryReserveQueryMemory(partial_count * 256)
                               : nullptr;
       if (merge_charge) {
-        static const bool prefilter_disabled =
+        const bool prefilter_disabled =
             ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COUNT_PREFILTER") !=
             nullptr;
         uint8_t prefilter_limit = 0;

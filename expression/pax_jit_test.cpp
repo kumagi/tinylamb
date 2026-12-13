@@ -10,6 +10,7 @@
 #include <format>
 #include <map>
 #include <numbers>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -5836,6 +5837,174 @@ TEST(PaxCompressedJitTest, FusedQ1AndMonoAggI128OverflowFallbackMatchesScalar) {
   if (PaxCompressedJit::IsAvailable()) {
     EXPECT_EQ(got_q6.stats.rgs_fallback, 0U);
   }
+}
+
+TEST(PaxCompressedJitTest, RunPaxParallelWorkersPropagatesWorkerException) {
+  std::vector<int> visited(4, 0);
+
+  EXPECT_THROW(pax_jit_detail::RunPaxParallelWorkers(
+                   4,
+                   [&](size_t wid) {
+                     if (wid == 2) {
+                       throw std::runtime_error("injected worker failure");
+                     }
+                     visited[wid] = 1;
+                   }),
+               std::runtime_error);
+}
+
+TEST(PaxCompressedJitTest, RunPaxParallelWorkersPropagatesBadAlloc) {
+  EXPECT_THROW(pax_jit_detail::RunPaxParallelWorkers(4,
+                                                     [](size_t wid) {
+                                                       if (wid == 1) {
+                                                         throw std::bad_alloc();
+                                                       }
+                                                     }),
+               std::bad_alloc);
+}
+
+TEST(PaxCompressedJitTest, FusedStar2DimAggCppPathHandlesPartialOutputState) {
+  constexpr uint32_t kN = 8;
+  constexpr uint32_t kGroups = 4;
+  std::vector<uint8_t> fk0_bytes(kN);
+  std::vector<uint8_t> fk1_bytes(kN);
+  std::vector<uint8_t> agg_bytes(kN * 2U);
+  for (uint32_t i = 0; i < kN; ++i) {
+    fk0_bytes[i] = static_cast<uint8_t>(i % 2U);
+    fk1_bytes[i] = static_cast<uint8_t>((i / 2U) % 2U);
+    const uint16_t v = static_cast<uint16_t>(10U + i);
+    std::memcpy(agg_bytes.data() + (static_cast<size_t>(i) * 2U), &v, 2U);
+  }
+  std::vector<uint32_t> lut0 = {0U, 2U};
+  std::vector<uint32_t> lut1 = {0U, 1U};
+
+  PaxCompressedJit::Star2DimAggSpec spec;
+  spec.fk0.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+  spec.fk0.for_width = 1;
+  spec.fk0.raw_bytes = fk0_bytes;
+  spec.min0 = 0;
+  spec.span0 = lut0.size();
+  spec.lut0 = lut0.data();
+  spec.fk1.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+  spec.fk1.for_width = 1;
+  spec.fk1.raw_bytes = fk1_bytes;
+  spec.min1 = 0;
+  spec.span1 = lut1.size();
+  spec.lut1 = lut1.data();
+  spec.has_dim1 = true;
+  spec.has_local_range = true;
+  spec.local_range_same_as_agg0 = true;
+  spec.local_lo = 10;
+  spec.local_hi = 20;
+  spec.num_aggs = 1;
+  spec.agg_kind[0] = 2;
+  spec.agg_cols[0].kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+  spec.agg_cols[0].for_width = 2;
+  spec.agg_cols[0].raw_bytes = agg_bytes;
+  spec.dense_groups = kGroups;
+
+  std::vector<uint64_t> cnt_only(kGroups, 0);
+  PaxCompressedJit::Star2DimAggState fast_st;
+  fast_st.cnt[0] = cnt_only.data();
+
+  PaxCompressedJit::Star2DimAggSpec general_spec = spec;
+  general_spec.has_local_range = false;
+  general_spec.local_range_same_as_agg0 = false;
+  std::vector<__int128_t> sum_only(kGroups, 0);
+  PaxCompressedJit::Star2DimAggState general_st;
+  general_st.sum_i[0] = sum_only.data();
+
+  ASSERT_TRUE(PaxCompressedJit::FusedStar2DimAggBlock(kN, spec, &fast_st));
+  ASSERT_TRUE(
+      PaxCompressedJit::FusedStar2DimAggBlock(kN, general_spec, &general_st));
+
+  EXPECT_EQ(fast_st.matched_rows, kN);
+  EXPECT_EQ(cnt_only[0], 2ULL);
+  EXPECT_EQ(cnt_only[1], 2ULL);
+  EXPECT_EQ(cnt_only[2], 2ULL);
+  EXPECT_EQ(cnt_only[3], 2ULL);
+  EXPECT_EQ(general_st.matched_rows, kN);
+  EXPECT_EQ(static_cast<int64_t>(sum_only[0]), 24);
+  EXPECT_EQ(static_cast<int64_t>(sum_only[1]), 28);
+  EXPECT_EQ(static_cast<int64_t>(sum_only[2]), 26);
+  EXPECT_EQ(static_cast<int64_t>(sum_only[3]), 30);
+}
+
+TEST(PaxCompressedJitTest,
+     NativeGridOwnedBlockRejectsOversizedOrMismatchedSubRegions) {
+  constexpr uint32_t kN = 16;
+  std::vector<int64_t> vals(kN, 5);
+  const PaxNativeBlock valid_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+  ASSERT_EQ(valid_blk.subs.size(), 1U);
+
+  PaxNativeBlock oversized_blk;
+  oversized_blk.total_rows = PaxChunk::kRowGroupSize + 1;
+  PaxNativeSubRegion oversized_sub = valid_blk.subs[0];
+  oversized_sub.row_count = PaxChunk::kRowGroupSize + 1;
+  oversized_blk.subs.push_back(oversized_sub);
+
+  const uint32_t oversized_rows = PaxChunk::kRowGroupSize + 1;
+  const PaxNativeColBlockRef oversized_ref{.raw_bytes = {},
+                                           .owned_block = &oversized_blk};
+  const PaxNativeGrid oversized_grid{.block_count = 1,
+                                     .col_count = 1,
+                                     .block_rows = &oversized_rows,
+                                     .cols = &oversized_ref};
+  const std::array<PaxIntRangePred, 1> pred = {PaxIntRangePred{
+      .col = 0, .has_lo = true, .lo = 0, .has_hi = true, .hi = 10}};
+  const PaxDoubleAggSpec count_agg{.shape = PaxDoubleAggShape::kCountStar};
+
+  PaxNativeBlock split_a;
+  split_a.total_rows = 16;
+  split_a.subs.push_back(EncodePaxNativeNumericBlock(ValueType::kInt64, false,
+                                                     std::vector<int64_t>(6, 5),
+                                                     {})
+                             .subs[0]);
+  split_a.subs.push_back(
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false,
+                                  std::vector<int64_t>(10, 5), {})
+          .subs[0]);
+
+  PaxNativeBlock split_b;
+  split_b.total_rows = 16;
+  split_b.subs.push_back(
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false,
+                                  std::vector<int64_t>(10, 5), {})
+          .subs[0]);
+  split_b.subs.push_back(EncodePaxNativeNumericBlock(ValueType::kInt64, false,
+                                                     std::vector<int64_t>(6, 5),
+                                                     {})
+                             .subs[0]);
+
+  const uint32_t split_rows = 16;
+  const std::array<PaxNativeColBlockRef, 2> split_cols = {{
+      {.raw_bytes = {}, .owned_block = &split_a},
+      {.raw_bytes = {}, .owned_block = &split_b},
+  }};
+  const PaxNativeGrid split_grid{.block_count = 1,
+                                 .col_count = 2,
+                                 .block_rows = &split_rows,
+                                 .cols = split_cols.data()};
+  const std::array<PaxIntRangePred, 2> two_preds = {
+      PaxIntRangePred{
+          .col = 0, .has_lo = true, .lo = 0, .has_hi = true, .hi = 10},
+      PaxIntRangePred{
+          .col = 1, .has_lo = true, .lo = 0, .has_hi = true, .hi = 10},
+  };
+
+  const auto oversized_res =
+      PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+          oversized_grid, pred, {}, {}, count_agg, 1);
+  const auto split_agg_res =
+      PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+          split_grid, two_preds, {}, {}, count_agg, 1);
+  const auto split_rows_res = PaxCompressedJit::FilterRowIndicesNativeGrid(
+      split_grid, two_preds, {}, {}, 1);
+
+  EXPECT_EQ(oversized_res.stats.rgs_fallback, 1U);
+  EXPECT_EQ(split_agg_res.stats.rgs_fallback, 1U);
+  EXPECT_EQ(split_rows_res.stats.rgs_fallback, 1U);
 }
 
 }  // namespace

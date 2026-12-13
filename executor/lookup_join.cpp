@@ -280,7 +280,16 @@ bool LookupJoin::Load() {
   if (GetStatus() != Status::kSuccess) {
     return false;
   }
+  uint64_t poll_steps = 0;
   for (;;) {
+    if ((poll_steps++ & 255U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        hold_left_.Clear();
+        hold_left_key_.Clear();
+        return FailWith(st);
+      }
+    }
     if (left_batch_pos_ >= left_batch_.Size()) {
       left_batch_.Reset();
       left_batch_pos_ = 0;
@@ -343,7 +352,16 @@ bool LookupJoin::NextRow(Row* dst) {
   if (!hold_left_.IsValid() && !Load()) {
     return false;
   }
+  uint64_t poll_steps = 0;
   for (;;) {
+    if ((poll_steps++ & 255U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        hold_left_.Clear();
+        hold_left_key_.Clear();
+        return FailWith(st);
+      }
+    }
     // Extracted once in Load(); every candidate reuses this key row.
     const Row& left_key = hold_left_key_;
     if (!right_it_->IsValid()) {

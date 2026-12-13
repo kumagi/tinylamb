@@ -406,7 +406,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     // keys and LEFT/RIGHT/FULL outer with full partition reprocessing.
     const bool has_null_safe_key = std::ranges::any_of(
         equality_keys, [](const EqualityKey& key) { return key.null_safe; });
-    static const bool flip_disabled =
+    const bool flip_disabled =
         ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_FLIP") != nullptr;
     const bool flip = !flip_disabled && !has_null_safe_key &&
                       using_residuals.empty() && source.using_columns.empty() &&
@@ -557,7 +557,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     // decision (no residual re-entering TryEvaluate) and a probe side big
     // enough to amortize the threads. Unmatched build rows use private
     // per-worker bitmaps merged after probing.
-    static const bool probe_disabled =
+    const bool probe_disabled =
         ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE") !=
         nullptr;
     bool can_parallelize =

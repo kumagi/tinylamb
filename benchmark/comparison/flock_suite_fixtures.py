@@ -1,4 +1,9 @@
-"""Prepare the comparison runner's read-only workloads for a catalog Flock."""
+"""Prepare the comparison runner's read-only workloads for a C++ Flock cluster.
+
+Loads each suite's source database (via `--loader`) and writes `cases.json`
+plus a `suite.json` manifest pointing to the loaded database prefix so
+`tinylamb_flock_coord --source-db <prefix>` can shard and execute the suite.
+"""
 
 import argparse
 import csv
@@ -12,9 +17,6 @@ import tempfile
 
 import analytics_bench as analytics
 import cloud_bi_bench as cloud
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cloud/flock"))
-from catalog_snapshot import build
 
 
 def cost_fixture():
@@ -178,26 +180,13 @@ def prepare(args):
             ).hexdigest()
         cases_json = json.dumps(cases)
         (work / "cases.json").write_text(cases_json)
-        # The catalog snapshot depends on both the loaded data and the queries;
-        # rebuild it when either changed since it was built (#40015).
-        catalog_digest = hashlib.sha256(
-            (data_digest + "\0" + cases_json).encode()
-        ).hexdigest()
-        catalog_stamp = root / (suite + ".catalog.sha256")
-        if (root / suite).exists() and not _stamp_matches(
-            catalog_stamp, catalog_digest
-        ):
-            print(f"{suite}: data or cases changed, rebuilding catalog", file=sys.stderr)
-            shutil.rmtree(root / suite)
-        if not (root / suite).exists():
-            build(
-                prefix,
-                [sql for _, sql, _ in cases],
-                root / suite,
-                args.worker,
-                args.workers,
-            )
-            catalog_stamp.write_text(catalog_digest + "\n")
+        suite_manifest = {
+            "suite": suite,
+            "source_db": str(prefix),
+            "cases": str(work / "cases.json"),
+            "data_digest": data_digest,
+        }
+        (root / (suite + ".json")).write_text(json.dumps(suite_manifest, indent=2) + "\n")
 
 
 if __name__ == "__main__":
@@ -218,6 +207,4 @@ if __name__ == "__main__":
         ],
     )
     ap.add_argument("--loader", required=True)
-    ap.add_argument("--worker", required=True)
-    ap.add_argument("--workers", default=2, type=int)
     prepare(ap.parse_args())

@@ -1366,7 +1366,8 @@ bool OocGroupedPipelinePressureActive(
   }
   const auto& budget = ProcessMemoryBudget::Global();
   return budget.OpMemoryOverrideBytes() > 0 || budget.AlwaysSpillEnabled() ||
-         budget.Limit() < ProcessMemoryBudget::kDefaultLimitBytes;
+         (!budget.Unlimited() &&
+          budget.Limit() < ProcessMemoryBudget::kDefaultLimitBytes);
 }
 
 bool SingleTableSupportsDefaultGroupedPipeline(const SelectStatement& select,
@@ -1754,6 +1755,23 @@ namespace {
 // without such clauses are untouched.
 std::string_view SkipSqlQuoted(std::string_view sql, size_t& i) {
   const char quote = sql[i];
+  if (quote != '`' && i + 2 < sql.size() && sql[i + 1] == quote &&
+      sql[i + 2] == quote) {
+    i += 3;
+    while (i < sql.size()) {
+      if (sql[i] == '\\' && i + 1 < sql.size()) {
+        i += 2;
+        continue;
+      }
+      if (i + 2 < sql.size() && sql[i] == quote && sql[i + 1] == quote &&
+          sql[i + 2] == quote) {
+        i += 3;
+        break;
+      }
+      ++i;
+    }
+    return {};
+  }
   ++i;
   while (i < sql.size()) {
     if (sql[i] == '\\' && quote != '`' && i + 1 < sql.size()) {
@@ -1802,7 +1820,7 @@ size_t SkipBlanks(std::string_view sql, size_t pos) {
     if (std::isspace(static_cast<unsigned char>(sql[pos])) !=
         0) {  // NOLINT(readability-implicit-bool-conversion)
       ++pos;
-    } else if (sql.compare(pos, 2, "--") == 0) {
+    } else if (sql.compare(pos, 2, "--") == 0 || sql[pos] == '#') {
       pos = sql.find_first_of("\r\n", pos);
       if (pos == std::string_view::npos) {
         return sql.size();
@@ -1829,7 +1847,7 @@ std::string OrderByOrdinalFingerprintSuffix(std::string_view sql) {
       SkipSqlQuoted(sql, i);
       continue;
     }
-    if ((c == '-' && sql.compare(i, 2, "--") == 0) ||
+    if (c == '#' || (c == '-' && sql.compare(i, 2, "--") == 0) ||
         (c == '/' && sql.compare(i, 2, "/*") == 0)) {
       i = SkipBlanks(sql, i);
       continue;
@@ -1867,7 +1885,7 @@ std::string OrderByOrdinalFingerprintSuffix(std::string_view sql) {
         key_start = false;
         continue;
       }
-      if ((e == '-' && sql.compare(end, 2, "--") == 0) ||
+      if (e == '#' || (e == '-' && sql.compare(end, 2, "--") == 0) ||
           (e == '/' && sql.compare(end, 2, "/*") == 0)) {
         end = SkipBlanks(sql, end);
         continue;
@@ -1942,7 +1960,7 @@ bool ContainsStructOrProtoKeyword(std::string_view sql) {
       SkipSqlQuoted(sql, i);
       continue;
     }
-    if ((c == '-' && sql.compare(i, 2, "--") == 0) ||
+    if (c == '#' || (c == '-' && sql.compare(i, 2, "--") == 0) ||
         (c == '/' && sql.compare(i, 2, "/*") == 0)) {
       i = SkipBlanks(sql, i);
       continue;
@@ -1970,7 +1988,7 @@ bool ContainsForUpdateClause(std::string_view sql) {
       SkipSqlQuoted(sql, i);
       continue;
     }
-    if ((c == '-' && sql.compare(i, 2, "--") == 0) ||
+    if (c == '#' || (c == '-' && sql.compare(i, 2, "--") == 0) ||
         (c == '/' && sql.compare(i, 2, "/*") == 0)) {
       i = SkipBlanks(sql, i);
       continue;
@@ -3809,6 +3827,33 @@ bool IsUniqueNotNullKey(const Column& col) {
          (ctype == Constraint::kUnique && col.IsNotNull());
 }
 
+const Schema* FindLiftedCteSchema(const LiftedCtes* lifted,
+                                  const SelectSource& source) {
+  if (lifted == nullptr) {
+    return nullptr;
+  }
+  const std::string& key = source.alias.empty() ? source.table : source.alias;
+  if (const auto cell = lifted->cells.find(key);
+      cell != lifted->cells.end() && cell->second != nullptr) {
+    return &cell->second->schema;
+  }
+  if (const auto rec = lifted->recursive.find(key);
+      rec != lifted->recursive.end()) {
+    return &rec->second.output_schema;
+  }
+  if (!source.alias.empty() && source.alias != source.table) {
+    if (const auto cell = lifted->cells.find(source.table);
+        cell != lifted->cells.end() && cell->second != nullptr) {
+      return &cell->second->schema;
+    }
+    if (const auto rec = lifted->recursive.find(source.table);
+        rec != lifted->recursive.end()) {
+      return &rec->second.output_schema;
+    }
+  }
+  return nullptr;
+}
+
 Status ValidateGroupedSelectColumns(const SelectStatement& select,
                                     TransactionContext& ctx,
                                     const LiftedCtes* lifted) {
@@ -3838,17 +3883,8 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
     }
     const std::string qualifier =
         source.alias.empty() ? source.table : source.alias;
-    const Schema* source_schema = nullptr;
+    const Schema* source_schema = FindLiftedCteSchema(lifted, source);
     std::shared_ptr<Table> table_holder;
-    if (lifted != nullptr) {
-      if (const auto cell = lifted->cells.find(source.table);
-          cell != lifted->cells.end() && cell->second != nullptr) {
-        source_schema = &cell->second->schema;
-      } else if (const auto rec = lifted->recursive.find(source.table);
-                 rec != lifted->recursive.end()) {
-        source_schema = &rec->second.output_schema;
-      }
-    }
     if (source_schema == nullptr) {
       StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
       if (!table.HasValue() || table.Value() == nullptr) {
@@ -4277,17 +4313,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           !IdentifierEquals(source.table, qualifier)) {
         continue;
       }
-      const Schema* source_schema = nullptr;
+      const Schema* source_schema = FindLiftedCteSchema(lifted, source);
       std::shared_ptr<Table> table_holder;
-      if (lifted != nullptr) {
-        if (const auto cell = lifted->cells.find(source.table);
-            cell != lifted->cells.end() && cell->second != nullptr) {
-          source_schema = &cell->second->schema;
-        } else if (const auto rec = lifted->recursive.find(source.table);
-                   rec != lifted->recursive.end()) {
-          source_schema = &rec->second.output_schema;
-        }
-      }
       if (source_schema == nullptr && !source.table.empty()) {
         StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
         if (table.HasValue() && table.Value() != nullptr) {
@@ -4339,17 +4366,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   // SELECT aliases first.
   const auto has_base_column = [&](std::string_view col_name) -> bool {
     for (const SelectSource& source : select.Sources()) {
-      const Schema* source_schema = nullptr;
+      const Schema* source_schema = FindLiftedCteSchema(lifted, source);
       std::shared_ptr<Table> table_holder;
-      if (lifted != nullptr) {
-        if (const auto cell = lifted->cells.find(source.table);
-            cell != lifted->cells.end() && cell->second != nullptr) {
-          source_schema = &cell->second->schema;
-        } else if (const auto rec = lifted->recursive.find(source.table);
-                   rec != lifted->recursive.end()) {
-          source_schema = &rec->second.output_schema;
-        }
-      }
       if (source_schema == nullptr && !source.table.empty()) {
         StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
         if (table.HasValue() && table.Value() != nullptr) {
@@ -4528,13 +4546,14 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     return route == nullptr || std::string_view(route) != "cascades";
   }();
+  const auto& budget = ProcessMemoryBudget::Global();
   const bool force_ooc_pipeline =
       PipelineEngineEnabled() && !force_relational_fallback_ &&
-      (!grouped_route_relational ||
-       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() > 0 ||
-       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-       ProcessMemoryBudget::Global().Limit() <
-           ProcessMemoryBudget::kDefaultLimitBytes);
+      !GroupedPipelineDisabled() &&
+      (!grouped_route_relational || budget.OpMemoryOverrideBytes() > 0 ||
+       budget.AlwaysSpillEnabled() ||
+       (!budget.Unlimited() &&
+        budget.Limit() < ProcessMemoryBudget::kDefaultLimitBytes));
   const bool single_table_non_tlcs_default =
       PipelineEngineEnabled() && !force_relational_fallback_ &&
       !GroupedPipelineDisabled() && GroupedPipelineForced() &&
@@ -4752,22 +4771,24 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       !select.GroupBy().empty(), finite_limit);
   finish->SetExplainInfo(core_plan->ExplainInfo());
   if (PipelineEngineEnabled()) {
-    const auto* gb = dynamic_cast<const GroupByPlan*>(finish.get());
-    if (gb != nullptr && gb->Statement() != nullptr) {
-      ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
-                       TryLowerGroupedStatementToPipeline(
-                           *gb->Statement(), core_plan, ctx,
-                           [finish]() {
-                             std::ostringstream oss;
-                             finish->Dump(oss, 0);
-                             return oss.str();
-                           },
-                           substitute_aliases));
-      if (grouped_graph.has_value()) {
-        Executor exec =
-            std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
-        return WithPlanExplain(std::move(exec), std::move(finish),
-                               &result_column_types_, &result_columns_);
+    if (!GroupedPipelineDisabled()) {
+      const auto* gb = dynamic_cast<const GroupByPlan*>(finish.get());
+      if (gb != nullptr && gb->Statement() != nullptr) {
+        ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
+                         TryLowerGroupedStatementToPipeline(
+                             *gb->Statement(), core_plan, ctx,
+                             [finish]() {
+                               std::ostringstream oss;
+                               finish->Dump(oss, 0);
+                               return oss.str();
+                             },
+                             substitute_aliases));
+        if (grouped_graph.has_value()) {
+          Executor exec = std::make_shared<PipelineExecutor>(
+              &ctx, std::move(*grouped_graph));
+          return WithPlanExplain(std::move(exec), std::move(finish),
+                                 &result_column_types_, &result_columns_);
+        }
       }
     }
     ASSIGN_OR_RETURN(Executor, pipe_exec,
@@ -6152,23 +6173,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           }
           return e;
         }
-        if (e->Type() == TypeTag::kFunctionCallExp) {
-          const auto& fn = e->AsFunctionCallExpression();
-          std::vector<Expression> args;
-          args.reserve(fn.Args().size());
-          bool changed = false;
-          for (const Expression& arg : fn.Args()) {
-            Expression resolved = self(self, arg);
-            if (resolved.get() != arg.get()) {
-              changed = true;
-            }
-            args.push_back(std::move(resolved));
-          }
-          if (changed) {
-            return FunctionCallExp(fn.FuncName(), std::move(args));
+        std::vector<Expression> children = ExpressionChildren(e);
+        if (children.empty()) {
+          return e;
+        }
+        bool changed = false;
+        for (Expression& child : children) {
+          Expression resolved = self(self, child);
+          if (resolved.get() != child.get()) {
+            child = std::move(resolved);
+            changed = true;
           }
         }
-        return e;
+        return changed ? WithExpressionChildren(e, std::move(children)) : e;
       };
 
       std::vector<SortExecutor::Key> keys;

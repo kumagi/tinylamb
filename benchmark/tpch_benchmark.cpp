@@ -856,7 +856,7 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
 
 size_t ResolveLoadWorkers(const Options& options) {
   if (options.load_workers > 0) {
-    return options.load_workers;
+    return std::min(options.load_workers, Tables().size());
   }
   const size_t hardware =
       std::max<size_t>(1, std::thread::hardware_concurrency());
@@ -908,12 +908,29 @@ bool LoadAllTables(tinylamb::Database& database, const Options& options,
   };
 
   std::vector<std::thread> threads;
-  threads.reserve(workers);
-  for (size_t i = 0; i < workers; ++i) {
-    threads.emplace_back(worker);
+  try {
+    threads.reserve(workers);
+    for (size_t i = 0; i < workers; ++i) {
+      threads.emplace_back(worker);
+    }
+  } catch (const std::exception& exception) {
+    failed.store(true, std::memory_order_relaxed);
+    std::scoped_lock lock(error_mutex);
+    if (first_error.empty()) {
+      first_error =
+          std::string("failed to start load worker: ") + exception.what();
+    }
+  } catch (...) {
+    failed.store(true, std::memory_order_relaxed);
+    std::scoped_lock lock(error_mutex);
+    if (first_error.empty()) {
+      first_error = "failed to start load worker: unknown exception";
+    }
   }
   for (std::thread& thread : threads) {
-    thread.join();
+    if (thread.joinable()) {
+      thread.join();
+    }
   }
 
   if (failed.load(std::memory_order_relaxed)) {

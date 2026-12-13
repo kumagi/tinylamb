@@ -8,6 +8,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/decision_trace.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 
@@ -489,6 +490,236 @@ std::string RuntimeFilterGroup::Describe() const {
   return out;
 }
 
+void RuntimeFilterGroup::EnableDynamicBypass(
+    uint32_t sample_window, double max_useful_pass_rate,
+    double reengage_pass_rate, uint32_t cooldown_blocks) const noexcept {
+  if (reject_all_) {
+    return;
+  }
+  const uint32_t clamped_window = std::max<uint32_t>(1U, sample_window);
+  const auto max_permille = static_cast<uint32_t>(
+      std::clamp(max_useful_pass_rate, 0.01, 1.0) * 1000.0);
+  const uint32_t raw_reengage =
+      static_cast<uint32_t>(std::clamp(reengage_pass_rate, 0.0, 1.0) * 1000.0);
+  const uint32_t default_gap = max_permille > 50U ? max_permille - 50U : 0U;
+  const uint32_t reengage_permille =
+      raw_reengage <= max_permille ? raw_reengage : default_gap;
+
+  adaptive_sample_window_.store(clamped_window, std::memory_order_relaxed);
+  adaptive_max_pass_permille_.store(max_permille, std::memory_order_relaxed);
+  adaptive_reengage_pass_permille_.store(reengage_permille,
+                                         std::memory_order_relaxed);
+  adaptive_cooldown_blocks_.store(std::max<uint32_t>(1U, cooldown_blocks),
+                                  std::memory_order_relaxed);
+  adaptive_cooldown_elapsed_.store(0, std::memory_order_relaxed);
+  adaptive_probed_.store(0, std::memory_order_relaxed);
+  adaptive_passed_.store(0, std::memory_order_relaxed);
+  adaptive_window_probed_.store(0, std::memory_order_relaxed);
+  adaptive_window_passed_.store(0, std::memory_order_relaxed);
+  adaptive_bypass_saved_.store(0, std::memory_order_relaxed);
+  adaptive_next_resample_at_.store(0, std::memory_order_relaxed);
+  adaptive_transitions_.store(0, std::memory_order_relaxed);
+  adaptive_mode_.store(static_cast<uint8_t>(AdaptiveMode::kSampling),
+                       std::memory_order_release);
+}
+
+void RuntimeFilterGroup::BeginAdaptiveResampleWindow() const noexcept {
+  uint8_t expected = static_cast<uint8_t>(AdaptiveMode::kBypassed);
+  adaptive_window_passed_.store(0, std::memory_order_relaxed);
+  adaptive_window_probed_.store(0, std::memory_order_relaxed);
+  (void)adaptive_mode_.compare_exchange_strong(
+      expected, static_cast<uint8_t>(AdaptiveMode::kResampling),
+      std::memory_order_acq_rel);
+}
+
+void RuntimeFilterGroup::FinishAdaptiveBlockWindow(
+    uint8_t observed_mode, uint64_t win_probed) const noexcept {
+  const uint64_t win_passed =
+      adaptive_window_passed_.exchange(0, std::memory_order_relaxed);
+  adaptive_window_probed_.store(0, std::memory_order_relaxed);
+  if (win_probed == 0) {
+    return;
+  }
+  const uint32_t max_permille =
+      adaptive_max_pass_permille_.load(std::memory_order_relaxed);
+  const uint32_t reengage_permille =
+      adaptive_reengage_pass_permille_.load(std::memory_order_relaxed);
+  const uint32_t window =
+      adaptive_sample_window_.load(std::memory_order_relaxed);
+  const uint32_t cooldown =
+      adaptive_cooldown_blocks_.load(std::memory_order_relaxed);
+
+  const double pass_rate = std::clamp(
+      static_cast<double>(win_passed) / static_cast<double>(win_probed), 0.0,
+      1.0);
+  const double reject_rate = 1.0 - pass_rate;
+  const auto rem_rows = static_cast<size_t>(window) * cooldown;
+  const double added_cost = static_cast<double>(rem_rows) * 0.35;
+  const double saved_cost = static_cast<double>(rem_rows) * reject_rate * 2.0;
+
+  bool should_bypass = false;
+  if (observed_mode == static_cast<uint8_t>(AdaptiveMode::kResampling)) {
+    should_bypass = (win_passed * 1000ULL) > (win_probed * reengage_permille);
+  } else {
+    should_bypass = (win_passed * 1000ULL) > (win_probed * max_permille);
+  }
+
+  const AdaptiveMode next_mode =
+      should_bypass ? AdaptiveMode::kBypassed : AdaptiveMode::kActive;
+  uint8_t expected = observed_mode;
+  if (!adaptive_mode_.compare_exchange_strong(expected,
+                                              static_cast<uint8_t>(next_mode),
+                                              std::memory_order_acq_rel)) {
+    return;
+  }
+
+  if (next_mode == AdaptiveMode::kBypassed) {
+    const uint64_t saved_now =
+        adaptive_bypass_saved_.load(std::memory_order_relaxed);
+    const uint64_t cooldown_probes =
+        static_cast<uint64_t>(window) * static_cast<uint64_t>(cooldown);
+    adaptive_next_resample_at_.store(saved_now + cooldown_probes,
+                                     std::memory_order_relaxed);
+  } else {
+    adaptive_next_resample_at_.store(0, std::memory_order_relaxed);
+  }
+
+  const bool transitioned_to_bypass =
+      (next_mode == AdaptiveMode::kBypassed) &&
+      (observed_mode == static_cast<uint8_t>(AdaptiveMode::kSampling) ||
+       observed_mode == static_cast<uint8_t>(AdaptiveMode::kActive));
+  const bool transitioned_to_active =
+      (next_mode == AdaptiveMode::kActive) &&
+      (observed_mode == static_cast<uint8_t>(AdaptiveMode::kResampling));
+  if (transitioned_to_bypass || transitioned_to_active) {
+    adaptive_transitions_.fetch_add(1, std::memory_order_relaxed);
+    if (auto* trace = PlanDecisionTrace::Current()) {
+      trace->RecordFilter(RuntimeFilterDecision{
+          .invocation = trace->ActiveInvocation(),
+          .stage = "adaptive_block_hysteresis",
+          .driver = "runtime_filter_group",
+          .target = "probe_stream",
+          .outcome = transitioned_to_bypass ? "bypassed" : "reengaged",
+          .reason = transitioned_to_bypass
+                        ? "block_pass_rate_above_bypass"
+                        : "resample_pass_rate_below_reengage",
+          .driver_rows = 0,
+          .distinct_keys = DistinctKeys(),
+          .target_rows = rem_rows,
+          .added_cost = added_cost,
+          .saved_cost = saved_cost,
+          .net_benefit = saved_cost - added_cost,
+      });
+    }
+  }
+}
+
+RuntimeFilterGroup::AdaptiveMode RuntimeFilterGroup::ObserveBlockBoundary(
+    size_t block_probed, size_t block_passed, size_t remaining_rows,
+    double saved_per_reject, double check_cost_per_row) const noexcept {
+  const auto cur_mode =
+      static_cast<AdaptiveMode>(adaptive_mode_.load(std::memory_order_relaxed));
+  if (reject_all_ || cur_mode == AdaptiveMode::kDisabled || block_probed == 0) {
+    return cur_mode;
+  }
+  if (cur_mode == AdaptiveMode::kBypassed) {
+    adaptive_bypass_saved_.fetch_add(block_probed, std::memory_order_relaxed);
+    const uint32_t elapsed =
+        adaptive_cooldown_elapsed_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint32_t cooldown =
+        adaptive_cooldown_blocks_.load(std::memory_order_relaxed);
+    if (elapsed >= cooldown) {
+      adaptive_cooldown_elapsed_.store(0, std::memory_order_relaxed);
+      BeginAdaptiveResampleWindow();
+      return AdaptiveMode::kResampling;
+    }
+    return AdaptiveMode::kBypassed;
+  }
+
+  const size_t clamped_passed = std::min(block_passed, block_probed);
+  adaptive_probed_.fetch_add(block_probed, std::memory_order_relaxed);
+  adaptive_passed_.fetch_add(clamped_passed, std::memory_order_relaxed);
+  adaptive_window_probed_.store(0, std::memory_order_relaxed);
+  adaptive_window_passed_.store(0, std::memory_order_relaxed);
+
+  const uint32_t max_permille =
+      adaptive_max_pass_permille_.load(std::memory_order_relaxed);
+  const uint32_t reengage_permille =
+      adaptive_reengage_pass_permille_.load(std::memory_order_relaxed);
+  const double pass_rate =
+      static_cast<double>(clamped_passed) / static_cast<double>(block_probed);
+  const double reject_rate = 1.0 - pass_rate;
+  const size_t eff_rem = remaining_rows > 0 ? remaining_rows : block_probed;
+  const double added_cost = static_cast<double>(eff_rem) * check_cost_per_row;
+  const double saved_cost =
+      static_cast<double>(eff_rem) * reject_rate * saved_per_reject;
+  const double net_benefit = saved_cost - added_cost;
+
+  bool should_bypass = false;
+  if (cur_mode == AdaptiveMode::kResampling) {
+    should_bypass =
+        (clamped_passed * 1000ULL) > (block_probed * reengage_permille) ||
+        net_benefit < 0.0;
+  } else {
+    should_bypass =
+        (clamped_passed * 1000ULL) > (block_probed * max_permille) ||
+        (remaining_rows > 0 && net_benefit < 0.0);
+  }
+
+  const AdaptiveMode next_mode =
+      should_bypass ? AdaptiveMode::kBypassed : AdaptiveMode::kActive;
+  uint8_t expected = static_cast<uint8_t>(cur_mode);
+  if (!adaptive_mode_.compare_exchange_strong(expected,
+                                              static_cast<uint8_t>(next_mode),
+                                              std::memory_order_acq_rel)) {
+    return static_cast<AdaptiveMode>(expected);
+  }
+  adaptive_cooldown_elapsed_.store(0, std::memory_order_relaxed);
+  if (next_mode == AdaptiveMode::kBypassed) {
+    const uint64_t saved_now =
+        adaptive_bypass_saved_.load(std::memory_order_relaxed);
+    const uint64_t cooldown_probes =
+        static_cast<uint64_t>(
+            adaptive_sample_window_.load(std::memory_order_relaxed)) *
+        static_cast<uint64_t>(
+            adaptive_cooldown_blocks_.load(std::memory_order_relaxed));
+    adaptive_next_resample_at_.store(saved_now + cooldown_probes,
+                                     std::memory_order_relaxed);
+  } else {
+    adaptive_next_resample_at_.store(0, std::memory_order_relaxed);
+  }
+
+  const bool transitioned_to_bypass = (next_mode == AdaptiveMode::kBypassed) &&
+                                      (cur_mode == AdaptiveMode::kSampling ||
+                                       cur_mode == AdaptiveMode::kActive);
+  const bool transitioned_to_active = (next_mode == AdaptiveMode::kActive) &&
+                                      (cur_mode == AdaptiveMode::kResampling);
+  if (transitioned_to_bypass || transitioned_to_active) {
+    adaptive_transitions_.fetch_add(1, std::memory_order_relaxed);
+    if (auto* trace = PlanDecisionTrace::Current()) {
+      trace->RecordFilter(RuntimeFilterDecision{
+          .invocation = trace->ActiveInvocation(),
+          .stage = "adaptive_block_hysteresis",
+          .driver = "runtime_filter_group",
+          .target = "probe_stream",
+          .outcome = transitioned_to_bypass ? "bypassed" : "reengaged",
+          .reason = net_benefit < 0.0
+                        ? "negative_remaining_net_benefit"
+                        : (transitioned_to_bypass
+                               ? "block_pass_rate_above_bypass"
+                               : "resample_pass_rate_below_reengage"),
+          .driver_rows = 0,
+          .distinct_keys = DistinctKeys(),
+          .target_rows = eff_rem,
+          .added_cost = added_cost,
+          .saved_cost = saved_cost,
+          .net_benefit = net_benefit,
+      });
+    }
+  }
+  return next_mode;
+}
+
 void RuntimeFilterBuilder::Observe(int64_t key) {
   if (observations_ < std::numeric_limits<size_t>::max()) {
     ++observations_;
@@ -582,7 +813,8 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
     parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
         lo_, hi_, overflow_dff_ ? overflow_dff_->Size() : keys_.size()));
     if (overflow_dff_) {
-      parts.push_back(std::make_unique<DynamicFlatRuntimeFilter>(overflow_dff_));
+      parts.push_back(
+          std::make_unique<DynamicFlatRuntimeFilter>(overflow_dff_));
     }
     return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
   }

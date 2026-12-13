@@ -70,7 +70,7 @@ class OocSortSink final : public PipelineSink {
               std::string label = "Sort");
 
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
-    return true;
+    return !limit_.has_value();
   }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
@@ -111,8 +111,8 @@ class OocSortSink final : public PipelineSink {
     std::unique_ptr<ExternalSorter> sorter;
     std::vector<OocSortKey> sorter_keys;
     size_t payload_cols{0};
-    int64_t seq{0};
     size_t input_rows{0};
+    bool finished{false};
   };
 
   [[nodiscard]] Status EnsureWorkerSorter(PipelineContext* ctx,
@@ -138,6 +138,7 @@ class OocSortSink final : public PipelineSink {
   size_t per_worker_budget_{0};
   bool spilled_{false};
   bool finalized_{false};
+  std::atomic<int64_t> next_seq_{0};
   std::vector<WorkerState> workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::vector<DataChunk> columnar_batches_;
@@ -180,6 +181,7 @@ class OocDistinctSink final : public PipelineSink {
     bool spilled{false};
     uint64_t next_seq{0};
     std::unique_ptr<RecursivePartitioner> partitioner;
+    std::optional<PartitionLeafSet> finalized_leaves;
     // Sticky error from the partitioner's hash functor: its uint64_t-only
     // signature cannot return Status, so ExtractKey failures are recorded here
     // and surfaced at Finalize instead of silently bucketing every row to 0.
@@ -655,10 +657,11 @@ class OocHashBuildSink final : public PipelineSink {
     }
     constexpr size_t kMinJoinBytes = size_t{64} << 10;
     return JoinMemoryDemand{
-        .build_bytes =
-            std::max<size_t>(kMinJoinBytes, join_ctx_->spec.estimated_build_bytes),
+        .build_bytes = std::max<size_t>(kMinJoinBytes,
+                                        join_ctx_->spec.estimated_build_bytes),
         .min_bytes = kMinJoinBytes,
-        .probe_weight = std::max<size_t>(1, join_ctx_->spec.estimated_probe_rows),
+        .probe_weight =
+            std::max<size_t>(1, join_ctx_->spec.estimated_probe_rows),
     };
   }
   void SetPlannedMemoryBudget(size_t bytes) noexcept override {
@@ -983,6 +986,7 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
   struct WorkerState {
     DataChunk joined_scratch;
     DataChunk post_scratch;
+    bool post_ops_applied{false};
     std::vector<std::shared_ptr<PipelineOperator>> post_ops;
     std::string key_scratch;
     OocAdaptiveHashProbeSource::ActiveProbeRowState probe_state;
@@ -1021,6 +1025,9 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
   std::vector<WorkerState> workers_;
   std::shared_mutex ci_index_mu_;
   std::unique_ptr<SpilledGraceState> spilled_state_;
+  std::unique_ptr<OocAdaptiveHashProbeSource> retry_grace_probe_;
+  bool has_pending_joined_chunk_{false};
+  bool grace_probe_done_{false};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
@@ -1311,6 +1318,11 @@ class IncrementalSortSource final : public PipelineSource {
   Row lookahead_prefix_;
 
   std::unique_ptr<ExternalSorter> group_sorter_;
+  std::unique_ptr<ExternalSorter> building_sorter_;
+  Row building_group_prefix_;
+  bool building_group_complete_{false};
+  std::optional<Row> pending_add_row_;
+  std::optional<Row> pending_second_row_;
   std::optional<Row> singleton_row_;
   uint64_t singleton_runs_{0};
   TransactionContext* txn_{nullptr};
@@ -1640,6 +1652,9 @@ class OocBandJoinSource final : public PipelineSource {
   bool flushing_right_outer_{false};
   bool right_outer_done_{false};
   uint64_t right_outer_global_idx_{0};
+
+  DataChunk pending_batch_;
+  size_t pending_cursor_{0};
 };
 
 // Shared build context for non-equi ProductPlan (`CrossJoin` / BNL).
@@ -1810,6 +1825,8 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   size_t cur_right_idx_{0};
   uint64_t cur_right_gidx_{0};
   bool right_cursor_needs_reseek_{false};
+  DataChunk pending_batch_;
+  size_t pending_cursor_{0};
 };
 
 // OOC Recursive CTE evaluator (`RecursiveCtePlan`): replaces unbounded memory

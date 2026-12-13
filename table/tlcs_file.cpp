@@ -1180,9 +1180,8 @@ Status FlushStagedBlock(const BlockStaging& stage,
       return env == nullptr || std::strcmp(env, "0") == 0;
     }();
     const char* force_scheme_env = platform::GetEnv("TINYLAMB_FORCE_SCHEME");
-    const bool force_onpair16 =
-        force_scheme_env != nullptr &&
-        std::strcmp(force_scheme_env, "ONPAIR16") == 0;
+    const bool force_onpair16 = force_scheme_env != nullptr &&
+                                std::strcmp(force_scheme_env, "ONPAIR16") == 0;
     const bool force_fastlanes =
         force_scheme_env != nullptr &&
         std::strcmp(force_scheme_env, "FASTLANES_FOR") == 0;
@@ -4148,8 +4147,7 @@ bool TlcsFile::BlockMatchesZoneMaps(
     uint32_t block_idx, const std::vector<IntegerPeekCompare>* peek_compares,
     const RuntimeFilterGroup* runtime_filter,
     std::optional<slot_t> runtime_filter_column,
-    const std::vector<VarcharPeekCompare>* varchar_peeks,
-    const Schema* schema,
+    const std::vector<VarcharPeekCompare>* varchar_peeks, const Schema* schema,
     std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
         extra_runtime_filters) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0) {
@@ -4813,8 +4811,23 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col_idx,
         bool has_ne = !min_sv.empty();
         std::string_view ne_sv = min_sv;
         if (!has_ne && meta.max_code > meta.min_code) {
-          has_ne = true;
-          ne_sv = dict.StringEntryAt(meta.min_code + 1U);
+          bool found_in_mask = false;
+          const uint32_t mask_limit = std::min<uint32_t>(meta.max_code, 255U);
+          for (uint32_t c = meta.min_code + 1U; c <= mask_limit; ++c) {
+            if ((meta.dict_mask[c >> 6] & (uint64_t{1} << (c & 63))) != 0) {
+              const std::string_view cand = dict.StringEntryAt(c);
+              if (!cand.empty()) {
+                has_ne = true;
+                ne_sv = cand;
+                found_in_mask = true;
+                break;
+              }
+            }
+          }
+          if (!found_in_mask && meta.dict_mask == std::array<uint64_t, 4>{}) {
+            has_ne = true;
+            ne_sv = dict.StringEntryAt(meta.min_code + 1U);
+          }
         }
         set_bounds(out, min_sv, max_sv, has_ne, ne_sv, meta.has_null,
                    /*any_non_null=*/true, dict_all_canonical_utc);
@@ -6869,6 +6882,15 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
   return plan;
 }
 
+bool TlcsFile::MmapMatchesOpenedFile(
+    const platform::MemoryMap& mmap) const noexcept {
+  if (!mmap.IsValid() || mmap.Size() != file_size_ ||
+      mmap.Size() < kTlcsHeaderBytes || mmap.Data() == nullptr) {
+    return false;
+  }
+  return std::memcmp(mmap.Data(), header_bytes_.data(), kTlcsHeaderBytes) == 0;
+}
+
 std::shared_ptr<const platform::MemoryMap> TlcsFile::EnsureResidentMmap()
     const {
   {
@@ -6900,7 +6922,7 @@ std::shared_ptr<const platform::MemoryMap> TlcsFile::EnsureResidentMmap()
     return nullptr;
   }
   auto mmap = std::make_shared<platform::MemoryMap>();
-  if (mmap->Open(path_) != 0 || !mmap->IsValid()) {
+  if (mmap->Open(path_) != 0 || !MmapMatchesOpenedFile(*mmap)) {
     return nullptr;
   }
   std::scoped_lock lk(resident_mu_);
@@ -8420,6 +8442,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
 
   std::array<uint8_t, kTlcsHeaderBytes> hdr{};
   RETURN_IF_FAIL(PreadAllFd(fd, hdr.data(), kTlcsHeaderBytes, 0));
+  file->header_bytes_ = hdr;
   if (std::string_view(reinterpret_cast<const char*>(hdr.data()),
                        kTlcsMagic.size()) != kTlcsMagic) {
     return StatusError(StatusCode::kCorrupt, "bad tlcs magic: " + path);
@@ -8855,7 +8878,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   if (expected_schema != nullptr && !budget.AlwaysSpillEnabled() &&
       mmap_cap > 0 && fsize > 0 && fsize <= map_only_cap) {
     auto mmap = std::make_shared<platform::MemoryMap>();
-    if (mmap->Open(path) == 0 && mmap->IsValid()) {
+    if (mmap->Open(path) == 0 && file->MmapMatchesOpenedFile(*mmap)) {
       std::shared_ptr<LSTableStore> res_store;
       if (fsize <= resident_cap) {
         res_store = file->BuildResidentStoreInternal(*expected_schema, nullptr,

@@ -62,6 +62,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
@@ -1545,7 +1546,7 @@ SubstituteDerivedOutputs(  // NOLINT(misc-no-recursion)
       }
       std::string lowered = column.name;
       for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = AsciiToLower(c);
       }
       const auto found = scope.outputs.find(lowered);
       if (found == scope.outputs.end()) {
@@ -1555,7 +1556,7 @@ SubstituteDerivedOutputs(  // NOLINT(misc-no-recursion)
     }
     std::string lowered = column.name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     const auto found = scope.outputs.find(lowered);
     if (found == scope.outputs.end()) {
@@ -1585,7 +1586,7 @@ SubstituteDerivedOutputs(  // NOLINT(misc-no-recursion)
 std::string LoweredStarName(std::string_view text) {
   std::string lowered(text);
   for (char& c : lowered) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    c = AsciiToLower(c);
   }
   return lowered;
 }
@@ -1914,7 +1915,7 @@ void CollectEqualityConsts(
             (*column_side)->AsColumnValue().GetColumnName();
         std::string lowered = column.name;
         for (char& c : lowered) {
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          c = AsciiToLower(c);
         }
         const Value& constant = (*const_side)->AsConstantValue().GetValue();
         if (!constant.IsNull()) {
@@ -1933,7 +1934,7 @@ void CollectEqualityConsts(
                                      .GetColumnName();
       std::string lowered = column.name;
       for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = AsciiToLower(c);
       }
       out->emplace(lowered, std::nullopt);
     }
@@ -2396,13 +2397,13 @@ bool DecorrelateOneLateralSource(SelectStatement* outer, size_t index,
   for (const Correlation& correlation : correlations) {
     std::string lowered = correlation.inner_name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     bool projected = false;
     for (const NamedExpression& item : new_inner->SelectList()) {
       std::string item_lowered = item.name;
       for (char& c : item_lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = AsciiToLower(c);
       }
       if (item_lowered != lowered) {
         continue;
@@ -2715,9 +2716,33 @@ std::optional<Expression> RebindToFused(  // NOLINT(misc-no-recursion)
   if (expression->Type() == TypeTag::kAggregateExp) {
     if (agg_to_fused == nullptr) {
       // Outer-scope mode: this aggregate belongs to the outer query (e.g.
-      // COUNT(*) over the join); leave it untouched.  Member aggregates
-      // only occur inside a lifted HAVING, which passes its own map.
-      return expression;
+      // COUNT(*) or SUM(d1.c) over the join). Rebind member column references
+      // inside its argument and modifiers while preserving bare `*` (as in
+      // COUNT(*)). Member aggregates only occur inside a lifted HAVING, which
+      // passes its own map.
+      bool ok = true;
+      Expression rebuilt = RebuildAggregateAttributes(
+          expression,
+          [&](const Expression& sub) -> Expression {
+            if (sub && sub->Type() == TypeTag::kColumnValue) {
+              const ColumnName& col = sub->AsColumnValue().GetColumnName();
+              if (col.schema.empty() && col.name == "*") {
+                return sub;
+              }
+            }
+            std::optional<Expression> mapped = RebindToFused(
+                sub, member, fused_alias, lift_bare_names, nullptr);
+            if (!mapped.has_value()) {
+              ok = false;
+              return sub;
+            }
+            return std::move(*mapped);
+          },
+          &ok);
+      if (!ok) {
+        return std::nullopt;
+      }
+      return rebuilt;
     }
     const auto found =
         agg_to_fused->find(expression->AsAggregateExpression().ToString());
@@ -3486,7 +3511,7 @@ bool FlattenGroupedDerivedJoinCore(SelectStatement* outer) {
     }
     std::string lowered = item.name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     if (!outputs.try_emplace(std::move(lowered), item.expression).second) {
       return false;
@@ -3535,7 +3560,7 @@ bool FlattenGroupedDerivedJoinCore(SelectStatement* outer) {
         }
         std::string lowered = column.name;
         for (char& c : lowered) {
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          c = AsciiToLower(c);
         }
         const auto found = outputs.find(lowered);
         if (found == outputs.end()) {
@@ -3545,7 +3570,7 @@ bool FlattenGroupedDerivedJoinCore(SelectStatement* outer) {
       }
       std::string lowered = column.name;
       for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = AsciiToLower(c);
       }
       const auto found = outputs.find(lowered);
       if (found == outputs.end()) {
@@ -3807,7 +3832,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
   for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
     std::string lowered = base_schema.GetColumn(i).Name().name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     scope.hidden_columns.insert(std::move(lowered));
   }
@@ -3825,7 +3850,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
     }
     std::string lowered = item.name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     if (!scope.outputs.try_emplace(lowered, std::move(*rebound)).second) {
       return false;
@@ -3854,7 +3879,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
         }
         std::string lowered = item.name;
         for (char& c : lowered) {
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          c = AsciiToLower(c);
         }
         base_column_names.insert(std::move(lowered));
       }
@@ -3873,7 +3898,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
       std::string lowered =
           sibling_table.Value()->GetSchema().GetColumn(c).Name().name;
       for (char& ch : lowered) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        ch = AsciiToLower(ch);
       }
       base_column_names.insert(std::move(lowered));
     }
@@ -3898,7 +3923,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
         if (column.schema.empty() && column.name != "*") {
           std::string lowered = column.name;
           for (char& c : lowered) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            c = AsciiToLower(c);
           }
           names.insert(std::move(lowered));
         }
@@ -3983,7 +4008,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
             !IdentifierEquals(column.schema, derived_alias)) {
           std::string lowered = column.schema;
           for (char& c : lowered) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            c = AsciiToLower(c);
           }
           if (scope.outputs.contains(lowered)) {
             return false;
@@ -4179,7 +4204,8 @@ constexpr size_t kMaxMaterializedCteRows = 1024;
 }  // namespace select_rewrite_detail
 
 bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
-                      const std::vector<std::string>& site_aliases) {
+                      const std::vector<std::string>& site_aliases,
+                      TransactionContext* ctx) {
   if (body == nullptr || site_aliases.empty() || body->Sources().size() != 1) {
     return false;
   }
@@ -4208,7 +4234,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
   // Expression outputs have no mapping (conservative: no injection).
   auto lower = [](std::string text) {
     for (char& c : text) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     return text;
   };
@@ -4224,6 +4250,46 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
   if (output_to_base.empty()) {
     return false;
   }
+  std::unordered_map<std::string, uint8_t> output_collation;
+  if (ctx != nullptr) {
+    StatusOr<std::shared_ptr<Table>> table = ctx->GetTable(base.table);
+    if (table.HasValue() && table.Value() != nullptr) {
+      const Schema& schema = table.Value()->GetSchema();
+      for (const auto& [out_key, base_col] : output_to_base) {
+        const int off = schema.Offset(ColumnName("", base_col.name));
+        if (off >= 0) {
+          const Column& col = schema.GetColumn(static_cast<size_t>(off));
+          if (col.Type() == ValueType::kVarChar && !col.IsInterval()) {
+            output_collation.emplace(out_key, col.GetCollation());
+          }
+        }
+      }
+    }
+  }
+  auto effective_tag = [&](const std::string& out_key) -> uint8_t {
+    const auto it = output_collation.find(out_key);
+    return it != output_collation.end() ? it->second : 0;
+  };
+  auto value_lt = [](const Value& a, const Value& b, uint8_t collation) {
+    if (a.type == ValueType::kVarChar && b.type == ValueType::kVarChar &&
+        !a.IsInterval() && !b.IsInterval() && !a.IsJson() && !b.IsJson() &&
+        collation != 0) {
+      const Value la = a.Collation() != 0 ? a : a.WithCollation(collation);
+      const Value lb = b.Collation() != 0 ? b : b.WithCollation(collation);
+      return CompareWithCollation(la, lb) < 0;
+    }
+    return a < b;
+  };
+  auto value_eq = [](const Value& a, const Value& b, uint8_t collation) {
+    if (a.type == ValueType::kVarChar && b.type == ValueType::kVarChar &&
+        !a.IsInterval() && !b.IsInterval() && !a.IsJson() && !b.IsJson() &&
+        collation != 0) {
+      const Value la = a.Collation() != 0 ? a : a.WithCollation(collation);
+      const Value lb = b.Collation() != 0 ? b : b.WithCollation(collation);
+      return CompareWithCollation(la, lb) == 0;
+    }
+    return a == b;
+  };
   struct SiteBounds {
     bool dead{false};
     struct ColumnBounds {
@@ -4321,7 +4387,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
           bounds.has_lower = bounds.has_upper = bounds.has_eq = false;
           continue;
         }
-        if (!(bounds.eq_value == constant)) {
+        if (!value_eq(bounds.eq_value, constant, effective_tag(key))) {
           // Contradictory equalities: this site needs nothing.
           site.dead = true;
           site.columns.clear();
@@ -4356,22 +4422,27 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
     const bool edge_inclusive =
         normalized_op == BinaryOperation::kGreaterThanEquals ||
         normalized_op == BinaryOperation::kLessThanEquals;
+    const uint8_t col_tag = effective_tag(key);
     if (!*has) {
       *has = true;
       *stored = constant;
       *inclusive = edge_inclusive;
     } else if (is_lower) {
-      if (constant.type == stored->type && *stored < constant) {
+      if (constant.type == stored->type &&
+          value_lt(*stored, constant, col_tag)) {
         *stored = constant;
         *inclusive = edge_inclusive;
-      } else if (!(constant.type == stored->type) || constant == *stored) {
+      } else if (!(constant.type == stored->type) ||
+                 value_eq(constant, *stored, col_tag)) {
         *inclusive = *inclusive && edge_inclusive;
       }
     } else {
-      if (constant.type == stored->type && constant < *stored) {
+      if (constant.type == stored->type &&
+          value_lt(constant, *stored, col_tag)) {
         *stored = constant;
         *inclusive = edge_inclusive;
-      } else if (!(constant.type == stored->type) || constant == *stored) {
+      } else if (!(constant.type == stored->type) ||
+                 value_eq(constant, *stored, col_tag)) {
         *inclusive = *inclusive && edge_inclusive;
       }
     }
@@ -4406,13 +4477,14 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
         continue;
       }
       const SiteBounds::ColumnBounds& bounds = found->second;
+      const uint8_t col_tag = effective_tag(output);
       if (bounds.has_lower) {
         if (!lower_set) {
           lower_value = bounds.lower_value;
           lower_set = true;
         } else if (lower_value.type != bounds.lower_value.type) {
           all_lower = false;
-        } else if (bounds.lower_value < lower_value) {
+        } else if (value_lt(bounds.lower_value, lower_value, col_tag)) {
           lower_value = bounds.lower_value;
         }
       } else {
@@ -4424,7 +4496,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
           upper_set = true;
         } else if (upper_value.type != bounds.upper_value.type) {
           all_upper = false;
-        } else if (upper_value < bounds.upper_value) {
+        } else if (value_lt(upper_value, bounds.upper_value, col_tag)) {
           // The weakest (largest) upper bound is the only sound shared
           // bound: each site's row only needs to satisfy its OWN filter,
           // so a row the widest site admits must survive the injected
@@ -4439,7 +4511,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
           eq_value = bounds.eq_value;
           eq_set = true;
         } else if (eq_value.type != bounds.eq_value.type ||
-                   !(eq_value == bounds.eq_value)) {
+                   !value_eq(eq_value, bounds.eq_value, col_tag)) {
           all_eq = false;
         }
       } else {
@@ -4588,15 +4660,21 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   static std::unordered_map<RuntimeUniqueColCacheKey, RuntimeUniqueColInfo,
                             RuntimeUniqueColCacheKeyHash>
       cache;
-  const bool clean_snapshot =
-      tbl->LayoutGeneration() != 0 && !tbl->RowsRewrittenInPlace() &&
-      !ctx.txn_.HasAnyPageVersionChains() &&
-      (ctx.txn_.IsReadOnly() ||
-       (ctx.txn_.WriteSetEmpty() && !ctx.txn_.RequiresHistoricalRead()));
+  const uint64_t layout_gen = tbl->LayoutGeneration();
+  const page_id_t first_pid = tbl->FirstPageId();
+  const auto snapshot_is_clean = [&]() {
+    return layout_gen != 0 && tbl->LayoutGeneration() == layout_gen &&
+           tbl->FirstPageId() == first_pid && !tbl->RowsRewrittenInPlace() &&
+           !ctx.txn_.HasAnyPageVersionChains() &&
+           !ctx.txn_.HasCommitsAfterSnapshot() &&
+           !ctx.txn_.RequiresHistoricalRead() &&
+           (ctx.txn_.IsReadOnly() || ctx.txn_.WriteSetEmpty());
+  };
+  const bool clean_snapshot = snapshot_is_clean();
   const RuntimeUniqueColCacheKey ckey{
       .incarnation_ptr = tbl->IncarnationState().get(),
-      .first_pid = tbl->FirstPageId(),
-      .layout_gen = tbl->LayoutGeneration(),
+      .first_pid = first_pid,
+      .layout_gen = layout_gen,
       .col_slot = slot};
   if (clean_snapshot) {
     std::scoped_lock lk(cache_mu);
@@ -4606,7 +4684,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   }
   const auto remember_and_return =
       [&](RuntimeUniqueColInfo res) -> RuntimeUniqueColInfo {
-    if (clean_snapshot) {
+    if (clean_snapshot && snapshot_is_clean()) {
       std::scoped_lock lk(cache_mu);
       if (cache.size() >= 4096) {
         cache.clear();
@@ -4618,10 +4696,9 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
 
   if (clean_snapshot) {
     if (const auto tlcs = tbl->GetBackingTlcsStore();
-        tlcs != nullptr &&
-        tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
-        tlcs->FirstPageId() == tbl->FirstPageId() &&
-        tlcs->HasColumnSynopses() && slot < tlcs->ColumnSynopses().size()) {
+        tlcs != nullptr && tlcs->LayoutGeneration() == ckey.layout_gen &&
+        tlcs->FirstPageId() == ckey.first_pid && tlcs->HasColumnSynopses() &&
+        slot < tlcs->ColumnSynopses().size()) {
       info.row_count = static_cast<size_t>(tlcs->TotalRows());
       if (info.row_count == 0) {
         info.unique_non_null = true;
@@ -4661,8 +4738,8 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
         ctx.txn_, *tbl, /*allow_lazy_build=*/true, &proj_slot,
         /*allow_block_lazy=*/true);
     if (lst != nullptr && lst->uncommitted_owner_txn == 0 &&
-        lst->layout_generation == tbl->LayoutGeneration() &&
-        lst->first_pid == tbl->FirstPageId() && lst->HasColumn(slot)) {
+        lst->layout_generation == ckey.layout_gen &&
+        lst->first_pid == ckey.first_pid && lst->HasColumn(slot)) {
       if (lst->total_rows > kMaxRuntimeUniqueRows) {
         return remember_and_return(info);
       }
@@ -5204,7 +5281,7 @@ bool PushHavingExtremumBounds(SelectStatement* select,
     std::string rel_name = source.alias.empty() ? source.table : source.alias;
     std::string lowered = rel_name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     if (!seen_rel_names.insert(std::move(lowered)).second) {
       return false;
@@ -5523,7 +5600,7 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(SelectStatement* select,
     std::string rel_name = src.alias.empty() ? src.table : src.alias;
     std::string lowered = rel_name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     if (!seen_names.insert(std::move(lowered)).second) {
       return false;
@@ -5963,7 +6040,7 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
       // the same cell, so the collision gate must fold them before inserting.
       std::string lowered = alias.empty() ? name : alias;
       for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = AsciiToLower(c);
       }
       if (!all_site_aliases.insert(std::move(lowered)).second) {
         return;
@@ -5998,7 +6075,7 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
       }
       std::string lowered = item.name;
       for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = AsciiToLower(c);
       }
       if (!output_names.insert(std::move(lowered)).second) {
         return;
@@ -6098,7 +6175,7 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
           site_aliases.push_back(source.alias.empty() ? name : source.alias);
         }
       }
-      TryNarrowCteBody(body_copy.get(), *outer, site_aliases);
+      TryNarrowCteBody(body_copy.get(), *outer, site_aliases, &ctx);
     }
     ++cte_materialization_attempts_;
     StatusOr<Executor> planned =
@@ -6251,7 +6328,7 @@ bool RecursiveCteLiftable(const SelectStatement& outer,
     }
     std::string lowered = item.name;
     for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      c = AsciiToLower(c);
     }
     if (!output_names.insert(std::move(lowered)).second) {
       return false;

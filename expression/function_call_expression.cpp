@@ -6892,14 +6892,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           ++rp;
         }
         tm.tm_sec = sec;
+        const size_t max_frac_digits =
+            (fmt[i + 2] == '*') ? 9U : static_cast<size_t>(fmt[i + 2] - '0');
         if (*rp == '.') {
           ++rp;
           const char* frac_start = rp;
-          while (*rp >= '0' && *rp <= '9') {
+          while (*rp >= '0' && *rp <= '9' &&
+                 static_cast<size_t>(rp - frac_start) < max_frac_digits) {
             ++rp;
           }
           const auto digits = static_cast<size_t>(rp - frac_start);
-          if (digits == 0 || digits > 9) {
+          if (digits == 0) {
             parse_ok = false;
             break;
           }

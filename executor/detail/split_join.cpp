@@ -54,7 +54,8 @@ struct RowRef {
   uint32_t row_idx{0};
 };
 
-// Flat CSR hash index: maps int64_t key -> contiguous slice of (other_key, row).
+// Flat CSR hash index: maps int64_t key -> contiguous slice of (other_key,
+// row).
 class IntKeyCsrIndex {
  public:
   struct Entry {
@@ -182,7 +183,8 @@ class IntKeyCsrIndex {
   std::vector<Entry> entries_;
 };
 
-// Flat CSR hash index: maps (int64_t k0, int64_t k1) -> contiguous row_id slice.
+// Flat CSR hash index: maps (int64_t k0, int64_t k1) -> contiguous row_id
+// slice.
 class PairKeyCsrIndex {
  public:
   struct Range {
@@ -554,8 +556,8 @@ bool HasCyclicTriangleInStatement(const SelectStatement& statement) {
     }
   }
 
-  std::vector<std::vector<uint8_t>> adj(sources.size(),
-                                        std::vector<uint8_t>(sources.size(), 0));
+  std::vector<std::vector<uint8_t>> adj(
+      sources.size(), std::vector<uint8_t>(sources.size(), 0));
   auto collect_expr = [&](auto&& self, const Expression& expr) -> void {
     if (!expr) {
       return;
@@ -709,25 +711,33 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     const auto& be = p.expression->AsBinaryExpression();
     const ColumnName& ln = be.Left()->AsColumnValue().GetColumnName();
     const ColumnName& rn = be.Right()->AsColumnValue().GetColumnName();
-    auto la = LocalColumnOffset(relations[sa].schema, ln);
-    auto rb = LocalColumnOffset(relations[sb].schema, rn);
-    if (!la || !rb) {
-      la = LocalColumnOffset(relations[sa].schema, rn);
-      rb = LocalColumnOffset(relations[sb].schema, ln);
-    }
-    if (!la || !rb) {
+    const auto lhs_a = LocalColumnOffset(relations[sa].schema, ln);
+    const auto lhs_b = LocalColumnOffset(relations[sb].schema, ln);
+    const auto rhs_a = LocalColumnOffset(relations[sa].schema, rn);
+    const auto rhs_b = LocalColumnOffset(relations[sb].schema, rn);
+    std::optional<size_t> la;
+    std::optional<size_t> rb;
+    if (lhs_a && rhs_b && !lhs_b && !rhs_a) {
+      la = lhs_a;
+      rb = rhs_b;
+    } else if (rhs_a && lhs_b && !rhs_b && !lhs_a) {
+      la = rhs_a;
+      rb = lhs_b;
+    } else {
       continue;
     }
-    const ValueType ta = relations[sa].schema.GetColumn(*la).Type();
-    const ValueType tb = relations[sb].schema.GetColumn(*rb).Type();
-    if ((ta != ValueType::kInt64 && ta != ValueType::kDate) || ta != tb) {
+    const Column& ca = relations[sa].schema.GetColumn(*la);
+    const Column& cb = relations[sb].schema.GetColumn(*rb);
+    if ((ca.Type() != ValueType::kInt64 && ca.Type() != ValueType::kDate) ||
+        ca.Type() != cb.Type() || ca.IsUnsigned() != cb.IsUnsigned()) {
       continue;
     }
     const size_t u = std::min(sa, sb);
     const size_t v = std::max(sa, sb);
     const auto cu = static_cast<slot_t>(sa < sb ? *la : *rb);
     const auto cv = static_cast<slot_t>(sa < sb ? *rb : *la);
-    edge_map[{u, v}].push_back(EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
+    edge_map[{u, v}].push_back(
+        EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
   }
 
   // Collect active relation indices and search for a 3-clique (triangle)
@@ -835,8 +845,8 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
   }
 
   // Convert R, S, T to ColumnarTable (non-destructive if we bail out early).
-  auto to_col =
-      [](const Relation& rel) -> StatusOr<std::shared_ptr<const ColumnarTable>> {
+  auto to_col = [](const Relation& rel)
+      -> StatusOr<std::shared_ptr<const ColumnarTable>> {
     if (rel.HasColumnarOnly()) {
       return rel.columnar;
     }
@@ -880,9 +890,8 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
   const size_t delta =
       options.degree_threshold > 0
           ? options.degree_threshold
-          : std::max<size_t>(
-                16, static_cast<size_t>(
-                        std::ceil(std::sqrt(static_cast<double>(max_rows)))));
+          : std::max<size_t>(16, static_cast<size_t>(std::ceil(std::sqrt(
+                                     static_cast<double>(max_rows)))));
   local_stats.degree_threshold_used = delta;
 
   auto out_tbl = std::make_shared<ColumnarTable>();
@@ -1323,13 +1332,19 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
     const auto& be = p.expression->AsBinaryExpression();
     const ColumnName& ln = be.Left()->AsColumnValue().GetColumnName();
     const ColumnName& rn = be.Right()->AsColumnValue().GetColumnName();
-    auto la = LocalColumnOffset(relations[sa].schema, ln);
-    auto rb = LocalColumnOffset(relations[sb].schema, rn);
-    if (!la || !rb) {
-      la = LocalColumnOffset(relations[sa].schema, rn);
-      rb = LocalColumnOffset(relations[sb].schema, ln);
-    }
-    if (!la || !rb) {
+    const auto lhs_a = LocalColumnOffset(relations[sa].schema, ln);
+    const auto lhs_b = LocalColumnOffset(relations[sb].schema, ln);
+    const auto rhs_a = LocalColumnOffset(relations[sa].schema, rn);
+    const auto rhs_b = LocalColumnOffset(relations[sb].schema, rn);
+    std::optional<size_t> la;
+    std::optional<size_t> rb;
+    if (lhs_a && rhs_b && !lhs_b && !rhs_a) {
+      la = lhs_a;
+      rb = rhs_b;
+    } else if (rhs_a && lhs_b && !rhs_b && !lhs_a) {
+      la = rhs_a;
+      rb = lhs_b;
+    } else {
       continue;
     }
     const Column& ca = relations[sa].schema.GetColumn(*la);
@@ -1342,7 +1357,8 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
     const size_t v = std::max(sa, sb);
     const auto cu = static_cast<slot_t>(sa < sb ? *la : *rb);
     const auto cv = static_cast<slot_t>(sa < sb ? *rb : *la);
-    edge_map[{u, v}].push_back(EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
+    edge_map[{u, v}].push_back(
+        EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
   }
 
   // Identify a 2-edge chain R - S - T (bridge S connected to both R and T,
@@ -1353,8 +1369,8 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
   const bool e01 = edge_map.contains({std::min(u0, u1), std::max(u0, u1)});
   const bool e12 = edge_map.contains({std::min(u1, u2), std::max(u1, u2)});
   const bool e02 = edge_map.contains({std::min(u0, u2), std::max(u0, u2)});
-  const int edge_count = static_cast<int>(e01) + static_cast<int>(e12) +
-                         static_cast<int>(e02);
+  const int edge_count =
+      static_cast<int>(e01) + static_cast<int>(e12) + static_cast<int>(e02);
   if (edge_count != 2) {
     return std::optional<Relation>{std::nullopt};
   }
@@ -1417,8 +1433,8 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
     consumed_preds.push_back(edges_st[i].pred_idx);
   }
 
-  auto to_col =
-      [](const Relation& rel) -> StatusOr<std::shared_ptr<const ColumnarTable>> {
+  auto to_col = [](const Relation& rel)
+      -> StatusOr<std::shared_ptr<const ColumnarTable>> {
     if (rel.HasColumnarOnly()) {
       return rel.columnar;
     }

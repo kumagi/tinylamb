@@ -203,6 +203,19 @@ class BuildLemmaIndexTest(unittest.TestCase):
             lc.canon('fun\t(x y : Nat) => x + y'),
             lc.canon('fun (x : Nat) => fun (y : Nat) => x + y'),
         )
+        # #40030: binder type containing inner binders must advance counter per copy.
+        self.assertEqual(
+            lc.canon('∀ (x y : (z : Nat) → Nat), x = y'),
+            lc.canon('∀ (x : (z : Nat) → Nat) (y : (z : Nat) → Nat), x = y'),
+        )
+        self.assertEqual(
+            lc.canon('fun (f g : ∀ (a : Nat), Nat) => f 0 + g 0'),
+            lc.canon('fun (f : ∀ (a : Nat), Nat) => fun (g : ∀ (a : Nat), Nat) => f 0 + g 0'),
+        )
+        self.assertEqual(
+            lc.canon('∃ (p q : (n : Nat) → Prop), p 0 ∧ q 0'),
+            lc.canon('∃ (p : (n : Nat) → Prop) (q : (n : Nat) → Prop), p 0 ∧ q 0'),
+        )
 
     def test_lemma_search_parse_query_implicit_and_multiline_binders(self):
         import lemma_canon as lc

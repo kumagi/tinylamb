@@ -1880,4 +1880,27 @@ TEST(PostgresProtocolTest, RejectsFloat4TextOverflow) {
   ASSERT_TRUE(ok_f8.HasValue()) << ok_f8.GetStatus();
 }
 
+TEST(PostgresProtocolTest, BindSqlParametersWrapsOrderByAndGroupByIntParams) {
+  const std::vector<uint32_t> two_ints = {20U, 20U};
+  const std::vector<uint16_t> two_text = {0U, 0U};
+  const std::vector<std::optional<std::string>> vals = {"2", "5"};
+
+  const auto order_with_limit = BindSqlParameters(
+      "SELECT a FROM t ORDER BY $1 DESC LIMIT $2", two_ints, two_text, vals);
+  const auto group_and_order = BindSqlParameters(
+      "SELECT a FROM t GROUP BY $1 ORDER BY a, $2", two_ints, two_text, vals);
+  const auto where_clause =
+      BindSqlParameters("SELECT a FROM t WHERE a = $1", {20U}, {0U}, {"2"});
+
+  ASSERT_TRUE(order_with_limit.HasValue()) << order_with_limit.GetStatus();
+  EXPECT_EQ(order_with_limit.Value(),
+            "SELECT a FROM t ORDER BY CAST(2 AS INT64) DESC LIMIT 5");
+  ASSERT_TRUE(group_and_order.HasValue()) << group_and_order.GetStatus();
+  EXPECT_EQ(group_and_order.Value(),
+            "SELECT a FROM t GROUP BY CAST(2 AS INT64) ORDER BY a, CAST(5 AS "
+            "INT64)");
+  ASSERT_TRUE(where_clause.HasValue()) << where_clause.GetStatus();
+  EXPECT_EQ(where_clause.Value(), "SELECT a FROM t WHERE a = 2");
+}
+
 }  // namespace tinylamb::pgwire

@@ -221,12 +221,13 @@ class BuildTrackerCoverageTest(unittest.TestCase):
         self.assertFalse(kds.trunc_covered("∀ (b0 : List Nat), b0.length", [long_tp]))
         self.assertTrue(kds.trunc_covered(long_tp + " ∧ True", [long_tp]))
 
-        # #39310: skewed pair/canon inputs raise ValueError.
+        # #39310 & #40029: skewed pair/canon/decls inputs and stale/skewed index raise ValueError.
         with tempfile.TemporaryDirectory() as td:
             p1 = Path(td) / "pair.json"
             p2 = Path(td) / "canon.json"
             p3 = Path(td) / "decls.json"
-            for p in (p1, p2, p3):
+            idx = Path(td) / "index.sqlite"
+            for p in (p1, p2, p3, idx):
                 p.write_text("{}")
             now = 1_700_000_000.0
             os.utime(p1, (now, now))
@@ -235,6 +236,39 @@ class BuildTrackerCoverageTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 kds.validate_coverage_inputs(p1, p2, p3, now=now)
             kds.validate_coverage_inputs(p1, p2, p3, allow_stale=True, now=now)
+
+            # decls skewed from pair/canon by > max_skew_sec.
+            os.utime(p1, (now, now))
+            os.utime(p2, (now, now))
+            os.utime(p3, (now - 36000, now - 36000))
+            with self.assertRaises(ValueError):
+                kds.validate_coverage_inputs(p1, p2, p3, now=now)
+
+            # index.sqlite older than max_age_sec (30 days) even when JSON inputs are fresh.
+            os.utime(p3, (now, now))
+            os.utime(idx, (now - 30 * 86400, now - 30 * 86400))
+            with self.assertRaises(ValueError):
+                kds.validate_coverage_inputs(p1, p2, p3, index_path=idx, now=now)
+
+            # index.sqlite older than decls by > max_skew_sec (within max_age_sec).
+            os.utime(idx, (now - 1000, now - 1000))
+            with self.assertRaises(ValueError):
+                kds.validate_coverage_inputs(p1, p2, p3, index_path=idx, now=now)
+
+            # decls older than index.sqlite by > max_skew_sec.
+            os.utime(p1, (now - 1000, now - 1000))
+            os.utime(p2, (now - 1000, now - 1000))
+            os.utime(p3, (now - 1000, now - 1000))
+            os.utime(idx, (now, now))
+            with self.assertRaises(ValueError):
+                kds.validate_coverage_inputs(p1, p2, p3, index_path=idx, now=now)
+
+            # All inputs fresh and aligned pass.
+            os.utime(p1, (now, now))
+            os.utime(p2, (now, now))
+            os.utime(p3, (now, now))
+            os.utime(idx, (now, now))
+            kds.validate_coverage_inputs(p1, p2, p3, index_path=idx, now=now)
 
     def test_dump_source_decls_matches_anonymous_instance_and_partial_def(self):
         import dump_source_decls as dsd

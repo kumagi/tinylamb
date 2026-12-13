@@ -172,9 +172,10 @@ workflow's `lock-order` job does this (advisory until its baseline is clean).
 - Reclaim callbacks registered on `ProcessMemoryBudget` (`ReclaimStage::kColumnar`
   on the `TlcsFile` decoded-block cache and `TableIncarnation`'s columnar cache,
   `ReclaimStage::kCleanStorage` on `PageManager`'s resident clean row pages and
-  `LsmBlockCache`; `ReclaimStage::kSpillableQuery` exists in the enum but
-  currently registers no hook -- query-side release goes through the
-  `QueryMemoryCoordinator` grant path) **must never block**:
+  `LsmBlockCache`; `ReclaimStage::kSpillableQuery` registered by
+  `QueryMemoryGrant` for limited grants, which atomically sets
+  `spill_requested` and accumulates `reclaim_target_bytes` so queries spill at
+  chunk boundaries, returning `0` synchronously) **must never block**:
   `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
   outside the lock, and `QueryMemoryCoordinator::mu_` coordinates grant waits
   without holding page or version locks. Every mutex/latch acquisition inside a

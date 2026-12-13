@@ -387,6 +387,10 @@ class TransactionManager {
   [[nodiscard]] uint64_t GcPinWarnCountForTest() const noexcept {
     return gc_pin_warn_count_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] uint64_t PinPendingCommitForTest() {
+    return AllocatePendingCommit();
+  }
+  void ReleasePendingCommitForTest(uint64_t ts) { PublishCommit(ts); }
 
   [[nodiscard]] uint64_t CurrentCommitTimestamp() const {
     return commit_timestamp_.load();
@@ -445,8 +449,10 @@ class TransactionManager {
   // Invokes `visitor` on every non-empty retained MVCC version payload image
   // (committed versions and staged pending versions across all shards), loading
   // spilled version payloads outside shard locks so callers such as
-  // out-of-line GC can mark all reachable references.
-  void VisitLiveVersionImages(
+  // out-of-line GC can mark all reachable references. Returns a non-success
+  // Status if any spilled payload fails to read (callers MUST NOT proceed with
+  // garbage collection on error).
+  Status VisitLiveVersionImages(
       const std::function<void(std::string_view)>& visitor) const;
   // Counts one row served by the index-only visibility-map fast path (see
   // TransactionRuntimeStats::index_only_visible_serves).

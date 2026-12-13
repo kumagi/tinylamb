@@ -1761,22 +1761,28 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
         }
       }
     } else {
-      const size_t stride =
-          std::max<size_t>(1, total_bytes / kSampleByteBudget);
+      constexpr size_t kMaxBytesPerSampledRow = 512;
+      constexpr uint32_t kTargetSampleRows = 256;
+      const uint32_t row_stride =
+          std::max<uint32_t>(1U, n / std::min<uint32_t>(n, kTargetSampleRows));
       size_t sampled_bytes = 0;
-      sample.reserve(std::min<size_t>(n, 1024));
+      sample.reserve(std::min<size_t>(n, kTargetSampleRows));
       for (uint32_t i = 0; i < n && sampled_bytes < kSampleByteBudget;
-           i += static_cast<uint32_t>(stride)) {
+           i += row_stride) {
         if (!sv[i].empty()) {
-          sample.push_back(sv[i]);
-          sampled_bytes += sv[i].size();
+          const std::string_view slice = sv[i].substr(
+              0, std::min<size_t>(sv[i].size(), kMaxBytesPerSampledRow));
+          sample.push_back(slice);
+          sampled_bytes += slice.size();
         }
       }
       if (sample.empty()) {
         for (const std::string_view s : sv) {
           if (!s.empty()) {
-            sample.push_back(s);
-            sampled_bytes += s.size();
+            const std::string_view slice =
+                s.substr(0, std::min<size_t>(s.size(), kMaxBytesPerSampledRow));
+            sample.push_back(slice);
+            sampled_bytes += slice.size();
             if (sampled_bytes >= kSampleByteBudget) {
               break;
             }
@@ -1815,8 +1821,8 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
             uint64_t raw = 0;
             std::memcpy(&raw, p + pos, maxL);
             for (int l = static_cast<int>(maxL); l >= 2; --l) {
-              if ((active_lens_mask &
-                   static_cast<uint8_t>(1U << (l - 2))) == 0) {
+              if ((active_lens_mask & static_cast<uint8_t>(1U << (l - 2))) ==
+                  0) {
                 continue;
               }
               const uint64_t key =
@@ -1856,8 +1862,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
                 const Tok& t2 = toks[i + 2];
                 const uint32_t len123 = len12 + t2.len;
                 if (len123 <= 8) {
-                  const uint64_t key123 =
-                      key12 | (t2.key << (len12 * 8U));
+                  const uint64_t key123 = key12 | (t2.key << (len12 * 8U));
                   ++*freq_by_len[len123 - 2].UpsertSlot(key123);
                 }
               }
@@ -2006,8 +2011,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
           uint64_t raw = 0;
           std::memcpy(&raw, p + pos, maxL);
           for (size_t l = 2; l <= maxL; ++l) {
-            if ((active_lens_mask &
-                 static_cast<uint8_t>(1U << (l - 2))) == 0) {
+            if ((active_lens_mask & static_cast<uint8_t>(1U << (l - 2))) == 0) {
               continue;
             }
             const uint64_t key =
@@ -2591,11 +2595,11 @@ EncodedCol EncFreqI64(const std::vector<int64_t>& vals, size_t budget) {
 //   [inner region: nexc exception values in row order; omitted at nexc==0]
 //   param = nexc.
 EncodedCol EncTopKI64(const std::vector<int64_t>& vals, size_t budget) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  constexpr uint32_t kHot = 15;
-  if (n < 2) {
+  if (vals.size() < 2 || vals.size() > UINT16_MAX) {
     return {};
   }
+  const auto n = static_cast<uint32_t>(vals.size());
+  constexpr uint32_t kHot = 15;
   // Floor before the frequency pass: header + hot/freq tables + the nibble
   // plane are committed on every emission, so a budget below them retires
   // the candidate before a single value is hashed (same strict cut the
@@ -4160,10 +4164,10 @@ EncodedCol EncSparseI64(const std::vector<int64_t>& vals,
 //   byte cursor) immediately before decoding symbol 64k*bpv; the decoder
 //   reads the stream backwards, so pos counts bytes not yet consumed.
 EncodedCol EncAnsForI64(const std::vector<int64_t>& vals, size_t budget) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  if (n == 0) {
+  if (vals.empty() || vals.size() > UINT16_MAX) {
     return {};
   }
+  const auto n = static_cast<uint32_t>(vals.size());
   int64_t mn = vals.front(), mx = vals.front();
   for (int64_t v : vals) {
     mn = std::min(mn, v);
@@ -4935,7 +4939,7 @@ EncodedCol EncDStreamStr(const std::vector<std::string_view>& sv) {
 // Packed part holds (v-base) & ((1<<w)-1); exception slots overwrite with
 // the full value on decode. w is chosen to minimize total bytes.
 EncodedCol EncPforI64(const std::vector<int64_t>& vals, size_t budget) {
-  if (vals.empty()) {
+  if (vals.empty() || vals.size() > UINT16_MAX) {
     return {};
   }
   int64_t mn = vals.front();
@@ -6386,7 +6390,7 @@ EncodedCol EncDdRiceI64(const std::vector<int64_t>& vals, size_t budget) {
 // [byteoffs ncp*u32 BE][LEB128 zigzag deltas, deltas[0]=0]. param = 0.
 EncodedCol EncDeltaVarintI64(const std::vector<int64_t>& vals, size_t budget) {
   const size_t n = vals.size();
-  if (n == 0) {
+  if (n == 0 || n > UINT16_MAX) {
     return {};
   }
   const uint32_t C = kDeltaCheckpointEvery;
@@ -6781,7 +6785,7 @@ EncodedCol EncChimpF64(const std::vector<uint64_t>& bits) {
 // [xors (n-1)*w bits MSB-first]; param = w.
 EncodedCol EncXorForCF64(const std::vector<uint64_t>& bits, size_t budget) {
   static_cast<void>(budget);
-  if (bits.size() <= 1) {
+  if (bits.size() <= 1 || bits.size() > UINT16_MAX) {
     return {};
   }
   const size_t n = bits.size();
@@ -6822,7 +6826,7 @@ EncodedCol EncXorForCF64(const std::vector<uint64_t>& bits, size_t budget) {
 // per 128-row block (the DdRice checkpoint shape). bitoffs[b] is the stream
 // bit position where row b*128+1's code begins; offs[0] = 0.
 EncodedCol EncGorillaCF64(const std::vector<uint64_t>& bits) {
-  if (bits.size() <= 1) {
+  if (bits.size() <= 1 || bits.size() > UINT16_MAX) {
     return {};
   }
   const size_t n = bits.size();
@@ -6891,7 +6895,7 @@ EncodedCol EncGorillaCF64(const std::vector<uint64_t>& bits) {
 // encoder emits a full '11' code for every row at a block-start + 1
 // boundary (i % 128 == 1).
 EncodedCol EncChimpCF64(const std::vector<uint64_t>& bits) {
-  if (bits.size() <= 1) {
+  if (bits.size() <= 1 || bits.size() > UINT16_MAX) {
     return {};
   }
   const size_t n = bits.size();
@@ -7117,7 +7121,7 @@ EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits) {
 // value, so decode reproduces the original bits exactly; both sides divide by
 // the same AlpFactorOf(exp) constant.
 EncodedCol EncAlpF64(const std::vector<uint64_t>& bits) {
-  if (bits.empty()) {
+  if (bits.empty() || bits.size() > UINT16_MAX) {
     return {};
   }
   const size_t n = bits.size();
@@ -11982,6 +11986,8 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
           scratch.push_back(static_cast<char>(*code++));
         } else if (sym <= symbol_count) {
           scratch.append(symbols[sym - 1]);
+        } else {
+          return false;
         }
       }
       emit(i, scratch);
@@ -12024,7 +12030,10 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
       }
       const uint64_t code = UnpackBitAt(
           codes, static_cast<uint64_t>(i) * static_cast<uint64_t>(cw), cw);
-      emit(i, code < ncodes ? dict[code] : std::string_view{});
+      if (code >= ncodes) {
+        return false;
+      }
+      emit(i, dict[code]);
     }
     return true;
   }

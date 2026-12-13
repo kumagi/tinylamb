@@ -121,7 +121,8 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
       std::shared_ptr<const SharedBaseRelationCache::CachedSplitRightDict> hit;
       if (!input.shared_pk_cache->AcquireSplitRightDictSlot(right_dict_key,
                                                             &hit)) {
-        if (hit != nullptr) {
+        if (hit != nullptr &&
+            hit->right_owner.get() == input.right_col_owner.get()) {
           shared_right_dict = std::move(hit);
           split_right_subgid_ptr = shared_right_dict->subgid.data();
           split_right_rep_ptr = shared_right_dict->rep_idx.data();
@@ -187,6 +188,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
         if (right_dict_guard.active && input.shared_pk_cache != nullptr) {
           auto cached =
               std::make_shared<SharedBaseRelationCache::CachedSplitRightDict>();
+          cached->right_owner = input.right_col_owner;
           cached->subgid_count = card;
           cached->subgid = id_vec;
           cached->rep_idx = std::move(id_vec);
@@ -529,6 +531,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
     if (right_dict_guard.active && input.shared_pk_cache != nullptr) {
       auto cached =
           std::make_shared<SharedBaseRelationCache::CachedSplitRightDict>();
+      cached->right_owner = input.right_col_owner;
       cached->subgid_count = *out_card;
       cached->subgid = std::move(split_right_subgid);
       cached->rep_idx = std::move(rep_idxs);
@@ -2016,7 +2019,10 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
           }
           lp_ints[ji].min_val = g_min[ji];
           lp_ints[ji].null_code = span + 1ULL;
-          lp_ints[ji].mask = bits == 0 ? 0ULL : ((uint64_t{1} << bits) - 1ULL);
+          lp_ints[ji].mask =
+              bits == 0 ? 0ULL
+                        : (bits == 64U ? std::numeric_limits<uint64_t>::max()
+                                       : ((uint64_t{1} << bits) - 1ULL));
           lp_ints[ji].shift = static_cast<uint8_t>(bit_cursor);
           bit_cursor += bits;
         }

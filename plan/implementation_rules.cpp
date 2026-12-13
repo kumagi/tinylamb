@@ -2078,7 +2078,14 @@ int ResolveResidualColumn(const Schema& schema, const ColumnName& column) {
 // per-key 1/max(NDV) values, capped by the cross product. A single equality
 // is the historical |L|*|R|/max(NDV) model. Missing stats fall back to the
 // cross product.
-double JoinCardinality(
+struct JoinCardinalityEstimate {
+  double point_rows{0.0};
+  double low_rows{0.0};
+  double high_rows{0.0};
+  std::string provenance{"heuristic"};
+};
+
+JoinCardinalityEstimate JoinCardinalityDetailed(
     const BestPlan& left, const BestPlan& right,
     const std::vector<std::pair<ColumnName, ColumnName>>& equalities,
     const Expression& residual = nullptr,
@@ -2108,29 +2115,80 @@ double JoinCardinality(
   }
   const double cross = left.estimated_rows * right.estimated_rows;
   double estimate = cross;
+  double independent_est = cross;
+  double correlated_est = cross;
+  std::string provenance = "heuristic";
+
   if (!key_selectivities.empty()) {
+    double ind_sel = 1.0;
+    for (double s : key_selectivities) {
+      ind_sel *= std::clamp(s, 0.0, 1.0);
+    }
+    independent_est = std::min(cross, cross * ind_sel);
     const double backoff =
         cascades::EstimateEquijoinSelectivity(key_selectivities);
-    // Composite equality keys within one join conjunct are rarely
-    // independent: they are typically a composite foreign key meeting a
-    // unique key ((l_partkey, l_suppkey) = (ps_partkey, ps_suppkey)), so the
-    // per-key selectivities are strongly correlated. The independence
-    // backoff multiplies them into the ground (observed 100x under-estimates
-    // on TPC-H/TPC-DS FK joins), which poisons join order and build-side
-    // choices. Floor the combination at the most selective single key: under
-    // correlation the strongest key alone bounds the matching pairs from
-    // below, and the cross-product cap still applies. Single-key joins are
-    // unaffected (the floor equals the key itself).
     const double min_key = *std::ranges::min_element(key_selectivities);
-    estimate = std::min(cross, cross * std::max(backoff, min_key));
+    correlated_est = std::min(cross, cross * std::max(backoff, min_key));
+    estimate = correlated_est;
+    provenance =
+        key_selectivities.size() >= 2 ? "marginal_backoff" : "single_key_stats";
   }
+
+  // Use measured composite column-pair statistics when ANALYZE (or explicit
+  // stats assignment) has recorded the joint distribution for the leading pair.
+  if (equalities.size() >= 2) {
+    const bool null_safe_0 =
+        null_safe != nullptr && !null_safe->empty() && (*null_safe)[0];
+    const bool null_safe_1 =
+        null_safe != nullptr && null_safe->size() > 1 && (*null_safe)[1];
+    if (!null_safe_0 && !null_safe_1) {
+      const int lo0 = left.plan->GetSchema().Offset(equalities[0].first);
+      const int lo1 = left.plan->GetSchema().Offset(equalities[1].first);
+      const int ro0 = right.plan->GetSchema().Offset(equalities[0].second);
+      const int ro1 = right.plan->GetSchema().Offset(equalities[1].second);
+      if (lo0 >= 0 && lo1 >= 0 && ro0 >= 0 && ro1 >= 0) {
+        bool swap_l = false;
+        bool swap_r = false;
+        const CompositeColumnStats* comp_l =
+            left.plan->GetStats().FindCompositeStats(
+                static_cast<size_t>(lo0), static_cast<size_t>(lo1), &swap_l);
+        const CompositeColumnStats* comp_r =
+            right.plan->GetStats().FindCompositeStats(
+                static_cast<size_t>(ro0), static_cast<size_t>(ro1), &swap_r);
+        if (comp_l != nullptr && comp_r != nullptr) {
+          const double pop_l =
+              static_cast<double>(comp_l->non_null_pairs + comp_l->null_pairs);
+          const double pop_r =
+              static_cast<double>(comp_r->non_null_pairs + comp_r->null_pairs);
+          if (pop_l > 0.0 && pop_r > 0.0) {
+            double pair_sel = std::clamp(
+                comp_l->EstimateJoinMatches(*comp_r, swap_l != swap_r) /
+                    (pop_l * pop_r),
+                0.0, 1.0);
+            if (key_selectivities.size() > 2) {
+              std::vector<double> tail(key_selectivities.begin() + 2,
+                                       key_selectivities.end());
+              pair_sel *=
+                  std::sqrt(cascades::EstimateEquijoinSelectivity(tail));
+            }
+            estimate = std::min(cross, cross * pair_sel);
+            provenance = "composite_stats";
+          }
+        }
+      }
+    }
+  }
+
   // LpBound / CorrBound (SIGMOD 2025/2026): cap the join cardinality estimate
   // with the tightest per-key Holder-inequality upper bound across all equality
   // keys: min(L1_L * Linf_R, Linf_L * L1_R, L2_L * L2_R) + null_pairs.
-  static const bool kLpBoundEnabled =
-      platform::GetEnv("TINYLAMB_DISABLE_LPBOUND") == nullptr;
-  if (kLpBoundEnabled && !equalities.empty()) {
-    double lp_upper = cross;
+  const char* lp_disable_env = platform::GetEnv("TINYLAMB_DISABLE_LPBOUND");
+  const bool lp_bound_enabled = lp_disable_env == nullptr ||
+                                lp_disable_env[0] == '\0' ||
+                                std::string_view(lp_disable_env) == "0" ||
+                                std::string_view(lp_disable_env) == "false";
+  double lp_upper = cross;
+  if (lp_bound_enabled && !equalities.empty()) {
     for (size_t key = 0; key < equalities.size(); ++key) {
       const auto& [left_column, right_column] = equalities[key];
       const bool matches_null =
@@ -2147,22 +2205,21 @@ double JoinCardinality(
         if (l.Unmeasured() || r.Unmeasured()) {
           continue;
         }
-        const auto l_tot = static_cast<double>(l.NonNullCount() + l.NullCount());
-        const auto r_tot = static_cast<double>(r.NonNullCount() + r.NullCount());
+        const auto l_tot =
+            static_cast<double>(l.NonNullCount() + l.NullCount());
+        const auto r_tot =
+            static_cast<double>(r.NonNullCount() + r.NullCount());
         if (l_tot <= 0.0 || r_tot <= 0.0) {
           continue;
         }
         const double l_scale = left.estimated_rows / l_tot;
         const double r_scale = right.estimated_rows / r_tot;
-        const double eff_l1_l =
-            static_cast<double>(l.NonNullCount()) * l_scale;
-        const double eff_l1_r =
-            static_cast<double>(r.NonNullCount()) * r_scale;
+        const double eff_l1_l = static_cast<double>(l.NonNullCount()) * l_scale;
+        const double eff_l1_r = static_cast<double>(r.NonNullCount()) * r_scale;
         const double null_pairs =
-            matches_null
-                ? (static_cast<double>(l.NullCount()) * l_scale) *
-                      (static_cast<double>(r.NullCount()) * r_scale)
-                : 0.0;
+            matches_null ? (static_cast<double>(l.NullCount()) * l_scale) *
+                               (static_cast<double>(r.NullCount()) * r_scale)
+                         : 0.0;
         double key_bound = eff_l1_l * eff_l1_r;
         const double linf_l = l.DegreeLinfNorm();
         const double linf_r = r.DegreeLinfNorm();
@@ -2189,10 +2246,9 @@ double JoinCardinality(
       }
     }
     estimate = std::min(estimate, lp_upper);
+    independent_est = std::min(independent_est, lp_upper);
+    correlated_est = std::min(correlated_est, lp_upper);
   }
-  // Diagnostic for join-order quality investigations (zero cost when unset):
-  // per-key selectivity inputs are the difference between a sound join order
-  // and a collapsed estimate, so print both sides of each key.
   if (JoinCardinalityDebug()) {
     std::string keys;
     for (size_t key = 0; key < equalities.size(); ++key) {
@@ -2229,43 +2285,87 @@ double JoinCardinality(
     }
     LOG(INFO) << "join-card l_rows=" << left.estimated_rows
               << " r_rows=" << right.estimated_rows << " est=" << estimate
-              << keys;
+              << " prov=" << provenance << keys;
   }
-  if (!residual) {
-    return estimate;
+
+  double low_rows = estimate;
+  double high_rows = estimate;
+  if (provenance == "marginal_backoff") {
+    low_rows = std::min(independent_est, estimate);
+    high_rows = std::max(correlated_est, estimate);
+  } else if (provenance == "composite_stats" ||
+             provenance == "single_key_stats") {
+    low_rows = std::max(0.0, estimate * 0.5);
+    high_rows = std::min(lp_upper, std::max(estimate, estimate * 2.0));
   }
+
   double residual_factor = 1.0;
-  for (const Expression& conjunct : SplitConjuncts(residual)) {
-    if (!conjunct) {
-      return estimate;
-    }
-    bool touches_left = false;
-    bool touches_right = false;
-    for (const ColumnName& column : conjunct->TouchedColumns()) {
-      const int lo = ResolveResidualColumn(left.plan->GetSchema(), column);
-      const int ro = ResolveResidualColumn(right.plan->GetSchema(), column);
-      if (lo < 0 && ro < 0) {
-        return estimate;
+  if (residual) {
+    for (const Expression& conjunct : SplitConjuncts(residual)) {
+      if (!conjunct) {
+        break;
       }
-      // Both checks must run: a self-join (or two relations sharing a column
-      // name) can resolve the same ColumnName on both sides, and an `else if`
-      // would misclassify such a spanning predicate as left-only.
-      if (lo >= 0) {
-        touches_left = true;
+      // Guard against double-counting an equality conjunct already consumed in
+      // `equalities` (e.g. when a caller passes the unsplit join predicate).
+      if (conjunct->Type() == TypeTag::kBinaryExp) {
+        const auto& bin = conjunct->AsBinaryExpression();
+        if ((bin.Op() == BinaryOperation::kEquals ||
+             bin.Op() == BinaryOperation::kIsNotDistinctFrom) &&
+            bin.Left()->Type() == TypeTag::kColumnValue &&
+            bin.Right()->Type() == TypeTag::kColumnValue) {
+          const ColumnName& a = bin.Left()->AsColumnValue().GetColumnName();
+          const ColumnName& b = bin.Right()->AsColumnValue().GetColumnName();
+          const bool already_in_equi =
+              std::ranges::any_of(equalities, [&](const auto& eq) {
+                return (eq.first == a && eq.second == b) ||
+                       (eq.first == b && eq.second == a);
+              });
+          if (already_in_equi) {
+            continue;
+          }
+        }
       }
-      if (ro >= 0) {
-        touches_right = true;
+      bool touches_left = false;
+      bool touches_right = false;
+      bool unresolved = false;
+      for (const ColumnName& column : conjunct->TouchedColumns()) {
+        const int lo = ResolveResidualColumn(left.plan->GetSchema(), column);
+        const int ro = ResolveResidualColumn(right.plan->GetSchema(), column);
+        if (lo < 0 && ro < 0) {
+          unresolved = true;
+          break;
+        }
+        if (lo >= 0) {
+          touches_left = true;
+        }
+        if (ro >= 0) {
+          touches_right = true;
+        }
       }
+      if (unresolved || (touches_left && touches_right)) {
+        continue;
+      }
+      const BestPlan& side = touches_right ? right : left;
+      residual_factor *= std::clamp(side.plan->GetStats().EstimateSelectivity(
+                                        side.plan->GetSchema(), conjunct),
+                                    0.0, 1.0);
     }
-    if (touches_left && touches_right) {
-      return estimate;
-    }
-    const BestPlan& side = touches_right ? right : left;
-    residual_factor *= std::clamp(side.plan->GetStats().EstimateSelectivity(
-                                      side.plan->GetSchema(), conjunct),
-                                  0.0, 1.0);
   }
-  return estimate * residual_factor;
+  return JoinCardinalityEstimate{
+      .point_rows = estimate * residual_factor,
+      .low_rows = low_rows * residual_factor,
+      .high_rows = high_rows * residual_factor,
+      .provenance = std::move(provenance),
+  };
+}
+
+double JoinCardinality(
+    const BestPlan& left, const BestPlan& right,
+    const std::vector<std::pair<ColumnName, ColumnName>>& equalities,
+    const Expression& residual = nullptr,
+    const std::vector<bool>* null_safe = nullptr) {
+  return JoinCardinalityDetailed(left, right, equalities, residual, null_safe)
+      .point_rows;
 }
 
 size_t RowEstimate(double rows) {
@@ -2297,7 +2397,19 @@ bool SamePhysicalJoinType(const Schema& left_schema, const ColumnName& left,
   const Column& lcol = left_schema.GetColumn(static_cast<size_t>(left_offset));
   const Column& rcol =
       right_schema.GetColumn(static_cast<size_t>(right_offset));
-  return lcol.Type() == rcol.Type() && lcol.IsUnsigned() == rcol.IsUnsigned();
+  if (lcol.Type() != rcol.Type() || lcol.IsUnsigned() != rcol.IsUnsigned() ||
+      lcol.IsInterval() != rcol.IsInterval()) {
+    return false;
+  }
+  if (lcol.Type() == ValueType::kVarChar) {
+    const Collation lc = CollationOf(lcol.GetCollation());
+    const Collation rc = CollationOf(rcol.GetCollation());
+    if ((lc == Collation::kCaseInsensitive) !=
+        (rc == Collation::kCaseInsensitive)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // MergeJoin compares keys under ResolveCollation(lhs, rhs), while each side's
@@ -2839,9 +2951,23 @@ std::vector<PlanAlternative> JoinAlternatives(
 
   const double l_rows = left.estimated_rows;
   const double r_rows = right.estimated_rows;
-  const double equi_estimate =
-      JoinCardinality(left, right, equalities, residual, &equality_null_safe);
-  const std::optional<size_t> equi_rows = RowEstimate(equi_estimate);
+  const bool wraps_post_selection = residual &&
+                                    kind == JoinAlternativeKind::kInner &&
+                                    !ContainsVolatileCall(residual);
+  // Avoid double-counting `residual`: when `with_residual` wraps an inner join
+  // in `SelectionPlan(plan, residual, plan->GetStats())`, that SelectionPlan
+  // applies `Filter(residual)` once, so the underlying ProductPlan must carry
+  // only the equijoin cardinality.
+  const JoinCardinalityEstimate full_card = JoinCardinalityDetailed(
+      left, right, equalities, residual, &equality_null_safe);
+  const double join_node_estimate =
+      wraps_post_selection
+          ? JoinCardinalityDetailed(left, right, equalities, nullptr,
+                                    &equality_null_safe)
+                .point_rows
+          : full_card.point_rows;
+  const double equi_estimate = full_card.point_rows;
+  const std::optional<size_t> equi_rows = RowEstimate(join_node_estimate);
 
   const auto with_residual = [&](Plan plan) {
     if (residual && kind == JoinAlternativeKind::kInner &&
@@ -3001,8 +3127,9 @@ std::vector<PlanAlternative> JoinAlternatives(
                 (probe_rows * kDynamicFilterProbeMembershipCost) -
                 (prunable * kDynamicFilterPrunedRowSaving);
             local_cost = l_rows + r_rows + filtered_cost;
-          } else if (dynamic_cast<const ProductPlan*>(left.plan.get()) !=
-                         nullptr &&
+          } else if ((DynamicFilterAnnotated(memo, left, left_columns) ||
+                      dynamic_cast<const ProductPlan*>(left.plan.get()) !=
+                          nullptr) &&
                      any_key_supported &&
                      DynamicFilterIsProfitable(right.plan, right_columns,
                                                r_rows, left.plan, left_columns,
@@ -3061,9 +3188,14 @@ std::vector<PlanAlternative> JoinAlternatives(
                   << " est=" << est << " left=[" << left_dump.str()
                   << "] right=[" << right_dump.str() << "]";
       }
-      candidates.push_back(PlanAlternative{.plan = std::move(plan),
-                                           .local_cost = local_cost,
-                                           .estimated_rows = est});
+      candidates.push_back(
+          PlanAlternative{.plan = std::move(plan),
+                          .local_cost = local_cost,
+                          .estimated_rows = est,
+                          .cardinality_provenance = full_card.provenance,
+                          .scenario_low_rows = full_card.low_rows,
+                          .scenario_high_rows = full_card.high_rows,
+                          .variable_cost_per_output_row = 0.05});
     }
   }
 
@@ -3344,9 +3476,14 @@ std::vector<PlanAlternative> JoinAlternatives(
           // before a later member's initializer would touch the plan.
           const auto lookup_rows =
               static_cast<double>(lookup_plan->EmitRowCount());
-          candidates.push_back(PlanAlternative{.plan = std::move(lookup_plan),
-                                               .local_cost = local_cost,
-                                               .estimated_rows = lookup_rows});
+          candidates.push_back(
+              PlanAlternative{.plan = std::move(lookup_plan),
+                              .local_cost = local_cost,
+                              .estimated_rows = lookup_rows,
+                              .cardinality_provenance = full_card.provenance,
+                              .scenario_low_rows = full_card.low_rows,
+                              .scenario_high_rows = full_card.high_rows,
+                              .variable_cost_per_output_row = 1.0});
         }
       }
     }
@@ -3851,15 +3988,23 @@ std::vector<PlanAlternative> BandJoinAlternative(
 std::vector<PlanAlternative> MergeJoinAlternative(
     const cascades::Memo& memo, cascades::GroupId right_group,
     const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, const cascades::RuleContext& context,
+    const BestPlan& right, const cascades::PhysicalProperties& required,
+    const cascades::RuleContext& context,
     JoinAlternativeKind kind = JoinAlternativeKind::kInner) {
   const Expression predicate = condition ? *condition : nullptr;
   if (HasNullSafeCrossJoinEquality(predicate, left.plan, right.plan)) {
     return {};
   }
-  std::vector<ColumnName> left_columns;
-  std::vector<ColumnName> right_columns;
+  struct MergeKeyPair {
+    ColumnName left;
+    ColumnName right;
+    int left_offset{-1};
+    int right_offset{-1};
+  };
+  std::vector<MergeKeyPair> base_pairs;
   std::vector<Expression> equality_expressions;
+  const Schema& left_schema = left.plan->GetSchema();
+  const Schema& right_schema = right.plan->GetSchema();
   for (const Expression& conjunct : SplitConjuncts(predicate)) {
     if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
       continue;
@@ -3874,30 +4019,51 @@ std::vector<PlanAlternative> MergeJoinAlternative(
     const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
     ColumnName left_column;
     ColumnName right_column;
-    if (left.plan->GetSchema().Offset(lhs) >= 0 &&
-        right.plan->GetSchema().Offset(rhs) >= 0) {
+    int left_offset = left_schema.Offset(lhs);
+    int right_offset = right_schema.Offset(rhs);
+    if (left_offset >= 0 && right_offset >= 0) {
       left_column = lhs;
       right_column = rhs;
-    } else if (left.plan->GetSchema().Offset(rhs) >= 0 &&
-               right.plan->GetSchema().Offset(lhs) >= 0) {
-      left_column = rhs;
-      right_column = lhs;
     } else {
+      left_offset = left_schema.Offset(rhs);
+      right_offset = right_schema.Offset(lhs);
+      if (left_offset >= 0 && right_offset >= 0) {
+        left_column = rhs;
+        right_column = lhs;
+      } else {
+        continue;
+      }
+    }
+    if (!SamePhysicalJoinType(left_schema, left_column, right_schema,
+                              right_column) ||
+        !MergeJoinCollationCompatible(left_schema, left_column, right_schema,
+                                      right_column)) {
       continue;
     }
-    if (!SamePhysicalJoinType(left.plan->GetSchema(), left_column,
-                              right.plan->GetSchema(), right_column) ||
-        !MergeJoinCollationCompatible(left.plan->GetSchema(), left_column,
-                                      right.plan->GetSchema(), right_column)) {
-      continue;
-    }
-    left_columns.push_back(left_column);
-    right_columns.push_back(right_column);
     equality_expressions.push_back(conjunct);
+    const bool duplicate_slot =
+        std::ranges::any_of(base_pairs, [&](const MergeKeyPair& existing) {
+          return existing.left_offset == left_offset &&
+                 existing.right_offset == right_offset;
+        });
+    if (!duplicate_slot) {
+      base_pairs.push_back(MergeKeyPair{.left = left_column,
+                                        .right = right_column,
+                                        .left_offset = left_offset,
+                                        .right_offset = right_offset});
+    }
   }
-  if (equality_expressions.empty()) {
+  if (base_pairs.empty()) {
     return {};
   }
+  // Canonicalize key pairs by resolved child schema slot offsets rather than
+  // predicate text or identifier length/spelling so renaming tables/columns or
+  // permuting conjuncts never perturbs the baseline key order.
+  std::ranges::sort(base_pairs,
+                    [](const MergeKeyPair& a, const MergeKeyPair& b) {
+                      return std::tie(a.left_offset, a.right_offset) <
+                             std::tie(b.left_offset, b.right_offset);
+                    });
   std::unordered_set<std::string> equalities;
   equalities.reserve(equality_expressions.size());
   for (const Expression& expression : equality_expressions) {
@@ -3920,61 +4086,119 @@ std::vector<PlanAlternative> MergeJoinAlternative(
     merge_residual = CombineConjuncts(residual_conjuncts);
     residual_conjuncts.clear();
   }
-  std::vector<Expression> ordering_left;
-  std::vector<Expression> ordering_right;
-  ordering_left.reserve(left_columns.size());
-  ordering_right.reserve(right_columns.size());
-  for (const ColumnName& column : left_columns) {
-    ordering_left.push_back(ColumnValueExp(column));
-  }
-  for (const ColumnName& column : right_columns) {
-    ordering_right.push_back(ColumnValueExp(column));
-  }
-  const std::vector<bool> ascending(left_columns.size(), true);
-  const cascades::PhysicalProperties binary_order{};
-  const bool left_ordered =
-      cascades::SatisfiesOrderingCollation(left.plan, binary_order) &&
-      left.plan->IsOrderedBy(ordering_left, ascending);
-  const bool right_ordered =
-      cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
-      right.plan->IsOrderedBy(ordering_right, ascending);
 
-  const auto sort_cost = [](double rows) {
-    return rows * std::log2(std::max(2.0, rows));
+  const size_t key_count = base_pairs.size();
+  const cascades::PhysicalProperties binary_order{};
+  std::vector<std::vector<size_t>> candidate_orders;
+  const auto add_candidate_order = [&](std::vector<size_t> order) {
+    if (order.size() != key_count) {
+      return;
+    }
+    if (std::ranges::find(candidate_orders, order) == candidate_orders.end()) {
+      candidate_orders.push_back(std::move(order));
+    }
   };
-  Plan left_plan = left.plan;
-  Plan right_plan = right.plan;
-  double local_cost = left.estimated_rows + right.estimated_rows;
-  constexpr double kOrderedMergeJoinRowsThreshold = 1024.0;
-  if (left_ordered && right_ordered &&
-      std::max(left.estimated_rows, right.estimated_rows) >=
-          kOrderedMergeJoinRowsThreshold) {
-    local_cost *= 0.8;
+
+  std::vector<size_t> canonical_order(key_count);
+  for (size_t i = 0; i < key_count; ++i) {
+    canonical_order[i] = i;
   }
-  if (!left_ordered) {
-    std::vector<SortKey> keys;
-    keys.reserve(left_columns.size());
-    for (const ColumnName& column : left_columns) {
-      keys.push_back(SortKey{.expression = ColumnValueExp(column),
-                             .ascending = true,
-                             .nulls_first = std::nullopt});
+  add_candidate_order(canonical_order);
+
+  // Candidate aligned to the required output ordering prefix (when binary
+  // ascending NULLS FIRST can be delivered by MergeJoinPlan::IsOrderedBy).
+  if (key_count > 1 && !required.ordering.empty() &&
+      required.collation.empty() && kind != JoinAlternativeKind::kRightOuter &&
+      kind != JoinAlternativeKind::kFullOuter) {
+    std::vector<size_t> req_order;
+    req_order.reserve(key_count);
+    std::vector<bool> used(key_count, false);
+    for (size_t r = 0; r < required.ordering.size(); ++r) {
+      const bool asc =
+          r >= required.sort_ascending.size() || required.sort_ascending[r];
+      const bool nulls_first = r < required.sort_nulls_first.size()
+                                   ? required.sort_nulls_first[r].value_or(asc)
+                                   : asc;
+      if (!asc || !nulls_first) {
+        break;
+      }
+      const ColumnName& wanted = required.ordering[r];
+      std::optional<size_t> matched;
+      for (size_t i = 0; i < key_count; ++i) {
+        if (used[i]) {
+          continue;
+        }
+        if (base_pairs[i].left == wanted) {
+          matched = i;
+          break;
+        }
+        if (wanted.schema.empty() && base_pairs[i].left.name == wanted.name) {
+          if (matched.has_value()) {
+            matched.reset();
+            break;
+          }
+          matched = i;
+        }
+      }
+      if (!matched.has_value()) {
+        break;
+      }
+      used[*matched] = true;
+      req_order.push_back(*matched);
     }
-    left_plan = MakeSortPlan(std::move(left_plan), std::move(keys),
-                             left.estimated_rows);
-    local_cost += sort_cost(left.estimated_rows);
-  }
-  if (!right_ordered) {
-    std::vector<SortKey> keys;
-    keys.reserve(right_columns.size());
-    for (const ColumnName& column : right_columns) {
-      keys.push_back(SortKey{.expression = ColumnValueExp(column),
-                             .ascending = true,
-                             .nulls_first = std::nullopt});
+    if (!req_order.empty()) {
+      for (size_t i = 0; i < key_count; ++i) {
+        if (!used[i]) {
+          req_order.push_back(i);
+        }
+      }
+      add_candidate_order(std::move(req_order));
     }
-    right_plan = MakeSortPlan(std::move(right_plan), std::move(keys),
-                              right.estimated_rows);
-    local_cost += sort_cost(right.estimated_rows);
   }
+
+  // Candidates reusing an existing child-delivered ascending binary order over
+  // all equality keys, avoiding k! enumeration via greedy prefix extension.
+  if (key_count > 1) {
+    const auto detect_child_order = [&](const Plan& child_plan,
+                                        bool left_side) -> std::vector<size_t> {
+      if (!cascades::SatisfiesOrderingCollation(child_plan, binary_order)) {
+        return {};
+      }
+      std::vector<size_t> order;
+      order.reserve(key_count);
+      std::vector<bool> used(key_count, false);
+      std::vector<Expression> prefix;
+      std::vector<bool> asc_prefix;
+      prefix.reserve(key_count);
+      asc_prefix.reserve(key_count);
+      for (size_t step = 0; step < key_count; ++step) {
+        asc_prefix.push_back(true);
+        std::optional<size_t> next_idx;
+        for (size_t i = 0; i < key_count; ++i) {
+          if (used[i]) {
+            continue;
+          }
+          const ColumnName& col =
+              left_side ? base_pairs[i].left : base_pairs[i].right;
+          prefix.push_back(ColumnValueExp(col));
+          if (child_plan->IsOrderedBy(prefix, asc_prefix)) {
+            next_idx = i;
+            break;
+          }
+          prefix.pop_back();
+        }
+        if (!next_idx.has_value()) {
+          return {};
+        }
+        used[*next_idx] = true;
+        order.push_back(*next_idx);
+      }
+      return order;
+    };
+    add_candidate_order(detect_child_order(left.plan, true));
+    add_candidate_order(detect_child_order(right.plan, false));
+  }
+
   auto physical_kind = JoinKind{};
   if (kind == JoinAlternativeKind::kSemi) {
     physical_kind = SemiJoinKind();
@@ -3987,47 +4211,123 @@ std::vector<PlanAlternative> MergeJoinAlternative(
   } else if (kind == JoinAlternativeKind::kFullOuter) {
     physical_kind = FullOuterJoinKind();
   }
-  std::vector<std::pair<ColumnName, ColumnName>> equality_pairs;
-  equality_pairs.reserve(left_columns.size());
-  for (size_t i = 0; i < left_columns.size(); ++i) {
-    equality_pairs.emplace_back(left_columns[i], right_columns[i]);
+
+  std::vector<std::pair<ColumnName, ColumnName>> canonical_equality_pairs;
+  canonical_equality_pairs.reserve(key_count);
+  for (const MergeKeyPair& pair : base_pairs) {
+    canonical_equality_pairs.emplace_back(pair.left, pair.right);
   }
+  const Expression post_selection = residual_conjuncts.empty()
+                                        ? nullptr
+                                        : CombineConjuncts(residual_conjuncts);
   const Expression estimate_residual =
-      kind == JoinAlternativeKind::kInner
-          ? (residual_conjuncts.empty() ? nullptr
-                                        : CombineConjuncts(residual_conjuncts))
-          : merge_residual;
-  double equi_estimate =
-      JoinCardinality(left, right, equality_pairs, estimate_residual);
-  // Semi/anti emit at most one row per probe row. The equi-cardinality
-  // estimate can exceed |L| when the build side has duplicates, so cap it or
-  // the plan's row count (and the alternative's estimate taken from it) skews
-  // downstream cost and the join choice.
+      kind == JoinAlternativeKind::kInner ? post_selection : merge_residual;
+  const JoinCardinalityEstimate full_card = JoinCardinalityDetailed(
+      left, right, canonical_equality_pairs, estimate_residual);
+  // When `post_selection` wraps the inner MergeJoinPlan below, SelectionPlan
+  // applies `Filter(post_selection)` once, so MergeJoinPlan itself receives
+  // the equijoin-only row estimate to avoid squaring residual selectivity.
+  double join_node_estimate =
+      (kind == JoinAlternativeKind::kInner && post_selection != nullptr)
+          ? JoinCardinalityDetailed(left, right, canonical_equality_pairs,
+                                    nullptr)
+                .point_rows
+          : full_card.point_rows;
+  double low_est = full_card.low_rows;
+  double high_est = full_card.high_rows;
   if (kind == JoinAlternativeKind::kSemi ||
       kind == JoinAlternativeKind::kAnti) {
-    // std::min(NaN, |L|) returns NaN (the comparison is false), which would
-    // break the |L| cap on unmeasured statistics and later inflate to
-    // SIZE_MAX in RowEstimate. Treat a non-finite estimate as unknown and
-    // use the probe-side cap directly.
-    equi_estimate = std::isfinite(equi_estimate)
-                        ? std::min(equi_estimate, left.estimated_rows)
-                        : left.estimated_rows;
+    join_node_estimate = std::isfinite(join_node_estimate)
+                             ? std::min(join_node_estimate, left.estimated_rows)
+                             : left.estimated_rows;
+    low_est = std::min(low_est, left.estimated_rows);
+    high_est = std::min(high_est, left.estimated_rows);
   }
-  Plan merge = std::make_shared<MergeJoinPlan>(
-      std::move(left_plan), left_columns, std::move(right_plan), right_columns,
-      physical_kind, std::move(merge_residual), RowEstimate(equi_estimate));
-  if (!residual_conjuncts.empty()) {
-    const TableStatistics merge_stats = merge->GetStats();
-    merge = std::make_shared<SelectionPlan>(
-        std::move(merge), CombineConjuncts(residual_conjuncts), merge_stats);
+  const std::optional<size_t> row_estimate = RowEstimate(join_node_estimate);
+  const auto sort_cost = [](double rows) {
+    return rows * std::log2(std::max(2.0, rows));
+  };
+  constexpr double kOrderedMergeJoinRowsThreshold = 1024.0;
+  const std::vector<bool> ascending(key_count, true);
+
+  std::vector<PlanAlternative> results;
+  results.reserve(candidate_orders.size());
+  for (const std::vector<size_t>& order : candidate_orders) {
+    std::vector<ColumnName> left_columns;
+    std::vector<ColumnName> right_columns;
+    std::vector<Expression> ordering_left;
+    std::vector<Expression> ordering_right;
+    left_columns.reserve(key_count);
+    right_columns.reserve(key_count);
+    ordering_left.reserve(key_count);
+    ordering_right.reserve(key_count);
+    for (size_t idx : order) {
+      left_columns.push_back(base_pairs[idx].left);
+      right_columns.push_back(base_pairs[idx].right);
+      ordering_left.push_back(ColumnValueExp(base_pairs[idx].left));
+      ordering_right.push_back(ColumnValueExp(base_pairs[idx].right));
+    }
+    const bool left_ordered =
+        cascades::SatisfiesOrderingCollation(left.plan, binary_order) &&
+        left.plan->IsOrderedBy(ordering_left, ascending);
+    const bool right_ordered =
+        cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
+        right.plan->IsOrderedBy(ordering_right, ascending);
+
+    Plan left_plan = left.plan;
+    Plan right_plan = right.plan;
+    double local_cost = left.estimated_rows + right.estimated_rows;
+    if (left_ordered && right_ordered &&
+        std::max(left.estimated_rows, right.estimated_rows) >=
+            kOrderedMergeJoinRowsThreshold) {
+      local_cost *= 0.8;
+    }
+    if (!left_ordered) {
+      std::vector<SortKey> keys;
+      keys.reserve(key_count);
+      for (const ColumnName& column : left_columns) {
+        keys.push_back(SortKey{.expression = ColumnValueExp(column),
+                               .ascending = true,
+                               .nulls_first = std::nullopt});
+      }
+      left_plan = MakeSortPlan(std::move(left_plan), std::move(keys),
+                               left.estimated_rows);
+      local_cost += sort_cost(left.estimated_rows);
+    }
+    if (!right_ordered) {
+      std::vector<SortKey> keys;
+      keys.reserve(key_count);
+      for (const ColumnName& column : right_columns) {
+        keys.push_back(SortKey{.expression = ColumnValueExp(column),
+                               .ascending = true,
+                               .nulls_first = std::nullopt});
+      }
+      right_plan = MakeSortPlan(std::move(right_plan), std::move(keys),
+                                right.estimated_rows);
+      local_cost += sort_cost(right.estimated_rows);
+    }
+    Plan merge = std::make_shared<MergeJoinPlan>(
+        std::move(left_plan), std::move(left_columns), std::move(right_plan),
+        std::move(right_columns), physical_kind, merge_residual, row_estimate);
+    if (post_selection) {
+      const TableStatistics merge_stats = merge->GetStats();
+      merge = std::make_shared<SelectionPlan>(std::move(merge), post_selection,
+                                              merge_stats);
+    }
+    const auto estimated_rows = static_cast<double>(merge->EmitRowCount());
+    results.push_back(
+        PlanAlternative{.plan = std::move(merge),
+                        .local_cost = local_cost,
+                        .estimated_rows = estimated_rows,
+                        .cardinality_provenance = full_card.provenance,
+                        .scenario_low_rows = low_est,
+                        .scenario_high_rows = high_est,
+                        .variable_cost_per_output_row = 0.05});
   }
-  const auto estimated_rows = static_cast<double>(merge->EmitRowCount());
   (void)memo;
   (void)right_group;
   (void)context;
-  return {PlanAlternative{.plan = std::move(merge),
-                          .local_cost = local_cost,
-                          .estimated_rows = estimated_rows}};
+  return results;
 }
 
 // True when the predicate holds at least one equi column-pair spanning the
@@ -5976,7 +6276,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           return MergeJoinAlternative(memo, logical.children[1],
                                       logical.predicate, children[0],
-                                      children[1], context);
+                                      children[1], required, context);
         },
         c::LogicalOperator::kJoin));
     built.Add(c::ImplementationRule(
@@ -6024,9 +6324,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           std::vector<PlanAlternative> alternatives = JoinAlternatives(
               memo, logical.children[1], logical.predicate, children[0],
               children[1], context, true, false, false, kind, true);
-          std::vector<PlanAlternative> merge =
-              MergeJoinAlternative(memo, logical.children[1], logical.predicate,
-                                   children[0], children[1], context, kind);
+          std::vector<PlanAlternative> merge = MergeJoinAlternative(
+              memo, logical.children[1], logical.predicate, children[0],
+              children[1], required, context, kind);
           alternatives.insert(alternatives.end(),
                               std::make_move_iterator(merge.begin()),
                               std::make_move_iterator(merge.end()));
@@ -6089,7 +6389,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           return MergeJoinAlternative(
               memo, logical.children[1], logical.predicate, children[0],
-              children[1], context, JoinAlternativeKind::kSemi);
+              children[1], required, context, JoinAlternativeKind::kSemi);
         },
         c::LogicalOperator::kSemiJoin));
     built.Add(c::ImplementationRule(
@@ -6104,7 +6404,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           return MergeJoinAlternative(
               memo, logical.children[1], logical.predicate, children[0],
-              children[1], context, JoinAlternativeKind::kAnti);
+              children[1], required, context, JoinAlternativeKind::kAnti);
         },
         c::LogicalOperator::kAntiJoin));
     built.Add(c::ImplementationRule(

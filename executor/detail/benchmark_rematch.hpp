@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/analytical_operators_proofs.hpp"
 #include "executor/detail/atlas_proofs.hpp"
 #include "executor/detail/batch5_resource_policy_proofs.hpp"
@@ -57,18 +59,35 @@ namespace tinylamb::benchmark_rematch {
 
 // BoundedRegionCategoryYearKeyEncoding.Goal:
 // bijective 3-key dense integer encoding
-// `(region * categories + category) * year_span + year_off`.
+// `(region * categories + category) * year_span + year_off`
+// for `c < categories`, `y < year_span`, and encoded value <= SIZE_MAX
+// (saturates to SIZE_MAX on overflow rather than wrapping).
 [[nodiscard]] inline size_t EncodeThreeKeyDense(size_t r, size_t c, size_t y,
                                                 size_t categories,
                                                 size_t year_span) noexcept {
-  return (((r * categories) + c) * year_span) + y;
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  const platform::UInt128 rc = (static_cast<platform::UInt128>(r) *
+                                static_cast<platform::UInt128>(categories)) +
+                               static_cast<platform::UInt128>(c);
+  if (rc > kMax) {
+    return kMax;
+  }
+  const platform::UInt128 code =
+      (rc * static_cast<platform::UInt128>(year_span)) +
+      static_cast<platform::UInt128>(y);
+  return code > kMax ? kMax : static_cast<size_t>(code);
 }
 
 // DenseCompositeCountIndex.Goal:
-// bijective 2-key dense integer encoding `a * width + b`.
+// bijective 2-key dense integer encoding `a * width + b`
+// (saturates to SIZE_MAX on overflow rather than wrapping).
 [[nodiscard]] inline size_t EncodeTwoKeyDense(size_t a, size_t b,
                                               size_t width) noexcept {
-  return (a * width) + b;
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  const platform::UInt128 code = (static_cast<platform::UInt128>(a) *
+                                  static_cast<platform::UInt128>(width)) +
+                                 static_cast<platform::UInt128>(b);
+  return code > kMax ? kMax : static_cast<size_t>(code);
 }
 
 // QueryRewrites.AnalyticalJoins.FactorizedNullableJoinSums.Goal /
@@ -83,12 +102,28 @@ struct NullableSumPair {
 [[nodiscard]] inline NullableSumPair CombineBilateralNullableSums(
     size_t left_cnt, std::optional<int64_t> left_nsum, size_t right_cnt,
     std::optional<int64_t> right_nsum) noexcept {
+  auto sat_mul_i64_size = [](int64_t a, size_t b) noexcept -> int64_t {
+    const platform::Int128 prod =
+        static_cast<platform::Int128>(a) *
+        static_cast<platform::Int128>(static_cast<uint64_t>(b));
+    constexpr auto kMin64 =
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+    constexpr auto kMax64 =
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+    if (prod > kMax64) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    if (prod < kMin64) {
+      return std::numeric_limits<int64_t>::min();
+    }
+    return static_cast<int64_t>(prod);
+  };
   NullableSumPair out;
   if (right_cnt > 0 && left_nsum.has_value()) {
-    out.left_sum = (*left_nsum) * static_cast<int64_t>(right_cnt);
+    out.left_sum = sat_mul_i64_size(*left_nsum, right_cnt);
   }
   if (left_cnt > 0 && right_nsum.has_value()) {
-    out.right_sum = (*right_nsum) * static_cast<int64_t>(left_cnt);
+    out.right_sum = sat_mul_i64_size(*right_nsum, left_cnt);
   }
   return out;
 }

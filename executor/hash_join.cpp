@@ -260,6 +260,9 @@ bool EncodeJoinKeyInto(const Row& row, const std::vector<slot_t>& cols,
     if (!safe && ContainsUnmatchableNaN(value)) {
       // A prior key column was NULL: preserve has_null=true so ANTI/NOT IN
       // still treat this probe as UNKNOWN rather than a definite non-match.
+      if (saw_null && has_null != nullptr) {
+        *has_null = true;
+      }
       return false;
     }
     if (saw_null) {
@@ -922,8 +925,28 @@ struct HashJoin::JoinState {
     const bool apply_filter = !fallback_filters.empty();
     std::string tuple_buf;
     bool stopped = false;
-    while (!stopped && child->NextBatch(&batch) != 0) {
+    while (!stopped) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        if (side->child_status == Status::kSuccess) {
+          side->child_status = st;
+        }
+        break;
+      }
+      if (child->NextBatch(&batch) == 0) {
+        break;
+      }
       for (size_t i = 0; i < batch.Size(); ++i) {
+        if ((i & 255U) == 255U) {
+          if (const Status st = Transaction::CheckThreadStatementTimeout();
+              st != Status::kSuccess) {
+            if (side->child_status == Status::kSuccess) {
+              side->child_status = st;
+            }
+            stopped = true;
+            break;
+          }
+        }
         Row row = batch.RowAt(i);
         const RowPosition position = batch.PositionAt(i);
         ++side->seen_rows;
@@ -1816,8 +1839,15 @@ Status HashJoin::MaterializeSemiAntiReduced() {
   std::string build_key;
   DataChunk build_batch;
   bool build_stopped = false;
-  while (!build_stopped && right_->NextBatch(&build_batch) != 0) {
+  while (!build_stopped) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    if (right_->NextBatch(&build_batch) == 0) {
+      break;
+    }
     for (size_t i = 0; i < build_batch.Size(); ++i) {
+      if ((i & 255U) == 255U) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row build_row = build_batch.RowAt(i);
       const RowPosition build_position = build_batch.PositionAt(i);
       ++semi_reduction_build_rows_;
@@ -3346,12 +3376,19 @@ Status HashJoin::MaterializeHybrid() {
   size_t right_total_rows = 0;
   size_t left_total_rows = 0;
   size_t hybrid_peak_bytes = 0;
-  while (right_->NextBatch(&batch) != 0) {
+  while (true) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    if (right_->NextBatch(&batch) == 0) {
+      break;
+    }
     if (!resident_reserved && batch.Size() > 0) {
       resident_right.reserve(std::max(batch.Size(), kDefaultVectorSize));
       resident_reserved = true;
     }
     for (size_t i = 0; i < batch.Size(); ++i) {
+      if ((i & 255U) == 255U) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row row = batch.RowAt(i);
       if (!EncodeJoinKeyInto(row, right_cols_, &key, NullSafeArg())) {
         continue;
@@ -3374,8 +3411,15 @@ Status HashJoin::MaterializeHybrid() {
   }
   RETURN_IF_FAIL(right_->GetStatus());
 
-  while (left_->NextBatch(&batch) != 0) {
+  while (true) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    if (left_->NextBatch(&batch) == 0) {
+      break;
+    }
     for (size_t i = 0; i < batch.Size(); ++i) {
+      if ((i & 255U) == 255U) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row row = batch.RowAt(i);
       const RowPosition position = batch.PositionAt(i);
       if (!EncodeJoinKeyInto(row, left_cols_, &key, NullSafeArg())) {

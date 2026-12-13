@@ -1,13 +1,17 @@
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -15,6 +19,26 @@
 #include "protocol.hpp"
 
 namespace {
+
+constexpr uint32_t kDefaultClientTimeoutSec = 600;
+
+uint32_t ParseClientTimeoutSec() {
+  const char* env = ::tinylamb::platform::GetEnv("DISTCOMP_CLIENT_TIMEOUT_SEC");
+  if ((env == nullptr) || (*env == 0)) {
+    env = ::tinylamb::platform::GetEnv("DISTCOMP_JOB_TIMEOUT_SEC");
+  }
+  if ((env == nullptr) || (*env == 0)) {
+    return kDefaultClientTimeoutSec;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long val = std::strtoul(env, &end, 10);
+  if (errno != 0 || end == env || *end != '\0' || val == 0 ||
+      val > std::numeric_limits<uint32_t>::max()) {
+    return kDefaultClientTimeoutSec;
+  }
+  return static_cast<uint32_t>(val);
+}
 
 [[noreturn]] void ExecLocal(int argc, char** argv) {
   if (std::signal(SIGPIPE, SIG_DFL) == SIG_ERR) {
@@ -91,13 +115,20 @@ int main(int argc, char** argv) {
     distcomp::AppendStr(req, argv[i]);
   }
 
+  struct timeval snd_tv{};
+  snd_tv.tv_sec = 10;
+  snd_tv.tv_usec = 0;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
   if (!distcomp::SendFrame(fd, req, false)) {
     ::close(fd);
     ExecLocal(argc, argv);
   }
 
+  const auto recv_deadline = std::chrono::steady_clock::now() +
+                             std::chrono::seconds(ParseClientTimeoutSec());
   std::string resp;
-  if (!distcomp::RecvFrame(fd, resp) || resp.empty()) {
+  if (!distcomp::RecvFrame(fd, resp, recv_deadline) || resp.empty()) {
     ::close(fd);
     ExecLocal(argc, argv);
   }

@@ -1126,6 +1126,16 @@ class TinylambEngine(QueryEngine):
         args = self.args
         if args.server and not args.tinylamb_dsn:
             port = args.tinylamb_port
+            probe = socket.socket()
+            try:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(("127.0.0.1", port))
+            except OSError as exc:
+                probe.close()
+                raise EngineUnavailable(
+                    f"tinylamb port {port} is already in use: {exc}"
+                ) from exc
+            probe.close()
             self.log = (self.work / "tinylamb-server.log").open("w")
             db = self.work / "tinylamb.db"
             cmd = [str(Path(args.server).resolve()), str(db),
@@ -1134,9 +1144,18 @@ class TinylambEngine(QueryEngine):
                                             stderr=subprocess.STDOUT)
             endpoint = dict(host="127.0.0.1", port=port, user="bench", dbname="bench")
             for _ in range(80):
+                if self.process.poll() is not None:
+                    raise EngineUnavailable("tinylamb server exited during startup")
                 try:
-                    self.conn = psycopg2.connect(connect_timeout=1, **endpoint)
-                    self.conn.autocommit = True
+                    conn = psycopg2.connect(connect_timeout=1, **endpoint)
+                    if self.process.poll() is not None:
+                        conn.close()
+                        raise EngineUnavailable(
+                            f"tinylamb server exited during startup (port {port} "
+                            "may be in use by another server)"
+                        )
+                    conn.autocommit = True
+                    self.conn = conn
                     self.endpoint = endpoint
                     break
                 except psycopg2.Error:
@@ -1193,19 +1212,31 @@ class TinylambEngine(QueryEngine):
                     flush()
             flush()
 
+    def _open_conn(self):
+        import psycopg2
+        if isinstance(self.endpoint, dict):
+            conn = psycopg2.connect(connect_timeout=3, **self.endpoint)
+        else:
+            conn = psycopg2.connect(self.endpoint, connect_timeout=3)
+        conn.autocommit = True
+        return conn
+
     def query(self, sql):
+        if self.conn is None:
+            self.conn = self._open_conn()
         timeout = getattr(self.args, "timeout", None)
         if not timeout or timeout <= 0:
             with self.conn.cursor() as cur:
                 cur.execute(sql)
                 return cur.fetchall()
         import threading
+        conn = self.conn
         result = []
         error = []
 
         def _run():
             try:
-                with self.conn.cursor() as cur:
+                with conn.cursor() as cur:
                     cur.execute(sql)
                     result.append(cur.fetchall())
             except Exception as exc:
@@ -1216,9 +1247,19 @@ class TinylambEngine(QueryEngine):
         thread.join(timeout)
         if thread.is_alive():
             try:
-                self.conn.cancel()
+                conn.cancel()
             except Exception:
                 pass
+            thread.join(5)
+            if thread.is_alive():
+                # The cancelled worker is still inside libpq on `conn`; detach
+                # it and open a fresh connection so subsequent queries never
+                # share a psycopg2 connection concurrently with the worker.
+                self.conn = None
+                try:
+                    self.conn = self._open_conn()
+                except Exception:
+                    pass
             raise TimeoutError(f"tinylamb query timed out after {timeout}s")
         if error:
             raise error[0]
