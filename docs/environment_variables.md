@@ -24,6 +24,10 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_WAL_RETENTION_WARN_BYTES` | Warn threshold (bytes; default `64 MiB`; `0` disables the retention warning) for WAL segments pinned by long-running active transactions (`recovery/checkpoint_manager.cpp`). Also sets the background watchdog's WAL-lag checkpoint threshold to half this value (`warn_bytes >= 2 ? warn_bytes / 2 : warn_bytes`, `CheckpointManager::WalLagCheckpointBytes()`); setting `0` therefore does not disable lag checkpointing — it lowers the lag threshold to `0` so the watchdog triggers a checkpoint on every periodic tick while WAL is non-empty. |
 | `TINYLAMB_DISABLE_EOR_CHECKPOINT` | Skip the end-of-recovery checkpoint. |
 | `TINYLAMB_DISABLE_FASTLANES` | Any nonempty value except `0` or lowercase `false` disables FastLanes bit packing (`table/fastlanes_bitpack.cpp`). |
+| `TINYLAMB_DISABLE_FASTLANES_FOR` | Presence-based A/B hatch (`table/tlcs_file.cpp`): when set to any value (including `0` or empty string), disables `kFastLanesFor` (tag 16) 16-lane interleaved bit-packed FOR encoding in TLCS writers. |
+| `TINYLAMB_DISABLE_ONPAIR16` | Presence-based A/B hatch (`table/tlcs_file.cpp`): when set to any value (including `0` or empty string), disables `kOnPair16` (tag 15) dictionary string encoding in TLCS writers. |
+| `TINYLAMB_DISABLE_PREDICTIVE_TRANSLATION` | Process-cached A/B hatch (`page/page_manager.cpp`): disables predictive page-ID translation caching when set to a nonempty value other than `"0"`. |
+| `TINYLAMB_DISABLE_FUSED_PARALLEL_CSV` | Process-cached A/B hatch (`common/fused_csv_parser.cpp`): disables fused parallel CSV parsing when set to a nonempty value other than `"0"`, falling back to sequential single-pass RFC-4180 parsing. |
 | `TINYLAMB_DISABLE_OPTFSST` | Any value, including `0` or an empty string, disables OptFSST and selects the legacy greedy FSST encoder (`table/pax_chunk/pax_chunk_encode.cpp`). |
 | `TINYLAMB_DISABLE_OOC_FOR_BP` | Any value, including `0` or an empty string, disables frame-of-reference bit packing in spill chunks (`executor/detail/ooc/chunk_codec.cpp`). |
 | `TINYLAMB_DISABLE_CRC_LANES` | Disable the 8-lane CRC32C kernel. |
@@ -60,6 +64,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_PARALLEL_COUNT_DISTINCT` | Parallel COUNT(DISTINCT) build. |
 | `TINYLAMB_DISABLE_FLAT_GROUP_MAP` | Flat open-addressing int64 group map (subquery runtime); falls back to `unordered_map`. |
 | `TINYLAMB_DISABLE_AGG_COLUMN_PEEK` | Integer peek compares inside aggregation input. |
+| `TINYLAMB_DISABLE_ZIPPY_TOPK` | Presence-based A/B hatch (`executor/detail/partitioned_aggregate_topk.cpp`, `executor/detail/typed_stream_aggregate_dict.cpp`): when set to any value (including `0` or empty string), disables Zippy L1-resident Top-K aggregation. |
+| `TINYLAMB_DISABLE_TLCS_DIRECT_COL_READ` | Presence-based A/B hatch (`executor/detail/partitioned_aggregate_topk.cpp`): when set to any value (including `0` or empty string), disables direct TLCS column decoding in `TryRunZippyTopKAggregate`. |
 
 ## Executor / planner A-B hatches (scan / filter / join)
 
@@ -110,6 +116,15 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_DIRECT_TLCS_STREAM` | Presence-based A/B hatch: disable the direct 2-stage streaming TLCS-to-`ColumnarTable` scan fast path in `executor/detail/parallel_table_scan.cpp`. |
 | `TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT` | Presence-based A/B hatch (`executor/relational_grouped_cte_joins.cpp`, `TryExecuteSurrogateChannelPivot`): when set to any value (including `0` or empty string), disables the surrogate-channel pivot fast path and falls back to generic execution. |
 | `TINYLAMB_DISABLE_FUSED_HASH_PROBE_AGG` | Presence-based A/B hatch (`executor/pipeline_lowering.cpp`): when set to any value, disables the fused hash-probe-aggregate pipeline lowering fast path. |
+| `TINYLAMB_DISABLE_CHUNK_COMPACTION` | Presence-based A/B hatch (`executor/detail/pipeline/pipeline_ir.cpp`): when set to any value (including `0` or empty string), disables vectorized chunk compaction across pipeline operators. |
+| `TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER` | Presence-based A/B hatch (`executor/detail/pipeline/ooc_hash_join_sink.cpp`, `executor/detail/relational_rpt_transfer.cpp`): when set to any value (including `0` or empty string), disables dynamic flat-filter fallback on runtime-filter overflow. |
+| `TINYLAMB_DISABLE_FACTORIZED_FTREE` | Presence-based A/B hatch (`executor/detail/analytics_factorized_join.cpp`): when set to any value (including `0` or empty string), disables the FactDB factorized f-tree fast path for 3-way M:N:K scalar inner joins. |
+| `TINYLAMB_DISABLE_GENERALIZED_UNNEST` | A/B hatch (`executor/detail/subquery_runtime.cpp`, `SubqueryEnvDisabled`): disables generalized correlated-subquery unnesting when set to a nonempty value not starting with `'0'`; unset, empty, or `'0'`-prefixed values keep it enabled. |
+| `TINYLAMB_DISABLE_JOIN_MEMORY_PLANNER` | Presence-based A/B hatch (`executor/detail/pipeline/pipeline_ir.cpp`): when set to any value (including `0` or empty string), disables dynamic multi-join memory budget planning (`JoinMemoryPlanner`) across concurrent hash joins in a pipeline. |
+| `TINYLAMB_DISABLE_LINEAR_CHAINED_FACTORIZATION` | Presence-based A/B hatch (`executor/detail/analytics_factorized_join.cpp`): when set to any value (including `0` or empty string), disables linear-chained hash-table factorization in grouped join execution. |
+| `TINYLAMB_DISABLE_MEMENTO_FILTER` | Presence-based A/B hatch (`common/runtime_filter.cpp`): when set to any value (including `0` or empty string), disables the Memento range filter for ZoneMap block pruning (`RejectRange`) on sparse wide-span runtime filters. |
+| `TINYLAMB_DISABLE_POLAR_ROUTER` | Presence-based A/B hatch (`executor/detail/polar_adaptive_router.cpp`, `PolarRouterEnabled`): when set to any value (including `0` or empty string), disables the POLAR adaptive multi-conjunct filter router. |
+| `TINYLAMB_DISABLE_RPT_DYNAMIC` | Presence-based A/B hatch (`executor/detail/pipeline/ooc_hash_join_sink.cpp`, `executor/detail/relational_rpt_transfer.cpp`): when set to any value (including `0` or empty string), disables dynamic bypass adaptation on RPT runtime filters (`EnableDynamicBypass`). |
 
 ## Bytecode / expression
 
@@ -143,6 +158,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_SEARCH_INDEX` | Never answer `SEARCH_SUBSTRING` from a `CREATE SEARCH INDEX` posting index (`executor/detail/scan_source.cpp`); the full scan evaluates it instead. Results are identical either way. |
 | `TINYLAMB_DISABLE_BYTECODE` | Set to `1` to disable bytecode evaluation globally (AST fallback; also flips fuzz oracles). |
 | `TINYLAMB_DISABLE_FILTER_ORDER` | Disable residual scan-filter predicate reordering only when the value starts with `1`; unset or other values keep the default ordering optimization. |
+| `TINYLAMB_DISABLE_FAST_IN` | Process-cached A/B hatch (`expression/in_expression.cpp`): disables fast-probe `IN` list evaluation when set to a nonempty value not starting with `'0'` (e.g. `1`); unset, empty, or `'0'`-prefixed values keep it enabled. |
 
 ## Planner diagnostics
 
@@ -242,6 +258,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_AUDIT_SPAWN_ENV` | Test fixture for `SpawnOverridesEnvironmentOnlyInChild` (`common/platform/platform_test.cpp`): set in the parent, verified overridden only inside the spawned child. |
 | `TINYLAMB_AUDIT_INVALID_OVERRIDE` | Test fixture for `ProcessAuditTest.InvalidOverrideLeavesEnvironmentUnchanged` (`common/platform/platform_test.cpp`): verifies an invalid environment override leaves the parent environment intact. |
 | `TINYLAMB_AUDIT_CHILD_ENV` | Test fixture for `ProcessAuditTest.ConcurrentChildrenReceiveIndependentEnvironmentBlocks` (`common/platform/platform_test.cpp`, Windows): verifies concurrent spawned children receive independent environment blocks. |
+| `TINYLAMB_GETENV_THREAD_SAFE_TEST` | Test fixture env var in `common/platform/platform_test.cpp` verifying concurrent `GetEnv`/`SetEnv` thread safety. |
 | `TINYLAMB_DEBUG_ORDERED` | When set, print the ordered join visit order and match-domain row counts to stderr (`executor/detail/ordered_join_input.cpp`, `executor/detail/build_input_joins.cpp`). |
 | `TINYLAMB_DISABLE_ARENA_MEMBERSHIP` | Disable membership construction from a cached base-relation arena. |
 | `TINYLAMB_DISABLE_BUILD_RESIDUAL_HOIST` | Disable build-side residual hoisting in fused grouped joins. |
@@ -310,6 +327,9 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_RADIX_AGG` | Presence-based A/B hatch: disable radix aggregation in `fused_grouped_join.cpp`. |
 | `TINYLAMB_BENCH_DUCKDB_EXTENSIONS` / `TINYLAMB_BENCH_DUCKDB_TOKEN` / `TINYLAMB_BENCH_ORACLE_PASSWORD` | Benchmark comparison suite (`benchmark/comparison/`) credentials and DuckDB extension path overrides. |
 | `TINYLAMB_BENCH_DUCKDB_STARTUP_TIMEOUT` | Float seconds (default `60`): DuckDB startup wait timeout override in `benchmark/comparison/duckdb_support_test.py`. |
+| `TINYLAMB_BENCH_QUERY_DRIVER` | Benchmark comparison query transport selector (`benchmark/comparison/adbc_support.py`): `auto` (default, use ADBC when available and fall back to native), `adbc` (require ADBC), or `native` (disable ADBC). |
+| `TINYLAMB_BENCH_ADBC_LIBRARY` | Explicit shared-library path override for `libadbc_driver_tinylamb.{so,dylib}` in `benchmark/comparison/adbc_support.py`. |
+| `TINYLAMB_TPCDS_COMPARE` | Path override for the `tinylamb_tpcds_compare` benchmark executable in `benchmark/comparison/reports/lakeserve/run_tl_dd_32t.py`. |
 | `TINYLAMB_DISABLE_PREDICATE_TRANSFER` | Any set value disables both directions of grouped-key Bloom transfer across safe aggregate boundaries into base scans. Ordinary joins and grouped-output push remain active. |
 | `TINYLAMB_DISABLE_REVERSE_TRANSFER` | Any set value disables the raw preserved-key seed pass into grouped build inputs; forward transfer from completed builds to the probe scan remains enabled. A/B switch for the second direction. |
 | `TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL` | Disable bytecode-compiled probe residuals in the parallel hash join. |

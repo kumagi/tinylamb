@@ -1,0 +1,209 @@
+"""Unit tests for scripts/roadmap_bench.py."""
+
+import json
+import math
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+
+from scripts import roadmap_bench as rb
+
+
+class ByteSizeAndEnvTest(unittest.TestCase):
+    def test_parse_byte_size_handles_units_and_raw_integers(self):
+        self.assertEqual(rb.parse_byte_size("512M"), 512 * 1024 * 1024)
+        self.assertEqual(rb.parse_byte_size("1G"), 1024**3)
+        self.assertEqual(rb.parse_byte_size("256MiB"), 256 * 1024 * 1024)
+        self.assertEqual(rb.parse_byte_size("4096"), 4096)
+        with self.assertRaises(ValueError):
+            rb.parse_byte_size("0")
+        with self.assertRaises(ValueError):
+            rb.parse_byte_size("512X")
+
+    def test_build_ooc_env_emits_pure_decimal_integers(self):
+        tmp = Path("/tmp/test-spill")
+
+        env_512m = rb.build_ooc_env("512M", tmp)
+        self.assertEqual(env_512m["TINYLAMB_MEMORY_LIMIT_BYTES"], str(1 << 30))
+        self.assertEqual(env_512m["TINYLAMB_QUERY_MEMORY_BYTES"], str(512 << 20))
+        self.assertEqual(env_512m["TINYLAMB_OP_MEMORY_BYTES"], str(64 << 20))
+        self.assertEqual(env_512m["TINYLAMB_TEMP_DIR"], str(tmp))
+        self.assertEqual(env_512m["TINYLAMB_TEMP"], str(tmp))
+
+        env_2g = rb.build_ooc_env("2G", tmp)
+        self.assertEqual(env_2g["TINYLAMB_MEMORY_LIMIT_BYTES"], str(2 << 30))
+        self.assertEqual(env_2g["TINYLAMB_QUERY_MEMORY_BYTES"], str(1 << 30))
+
+        env_always = rb.build_ooc_env("always-spill", tmp)
+        self.assertEqual(env_always["TINYLAMB_ALWAYS_SPILL"], "1")
+
+    def test_resolve_thread_schedule_clamps_and_deduplicates(self):
+        self.assertEqual(rb.resolve_thread_schedule([1, 4, 8, 16, 32], 12), [1, 4, 8, 12])
+        self.assertEqual(rb.resolve_thread_schedule([1, 4, 8, 16, 32], 32), [1, 4, 8, 16, 32])
+
+
+class OutputParsersTest(unittest.TestCase):
+    def test_parse_tpcds_output_handles_success_and_error(self):
+        sample = (
+            "load_seconds=1.25\n"
+            "TPCDS_PROFILE q1 12.5 ms plan=1.2 exec=11.3 rows=100\n"
+            "TPCDS_PROFILE q2 ERROR timeout exceeded\n"
+            "TPCDS_PROFILE q3 25.0 ms plan=2.0 exec=23.0 rows=42\n"
+            "TPCDS_TOTAL 37.5 ms failed=1\n"
+        )
+
+        parsed = rb.parse_tpcds_output(sample)
+
+        self.assertAlmostEqual(parsed["load_seconds"], 1.25)
+        self.assertFalse(parsed["complete"])
+        self.assertIsNone(parsed["total_s"])
+        self.assertAlmostEqual(parsed["partial_total_s"], 0.0375)
+        self.assertEqual(parsed["ok"], 2)
+        self.assertEqual(parsed["failed"], 1)
+        self.assertEqual(parsed["rows"], {"q1": 100, "q3": 42})
+        self.assertIsNone(parsed["per_q_ms"]["q2"])
+
+    def test_parse_tpcc_output(self):
+        sample = (
+            "tps=1234.567\n"
+            "sql_qps=24691.340\n"
+            "new_order_tpm=33000.000\n"
+            "engine_aborted_transactions=2\n"
+            "sql_path_gate=PASS\n"
+            "wait.wal.total_ms=14.250\n"
+            "wait.counter_deltas_valid=true\n"
+        )
+
+        parsed = rb.parse_tpcc_output(sample)
+
+        self.assertAlmostEqual(parsed["tps"], 1234.567)
+        self.assertEqual(parsed["engine_aborted_transactions"], 2)
+        self.assertEqual(parsed["sql_path_gate"], "PASS")
+        self.assertTrue(parsed["wait.counter_deltas_valid"])
+
+    def test_parse_ooc_measure_output(self):
+        sample = (
+            "Page (incl. RowPage shell)           |    328 B |     33554432 |    10.25 GiB | note\n"
+            "Startup RSS: 22.50 MiB\n"
+            "After 50k load: RSS=80.00 MiB, tracked_total=60.00 MiB "
+            "(storage=40.00 MiB, columnar=10.00 MiB, query=5.00 MiB, tx=5.00 MiB), unaccounted=20.00 MiB\n"
+            "Peak after query: RSS=95.50 MiB, total_peak=72.00 MiB, unaccounted=23.50 MiB\n"
+            "Post-commit EvictColdPagesForTest(0): status=0, ResidentBytes 40.00 -> 1.50 MiB, EvictedPageCount=512, RSS=45.00 MiB\n"
+        )
+
+        parsed = rb.parse_ooc_measure_output(sample)
+
+        self.assertEqual(parsed["sizeof_bytes"]["Page (incl. RowPage shell)"], 328)
+        self.assertAlmostEqual(parsed["startup_rss_mib"], 22.5)
+        self.assertAlmostEqual(parsed["after_load"]["unaccounted_mib"], 20.0)
+        self.assertAlmostEqual(parsed["after_query"]["rss_mib"], 95.5)
+        self.assertEqual(parsed["post_commit_evict"]["evicted_pages"], 512)
+
+    def test_parse_jit_output(self):
+        sample = (
+            "TPC-H Q6 (Filter+Sum)      | ForBp+Dict               |   12345 |  10.000 |   5.000 |   2.000 |  5.00x |  2.50x |   300.0 |  12.34 | 10/0/0/0\n"
+        )
+
+        rows = rb.parse_jit_output(sample)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "TPC-H Q6 (Filter+Sum)")
+        self.assertAlmostEqual(rows[0]["jit_ms"], 2.0)
+        self.assertAlmostEqual(rows[0]["vs_raw"], 5.0)
+
+
+class ComparisonAndCliTest(unittest.TestCase):
+    def test_compare_timing_maps_geomean_median_winrate_and_drop_best_1(self):
+        base = {"q1": 1000.0, "q2": 100.0, "q3": 100.0, "q4": 100.0}
+        cand = {"q1": 100.0, "q2": 50.0, "q3": 50.0, "q4": 200.0}
+
+        stats = rb.compare_timing_maps(base, cand)
+
+        self.assertTrue(stats["complete_common"])
+        self.assertEqual(stats["wins"], 3)
+        self.assertAlmostEqual(stats["win_rate"], 0.75)
+        self.assertAlmostEqual(stats["geomean_ratio"], (0.1 * 0.5 * 0.5 * 2.0) ** 0.25)
+        self.assertAlmostEqual(stats["median_ratio"], 0.5)
+        self.assertEqual(stats["best_query"]["query"], "q1")
+        self.assertAlmostEqual(stats["drop_best_1_sum_ratio"], 300.0 / 300.0)
+
+    def test_end_to_end_run_and_compare_with_mock_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+
+            # Fake tinylamb CLI binary (echoes deterministic result + EXPLAIN telemetry).
+            fake_cli = build_dir / "tinylamb"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sql = sys.stdin.read()\n"
+                "if 'EXPLAIN ANALYZE' in sql:\n"
+                "    print('Pipeline dop=4 spill_bytes=1048576 op_peak_bytes=4194304')\n"
+                "else:\n"
+                "    print('1 | 42')\n"
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            fake_ooc = build_dir / "tinylamb_ooc_baseline_measure"
+            fake_ooc.write_text(
+                f"#!{sys.executable}\n"
+                "print('Startup RSS: 10.00 MiB')\n"
+                "print('After 50k load: RSS=50.00 MiB, tracked_total=40.00 MiB "
+                "(storage=30.00 MiB, columnar=5.00 MiB, query=3.00 MiB, tx=2.00 MiB), unaccounted=10.00 MiB')\n"
+                "print('Peak after query: RSS=60.00 MiB, total_peak=48.00 MiB, unaccounted=12.00 MiB')\n"
+                "print('Post-commit EvictColdPagesForTest(0): status=0, ResidentBytes 30.00 -> 2.00 MiB, EvictedPageCount=100, RSS=32.00 MiB')\n"
+            )
+            fake_ooc.chmod(fake_ooc.stat().st_mode | stat.S_IXUSR)
+
+            out_a = root / "phase0.json"
+            out_b = root / "phase1.json"
+            diff_json = root / "diff.json"
+            diff_md = root / "diff.md"
+
+            rc_a = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "phase0",
+                "--lanes", "sql_micro,ooc_sql,ooc_measure",
+                "--threads", "1,4",
+                "--ooc-budgets", "512M",
+                "--quick",
+                "--out", str(out_a),
+            ])
+            self.assertEqual(rc_a, 0)
+            rc_b = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "phase1",
+                "--lanes", "sql_micro,ooc_sql,ooc_measure",
+                "--threads", "1,4",
+                "--ooc-budgets", "512M",
+                "--quick",
+                "--out", str(out_b),
+            ])
+            self.assertEqual(rc_b, 0)
+
+            rc_cmp = rb.main([
+                "compare",
+                str(out_a),
+                str(out_b),
+                "--json", str(diff_json),
+                "--markdown", str(diff_md),
+            ])
+            self.assertEqual(rc_cmp, 0)
+            diff = json.loads(diff_json.read_text())
+            self.assertIn("sql_micro", diff["lanes"])
+            self.assertIn("ooc_sql", diff["lanes"])
+            self.assertIn("ooc_measure", diff["lanes"])
+            md_text = diff_md.read_text()
+            self.assertIn("Geomean", md_text)
+            self.assertIn("Drop-Best-1", md_text)
+            self.assertIn("OOC Memory Footprint Audit", md_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

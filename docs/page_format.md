@@ -104,16 +104,23 @@ rejects older versions, including v2, per ADR 0011:
   `column_count`, `meta_dir_offset`, `meta_dir_length`, `meta_dir_crc32c`,
   and `hdr_crc32c`.
 - **Interleaved Column Data & Paged Directory Groups**: every up-to-128 block
-  batch writes column streams using `TlcsColumnEncoding` tags 0–13: active
+  batch writes column streams using `TlcsColumnEncoding` tags 0–16: active
   default writer tags `kNarrowDict` (1), `kFor` (2, all-NULL / fallback),
-  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); legacy/fallback
-  writer tags `kRawDouble` (3), `kVarChar` (4), `kTemporalText` (5),
-  `kVarCharFrontDict` (6), `kBitPackedFor` (7), `kXorDouble` (8),
-  `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and `kZstdNumeric` (11);
-  plus `kConstNull` (0), which the writer never emits (all-NULL INT64/DATE
-  blocks use `kFor` with `for_width = 0`) and is retained as a default
-  `ColumnMeta` sentinel and v3 reader-compatible tag. Each batch is followed by
-  an aligned `DirGroup` containing
+  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); additional adaptive
+  column codec tags `kAlpDouble` (14, ALP lossless floating-point compression
+  on FastLanes 1024-value tiles with sparse bit-exact exception patches,
+  `table/alp_compression.{hpp,cpp}`), `kOnPair16` (15, OnPair16 2-byte-token
+  dictionary string compression with 16-byte padded SIMD decode and O(1)
+  random access, `table/onpair16_compression.{hpp,cpp}`), and `kFastLanesFor`
+  (16, `"FLS4"` 1024-value 16-lane interleaved bit-packed FOR with per-vector
+  `int64` base and bit-width `0..32`, `table/fastlanes_for.{hpp,cpp}`);
+  legacy/fallback writer tags `kRawDouble` (3), `kVarChar` (4),
+  `kTemporalText` (5), `kVarCharFrontDict` (6), `kBitPackedFor` (7),
+  `kXorDouble` (8), `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and
+  `kZstdNumeric` (11); plus `kConstNull` (0), which the writer never emits
+  (all-NULL INT64/DATE blocks use `kFor` with `for_width = 0`) and is retained
+  as a default `ColumnMeta` sentinel and v3 reader-compatible tag. Each batch
+  is followed by an aligned `DirGroup` containing
   `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
   `has_any_null`, per-column `ColumnMeta`).

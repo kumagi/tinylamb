@@ -32,6 +32,13 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `--temp-min-age`, default `3600` seconds).
 - `bench_gate.py` — compares benchmark JSON/TSV against the
   `BenchmarkHistory.md` baseline section; exits 1 past threshold.
+- `roadmap_bench.py` — fast reproducible Phase 0–3 A/B benchmark harness
+  (`run` / `compare` / `list-lanes`) over built C++ binaries (`tinylamb`,
+  `tinylamb_tpcds_benchmark`, `tinylamb_tpcc_benchmark`,
+  `tinylamb_ooc_baseline_measure`, `tinylamb_expression_jit_benchmark`) for
+  1T–32T multicore scaling, OOC memory budgets (`512M`/`1G`/`always-spill`),
+  high-cardinality GROUP BY, multi-table JOIN, and OLTP; emits JSON and
+  Markdown tables with geomean, median, p90, win rate, and drop-best-1 metrics.
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).
