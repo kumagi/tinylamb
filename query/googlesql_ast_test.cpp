@@ -1703,6 +1703,31 @@ TEST(GooglesqlSessionRegistryTest,
   SetUdfSessionScope(0);
 }
 
+TEST(GooglesqlSessionRegistryTest,
+     SharedViewRegistryClearedAcrossThreadsDoesNotLeak) {
+  constexpr uint64_t kWorkerSession = 0x5E5510FFULL;
+  const size_t before = ActiveSharedViewRegistryCountForTest();
+
+  std::thread worker([&] {
+    SetUdfSessionScope(kWorkerSession);
+    ViewRegistry()["persisted_v"].source = "SELECT 1";
+    SetViewRegistryRegisteredStamp(42, 7);
+    EXPECT_TRUE(ViewRegistryRegisteredAt(42, 7));
+    SetUdfSessionScope(0);
+  });
+  worker.join();
+
+  EXPECT_EQ(ActiveSharedViewRegistryCountForTest(), before + 1);
+
+  SetUdfSessionScope(kWorkerSession);
+  EXPECT_NE(FindViewRegistry(), nullptr);
+  ClearSessionRegistries();
+  EXPECT_EQ(FindViewRegistry(), nullptr);
+  SetUdfSessionScope(0);
+
+  EXPECT_EQ(ActiveSharedViewRegistryCountForTest(), before);
+}
+
 TEST(GoogleSqlAstTest,
      ParsesCreateTableWithColumnsAndAsSelectAndColumnCollate) {
   if (!GoogleSqlFrontend::Available()) {

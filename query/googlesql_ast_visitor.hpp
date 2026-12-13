@@ -48,14 +48,28 @@ struct StoredViewDefinition {
   bool is_temp{false};
 };
 
-// Session-scoped (thread-local) view registry.
-// CREATE VIEW registers here immediately; SqlEngine re-registers persisted
-// definitions on demand so views survive a restart.  Declared here because
-// the engine seeds it in Prepare before the visitor runs.
+// Session-scoped view registry.
+// Named sessions (UdfSessionScope() != 0, e.g. PostgresServer client ids) live
+// in a process-shared, sharded-mutex session registry so disconnect cleanup on
+// the event-loop thread reliably releases entries populated on worker threads.
+// Default scope 0 stays thread-local for standalone CLI and multi-threaded
+// tests. CREATE VIEW registers here immediately; SqlEngine re-registers
+// persisted definitions on demand so views survive a restart.
 std::unordered_map<std::string, StoredViewDefinition>& ViewRegistry();
 // Read-only lookup for the current session's view registry; returns nullptr
 // without inserting an empty outer-map entry if the session has none.
 const std::unordered_map<std::string, StoredViewDefinition>* FindViewRegistry();
+// Registration-epoch stamp helpers bound to the current session's view
+// registry entry (avoiding per-thread single-slot thrashing and stale stamps
+// after ClearSessionRegistries).
+bool ViewRegistryRegisteredAt(uint64_t catalog_instance_id, uint64_t epoch);
+void SetViewRegistryRegisteredStamp(uint64_t catalog_instance_id,
+                                    uint64_t epoch);
+void ClearViewRegistryRegisteredStamp();
+void EraseViewRegistryIfEmpty();
+// Diagnostic for tests verifying that disconnected sessions do not leak
+// shared view-registry entries across worker threads.
+size_t ActiveSharedViewRegistryCountForTest();
 // True when the current session scope has any thread-local TEMP views, UDFs,
 // or session constant expressions that must not leak through shared caches.
 bool HasSessionLocalDefinitions();

@@ -427,11 +427,11 @@ bool IsColumnCertifiedUniqueNotNull(const Table& table, slot_t col_idx,
     return false;
   }
   // LayoutGeneration() and the LS store built below describe the *current*
-  // table state. A read-write transaction with an empty write set can still
-  // hold a snapshot older than a committed row mutation; that snapshot may
-  // see historical rows the current-state proof never examined, so its
-  // uniqueness cannot be certified from this generation.
-  if (!ctx.txn_.IsReadOnly() && ctx.txn_.RequiresHistoricalRead()) {
+  // table state. Any transaction (including a read-only transaction) whose
+  // snapshot is older than a committed row mutation may see historical rows
+  // the current-state proof never examined, so its uniqueness cannot be
+  // certified from this generation.
+  if (ctx.txn_.RequiresHistoricalRead()) {
     return false;
   }
   const uint64_t generation = table.LayoutGeneration();
@@ -3777,7 +3777,7 @@ std::optional<CertifiedInt64ColBounds> QueryCertifiedInt64Bounds(
   if (!ctx.txn_.IsReadOnly() && !ctx.txn_.WriteSetEmpty()) {
     return std::nullopt;
   }
-  if (!ctx.txn_.IsReadOnly() && ctx.txn_.RequiresHistoricalRead()) {
+  if (ctx.txn_.RequiresHistoricalRead()) {
     return std::nullopt;
   }
   const uint64_t generation = table.LayoutGeneration();

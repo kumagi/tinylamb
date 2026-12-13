@@ -4524,10 +4524,13 @@ bool ColumnIsPrimaryKey(const GroupingRelation& relation,
 }
 
 struct RuntimeUniqueColCacheKey {
-  // Key by the shared TableIncarnation rather than a per-lookup Table* wrapper;
-  // combined with layout_gen (seeded with a 2^32 per-incarnation stride), a
-  // dropped/recreated table can never collide with a stale entry.
-  const TableIncarnation* incarnation_ptr{nullptr};
+  // Key by monotonic catalog/table identity and layout generation rather than
+  // a raw TableIncarnation* pointer (which is vulnerable to ABA reuse after
+  // DROP/CREATE or Database teardown). Each cache entry additionally retains a
+  // std::weak_ptr<TableIncarnation> so entries from retired incarnations can
+  // never match even if numeric fields were ever reused.
+  uint64_t catalog_instance_id{0};
+  uint64_t table_incarnation{0};
   page_id_t first_pid{0};
   uint64_t layout_gen{0};
   slot_t col_slot{0};
@@ -4536,14 +4539,19 @@ struct RuntimeUniqueColCacheKey {
 
 struct RuntimeUniqueColCacheKeyHash {
   size_t operator()(const RuntimeUniqueColCacheKey& k) const noexcept {
-    auto h = reinterpret_cast<uintptr_t>(
-        k.incarnation_ptr);  // NOLINT(modernize-use-auto)
-    h ^= k.layout_gen * 0x9e3779b97f4a7c15ULL;
+    uint64_t h = k.catalog_instance_id * 0x9e3779b97f4a7c15ULL;
+    h ^= k.table_incarnation * 0xbf58476d1ce4e5b9ULL;
+    h ^= k.layout_gen * 0x94d049bb133111ebULL;
     h ^= (static_cast<uint64_t>(k.first_pid) << 16U) |
          static_cast<uint64_t>(k.col_slot);
     h = (h ^ (h >> 30U)) * 0xbf58476d1ce4e5b9ULL;
     return static_cast<size_t>(h ^ (h >> 31U));
   }
+};
+
+struct RuntimeUniqueColCacheEntry {
+  std::weak_ptr<TableIncarnation> incarnation;
+  RuntimeUniqueColInfo info;
 };
 
 // Runtime-verifies on the current transaction snapshot that
@@ -4585,23 +4593,35 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   // it, and the two critical sections are disjoint scopes rather than nested,
   // so there is no second mutex and no lock-order cycle here.
   static std::mutex cache_mu;
-  static std::unordered_map<RuntimeUniqueColCacheKey, RuntimeUniqueColInfo,
+  static std::unordered_map<RuntimeUniqueColCacheKey,
+                            RuntimeUniqueColCacheEntry,
                             RuntimeUniqueColCacheKeyHash>
       cache;
+  const std::shared_ptr<TableIncarnation>& inc_state = tbl->IncarnationState();
+  // Never read or populate the shared current-head cache on a historical
+  // snapshot (including read-only historical transactions): LayoutGeneration()
+  // and backing columnar synopses reflect the latest committed head, not an
+  // older MVCC snapshot.
   const bool clean_snapshot =
-      tbl->LayoutGeneration() != 0 && !tbl->RowsRewrittenInPlace() &&
-      !ctx.txn_.HasAnyPageVersionChains() &&
-      (ctx.txn_.IsReadOnly() ||
-       (ctx.txn_.WriteSetEmpty() && !ctx.txn_.RequiresHistoricalRead()));
-  const RuntimeUniqueColCacheKey ckey{
-      .incarnation_ptr = tbl->IncarnationState().get(),
-      .first_pid = tbl->FirstPageId(),
-      .layout_gen = tbl->LayoutGeneration(),
-      .col_slot = slot};
+      inc_state != nullptr && tbl->LayoutGeneration() != 0 &&
+      !tbl->RowsRewrittenInPlace() && !ctx.txn_.HasAnyPageVersionChains() &&
+      !ctx.txn_.RequiresHistoricalRead() &&
+      (ctx.txn_.IsReadOnly() || ctx.txn_.WriteSetEmpty());
+  const uint64_t catalog_id =
+      ctx.GetCatalog() != nullptr ? ctx.GetCatalog()->CatalogInstanceId() : 0;
+  const RuntimeUniqueColCacheKey ckey{.catalog_instance_id = catalog_id,
+                                      .table_incarnation = tbl->Incarnation(),
+                                      .first_pid = tbl->FirstPageId(),
+                                      .layout_gen = tbl->LayoutGeneration(),
+                                      .col_slot = slot};
   if (clean_snapshot) {
     std::scoped_lock lk(cache_mu);
     if (auto it = cache.find(ckey); it != cache.end()) {
-      return it->second;
+      if (auto live = it->second.incarnation.lock();
+          live != nullptr && live == inc_state) {
+        return it->second.info;
+      }
+      cache.erase(it);
     }
   }
   const auto remember_and_return =
@@ -4609,9 +4629,15 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     if (clean_snapshot) {
       std::scoped_lock lk(cache_mu);
       if (cache.size() >= 4096) {
-        cache.clear();
+        std::erase_if(cache, [](const auto& kv) {
+          return kv.second.incarnation.expired();
+        });
+        if (cache.size() >= 4096) {
+          cache.clear();
+        }
       }
-      cache[ckey] = res;
+      cache[ckey] =
+          RuntimeUniqueColCacheEntry{.incarnation = inc_state, .info = res};
     }
     return res;
   };
@@ -4696,6 +4722,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   SelectSource psrc;
   psrc.table = table_name;
   probe.SetSources({std::move(psrc)});
+  probe.SetLimit(kMaxRuntimeUniqueRows + 1);
   probe.SetSelectList({NamedExpression(
       "__c", ColumnValueExp(ColumnName("", col_meta.Name().name)))});
   StatusOr<relational_detail::Relation> rel_or =

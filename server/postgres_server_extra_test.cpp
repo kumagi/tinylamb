@@ -32,6 +32,7 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "gtest/gtest.h"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
@@ -6401,6 +6402,180 @@ TEST(PostgresServerExtraTest, ListenAndRunCanRestartAfterRequestStop) {
     }
   }
 
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
+TEST(PostgresServerExtraTest, SuspendedPortalBufferEnforcesPerConnectionCap) {
+  const std::string overflow_path = "postgres_floor_ovf_" + RandomString();
+  {
+    PostgresServerOptions overflow_opts;
+    overflow_opts.port = 0;
+    overflow_opts.read_worker_threads = 0;
+    overflow_opts.max_connections =
+        std::numeric_limits<size_t>::max() / 1024U + 1U;
+    PostgresServer bad_server(overflow_path, overflow_opts);
+    std::string listen_err;
+    EXPECT_FALSE(bad_server.Listen(&listen_err));
+    EXPECT_FALSE(listen_err.empty());
+  }
+  if (auto db = Database::Create(overflow_path); db.HasValue()) {
+    db.Value()->DeleteAll();
+  }
+
+  const std::string path = "postgres_portal_cap_" + RandomString();
+  const size_t tx_before = ProcessMemoryBudget::Global().TxUsed();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 0;
+    options.max_suspended_portal_buffer_bytes = 128U << 10;  // 128 KiB per conn
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread server_thread([&] {
+      std::string run_err;
+      EXPECT_EQ(server.Run(&run_err), 0) << run_err;
+    });
+
+    const int fd = ConnectClient(server.BoundPort());
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(SendAll(
+        fd, QueryMessage("CREATE TABLE big_p (id INT64, pad STRING);")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+    const std::string pad(1024, 'x');
+    std::string ins = "INSERT INTO big_p VALUES ";
+    for (int i = 0; i < 64; ++i) {
+      if (i > 0) {
+        ins += ", ";
+      }
+      ins += "(" + std::to_string(i) + ", '" + pad + "')";
+    }
+    ins += ";";
+    ASSERT_TRUE(SendAll(fd, QueryMessage(ins)));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+
+    ASSERT_TRUE(SendAll(fd, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'T');
+
+    auto make_frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(4 + body.size()));
+      out += body;
+      return out;
+    };
+
+    std::string parse_body;
+    parse_body.append("s_big", 6);
+    const std::string q = "SELECT id, pad FROM big_p ORDER BY id";
+    parse_body.append(q.c_str(), q.size() + 1);
+    pgwire::AppendUint16(&parse_body, 0);
+    ASSERT_TRUE(SendAll(fd, make_frame('P', parse_body) + make_frame('S', {})));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'T');
+
+    bool saw_suspended = false;
+    bool saw_oom_53200 = false;
+    size_t tx_while_suspended = tx_before;
+    for (int p = 0; p < 8; ++p) {
+      const std::string pname = "p_cap_" + std::to_string(p);
+      std::string bind_body;
+      bind_body.append(pname.c_str(), pname.size() + 1);
+      bind_body.append("s_big", 6);
+      pgwire::AppendUint16(&bind_body, 0);
+      pgwire::AppendUint16(&bind_body, 0);
+      pgwire::AppendUint16(&bind_body, 0);
+
+      std::string exec_body;
+      exec_body.append(pname.c_str(), pname.size() + 1);
+      pgwire::AppendUint32(&exec_body, 1);
+
+      ASSERT_TRUE(SendAll(fd, make_frame('B', bind_body) +
+                                  make_frame('E', exec_body) +
+                                  make_frame('S', {})));
+      const std::string reply = ReadUntilReady(fd);
+      if (reply.find("53200") != std::string::npos) {
+        saw_oom_53200 = true;
+        break;
+      }
+      if (reply.find(std::string("s\x00\x00\x00\x04", 5)) !=
+          std::string::npos) {
+        saw_suspended = true;
+        tx_while_suspended = std::max(tx_while_suspended,
+                                      ProcessMemoryBudget::Global().TxUsed());
+      }
+    }
+
+    EXPECT_TRUE(saw_suspended);
+    EXPECT_GT(tx_while_suspended, tx_before);
+    EXPECT_TRUE(saw_oom_53200);
+
+    ASSERT_TRUE(SendAll(fd, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+    close(fd);
+
+    server.RequestStop();
+    server_thread.join();
+  }
+
+  EXPECT_EQ(ProcessMemoryBudget::Global().TxUsed(), tx_before);
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
+TEST(PostgresServerExtraTest,
+     WorkerOffloadedConnectionsDoNotLeakViewRegistries) {
+  const std::string path = "postgres_view_leak_" + RandomString();
+  const size_t before = ActiveSharedViewRegistryCountForTest();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 4;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread server_thread([&] {
+      std::string run_err;
+      EXPECT_EQ(server.Run(&run_err), 0) << run_err;
+    });
+
+    {
+      const int setup_fd = ConnectClient(server.BoundPort());
+      ASSERT_GE(setup_fd, 0);
+      ASSERT_TRUE(
+          SendAll(setup_fd, QueryMessage("CREATE TABLE vt (id INT64);")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup_fd)), 'I');
+      ASSERT_TRUE(
+          SendAll(setup_fd, QueryMessage("INSERT INTO vt VALUES (1), (2);")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup_fd)), 'I');
+      ASSERT_TRUE(
+          SendAll(setup_fd,
+                  QueryMessage("CREATE VIEW v_shared AS SELECT id FROM vt;")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup_fd)), 'I');
+      close(setup_fd);
+    }
+
+    for (int i = 0; i < 24; ++i) {
+      const int fd = ConnectClient(server.BoundPort());
+      ASSERT_GE(fd, 0);
+      ASSERT_TRUE(SendAll(fd, QueryMessage("SELECT COUNT(*) FROM v_shared;")));
+      const std::string reply = ReadUntilReady(fd);
+      ASSERT_EQ(ReadyForQueryStatus(reply), 'I');
+      EXPECT_NE(reply.find(pgwire::DataRow(Row({Value(int64_t{2})}))),
+                std::string::npos)
+          << reply;
+      close(fd);
+    }
+
+    server.RequestStop();
+    server_thread.join();
+  }
+
+  EXPECT_EQ(ActiveSharedViewRegistryCountForTest(), before);
   auto database = Database::Create(path).MoveValue();
   if (database != nullptr) {
     database->DeleteAll();

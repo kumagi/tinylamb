@@ -2830,5 +2830,149 @@ TEST_F(SelectRewritesTest, FlattenDerivedSourceRewritesOuterDistinctOn) {
                                     Row({Value(2), Value(3)})}));
 }
 
+TEST_F(SelectRewritesTest, DropCreateTableDoesNotHitStaleUniqueNonNullCache) {
+  ASSERT_EQ(ctx_->PreCommit(), Status::kSuccess);
+  auto exec_committed = [&](const std::string& sql) {
+    TransactionContext tx = db_->BeginContext();
+    auto res = engine_->Execute(tx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << ": " << engine_->LastError();
+    res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  };
+  exec_committed("CREATE TABLE fact_aba (fk INT64, v INT64);");
+  exec_committed("INSERT INTO fact_aba VALUES (1, 10), (2, 20);");
+
+  const std::string join_sql =
+      "SELECT SUM(f.v) FROM fact_aba f JOIN dim_aba d ON f.fk = d.id";
+  for (int iter = 0; iter < 16; ++iter) {
+    exec_committed("CREATE TABLE dim_aba (id INT64, tag INT64);");
+    exec_committed("INSERT INTO dim_aba VALUES (1, 1), (2, 2);");
+    {
+      TransactionContext tx = db_->BeginContext();
+      auto res = engine_->Execute(tx, join_sql);
+      ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+      const auto rows = res.Value().Collect();
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(rows[0][0], Value(int64_t{30}));
+      ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+    }
+    exec_committed("DROP TABLE dim_aba;");
+
+    exec_committed("CREATE TABLE dim_aba (id INT64, tag INT64);");
+    exec_committed("INSERT INTO dim_aba VALUES (1, 1), (1, 2), (2, 3);");
+    {
+      TransactionContext tx = db_->BeginContext();
+      auto res = engine_->Execute(tx, join_sql);
+      ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+      const auto rows = res.Value().Collect();
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(rows[0][0], Value(int64_t{40}))
+          << "ABA cache hit at iter=" << iter;
+      ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+    }
+    exec_committed("DROP TABLE dim_aba;");
+  }
+
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+}
+
+TEST_F(SelectRewritesTest,
+       ReadOnlyHistoricalSnapshotDoesNotUseCurrentHeadUniqueCache) {
+  ASSERT_EQ(ctx_->PreCommit(), Status::kSuccess);
+  auto exec_committed = [&](const std::string& sql) {
+    TransactionContext tx = db_->BeginContext();
+    auto res = engine_->Execute(tx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << ": " << engine_->LastError();
+    res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  };
+  exec_committed("CREATE TABLE fact_hist (fk INT64, v INT64);");
+  exec_committed("CREATE TABLE dim_hist (id INT64, tag INT64);");
+  exec_committed("INSERT INTO fact_hist VALUES (1, 10), (2, 20);");
+  exec_committed("INSERT INTO dim_hist VALUES (1, 1), (1, 2), (2, 3);");
+
+  TransactionContext historical_ro = db_->BeginReadOnlyContext();
+  exec_committed("DELETE FROM dim_hist WHERE id = 1 AND tag = 2;");
+
+  const std::string join_sql =
+      "SELECT SUM(f.v) FROM fact_hist f JOIN dim_hist d ON f.fk = d.id";
+  {
+    TransactionContext latest = db_->BeginReadOnlyContext();
+    auto res = engine_->Execute(latest, join_sql);
+    ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+    const auto rows = res.Value().Collect();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{30}));
+    ASSERT_EQ(latest.PreCommit(), Status::kSuccess);
+  }
+
+  auto hist_res = engine_->Execute(historical_ro, join_sql);
+  ASSERT_TRUE(hist_res.HasValue()) << engine_->LastError();
+  const auto hist_rows = hist_res.Value().Collect();
+  ASSERT_EQ(hist_rows.size(), 1U);
+  EXPECT_EQ(hist_rows[0][0], Value(int64_t{40}));
+  ASSERT_EQ(historical_ro.PreCommit(), Status::kSuccess);
+
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+}
+
+TEST_F(SelectRewritesTest, SharedGroupedCteDistinctProbeHandlesHighAndLowNdv) {
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE cte_dim (dk INT64, grp INT64);")
+          .HasValue());
+  ASSERT_TRUE(
+      engine_->Execute(*ctx_, "CREATE TABLE cte_fact (dk INT64, amt INT64);")
+          .HasValue());
+  std::string dim_ins = "INSERT INTO cte_dim VALUES ";
+  std::string fact_ins = "INSERT INTO cte_fact VALUES ";
+  for (int i = 1; i <= 200; ++i) {
+    if (i > 1) {
+      dim_ins += ", ";
+      fact_ins += ", ";
+    }
+    dim_ins +=
+        "(" + std::to_string(i) + ", " + std::to_string(i <= 4 ? 1 : 2) + ")";
+    fact_ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+  }
+  auto r1 = engine_->Execute(*ctx_, dim_ins);
+  ASSERT_TRUE(r1.HasValue());
+  r1.Value().Drain();
+  auto r2 = engine_->Execute(*ctx_, fact_ins);
+  ASSERT_TRUE(r2.HasValue());
+  r2.Value().Drain();
+
+  const std::string low_ndv_sql =
+      "WITH agg AS (SELECT dk, SUM(amt) AS s FROM cte_fact GROUP BY dk) "
+      "SELECT COUNT(*), SUM(a1.s) "
+      "FROM agg a1 JOIN cte_dim d1 ON a1.dk = d1.dk "
+      "JOIN agg a2 ON a1.dk = a2.dk "
+      "JOIN cte_dim d2 ON a2.dk = d2.dk "
+      "WHERE d1.grp = 1 AND d2.grp = 1";
+  const std::string high_ndv_sql =
+      "WITH agg AS (SELECT dk, SUM(amt) AS s FROM cte_fact GROUP BY dk) "
+      "SELECT COUNT(*), SUM(a1.s) "
+      "FROM agg a1 JOIN cte_dim d1 ON a1.dk = d1.dk "
+      "JOIN agg a2 ON a1.dk = a2.dk "
+      "JOIN cte_dim d2 ON a2.dk = d2.dk "
+      "WHERE d1.grp = 2 AND d2.grp = 2";
+
+  auto low_res = engine_->Execute(*ctx_, low_ndv_sql);
+  auto high_res = engine_->Execute(*ctx_, high_ndv_sql);
+
+  ASSERT_TRUE(low_res.HasValue()) << engine_->LastError();
+  const auto low_rows = low_res.Value().Collect();
+  ASSERT_EQ(low_rows.size(), 1U);
+  EXPECT_EQ(low_rows[0][0], Value(int64_t{4}));
+  EXPECT_EQ(low_rows[0][1], Value(int64_t{10}));
+
+  ASSERT_TRUE(high_res.HasValue()) << engine_->LastError();
+  const auto high_rows = high_res.Value().Collect();
+  ASSERT_EQ(high_rows.size(), 1U);
+  EXPECT_EQ(high_rows[0][0], Value(int64_t{196}));
+  EXPECT_EQ(high_rows[0][1], Value(int64_t{20090}));
+}
+
 }  // namespace
 }  // namespace tinylamb

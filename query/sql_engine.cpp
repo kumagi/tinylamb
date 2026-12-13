@@ -270,39 +270,66 @@ void QueryResult::Dump(std::ostream& output, int indent) const {
 }
 
 Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
+  const uint64_t db_id = database_->CatalogInstanceId();
   const uint64_t epoch = database_->SchemaEpoch();
-  // ViewRegistry() is thread_local and keyed by UdfSessionScope(), so
-  // "already registered at this epoch" must also key on session_scope:
-  // otherwise switching sessions on the same event-loop thread hits the fast
-  // path and leaves the new session's ViewRegistry() empty. Registration state
-  // deliberately does NOT key on the SqlEngine instance -- see T485 below.
-  struct RegisteredState {
-    const Database* database{nullptr};
+  // Fast-path cache for databases that have zero persisted catalog views at
+  // (db_id, epoch): avoids both catalog listing and creating an empty
+  // per-session view map on worker threads.
+  struct EmptyCatalogStamp {
+    uint64_t db_id{0};
     uint64_t epoch{0};
-    uint64_t session_scope{0};
+    bool valid{false};
   };
-  static thread_local RegisteredState registered;
-  const uint64_t session_scope = UdfSessionScope();
+  static thread_local EmptyCatalogStamp empty_catalog;
   const bool catalog_clean =
       !ctx.txn_.IsCatalogDirty() &&
       ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp();
-  // T485: registration identity is (database, epoch, session_scope). The old
-  // key also required `engine == this` plus a per-instance epoch, so callers
-  // that construct a fresh SqlEngine wrapper per statement missed the fast
-  // path and re-discovered (catalog scan + parse) every view, every statement.
-  // Never hit the cached registration when this transaction has uncommitted
+  // Never hit a cached registration when this transaction has uncommitted
   // catalog writes or an older snapshot than the latest catalog commit.
-  if (catalog_clean && registered.database == database_ &&
-      registered.epoch == epoch && registered.session_scope == session_scope) {
-    return Status::kSuccess;
+  if (catalog_clean) {
+    if (empty_catalog.valid && empty_catalog.db_id == db_id &&
+        empty_catalog.epoch == epoch) {
+      const auto* existing = FindViewRegistry();
+      if (existing == nullptr ||
+          std::ranges::all_of(
+              *existing, [](const auto& kv) { return kv.second.is_temp; })) {
+        return Status::kSuccess;
+      }
+    }
+    if (ViewRegistryRegisteredAt(db_id, epoch)) {
+      return Status::kSuccess;
+    }
   }
-  // Clear the stamp before mutating the thread-local ViewRegistry(): a dirty
-  // or old-snapshot transaction will populate transaction-local view bodies
-  // here, so a subsequent clean transaction on the same thread must not hit a
-  // stale stamp at the unchanged epoch.
-  registered = RegisteredState{};
+  // Clear the stamp before mutating the session's ViewRegistry(): a dirty or
+  // old-snapshot transaction will populate transaction-local view bodies here,
+  // so a subsequent clean transaction in the same session must not hit a stale
+  // stamp at the unchanged epoch.
+  ClearViewRegistryRegisteredStamp();
+  if (empty_catalog.valid && empty_catalog.db_id == db_id &&
+      empty_catalog.epoch == epoch && !catalog_clean) {
+    empty_catalog = EmptyCatalogStamp{};
+  }
   ASSIGN_OR_RETURN(std::vector<std::string>, names,
                    database_->ListViewDefinitions(ctx));
+  if (names.empty()) {
+    if (FindViewRegistry() != nullptr) {
+      auto& registry = ViewRegistry();
+      for (auto it = registry.begin(); it != registry.end();) {
+        it = it->second.is_temp ? std::next(it) : registry.erase(it);
+      }
+      EraseViewRegistryIfEmpty();
+    }
+    if (catalog_clean) {
+      empty_catalog =
+          EmptyCatalogStamp{.db_id = db_id, .epoch = epoch, .valid = true};
+      SetViewRegistryRegisteredStamp(db_id, epoch);
+    }
+    return Status::kSuccess;
+  }
+  if (empty_catalog.valid && empty_catalog.db_id == db_id &&
+      empty_catalog.epoch == epoch) {
+    empty_catalog = EmptyCatalogStamp{};
+  }
   auto& registry = ViewRegistry();
   {
     // Forget views whose durable definition is gone (DROP VIEW elsewhere);
@@ -373,11 +400,9 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   // the epoch. Successful individual definitions may already be registered.
   // T485: a txn with buffered catalog writes sees a TRANSACTION-LOCAL view
   // that a later Abort can undo; stamping from it would freeze that
-  // temporary state (shared per-thread stamp, T485) -- re-discover next
-  // time instead.
+  // temporary state -- re-discover next time instead.
   if (complete && catalog_clean) {
-    registered = RegisteredState{
-        .database = database_, .epoch = epoch, .session_scope = session_scope};
+    SetViewRegistryRegisteredStamp(db_id, epoch);
   }
   return Status::kSuccess;
 }
@@ -7529,10 +7554,21 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   if (multi_relation && has_aggregate && !has_table_sample) {
     return emit_relational();
   }
+  const auto& budget = ProcessMemoryBudget::Global();
+  const auto per_split_plan_opt_in = []() -> bool {
+    const char* env =
+        ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_PER_SPLIT_PLAN");
+    if (env == nullptr || env[0] == '\0' || std::string_view(env) == "0" ||
+        std::string_view(env) == "false") {
+      return false;
+    }
+    return relational_detail::IsPerSplitPlanEnabled();
+  };
   if (select->Sources().size() >= 3 && !has_table_sample &&
+      budget.OpMemoryOverrideBytes() == 0 && !budget.AlwaysSpillEnabled() &&
       relational_detail::IsSplitJoinEnabled() &&
       (relational_detail::HasCyclicTriangleInStatement(*select) ||
-       (relational_detail::IsPerSplitPlanEnabled() &&
+       (per_split_plan_opt_in() &&
         relational_detail::HasThreeWayChainInStatement(*select) &&
         // For a tiny dimension a single pipeline hash build can filter
         // the entire chain without materializing and partitioning it.
@@ -7550,7 +7586,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // Large filtered floating-point aggregates use that same path even when
   // the optional column cache is cold or evicted. Cache residency must not
   // choose a persistent row-decoding plan for later warm executions.
-  const auto& budget = ProcessMemoryBudget::Global();
   const auto is_star_column = [](const Expression& expr) {
     return expr && expr->Type() == TypeTag::kColumnValue &&
            expr->AsColumnValue().GetColumnName().name == "*";

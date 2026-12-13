@@ -40,6 +40,11 @@ struct PostgresServerOptions {
   // all connections).
   size_t max_prepared_statements{1024};
   size_t max_portals{1024};
+  // Per-connection byte cap across all suspended Extended Query portals
+  // (charged against ProcessMemoryBudget's kTx pool). Prevents a single
+  // connection from accumulating unbounded memory across many PortalSuspended
+  // cursors; zero disables prefetch buffering beyond the active batch.
+  size_t max_suspended_portal_buffer_bytes{static_cast<size_t>(64U << 20)};
   // Truncate a torn/unparsable WAL tail to its intact prefix at boot instead
   // of treating the corruption as fatal (see RecoveryManager).
   bool force_recovery{false};

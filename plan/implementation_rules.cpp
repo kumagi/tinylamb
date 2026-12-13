@@ -185,7 +185,7 @@ struct Range {
     // (ExcShim) with a NULL bound and planning aborts with
     // "Different type cannot be compared." on e.g. `WHERE a > NULL`.
     if (value.IsNull() || value.IsCaseInsensitive() ||
-        value.type == ValueType::kArray) {
+        value.type == ValueType::kArray || value.type == ValueType::kStruct) {
       return;
     }
     switch (operation) {
@@ -326,7 +326,8 @@ std::optional<Value> IndexBoundConstantForColumn(const Column& col,
                                                  const Value& constant) {
   if (constant.IsNull() || constant.type != col.Type() ||
       constant.IsUnsigned() != col.IsUnsigned() ||
-      col.Type() == ValueType::kArray) {
+      col.Type() == ValueType::kArray || col.Type() == ValueType::kStruct ||
+      col.IsVector()) {
     return std::nullopt;
   }
   if (col.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
@@ -2125,11 +2126,142 @@ double JoinCardinality(
     estimate = std::min(cross, cross * std::max(backoff, min_key));
   }
   // LpBound / CorrBound (SIGMOD 2025/2026): cap the join cardinality estimate
-  // with the tightest per-key Holder-inequality upper bound across all equality
-  // keys: min(L1_L * Linf_R, Linf_L * L1_R, L2_L * L2_R) + null_pairs.
-  static const bool kLpBoundEnabled =
-      platform::GetEnv("TINYLAMB_DISABLE_LPBOUND") == nullptr;
-  if (kLpBoundEnabled && !equalities.empty()) {
+  // with sound per-key Holder-inequality upper bounds across equality keys:
+  // min(L1_L * Linf_R, Linf_L * L1_R, L2_L * L2_R) + null_pairs.
+  const auto env_disabled = [](const char* name) noexcept {
+    const char* raw = ::tinylamb::platform::GetEnv(name);
+    return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0" &&
+           std::string_view(raw) != "false";
+  };
+  if (!env_disabled("TINYLAMB_DISABLE_LPBOUND") && !equalities.empty()) {
+    struct LpSubtreeShape {
+      bool unexpanded{false};
+      bool filtered{false};
+    };
+    const auto analyze_subtree = [](const Plan& root) -> LpSubtreeShape {
+      LpSubtreeShape shape{};
+      Plan cur = root;
+      while (cur != nullptr) {
+        if (dynamic_cast<const FullScanPlan*>(cur.get()) != nullptr ||
+            dynamic_cast<const IndexScanPlan*>(cur.get()) != nullptr ||
+            dynamic_cast<const IndexOnlyScanPlan*>(cur.get()) != nullptr ||
+            dynamic_cast<const BitmapScanPlan*>(cur.get()) != nullptr ||
+            dynamic_cast<const MultiIndexCoveringScanPlan*>(cur.get()) !=
+                nullptr) {
+          if (dynamic_cast<const FullScanPlan*>(cur.get()) == nullptr) {
+            shape.filtered = true;
+          }
+          shape.unexpanded = true;
+          return shape;
+        }
+        if (const auto* sel = dynamic_cast<const SelectionPlan*>(cur.get())) {
+          shape.filtered = true;
+          cur = sel->Src();
+        } else if (const auto* proj =
+                       dynamic_cast<const ProjectionPlan*>(cur.get())) {
+          cur = proj->GetSource();
+        } else if (const auto* ren =
+                       dynamic_cast<const RelationRenamePlan*>(cur.get())) {
+          cur = ren->GetSource();
+        } else if (const auto* lim =
+                       dynamic_cast<const LimitPlan*>(cur.get())) {
+          shape.filtered = true;
+          cur = lim->Src();
+        } else if (const auto* sort =
+                       dynamic_cast<const SortPlan*>(cur.get())) {
+          cur = sort->Child();
+        } else if (const auto* inc_sort =
+                       dynamic_cast<const IncrementalSortPlan*>(cur.get())) {
+          cur = inc_sort->Child();
+        } else if (const auto* topn =
+                       dynamic_cast<const TopNPlan*>(cur.get())) {
+          shape.filtered = true;
+          cur = topn->Child();
+        } else if (const auto* dist =
+                       dynamic_cast<const DistinctPlan*>(cur.get())) {
+          shape.filtered = true;
+          cur = dist->Child();
+        } else if (const auto* sdist =
+                       dynamic_cast<const SortDistinctPlan*>(cur.get())) {
+          shape.filtered = true;
+          cur = sdist->Child();
+        } else {
+          // Joins, UNNEST, APPLY, UNION, etc. can amplify per-key degrees
+          // arbitrarily beyond average scale factors.
+          return LpSubtreeShape{.unexpanded = false, .filtered = true};
+        }
+      }
+      return LpSubtreeShape{.unexpanded = false, .filtered = true};
+    };
+    const auto sound_linf_upper = [](const ColumnStats& col, double eff_l1,
+                                     const LpSubtreeShape& shape,
+                                     double scale) -> double {
+      if (!shape.unexpanded || scale > 1.0 + 1e-9 || eff_l1 <= 0.0) {
+        return 0.0;
+      }
+      const double linf = col.DegreeLinfNorm();
+      if (linf > 0.0) {
+        return std::min(linf, eff_l1);
+      }
+      if (!shape.filtered && scale >= 1.0 - 1e-9 && col.NonNullCount() > 0 &&
+          col.Distinct() >= col.NonNullCount()) {
+        return std::min(1.0, eff_l1);
+      }
+      return 0.0;
+    };
+    const auto sound_l2_upper = [](const ColumnStats& col, double eff_l1,
+                                   const LpSubtreeShape& shape,
+                                   double scale) -> double {
+      if (!shape.unexpanded || scale > 1.0 + 1e-9 || eff_l1 <= 0.0) {
+        return 0.0;
+      }
+      // If Linf <= 1, every key in the (possibly filtered) scan has frequency
+      // at most 1, so ||d||_2 <= sqrt(||d||_1) holds exactly.
+      const double linf = col.DegreeLinfNorm();
+      if (linf > 0.0 && linf <= 1.0 + 1e-9) {
+        return std::sqrt(eff_l1);
+      }
+      // TableStatistics::ScaleCardinality and ColumnStats::operator*= shrink
+      // degree_l2_norm_ linearly by multiplier, which is not a valid upper
+      // bound when a correlated predicate preserves a hot key. Skip L2 on
+      // filtered inputs and rely on the monotone Linf upper bound instead.
+      if (shape.filtered || scale < 1.0 - 1e-9) {
+        return 0.0;
+      }
+      if (col.NonNullCount() > 0 && col.Distinct() >= col.NonNullCount()) {
+        return std::sqrt(eff_l1);
+      }
+      // ColumnStats::DegreeL2Norm() falls back to a uniform distribution over
+      // remaining mass (a Cauchy-Schwarz LOWER bound) when degree_l2_norm_ was
+      // not persisted across reopen. Compute a sound majorization upper bound
+      // from MCVs (remaining mass bounded above by min_mcv per non-MCV value).
+      const auto& mcvs = col.MostCommonValues();
+      if (mcvs.empty()) {
+        return 0.0;
+      }
+      double sum_sq = 0.0;
+      auto rem_mass = static_cast<double>(col.NonNullCount());
+      double min_mcv = std::numeric_limits<double>::infinity();
+      for (const ValueFrequency& vf : mcvs) {
+        const double c = std::min(rem_mass, static_cast<double>(vf.count));
+        if (c <= 0.0) {
+          continue;
+        }
+        sum_sq += c * c;
+        rem_mass -= c;
+        min_mcv = std::min(min_mcv, c);
+      }
+      if (rem_mass > 0.0) {
+        if (!std::isfinite(min_mcv)) {
+          return 0.0;
+        }
+        sum_sq += rem_mass * min_mcv;
+      }
+      const double mcv_upper_l2 = std::sqrt(sum_sq);
+      return std::min(std::max(col.DegreeL2Norm(), mcv_upper_l2), eff_l1);
+    };
+    const LpSubtreeShape left_shape = analyze_subtree(left.plan);
+    const LpSubtreeShape right_shape = analyze_subtree(right.plan);
     double lp_upper = cross;
     for (size_t key = 0; key < equalities.size(); ++key) {
       const auto& [left_column, right_column] = equalities[key];
@@ -2147,42 +2279,37 @@ double JoinCardinality(
         if (l.Unmeasured() || r.Unmeasured()) {
           continue;
         }
-        const auto l_tot = static_cast<double>(l.NonNullCount() + l.NullCount());
-        const auto r_tot = static_cast<double>(r.NonNullCount() + r.NullCount());
+        const auto l_tot =
+            static_cast<double>(l.NonNullCount() + l.NullCount());
+        const auto r_tot =
+            static_cast<double>(r.NonNullCount() + r.NullCount());
         if (l_tot <= 0.0 || r_tot <= 0.0) {
           continue;
         }
         const double l_scale = left.estimated_rows / l_tot;
         const double r_scale = right.estimated_rows / r_tot;
-        const double eff_l1_l =
-            static_cast<double>(l.NonNullCount()) * l_scale;
-        const double eff_l1_r =
-            static_cast<double>(r.NonNullCount()) * r_scale;
+        const double eff_l1_l = static_cast<double>(l.NonNullCount()) * l_scale;
+        const double eff_l1_r = static_cast<double>(r.NonNullCount()) * r_scale;
         const double null_pairs =
-            matches_null
-                ? (static_cast<double>(l.NullCount()) * l_scale) *
-                      (static_cast<double>(r.NullCount()) * r_scale)
-                : 0.0;
+            matches_null ? (static_cast<double>(l.NullCount()) * l_scale) *
+                               (static_cast<double>(r.NullCount()) * r_scale)
+                         : 0.0;
         double key_bound = eff_l1_l * eff_l1_r;
-        const double linf_l = l.DegreeLinfNorm();
-        const double linf_r = r.DegreeLinfNorm();
-        const double l2_l = l.DegreeL2Norm();
-        const double l2_r = r.DegreeL2Norm();
-        if (linf_r > 0.0) {
-          const double eff_linf_r =
-              std::min(linf_r * std::max(1.0, r_scale), eff_l1_r);
+        const double eff_linf_l =
+            sound_linf_upper(l, eff_l1_l, left_shape, l_scale);
+        const double eff_linf_r =
+            sound_linf_upper(r, eff_l1_r, right_shape, r_scale);
+        const double eff_l2_l =
+            sound_l2_upper(l, eff_l1_l, left_shape, l_scale);
+        const double eff_l2_r =
+            sound_l2_upper(r, eff_l1_r, right_shape, r_scale);
+        if (eff_linf_r > 0.0) {
           key_bound = std::min(key_bound, eff_l1_l * eff_linf_r);
         }
-        if (linf_l > 0.0) {
-          const double eff_linf_l =
-              std::min(linf_l * std::max(1.0, l_scale), eff_l1_l);
+        if (eff_linf_l > 0.0) {
           key_bound = std::min(key_bound, eff_linf_l * eff_l1_r);
         }
-        if (l2_l > 0.0 && l2_r > 0.0) {
-          const double eff_l2_l =
-              std::min(l2_l * std::max(1.0, l_scale), eff_l1_l);
-          const double eff_l2_r =
-              std::min(l2_r * std::max(1.0, r_scale), eff_l1_r);
+        if (eff_l2_l > 0.0 && eff_l2_r > 0.0) {
           key_bound = std::min(key_bound, eff_l2_l * eff_l2_r);
         }
         lp_upper = std::min(lp_upper, key_bound + null_pairs);

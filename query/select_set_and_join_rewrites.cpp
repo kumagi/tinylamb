@@ -5329,37 +5329,43 @@ bool PushSharedGroupedCteKeyRestrictions(SelectStatement* outer,
                 dquery.SetSources({std::move(dscan)});
                 dquery.SetWhereClause(CombineConjuncts(dim_local_preds));
                 dquery.SetDistinct(true);
+                // Bound distinct probe to 129 rows so high-cardinality columns
+                // never materialize all distinct values only to fail the <= 128
+                // threshold below.
+                dquery.SetLimit(129);
                 dquery.SetSelectList({NamedExpression(
                     "__dk",
                     ColumnValueExp(ColumnName(dalias, matched_dim_col)))});
                 StatusOr<relational_detail::Relation> drel_or =
                     relational_detail::ExecuteQuery(ctx, dquery, nullptr, {},
                                                     nullptr, false);
-                bool materialized_ok = true;
-                if (drel_or.HasValue() && drel_or.Value().HasColumnarOnly()) {
-                  materialized_ok = drel_or.Value().EnsureRowsMaterialized() ==
-                                    Status::kSuccess;
-                }
-                if (materialized_ok && drel_or.HasValue() &&
-                    !drel_or.Value().HasSpill() &&
+                if (drel_or.HasValue() && !drel_or.Value().HasSpill() &&
                     drel_or.Value().TotalRows() > 0 &&
                     drel_or.Value().TotalRows() <= 128) {
-                  std::vector<Value> extracted;
-                  bool ext_ok = true;
-                  for (const Row& r : drel_or.Value().InMemoryRows()) {
-                    if (r.Count() != 1 || r[0].IsNull()) {
-                      continue;
-                    }
-                    if (!IsSafeDisjointTagValue(r[0]) ||
-                        (!extracted.empty() &&
-                         r[0].type != extracted.front().type)) {
-                      ext_ok = false;
-                      break;
-                    }
-                    extracted.push_back(r[0]);
+                  bool materialized_ok = true;
+                  if (drel_or.Value().HasColumnarOnly()) {
+                    materialized_ok =
+                        drel_or.Value().EnsureRowsMaterialized() ==
+                        Status::kSuccess;
                   }
-                  if (ext_ok && !extracted.empty()) {
-                    site_vals = std::move(extracted);
+                  if (materialized_ok && !drel_or.Value().HasSpill()) {
+                    std::vector<Value> extracted;
+                    bool ext_ok = true;
+                    for (const Row& r : drel_or.Value().InMemoryRows()) {
+                      if (r.Count() != 1 || r[0].IsNull()) {
+                        continue;
+                      }
+                      if (!IsSafeDisjointTagValue(r[0]) ||
+                          (!extracted.empty() &&
+                           r[0].type != extracted.front().type)) {
+                        ext_ok = false;
+                        break;
+                      }
+                      extracted.push_back(r[0]);
+                    }
+                    if (ext_ok && !extracted.empty()) {
+                      site_vals = std::move(extracted);
+                    }
                   }
                 }
               }
