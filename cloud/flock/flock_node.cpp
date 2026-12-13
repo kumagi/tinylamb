@@ -4,14 +4,15 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <map>
 #include <optional>
-#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
 #include "cloud/flock/catalog_worker.hpp"
 #include "cloud/flock/flock_planner.hpp"
 #include "cloud/flock/flock_proto_util.hpp"
+#include "common/log_message.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/relational.hpp"
 #include "query/sql_engine.hpp"
@@ -38,16 +39,19 @@ void CopyCounters(const ExchangeCounters& c, proto::ExecutionStats* s) {
   s->set_peer_bytes_received(c.peer_bytes_received);
 }
 
-void AddCountOrSum(int64_t& sum, int64_t value) {
+Status AddCountOrSum(int64_t& sum, int64_t value) {
   if (__builtin_add_overflow(sum, value, &sum)) {
-    throw std::overflow_error("INT64 aggregate overflow");
+    return StatusError(StatusCode::kIsInfinity, "INT64 aggregate overflow");
   }
+  return Status::kSuccess;
 }
 
-void RequireColumns(const Row& row, size_t count) {
+Status RequireColumns(const Row& row, size_t count) {
   if (row.Count() < count) {
-    throw std::runtime_error("Flock row has too few columns");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Flock row has too few columns");
   }
+  return Status::kSuccess;
 }
 
 std::string ValueKeyString(const Value& v) {
@@ -60,63 +64,100 @@ std::string ValueKeyString(const Value& v) {
   if (v.type == ValueType::kVarChar) {
     return "S:" + std::string(v.AsStringView());
   }
-  return "O:" + v.AsString();
+  return "O:" + std::to_string(static_cast<int>(v.type)) + ":" + v.AsString();
 }
 
 }  // namespace
 
+FlockNodeService::NodeState FlockNodeService::SnapshotState() {
+  std::scoped_lock lk(state_mu_);
+  return NodeState{
+      .rank = rank_,
+      .world_size = world_size_,
+      .db = db_,
+      .exchange = exchange_,
+  };
+}
+
 grpc::Status FlockNodeService::LoadDatabase(
-    grpc::ServerContext* /*context*/,
-    const proto::LoadDatabaseRequest* request,
+    grpc::ServerContext* /*context*/, const proto::LoadDatabaseRequest* request,
     proto::LoadDatabaseResponse* response) {
-  try {
-    std::scoped_lock lk(state_mu_);
-    db_.reset();
-    rank_ = request->rank();
-    world_size_ = std::max<uint32_t>(1, request->world_size());
+  std::shared_ptr<FlockExchange> prev_exchange;
+  const Status status = [&]() -> Status {
+    const uint32_t rank = request->rank();
+    const uint32_t world_size = std::max<uint32_t>(1, request->world_size());
+    {
+      std::scoped_lock lk(state_mu_);
+      prev_exchange = std::move(exchange_);
+      db_.reset();
+    }
+    if (prev_exchange) {
+      prev_exchange->Shutdown();
+      prev_exchange.reset();
+    }
     if (!request->source_db_prefix().empty()) {
       std::vector<std::string> shard_tables(request->shard_tables().begin(),
                                             request->shard_tables().end());
       std::vector<std::pair<std::string, std::string>> key_shards;
+      key_shards.reserve(static_cast<size_t>(request->key_shards_size()));
       for (const auto& ks : request->key_shards()) {
         key_shards.emplace_back(ks.table(), ks.key_column());
       }
-      FlockPlanner::BuildShardedDatabase(request->source_db_prefix(),
-                                         request->db_prefix(), rank_,
-                                         world_size_, shard_tables, key_shards);
+      RETURN_IF_FAIL(FlockPlanner::BuildShardedDatabase(
+          request->source_db_prefix(), request->db_prefix(), rank, world_size,
+          shard_tables, key_shards));
     }
-    db_ = Take(Database::Create(request->db_prefix()));
-    exchange_ = std::make_unique<FlockExchange>(rank_, world_size_);
+    ASSIGN_OR_RETURN(std::unique_ptr<Database>, opened,
+                     Database::Create(request->db_prefix()));
+    std::shared_ptr<Database> shared_db(std::move(opened));
+    auto shared_exchange = std::make_shared<FlockExchange>(rank, world_size);
 
-    auto metas = InspectDatabaseMeta(*db_);
+    ASSIGN_OR_RETURN(std::vector<proto::TableMeta>, metas,
+                     InspectDatabaseMeta(*shared_db));
+    {
+      std::scoped_lock lk(state_mu_);
+      rank_ = rank;
+      world_size_ = world_size;
+      db_ = std::move(shared_db);
+      exchange_ = std::move(shared_exchange);
+    }
     for (auto& m : metas) {
       *response->add_tables() = std::move(m);
     }
-    response->set_ok(true);
-    response->set_rank(rank_);
-  } catch (const std::exception& e) {
+    response->set_rank(rank);
+    return Status::kSuccess;
+  }();
+  if (!status.ok()) {
     response->set_ok(false);
-    response->set_error(e.what());
+    response->set_error(ToString(status));
+    return grpc::Status::OK;
   }
+  response->set_ok(true);
   return grpc::Status::OK;
 }
 
 grpc::Status FlockNodeService::SetTopology(
     grpc::ServerContext* /*context*/, const proto::SetTopologyRequest* request,
     proto::SetTopologyResponse* response) {
-  try {
+  std::shared_ptr<FlockExchange> exchange;
+  {
     std::scoped_lock lk(state_mu_);
-    if (!exchange_) {
-      throw std::runtime_error("LoadDatabase must be called before SetTopology");
-    }
-    std::vector<std::string> endpoints(request->endpoints().begin(),
-                                       request->endpoints().end());
-    exchange_->SetTopology(endpoints);
-    response->set_ok(true);
-  } catch (const std::exception& e) {
-    response->set_ok(false);
-    response->set_error(e.what());
+    exchange = exchange_;
   }
+  if (!exchange) {
+    response->set_ok(false);
+    response->set_error("LoadDatabase must be called before SetTopology");
+    return grpc::Status::OK;
+  }
+  std::vector<std::string> endpoints(request->endpoints().begin(),
+                                     request->endpoints().end());
+  const Status status = exchange->SetTopology(endpoints);
+  if (!status.ok()) {
+    response->set_ok(false);
+    response->set_error(ToString(status));
+    return grpc::Status::OK;
+  }
+  response->set_ok(true);
   return grpc::Status::OK;
 }
 
@@ -124,24 +165,50 @@ grpc::Status FlockNodeService::ExchangeStream(
     grpc::ServerContext* /*context*/,
     grpc::ServerReader<proto::ExchangePacket>* reader,
     proto::ExchangeAck* response) {
-  try {
-    proto::ExchangePacket pkt;
-    uint64_t count = 0;
-    while (reader->Read(&pkt)) {
-      if (!exchange_) {
-        response->set_ok(false);
-        response->set_error("exchange not initialized");
-        return grpc::Status::OK;
-      }
-      exchange_->OnIncomingPacket(pkt);
-      ++count;
-    }
-    response->set_ok(true);
-    response->set_received_packets(count);
-  } catch (const std::exception& e) {
-    response->set_ok(false);
-    response->set_error(e.what());
+  std::shared_ptr<FlockExchange> exchange;
+  {
+    std::scoped_lock lk(state_mu_);
+    exchange = exchange_;
   }
+  if (!exchange) {
+    response->set_ok(false);
+    response->set_error("exchange not initialized");
+    return grpc::Status::OK;
+  }
+
+  proto::ExchangePacket pkt;
+  uint64_t count = 0;
+  bool has_stream = false;
+  uint64_t attempt = 0;
+  std::string channel;
+  bool saw_end = false;
+  while (reader->Read(&pkt)) {
+    if (!has_stream) {
+      has_stream = true;
+      attempt = pkt.attempt();
+      channel = pkt.channel();
+    }
+    if (pkt.is_end()) {
+      saw_end = true;
+    }
+    const Status st = exchange->OnIncomingPacket(std::move(pkt));
+    if (!st.ok()) {
+      exchange->FailBox(attempt, channel, ToString(st));
+      response->set_ok(false);
+      response->set_error(ToString(st));
+      return grpc::Status::OK;
+    }
+    ++count;
+  }
+  if (has_stream && !saw_end) {
+    const std::string err = "peer exchange stream closed before end marker";
+    exchange->FailBox(attempt, channel, err);
+    response->set_ok(false);
+    response->set_error(err);
+    return grpc::Status::OK;
+  }
+  response->set_ok(true);
+  response->set_received_packets(count);
   return grpc::Status::OK;
 }
 
@@ -149,59 +216,78 @@ grpc::Status FlockNodeService::Shutdown(grpc::ServerContext* /*context*/,
                                         const proto::ShutdownRequest* /*req*/,
                                         proto::ShutdownResponse* response) {
   response->set_ok(true);
-  if (shutdown_cb_) {
-    std::thread([cb = shutdown_cb_]() { cb(); }).detach();
+  std::function<void()> cb;
+  {
+    std::scoped_lock lk(state_mu_);
+    cb = shutdown_cb_;
+  }
+  if (cb) {
+    cb();
   }
   return grpc::Status::OK;
 }
 
-std::vector<Row> FlockNodeService::RunReduceOnRelation(
-    const std::string& reduce_sql,
+StatusOr<std::vector<Row>> FlockNodeService::RunReduceOnRelation(
+    Database& db, const std::string& reduce_sql,
     std::shared_ptr<relational_detail::Relation> input) {
-  auto select = FlockPlanner::ParseSelect(reduce_sql);
-  auto ctx = db_->BeginReadOnlyContext();
+  ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, select,
+                   FlockPlanner::ParseSelect(reduce_sql));
+  auto ctx = db.BeginReadOnlyContext();
   RelationalExecutor exec(ctx, select, "tlflock_exchange", std::move(input));
   std::vector<Row> out;
   Row row;
   while (exec.Next(&row)) {
     out.push_back(std::move(row));
   }
-  Check(exec.GetStatus());
-  Check(ctx.PreCommit());
+  RETURN_IF_FAIL(exec.GetStatus());
+  RETURN_IF_FAIL(ctx.PreCommit());
   return out;
 }
 
-void FlockNodeService::ExecuteGatherPlan(uint64_t attempt,
-                                         const proto::QueryPlan& plan,
-                                         std::vector<Row>* out_rows,
-                                         proto::ExecutionStats* stats) {
+Status FlockNodeService::ExecuteGatherPlan(const NodeState& state,
+                                           uint64_t attempt,
+                                           const proto::QueryPlan& plan,
+                                           std::vector<Row>* out_rows,
+                                           proto::ExecutionStats* stats) {
   const auto t0 = Clock::now();
   auto rel = std::make_shared<relational_detail::Relation>();
-  if (rank_ == 0) {
-    rel->schema = BuildExchangeSchema(*db_, plan.fields());
+  if (state.rank == 0) {
+    ASSIGN_OR_RETURN(Schema, ex_schema,
+                     BuildExchangeSchema(*state.db, plan.fields()));
+    rel->schema = std::move(ex_schema);
   }
 
-  auto ctx = db_->BeginReadOnlyContext();
-  SqlEngine engine(*db_);
-  auto result = Take(engine.Execute(ctx, plan.map_sql()));
+  auto ctx = state.db->BeginReadOnlyContext();
+  SqlEngine engine(*state.db);
+  ASSIGN_OR_RETURN(QueryResult, result, engine.Execute(ctx, plan.map_sql()));
 
   const auto t_ex = Clock::now();
-  ExchangeCounters counters = exchange_->GatherBlocks(
-      attempt, "gather",
-      [&](Row& row) -> bool { return result.Next(&row); },
-      [&](Row&& row) {
-        rel->AddRow(std::move(row));
-        Check(rel->GetStatus());
-      });
-  Check(result.GetStatus());
-  Check(ctx.PreCommit());
+  ASSIGN_OR_RETURN(ExchangeCounters, counters,
+                   state.exchange->GatherBlocks(
+                       attempt, "gather",
+                       [&](Row& row) -> StatusOr<bool> {
+                         if (result.Next(&row)) {
+                           return true;
+                         }
+                         RETURN_IF_FAIL(result.GetStatus());
+                         return false;
+                       },
+                       [&](Row&& row) -> Status {
+                         rel->AddRow(std::move(row));
+                         return rel->GetStatus();
+                       }));
+  RETURN_IF_FAIL(result.GetStatus());
+  RETURN_IF_FAIL(ctx.PreCommit());
   const uint64_t ex_us = ElapsedUs(t_ex);
 
   uint64_t finish_us = 0;
-  if (rank_ == 0) {
+  if (state.rank == 0) {
     const auto t_fin = Clock::now();
-    Check(rel->FinishSpill());
-    *out_rows = RunReduceOnRelation(plan.reduce_sql(), std::move(rel));
+    RETURN_IF_FAIL(rel->FinishSpill());
+    ASSIGN_OR_RETURN(
+        std::vector<Row>, reduced,
+        RunReduceOnRelation(*state.db, plan.reduce_sql(), std::move(rel)));
+    *out_rows = std::move(reduced);
     finish_us = ElapsedUs(t_fin);
   }
   CopyCounters(counters, stats);
@@ -210,50 +296,62 @@ void FlockNodeService::ExecuteGatherPlan(uint64_t attempt,
   stats->set_finish_us(finish_us);
   stats->set_total_us(ElapsedUs(t0));
   stats->set_effective_strategy(plan.strategy());
+  return Status::kSuccess;
 }
 
-void FlockNodeService::ExecuteHashShuffleTopK(uint64_t attempt,
-                                              const proto::QueryPlan& plan,
-                                              std::vector<Row>* out_rows,
-                                              proto::ExecutionStats* stats) {
+Status FlockNodeService::ExecuteHashShuffleTopK(const NodeState& state,
+                                                uint64_t attempt,
+                                                const proto::QueryPlan& plan,
+                                                std::vector<Row>* out_rows,
+                                                proto::ExecutionStats* stats) {
   const auto t0 = Clock::now();
   auto rel = std::make_shared<relational_detail::Relation>();
-  rel->schema = BuildExchangeSchema(*db_, plan.fields());
+  ASSIGN_OR_RETURN(Schema, ex_schema,
+                   BuildExchangeSchema(*state.db, plan.fields()));
+  rel->schema = std::move(ex_schema);
 
-  auto ctx = db_->BeginReadOnlyContext();
-  SqlEngine engine(*db_);
-  auto result = Take(engine.Execute(ctx, plan.map_sql()));
+  auto ctx = state.db->BeginReadOnlyContext();
+  SqlEngine engine(*state.db);
+  ASSIGN_OR_RETURN(QueryResult, result, engine.Execute(ctx, plan.map_sql()));
 
   const auto t_ex = Clock::now();
-  ExchangeCounters counters = exchange_->ScatterBlocksByKey(
-      attempt, "group_shuffle", 0,
-      [&](Row& row) -> bool { return result.Next(&row); },
-      [&](Row&& row) {
-        rel->AddRow(std::move(row));
-        Check(rel->GetStatus());
-      });
-  Check(result.GetStatus());
-  Check(ctx.PreCommit());
+  ASSIGN_OR_RETURN(ExchangeCounters, counters,
+                   state.exchange->ScatterBlocksByKey(
+                       attempt, "group_shuffle", 0,
+                       [&](Row& row) -> StatusOr<bool> {
+                         if (result.Next(&row)) {
+                           return true;
+                         }
+                         RETURN_IF_FAIL(result.GetStatus());
+                         return false;
+                       },
+                       [&](Row&& row) -> Status {
+                         rel->AddRow(std::move(row));
+                         return rel->GetStatus();
+                       }));
+  RETURN_IF_FAIL(result.GetStatus());
+  RETURN_IF_FAIL(ctx.PreCommit());
   const uint64_t ex_us = ElapsedUs(t_ex);
 
   const auto t_fin = Clock::now();
-  Check(rel->FinishSpill());
-  std::vector<Row> local_top =
-      RunReduceOnRelation(plan.reduce_sql(), std::move(rel));
+  RETURN_IF_FAIL(rel->FinishSpill());
+  ASSIGN_OR_RETURN(
+      std::vector<Row>, local_top,
+      RunReduceOnRelation(*state.db, plan.reduce_sql(), std::move(rel)));
 
   ExchangeCounters gather_c;
-  std::vector<Row> gathered =
-      exchange_->GatherRows(attempt, "group_winners", local_top, &gather_c);
+  ASSIGN_OR_RETURN(std::vector<Row>, gathered,
+                   state.exchange->GatherRows(attempt, "group_winners",
+                                              local_top, &gather_c));
   counters.Add(gather_c);
 
-  if (rank_ == 0) {
+  if (state.rank == 0) {
     for (const Row& winner : gathered) {
-      RequireColumns(winner, 2);
+      RETURN_IF_FAIL(RequireColumns(winner, 2));
     }
-    std::sort(gathered.begin(), gathered.end(),
-              [](const Row& a, const Row& b) {
-                return a[1].AsInt64() > b[1].AsInt64();
-              });
+    std::sort(gathered.begin(), gathered.end(), [](const Row& a, const Row& b) {
+      return a[1].AsInt64() > b[1].AsInt64();
+    });
     const size_t limit = plan.group_shuffle_limit();
     if (gathered.size() > limit) {
       gathered.resize(limit);
@@ -265,23 +363,24 @@ void FlockNodeService::ExecuteHashShuffleTopK(uint64_t attempt,
   stats->set_finish_us(ElapsedUs(t_fin));
   stats->set_total_us(ElapsedUs(t0));
   stats->set_effective_strategy("hash-shuffle-top-k");
+  return Status::kSuccess;
 }
 
-void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
-                                                 const proto::QueryPlan& plan,
-                                                 std::vector<Row>* out_rows,
-                                                 proto::ExecutionStats* stats) {
+Status FlockNodeService::ExecuteCountThresholdTopK(
+    const NodeState& state, uint64_t attempt, const proto::QueryPlan& plan,
+    std::vector<Row>* out_rows, proto::ExecutionStats* stats) {
   const auto t0 = Clock::now();
   const uint32_t limit = plan.count_threshold_limit();
 
   if (limit == 0) {
-    throw std::invalid_argument("count_threshold_limit must be positive");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "count_threshold_limit must be positive");
   }
 
   // Execute local grouped count once into memory.
-  auto ctx = db_->BeginReadOnlyContext();
-  SqlEngine engine(*db_);
-  auto result = Take(engine.Execute(ctx, plan.map_sql()));
+  auto ctx = state.db->BeginReadOnlyContext();
+  SqlEngine engine(*state.db);
+  ASSIGN_OR_RETURN(QueryResult, result, engine.Execute(ctx, plan.map_sql()));
   struct Entry {
     Value key;
     std::string key_id;
@@ -289,18 +388,16 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
   };
   std::vector<Entry> local_entries;
   std::unordered_map<std::string, int64_t> local_map;
-  std::unordered_map<std::string, Value> key_values;
   Row row;
   while (result.Next(&row)) {
-    RequireColumns(row, 2);
+    RETURN_IF_FAIL(RequireColumns(row, 2));
     const int64_t cnt = row[1].AsInt64();
     std::string kid = ValueKeyString(row[0]);
     local_map[kid] = cnt;
-    key_values[kid] = row[0];
     local_entries.push_back({row[0], std::move(kid), cnt});
   }
-  Check(result.GetStatus());
-  Check(ctx.PreCommit());
+  RETURN_IF_FAIL(result.GetStatus());
+  RETURN_IF_FAIL(ctx.PreCommit());
   const uint64_t map_us = ElapsedUs(t0);
 
   std::sort(local_entries.begin(), local_entries.end(),
@@ -311,16 +408,18 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
   ExchangeCounters counters;
   const auto t_ex = Clock::now();
   // Round 1: Broadcast local kth bound.
-  std::vector<Row> kth_rows = exchange_->BroadcastRows(
-      attempt, "threshold_kth", {Row({Value(local_kth)})}, &counters);
+  ASSIGN_OR_RETURN(
+      std::vector<Row>, kth_rows,
+      state.exchange->BroadcastRows(attempt, "threshold_kth",
+                                    {Row({Value(local_kth)})}, &counters));
   int64_t max_kth = 0;
   for (const auto& r : kth_rows) {
-    RequireColumns(r, 1);
+    RETURN_IF_FAIL(RequireColumns(r, 1));
     max_kth = std::max(max_kth, r[0].AsInt64());
   }
   const int64_t cutoff = std::max<int64_t>(
-      1, (max_kth / world_size_) +
-             static_cast<int64_t>(max_kth % world_size_ != 0));
+      1, (max_kth / state.world_size) +
+             static_cast<int64_t>(max_kth % state.world_size != 0));
 
   // Round 2: Broadcast candidate keys with local count >= cutoff.
   std::vector<Row> local_cands;
@@ -330,13 +429,14 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
     }
     local_cands.push_back(Row({e.key}));
   }
-  std::vector<Row> all_cands = exchange_->BroadcastRows(
-      attempt, "threshold_cands", local_cands, &counters);
+  ASSIGN_OR_RETURN(std::vector<Row>, all_cands,
+                   state.exchange->BroadcastRows(attempt, "threshold_cands",
+                                                 local_cands, &counters));
 
   // Deduplicate candidate keys in identical deterministic order on all ranks.
   std::map<std::string, Value> unique_cands;
   for (const auto& r : all_cands) {
-    RequireColumns(r, 1);
+    RETURN_IF_FAIL(RequireColumns(r, 1));
     unique_cands.emplace(ValueKeyString(r[0]), r[0]);
   }
 
@@ -344,35 +444,42 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
     // Fallback to full gather when too many candidate keys qualify.
     stats->set_count_fallback(true);
     auto rel = std::make_shared<relational_detail::Relation>();
-    if (rank_ == 0) {
-      rel->schema = BuildExchangeSchema(*db_, plan.fields());
+    if (state.rank == 0) {
+      ASSIGN_OR_RETURN(Schema, ex_schema,
+                       BuildExchangeSchema(*state.db, plan.fields()));
+      rel->schema = std::move(ex_schema);
     }
     size_t idx = 0;
-    ExchangeCounters fb = exchange_->GatherBlocks(
-        attempt, "threshold_fallback",
-        [&](Row& out) -> bool {
-          if (idx >= local_entries.size()) {
-            return false;
-          }
-          out = Row({local_entries[idx].key, Value(local_entries[idx].count)});
-          ++idx;
-          return true;
-        },
-        [&](Row&& gathered_row) {
-          rel->AddRow(std::move(gathered_row));
-          Check(rel->GetStatus());
-        });
+    ASSIGN_OR_RETURN(ExchangeCounters, fb,
+                     state.exchange->GatherBlocks(
+                         attempt, "threshold_fallback",
+                         [&](Row& out) -> StatusOr<bool> {
+                           if (idx >= local_entries.size()) {
+                             return false;
+                           }
+                           out = Row({local_entries[idx].key,
+                                      Value(local_entries[idx].count)});
+                           ++idx;
+                           return true;
+                         },
+                         [&](Row&& gathered_row) -> Status {
+                           rel->AddRow(std::move(gathered_row));
+                           return rel->GetStatus();
+                         }));
     counters.Add(fb);
-    if (rank_ == 0) {
-      Check(rel->FinishSpill());
-      *out_rows = RunReduceOnRelation(plan.reduce_sql(), std::move(rel));
+    if (state.rank == 0) {
+      RETURN_IF_FAIL(rel->FinishSpill());
+      ASSIGN_OR_RETURN(
+          std::vector<Row>, reduced,
+          RunReduceOnRelation(*state.db, plan.reduce_sql(), std::move(rel)));
+      *out_rows = std::move(reduced);
     }
     CopyCounters(counters, stats);
     stats->set_map_us(map_us);
     stats->set_exchange_us(ElapsedUs(t_ex));
     stats->set_total_us(ElapsedUs(t0));
     stats->set_effective_strategy("count-threshold-gather-fallback");
-    return;
+    return Status::kSuccess;
   }
 
   // Round 3: Gather exact local counts for all candidate keys to rank 0.
@@ -382,19 +489,21 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
     auto it = local_map.find(kid);
     exact_vec.emplace_back(it != local_map.end() ? it->second : int64_t{0});
   }
-  std::vector<Row> gathered = exchange_->GatherRows(
-      attempt, "threshold_exact", {Row(std::move(exact_vec))}, &counters);
+  ASSIGN_OR_RETURN(
+      std::vector<Row>, gathered,
+      state.exchange->GatherRows(attempt, "threshold_exact",
+                                 {Row(std::move(exact_vec))}, &counters));
 
   const auto t_fin = Clock::now();
-  if (rank_ == 0) {
+  if (state.rank == 0) {
     std::vector<std::pair<Value, int64_t>> totals;
     totals.reserve(unique_cands.size());
     size_t col = 0;
     for (const auto& [_, val] : unique_cands) {
       int64_t sum = 0;
       for (const auto& r : gathered) {
-        RequireColumns(r, col + 1);
-        AddCountOrSum(sum, r[col].AsInt64());
+        RETURN_IF_FAIL(RequireColumns(r, col + 1));
+        RETURN_IF_FAIL(AddCountOrSum(sum, r[col].AsInt64()));
       }
       totals.emplace_back(val, sum);
       ++col;
@@ -415,58 +524,70 @@ void FlockNodeService::ExecuteCountThresholdTopK(uint64_t attempt,
   stats->set_finish_us(ElapsedUs(t_fin));
   stats->set_total_us(ElapsedUs(t0));
   stats->set_effective_strategy("count-threshold-top-k");
+  return Status::kSuccess;
 }
 
-void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
-                                         const proto::QueryPlan& plan,
-                                         std::vector<Row>* out_rows,
-                                         proto::ExecutionStats* stats) {
+Status FlockNodeService::ExecuteShardsJoin(const NodeState& state,
+                                           uint64_t attempt,
+                                           const proto::QueryPlan& plan,
+                                           std::vector<Row>* out_rows,
+                                           proto::ExecutionStats* stats) {
   const auto t0 = Clock::now();
   const auto& jp = plan.join_plan();
   const bool is_broadcast = (jp.strategy() == "broadcast");
 
-  // Phase 1: Exchange build side and construct in-memory hash table on key col 0.
+  // Share one read-only snapshot across build and probe phases.
+  auto ctx = state.db->BeginReadOnlyContext();
+  SqlEngine engine(*state.db);
+
+  // Phase 1: Exchange build side and construct in-memory hash table on key col
+  // 0.
   std::unordered_map<std::string, std::vector<Row>> build_ht;
-  auto ingest_build_row = [&](Row&& r) {
-    RequireColumns(r, 1);
+  auto ingest_build_row = [&](Row&& r) -> Status {
+    RETURN_IF_FAIL(RequireColumns(r, 1));
     if (r[0].IsNull()) {
-      return;
+      return Status::kSuccess;
     }
     build_ht[ValueKeyString(r[0])].push_back(std::move(r));
+    return Status::kSuccess;
   };
 
   ExchangeCounters counters;
   {
-    auto ctx = db_->BeginReadOnlyContext();
-    SqlEngine engine(*db_);
-    auto res = Take(engine.Execute(ctx, jp.build_sql()));
-    auto producer = [&](Row& r) -> bool { return res.Next(&r); };
-    ExchangeCounters c =
+    ASSIGN_OR_RETURN(QueryResult, res, engine.Execute(ctx, jp.build_sql()));
+    auto producer = [&](Row& r) -> StatusOr<bool> {
+      if (res.Next(&r)) {
+        return true;
+      }
+      RETURN_IF_FAIL(res.GetStatus());
+      return false;
+    };
+    ASSIGN_OR_RETURN(
+        ExchangeCounters, c,
         is_broadcast
-            ? exchange_->BroadcastBlocks(attempt, "join_build", producer,
-                                         ingest_build_row)
-            : exchange_->ScatterBlocksByKey(attempt, "join_build", 0, producer,
-                                            ingest_build_row);
-    Check(res.GetStatus());
-    Check(ctx.PreCommit());
+            ? state.exchange->BroadcastBlocks(attempt, "join_build", producer,
+                                              ingest_build_row)
+            : state.exchange->ScatterBlocksByKey(attempt, "join_build", 0,
+                                                 producer, ingest_build_row));
+    RETURN_IF_FAIL(res.GetStatus());
     counters.Add(c);
   }
 
   // Phase 2: Stream probe side and emit matched rows (or accumulate count).
   int64_t match_count = 0;
   std::vector<uint32_t> proj(jp.projection().begin(), jp.projection().end());
-  auto probe_row = [&](const Row& probe) {
-    RequireColumns(probe, 1);
+  auto probe_row = [&](const Row& probe) -> Status {
+    RETURN_IF_FAIL(RequireColumns(probe, 1));
     if (probe[0].IsNull()) {
-      return;
+      return Status::kSuccess;
     }
     auto it = build_ht.find(ValueKeyString(probe[0]));
     if (it == build_ht.end()) {
-      return;
+      return Status::kSuccess;
     }
     if (jp.count_only()) {
-      AddCountOrSum(match_count, static_cast<int64_t>(it->second.size()));
-      return;
+      return AddCountOrSum(match_count,
+                           static_cast<int64_t>(it->second.size()));
     }
     const size_t p_cols = probe.Count();
     for (const auto& build : it->second) {
@@ -474,36 +595,43 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
       vals.reserve(proj.size());
       for (uint32_t slot : proj) {
         if (slot >= p_cols && slot - p_cols >= build.Count()) {
-          throw std::invalid_argument("join projection slot out of range");
+          return StatusError(StatusCode::kInvalidArgument,
+                             "join projection slot out of range");
         }
         vals.push_back(slot < p_cols ? probe[slot] : build[slot - p_cols]);
       }
       out_rows->emplace_back(std::move(vals));
     }
+    return Status::kSuccess;
   };
 
   {
-    auto ctx = db_->BeginReadOnlyContext();
-    SqlEngine engine(*db_);
-    auto res = Take(engine.Execute(ctx, jp.probe_sql()));
+    ASSIGN_OR_RETURN(QueryResult, res, engine.Execute(ctx, jp.probe_sql()));
     if (is_broadcast) {
       Row r;
       while (res.Next(&r)) {
         counters.mapped_rows++;
         counters.local_rows++;
         counters.received_rows++;
-        probe_row(r);
+        RETURN_IF_FAIL(probe_row(r));
       }
     } else {
-      ExchangeCounters c = exchange_->ScatterBlocksByKey(
-          attempt, "join_probe", 0,
-          [&](Row& r) -> bool { return res.Next(&r); },
-          [&](Row&& r) { probe_row(r); });
+      ASSIGN_OR_RETURN(ExchangeCounters, c,
+                       state.exchange->ScatterBlocksByKey(
+                           attempt, "join_probe", 0,
+                           [&](Row& r) -> StatusOr<bool> {
+                             if (res.Next(&r)) {
+                               return true;
+                             }
+                             RETURN_IF_FAIL(res.GetStatus());
+                             return false;
+                           },
+                           [&](Row&& r) -> Status { return probe_row(r); }));
       counters.Add(c);
     }
-    Check(res.GetStatus());
-    Check(ctx.PreCommit());
+    RETURN_IF_FAIL(res.GetStatus());
   }
+  RETURN_IF_FAIL(ctx.PreCommit());
 
   if (jp.count_only()) {
     out_rows->push_back(Row({Value(match_count)}));
@@ -511,13 +639,13 @@ void FlockNodeService::ExecuteShardsJoin(uint64_t attempt,
   CopyCounters(counters, stats);
   stats->set_total_us(ElapsedUs(t0));
   stats->set_effective_strategy("shards-join-" + jp.strategy());
+  return Status::kSuccess;
 }
 
-void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
-                                              const proto::QueryPlan& plan,
-                                              const std::string& mode_override,
-                                              std::vector<Row>* out_rows,
-                                              proto::ExecutionStats* stats) {
+Status FlockNodeService::ExecuteShardedTransfer(
+    const NodeState& state, uint64_t attempt, const proto::QueryPlan& plan,
+    const std::string& mode_override, std::vector<Row>* out_rows,
+    proto::ExecutionStats* stats) {
   const auto t0 = Clock::now();
   const auto& tp = plan.transfer_plan();
   const std::string mode = mode_override.empty() ? tp.mode() : mode_override;
@@ -536,20 +664,22 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     std::vector<ColKey> cols;
     std::vector<IntRow> rows;
 
-    [[nodiscard]] size_t IndexOf(const std::string& alias,
-                                 const std::string& col) const {
+    [[nodiscard]] StatusOr<size_t> IndexOf(const std::string& alias,
+                                           const std::string& col) const {
       for (size_t i = 0; i < cols.size(); ++i) {
         if (cols[i].alias == alias && cols[i].col == col) {
           return i;
         }
       }
-      throw std::runtime_error("missing transfer column: " + alias + "." + col);
+      return StatusError(StatusCode::kInvalidArgument,
+                         "missing transfer column: " + alias + "." + col);
     }
   };
 
-  auto read_row = [](const Row& r, size_t width) {
+  auto read_row = [](const Row& r, size_t width) -> StatusOr<IntRow> {
     if (r.Count() != width) {
-      throw std::runtime_error("transfer row width mismatch");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "transfer row width mismatch");
     }
     IntRow result(width);
     for (size_t j = 0; j < width; ++j) {
@@ -563,49 +693,59 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
   // Phase 1: Scan each shard table into compact int64 arrays (in-process!).
   std::unordered_map<std::string, IntRelation> rels;
   {
-    auto ctx = db_->BeginReadOnlyContext();
-    SqlEngine engine(*db_);
+    auto ctx = state.db->BeginReadOnlyContext();
+    SqlEngine engine(*state.db);
     for (const auto& [alias, sql] : tp.scans()) {
       IntRelation rel;
-      const auto& col_list = tp.columns().at(alias);
-      for (const auto& c : col_list.items()) {
+      auto col_it = tp.columns().find(alias);
+      if (col_it == tp.columns().end()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "missing transfer columns for alias: " + alias);
+      }
+      for (const auto& c : col_it->second.items()) {
         rel.cols.push_back({alias, c});
       }
-      auto res = Take(engine.Execute(ctx, sql));
+      ASSIGN_OR_RETURN(QueryResult, res, engine.Execute(ctx, sql));
       Row row;
       while (res.Next(&row)) {
-        rel.rows.push_back(read_row(row, rel.cols.size()));
+        ASSIGN_OR_RETURN(IntRow, int_row, read_row(row, rel.cols.size()));
+        rel.rows.push_back(std::move(int_row));
       }
-      Check(res.GetStatus());
+      RETURN_IF_FAIL(res.GetStatus());
       rels[alias] = std::move(rel);
     }
-    Check(ctx.PreCommit());
+    RETURN_IF_FAIL(ctx.PreCommit());
   }
   const uint64_t map_us = ElapsedUs(t0);
 
   // Phase 2: Predicate transfer (forward / both) with native C++ Bloom/Exact
   // filters over binary Protobuf gRPC.
   ExchangeCounters counters;
-  auto do_transfer = [&](const std::string& src_alias,
-                         const std::string& src_col,
-                         const std::string& dst_alias,
-                         const std::string& dst_col,
-                         const std::string& dir) {
-    const auto& src = rels.at(src_alias);
-    auto& dst = rels.at(dst_alias);
-    const size_t src_pos = src.IndexOf(src_alias, src_col);
+  auto do_transfer =
+      [&](const std::string& src_alias, const std::string& src_col,
+          const std::string& dst_alias, const std::string& dst_col,
+          const std::string& dir) -> Status {
+    auto src_it = rels.find(src_alias);
+    auto dst_it = rels.find(dst_alias);
+    if (src_it == rels.end() || dst_it == rels.end()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "missing transfer alias");
+    }
+    const auto& src = src_it->second;
+    auto& dst = dst_it->second;
+    ASSIGN_OR_RETURN(size_t, src_pos, src.IndexOf(src_alias, src_col));
     FlockDomainFilter local_dom;
     for (const auto& r : src.rows) {
       if (r[src_pos]) {
         local_dom.Add(*r[src_pos]);
       }
     }
-    const std::string chan =
-        "xfer/" + dir + "/" + src_alias + "." + src_col + "->" + dst_alias +
-        "." + dst_col;
-    FlockDomainFilter global_dom =
-        exchange_->BroadcastDomainFilter(attempt, chan, local_dom, &counters);
-    const size_t dst_pos = dst.IndexOf(dst_alias, dst_col);
+    const std::string chan = "xfer/" + dir + "/" + src_alias + "." + src_col +
+                             "->" + dst_alias + "." + dst_col;
+    ASSIGN_OR_RETURN(FlockDomainFilter, global_dom,
+                     state.exchange->BroadcastDomainFilter(
+                         attempt, chan, local_dom, &counters));
+    ASSIGN_OR_RETURN(size_t, dst_pos, dst.IndexOf(dst_alias, dst_col));
     std::vector<IntRow> kept;
     kept.reserve(dst.rows.size());
     for (auto& r : dst.rows) {
@@ -614,20 +754,21 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       }
     }
     dst.rows = std::move(kept);
+    return Status::kSuccess;
   };
 
   if (mode != "off") {
     for (int i = tp.edges_size() - 1; i >= 0; --i) {
       const auto& e = tp.edges(i);
-      do_transfer(e.child_alias(), e.child_col(), e.parent_alias(),
-                  e.parent_col(), "forward");
+      RETURN_IF_FAIL(do_transfer(e.child_alias(), e.child_col(),
+                                 e.parent_alias(), e.parent_col(), "forward"));
     }
   }
   if (mode == "both") {
     for (int i = 0; i < tp.edges_size(); ++i) {
       const auto& e = tp.edges(i);
-      do_transfer(e.parent_alias(), e.parent_col(), e.child_alias(),
-                  e.child_col(), "reverse");
+      RETURN_IF_FAIL(do_transfer(e.parent_alias(), e.parent_col(),
+                                 e.child_alias(), e.child_col(), "reverse"));
     }
   }
 
@@ -648,31 +789,44 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
     return true;
   };
   // Phase 3: Sharded hash joins along join tree edges.
-  IntRelation current = std::move(rels.at(tp.root_alias()));
+  auto root_it = rels.find(tp.root_alias());
+  if (root_it == rels.end()) {
+    return StatusError(StatusCode::kInvalidArgument, "missing root alias");
+  }
+  IntRelation current = std::move(root_it->second);
   for (int i = 0; i < tp.edges_size(); ++i) {
     const auto& e = tp.edges(i);
-    IntRelation child = std::move(rels.at(e.child_alias()));
+    auto child_it = rels.find(e.child_alias());
+    if (child_it == rels.end()) {
+      return StatusError(StatusCode::kInvalidArgument, "missing child alias");
+    }
+    IntRelation child = std::move(child_it->second);
 
-    const size_t p_key = current.IndexOf(e.parent_alias(), e.parent_col());
-    const size_t c_key = child.IndexOf(e.child_alias(), e.child_col());
+    ASSIGN_OR_RETURN(size_t, p_key,
+                     current.IndexOf(e.parent_alias(), e.parent_col()));
+    ASSIGN_OR_RETURN(size_t, c_key,
+                     child.IndexOf(e.child_alias(), e.child_col()));
 
     // Scatter child (build) on c_key.
     std::unordered_map<int64_t, std::vector<IntRow>> build_ht;
     {
       size_t idx = 0;
-      ExchangeCounters c = exchange_->ScatterBlocksByKey(
-          attempt, "xfer_join_build_" + std::to_string(i), c_key,
-          [&](Row& out) -> bool {
-            return next_keyed_row(child, c_key, idx, out);
-          },
-          [&](Row&& r) {
-            auto row_v = read_row(r, child.cols.size());
-            if (!row_v[c_key]) {
-              return;
-            }
-            const int64_t k = *row_v[c_key];
-            build_ht[k].push_back(std::move(row_v));
-          });
+      ASSIGN_OR_RETURN(
+          ExchangeCounters, c,
+          state.exchange->ScatterBlocksByKey(
+              attempt, "xfer_join_build_" + std::to_string(i), c_key,
+              [&](Row& out) -> StatusOr<bool> {
+                return next_keyed_row(child, c_key, idx, out);
+              },
+              [&](Row&& r) -> Status {
+                ASSIGN_OR_RETURN(IntRow, row_v, read_row(r, child.cols.size()));
+                if (!row_v[c_key]) {
+                  return Status::kSuccess;
+                }
+                const int64_t k = *row_v[c_key];
+                build_ht[k].push_back(std::move(row_v));
+                return Status::kSuccess;
+              }));
       counters.Add(c);
     }
 
@@ -683,40 +837,42 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
                          child.cols.end());
     {
       size_t idx = 0;
-      ExchangeCounters c = exchange_->ScatterBlocksByKey(
-          attempt, "xfer_join_probe_" + std::to_string(i), p_key,
-          [&](Row& out) -> bool {
-            return next_keyed_row(current, p_key, idx, out);
-          },
-          [&](Row&& r) {
-            auto p_vals = read_row(r, current.cols.size());
-            if (!p_vals[p_key]) {
-              return;
-            }
-            auto it = build_ht.find(*p_vals[p_key]);
-            if (it == build_ht.end()) {
-              return;
-            }
-            for (const auto& b_vals : it->second) {
-              IntRow combined = p_vals;
-              combined.insert(combined.end(), b_vals.begin(), b_vals.end());
-              next_rel.rows.push_back(std::move(combined));
-            }
-          });
+      ASSIGN_OR_RETURN(
+          ExchangeCounters, c,
+          state.exchange->ScatterBlocksByKey(
+              attempt, "xfer_join_probe_" + std::to_string(i), p_key,
+              [&](Row& out) -> StatusOr<bool> {
+                return next_keyed_row(current, p_key, idx, out);
+              },
+              [&](Row&& r) -> Status {
+                ASSIGN_OR_RETURN(IntRow, p_vals,
+                                 read_row(r, current.cols.size()));
+                if (!p_vals[p_key]) {
+                  return Status::kSuccess;
+                }
+                auto it = build_ht.find(*p_vals[p_key]);
+                if (it == build_ht.end()) {
+                  return Status::kSuccess;
+                }
+                for (const auto& b_vals : it->second) {
+                  IntRow combined = p_vals;
+                  combined.insert(combined.end(), b_vals.begin(), b_vals.end());
+                  next_rel.rows.push_back(std::move(combined));
+                }
+                return Status::kSuccess;
+              }));
       counters.Add(c);
     }
     current = std::move(next_rel);
   }
 
   // Phase 4: Local partial aggregates + gather to rank 0.
-  // Preserve the leading row count. Signal local overflow in that slot
-  // so every worker still participates in the final gather.
   std::vector<Value> pv{Value(static_cast<int64_t>(current.rows.size()))};
   for (const auto& agg : tp.aggregates()) {
     if (agg.kind() == "count") {
       pv.emplace_back(static_cast<int64_t>(current.rows.size()));
     } else {
-      const size_t pos = current.IndexOf(agg.alias(), agg.column());
+      ASSIGN_OR_RETURN(size_t, pos, current.IndexOf(agg.alias(), agg.column()));
       int64_t sum = 0;
       bool any = false;
       for (const auto& r : current.rows) {
@@ -731,21 +887,22 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
       pv.push_back(any ? Value(sum) : Value());
     }
   }
-  std::vector<Row> gathered = exchange_->GatherRows(
-      attempt, "xfer_final", {Row(std::move(pv))}, &counters);
-  if (rank_ == 0) {
+  ASSIGN_OR_RETURN(std::vector<Row>, gathered,
+                   state.exchange->GatherRows(attempt, "xfer_final",
+                                              {Row(std::move(pv))}, &counters));
+  if (state.rank == 0) {
     std::vector<Value> final_vals(static_cast<size_t>(tp.aggregates_size()));
     for (const auto& r : gathered) {
-      RequireColumns(r, final_vals.size() + 1);
+      RETURN_IF_FAIL(RequireColumns(r, final_vals.size() + 1));
       if (r[0].AsInt64() < 0) {
-        throw std::overflow_error("INT64 aggregate overflow");
+        return StatusError(StatusCode::kIsInfinity, "INT64 aggregate overflow");
       }
       for (size_t i = 0; i < final_vals.size(); ++i) {
         if (r[i + 1].IsNull()) {
           continue;
         }
         int64_t sum = final_vals[i].IsNull() ? 0 : final_vals[i].AsInt64();
-        AddCountOrSum(sum, r[i + 1].AsInt64());
+        RETURN_IF_FAIL(AddCountOrSum(sum, r[i + 1].AsInt64()));
         final_vals[i] = Value(sum);
       }
     }
@@ -756,56 +913,96 @@ void FlockNodeService::ExecuteShardedTransfer(uint64_t attempt,
   stats->set_map_us(map_us);
   stats->set_total_us(ElapsedUs(t0));
   stats->set_effective_strategy("sharded-transfer-" + mode);
+  return Status::kSuccess;
 }
 
 grpc::Status FlockNodeService::ExecuteQuery(
-    grpc::ServerContext* /*context*/,
-    const proto::ExecuteQueryRequest* request,
+    grpc::ServerContext* /*context*/, const proto::ExecuteQueryRequest* request,
     proto::ExecuteQueryResponse* response) {
   response->set_attempt(request->attempt());
-  try {
-    if (!db_ || !exchange_) {
-      throw std::runtime_error("node database/exchange not initialized");
-    }
-    const auto& plan = request->plan();
-    std::vector<Row> rows;
-    auto* stats = response->mutable_stats();
-    if (plan.strategy() == "hash-shuffle-top-k" && world_size_ > 1) {
-      ExecuteHashShuffleTopK(request->attempt(), plan, &rows, stats);
-    } else if (plan.strategy() == "count-threshold-top-k" && world_size_ > 1) {
-      ExecuteCountThresholdTopK(request->attempt(), plan, &rows, stats);
-    } else if (plan.strategy() == "shards-join") {
-      ExecuteShardsJoin(request->attempt(), plan, &rows, stats);
-    } else if (plan.strategy() == "sharded-transfer") {
-      ExecuteShardedTransfer(request->attempt(), plan,
-                             request->transfer_mode_override(), &rows, stats);
-    } else {
-      ExecuteGatherPlan(request->attempt(), plan, &rows, stats);
-    }
+  const NodeState state = SnapshotState();
+  if (!state.db || !state.exchange) {
+    response->set_ok(false);
+    response->set_error("node database/exchange not initialized");
+    return grpc::Status::OK;
+  }
+
+  const auto& plan = request->plan();
+  std::vector<Row> rows;
+  auto* stats = response->mutable_stats();
+  Status status = Status::kSuccess;
+  if (plan.strategy() == "hash-shuffle-top-k" && state.world_size > 1) {
+    status =
+        ExecuteHashShuffleTopK(state, request->attempt(), plan, &rows, stats);
+  } else if (plan.strategy() == "count-threshold-top-k" &&
+             state.world_size > 1) {
+    status = ExecuteCountThresholdTopK(state, request->attempt(), plan, &rows,
+                                       stats);
+  } else if (plan.strategy() == "shards-join") {
+    status = ExecuteShardsJoin(state, request->attempt(), plan, &rows, stats);
+  } else if (plan.strategy() == "sharded-transfer") {
+    status =
+        ExecuteShardedTransfer(state, request->attempt(), plan,
+                               request->transfer_mode_override(), &rows, stats);
+  } else {
+    status = ExecuteGatherPlan(state, request->attempt(), plan, &rows, stats);
+  }
+
+  if (status.ok()) {
     for (const auto& r : rows) {
       if (plan.has_leading_constant()) {
         auto* out_r = response->add_rows();
         *out_r->add_values() = plan.leading_constant();
         for (size_t i = 0; i < r.Count(); ++i) {
-          ValueToProto(r[i], out_r->add_values());
+          status = ValueToProto(r[i], out_r->add_values());
+          if (!status.ok()) {
+            break;
+          }
         }
       } else {
-        RowToProto(r, response->add_rows());
+        status = RowToProto(r, response->add_rows());
+      }
+      if (!status.ok()) {
+        break;
       }
     }
-    response->set_ok(true);
-  } catch (const std::exception& e) {
-    response->set_ok(false);
-    response->set_error(e.what());
   }
+  if (!status.ok()) {
+    response->clear_rows();
+    response->set_ok(false);
+    response->set_error(ToString(status));
+    return grpc::Status::OK;
+  }
+  response->set_ok(true);
   return grpc::Status::OK;
 }
 
+struct FlockNodeServer::ShutdownWorker {
+  explicit ShutdownWorker(std::function<void()> fn) : thread(std::move(fn)) {}
+  std::thread thread;
+};
+
+FlockNodeServer::FlockNodeServer() = default;
+
 FlockNodeServer::~FlockNodeServer() { Stop(); }
 
+void FlockNodeServer::RequestShutdown() {
+  {
+    std::scoped_lock lk(shutdown_mu_);
+    shutdown_requested_ = true;
+  }
+  shutdown_cv_.notify_one();
+}
+
 std::string FlockNodeServer::Start(const std::string& listen_addr) {
+  Stop();
   service_ = std::make_unique<FlockNodeService>();
-  service_->SetShutdownCallback([this]() { Stop(); });
+  {
+    std::scoped_lock lk(shutdown_mu_);
+    shutdown_requested_ = false;
+    shutdown_thread_exit_ = false;
+  }
+  stopped_.store(false);
   grpc::ServerBuilder builder;
   builder.SetMaxReceiveMessageSize(64 * 1024 * 1024);
   builder.SetMaxSendMessageSize(64 * 1024 * 1024);
@@ -815,9 +1012,24 @@ std::string FlockNodeServer::Start(const std::string& listen_addr) {
   builder.RegisterService(service_.get());
   server_ = builder.BuildAndStart();
   if (!server_ || selected_port == 0) {
-    throw std::runtime_error("failed to start FlockNodeServer on " +
-                             listen_addr);
+    LOG(ERROR) << "failed to start FlockNodeServer on " << listen_addr;
+    return {};
   }
+  shutdown_worker_ = std::make_unique<ShutdownWorker>([this]() {
+    {
+      std::unique_lock<std::mutex> lk(shutdown_mu_);
+      shutdown_cv_.wait(lk, [this]() {
+        return shutdown_requested_ || shutdown_thread_exit_;
+      });
+      if (shutdown_thread_exit_) {
+        return;
+      }
+    }
+    if (!stopped_.exchange(true) && server_) {
+      server_->Shutdown();
+    }
+  });
+  service_->SetShutdownCallback([this]() { RequestShutdown(); });
   auto colon = listen_addr.rfind(':');
   std::string host =
       (colon == std::string::npos) ? "127.0.0.1" : listen_addr.substr(0, colon);
@@ -835,9 +1047,18 @@ void FlockNodeServer::Wait() {
 }
 
 void FlockNodeServer::Stop() {
+  {
+    std::scoped_lock lk(shutdown_mu_);
+    shutdown_thread_exit_ = true;
+  }
+  shutdown_cv_.notify_all();
   if (!stopped_.exchange(true) && server_) {
     server_->Shutdown();
   }
+  if (shutdown_worker_ && shutdown_worker_->thread.joinable()) {
+    shutdown_worker_->thread.join();
+  }
+  shutdown_worker_.reset();
 }
 
 }  // namespace tinylamb::flock

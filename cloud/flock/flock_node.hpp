@@ -4,6 +4,8 @@
 #include <grpcpp/grpcpp.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,6 +13,7 @@
 
 #include "cloud/flock/flock_exchange.hpp"
 #include "cloud/flock/proto/flock.grpc.pb.h"
+#include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "executor/detail/relation.hpp"
 
@@ -24,6 +27,7 @@ class FlockNodeService final : public proto::FlockNode::Service {
   FlockNodeService() = default;
 
   void SetShutdownCallback(std::function<void()> cb) {
+    std::scoped_lock lk(state_mu_);
     shutdown_cb_ = std::move(cb);
   }
 
@@ -39,53 +43,67 @@ class FlockNodeService final : public proto::FlockNode::Service {
                             const proto::ExecuteQueryRequest* request,
                             proto::ExecuteQueryResponse* response) override;
 
-  grpc::Status ExchangeStream(
-      grpc::ServerContext* context,
-      grpc::ServerReader<proto::ExchangePacket>* reader,
-      proto::ExchangeAck* response) override;
+  grpc::Status ExchangeStream(grpc::ServerContext* context,
+                              grpc::ServerReader<proto::ExchangePacket>* reader,
+                              proto::ExchangeAck* response) override;
 
   grpc::Status Shutdown(grpc::ServerContext* context,
                         const proto::ShutdownRequest* request,
                         proto::ShutdownResponse* response) override;
 
  private:
-  void ExecuteGatherPlan(uint64_t attempt, const proto::QueryPlan& plan,
-                         std::vector<Row>* out_rows,
-                         proto::ExecutionStats* stats);
+  struct NodeState {
+    uint32_t rank{0};
+    uint32_t world_size{1};
+    std::shared_ptr<Database> db;
+    std::shared_ptr<FlockExchange> exchange;
+  };
 
-  void ExecuteHashShuffleTopK(uint64_t attempt, const proto::QueryPlan& plan,
-                              std::vector<Row>* out_rows,
-                              proto::ExecutionStats* stats);
+  NodeState SnapshotState();
 
-  void ExecuteCountThresholdTopK(uint64_t attempt, const proto::QueryPlan& plan,
-                                 std::vector<Row>* out_rows,
-                                 proto::ExecutionStats* stats);
+  Status ExecuteGatherPlan(const NodeState& state, uint64_t attempt,
+                           const proto::QueryPlan& plan,
+                           std::vector<Row>* out_rows,
+                           proto::ExecutionStats* stats);
 
-  void ExecuteShardsJoin(uint64_t attempt, const proto::QueryPlan& plan,
-                         std::vector<Row>* out_rows,
-                         proto::ExecutionStats* stats);
+  Status ExecuteHashShuffleTopK(const NodeState& state, uint64_t attempt,
+                                const proto::QueryPlan& plan,
+                                std::vector<Row>* out_rows,
+                                proto::ExecutionStats* stats);
 
-  void ExecuteShardedTransfer(uint64_t attempt, const proto::QueryPlan& plan,
-                              const std::string& mode_override,
-                              std::vector<Row>* out_rows,
-                              proto::ExecutionStats* stats);
+  Status ExecuteCountThresholdTopK(const NodeState& state, uint64_t attempt,
+                                   const proto::QueryPlan& plan,
+                                   std::vector<Row>* out_rows,
+                                   proto::ExecutionStats* stats);
 
-  std::vector<Row> RunReduceOnRelation(
-      const std::string& reduce_sql,
+  Status ExecuteShardsJoin(const NodeState& state, uint64_t attempt,
+                           const proto::QueryPlan& plan,
+                           std::vector<Row>* out_rows,
+                           proto::ExecutionStats* stats);
+
+  Status ExecuteShardedTransfer(const NodeState& state, uint64_t attempt,
+                                const proto::QueryPlan& plan,
+                                const std::string& mode_override,
+                                std::vector<Row>* out_rows,
+                                proto::ExecutionStats* stats);
+
+  StatusOr<std::vector<Row>> RunReduceOnRelation(
+      Database& db, const std::string& reduce_sql,
       std::shared_ptr<relational_detail::Relation> input);
 
   std::mutex state_mu_;
   uint32_t rank_{0};
   uint32_t world_size_{1};
-  std::unique_ptr<Database> db_;
-  std::unique_ptr<FlockExchange> exchange_;
+  std::shared_ptr<Database> db_;
+  std::shared_ptr<FlockExchange> exchange_;
   std::function<void()> shutdown_cb_;
 };
 
-// Convenience wrapper that owns and runs a gRPC server hosting FlockNodeService.
+// Convenience wrapper that owns and runs a gRPC server hosting
+// FlockNodeService.
 class FlockNodeServer {
  public:
-  FlockNodeServer() = default;
+  FlockNodeServer();
   FlockNodeServer(const FlockNodeServer&) = delete;
   FlockNodeServer& operator=(const FlockNodeServer&) = delete;
   FlockNodeServer(FlockNodeServer&&) = delete;
@@ -93,7 +111,7 @@ class FlockNodeServer {
   ~FlockNodeServer();
 
   // Starts listening on `listen_addr` (e.g. "127.0.0.1:0" for ephemeral port)
-  // and returns the bound "host:port" address.
+  // and returns the bound "host:port" address, or an empty string on failure.
   std::string Start(const std::string& listen_addr);
   void Wait();
   void Stop();
@@ -101,10 +119,18 @@ class FlockNodeServer {
   [[nodiscard]] std::string Address() const { return bound_addr_; }
 
  private:
+  struct ShutdownWorker;
+  void RequestShutdown();
+
   std::unique_ptr<FlockNodeService> service_;
   std::unique_ptr<grpc::Server> server_;
   std::string bound_addr_;
   std::atomic<bool> stopped_{false};
+  std::mutex shutdown_mu_;
+  std::condition_variable shutdown_cv_;
+  bool shutdown_requested_{false};
+  bool shutdown_thread_exit_{false};
+  std::unique_ptr<ShutdownWorker> shutdown_worker_;
 };
 
 }  // namespace tinylamb::flock

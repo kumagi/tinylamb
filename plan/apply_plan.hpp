@@ -9,11 +9,11 @@
 #include "common/join_kind.hpp"
 #include "expression/expression.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
+class SelectStatement;
 
 class ApplyPlan final : public PlanBase {
  public:

@@ -25,12 +25,12 @@
 #include "common/status_or.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
-#include "query/query_data.hpp"
 
 namespace tinylamb {
 class ExecutorBase;
 class TransactionContext;
 class PlanBase;
+struct QueryData;
 class SelectStatement;
 using Plan = std::shared_ptr<PlanBase>;
 

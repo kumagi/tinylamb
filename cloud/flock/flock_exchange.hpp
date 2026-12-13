@@ -11,8 +11,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "cloud/flock/proto/flock.grpc.pb.h"
 #include "cloud/flock/flock_proto_util.hpp"
+#include "cloud/flock/proto/flock.grpc.pb.h"
+#include "common/constants.hpp"
+#include "common/status_or.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb::flock {
@@ -41,62 +43,66 @@ struct ExchangeCounters {
 class FlockExchange {
  public:
   FlockExchange(uint32_t rank, uint32_t world_size);
+  ~FlockExchange();
+  FlockExchange(const FlockExchange&) = delete;
+  FlockExchange& operator=(const FlockExchange&) = delete;
 
   [[nodiscard]] uint32_t Rank() const { return rank_; }
   [[nodiscard]] uint32_t WorldSize() const { return world_size_; }
 
-  void SetTopology(const std::vector<std::string>& endpoints);
+  Status SetTopology(const std::vector<std::string>& endpoints);
+  void Shutdown();
+
+  // Marks an active channel box failed and wakes all producers and consumers.
+  void FailBox(uint64_t attempt, const std::string& channel,
+               const std::string& error);
 
   // Called by gRPC server ExchangeStream handler to deliver an incoming packet.
-  void OnIncomingPacket(const proto::ExchangePacket& packet);
+  Status OnIncomingPacket(proto::ExchangePacket packet);
 
   // Gather rows from all ranks to rank 0.
-  // `produce_row` fills `out` and returns false when exhausted.
-  // `on_row` is invoked on rank 0 for every received Row. Local rows on rank 0
-  // are delivered directly without RowBlock encode/decode round-trips; remote
-  // peers still stream encoded RowBlocks over gRPC.
-  ExchangeCounters GatherBlocks(
+  StatusOr<ExchangeCounters> GatherBlocks(
       uint64_t attempt, const std::string& channel,
-      const std::function<bool(Row&)>& produce_row,
-      const std::function<void(Row&&)>& on_row);
+      const std::function<StatusOr<bool>(Row&)>& produce_row,
+      const std::function<Status(Row&&)>& on_row);
 
   // Hash-partition rows by GroupOwner(row[key_col], world_size_) and deliver
-  // rows to each owning rank. Local-destined rows bypass RowBlock encode/decode
-  // while remote-destined rows stream encoded RowBlocks over gRPC.
-  ExchangeCounters ScatterBlocksByKey(
+  // rows to each owning rank.
+  StatusOr<ExchangeCounters> ScatterBlocksByKey(
       uint64_t attempt, const std::string& channel, size_t key_col,
-      const std::function<bool(Row&)>& produce_row,
-      const std::function<void(Row&&)>& on_row);
+      const std::function<StatusOr<bool>(Row&)>& produce_row,
+      const std::function<Status(Row&&)>& on_row);
 
   // Broadcast rows from all ranks to all ranks (for broadcast JOIN).
-  // Remote peers receive encoded RowBlocks over gRPC; the local rank receives
-  // its own rows directly without decoding.
-  ExchangeCounters BroadcastBlocks(
+  StatusOr<ExchangeCounters> BroadcastBlocks(
       uint64_t attempt, const std::string& channel,
-      const std::function<bool(Row&)>& produce_row,
-      const std::function<void(Row&&)>& on_row);
+      const std::function<StatusOr<bool>(Row&)>& produce_row,
+      const std::function<Status(Row&&)>& on_row);
 
   // Typed row collective: broadcast local rows to all ranks.
-  std::vector<Row> BroadcastRows(uint64_t attempt, const std::string& channel,
-                                 const std::vector<Row>& local_rows,
-                                 ExchangeCounters* counters);
+  StatusOr<std::vector<Row>> BroadcastRows(uint64_t attempt,
+                                           const std::string& channel,
+                                           const std::vector<Row>& local_rows,
+                                           ExchangeCounters* counters);
 
   // Typed row collective: gather local rows to rank 0.
-  std::vector<Row> GatherRows(uint64_t attempt, const std::string& channel,
-                              const std::vector<Row>& local_rows,
-                              ExchangeCounters* counters);
+  StatusOr<std::vector<Row>> GatherRows(uint64_t attempt,
+                                        const std::string& channel,
+                                        const std::vector<Row>& local_rows,
+                                        ExchangeCounters* counters);
 
   // Broadcast and merge a predicate-transfer DomainFilter across all ranks.
-  FlockDomainFilter BroadcastDomainFilter(uint64_t attempt,
-                                          const std::string& channel,
-                                          const FlockDomainFilter& local_filter,
-                                          ExchangeCounters* counters);
+  StatusOr<FlockDomainFilter> BroadcastDomainFilter(
+      uint64_t attempt, const std::string& channel,
+      const FlockDomainFilter& local_filter, ExchangeCounters* counters);
 
  private:
   struct ChannelBox {
     std::mutex mu;
     std::condition_variable cv;
+    std::condition_variable space_cv;
     std::deque<proto::ExchangePacket> queue;
+    size_t queued_bytes{0};
     uint32_t ended_peers{0};
     bool failed{false};
     std::string error;
@@ -119,16 +125,23 @@ class FlockExchange {
   std::shared_ptr<ChannelBox> GetOrCreateBox(uint64_t attempt,
                                              const std::string& channel);
   void EraseBox(uint64_t attempt, const std::string& channel);
+  Status PopBoxPacket(ChannelBox* box, uint32_t expected_peers,
+                      proto::ExchangePacket* out, bool* done);
+  Status RunWithReceiver(
+      uint64_t attempt, const std::string& channel, uint32_t expected_peers,
+      const std::function<Status(proto::ExchangePacket&&)>& on_packet,
+      const std::function<Status()>& send_fn);
 
   class PeerSender {
    public:
     PeerSender(proto::FlockNode::Stub* stub, uint64_t attempt,
                std::string channel, uint32_t src_rank);
-    void SendBlock(uint32_t dest_rank, const std::string& block,
-                   uint32_t row_count);
-    void SendRows(const std::vector<Row>& rows);
-    void SendDomainFilter(const FlockDomainFilter& filter);
-    uint64_t Finish(uint64_t total_sent_rows);
+    Status SendBlock(uint32_t dest_rank, const std::string& block,
+                     uint32_t row_count);
+    Status SendRowBatch(const proto::RowBatch& batch);
+    Status SendDomainFilter(const FlockDomainFilter& filter);
+    StatusOr<uint64_t> Finish(uint64_t total_sent_rows);
+    void Cancel();
 
    private:
     grpc::ClientContext ctx_;
@@ -144,6 +157,7 @@ class FlockExchange {
   uint32_t world_size_;
   std::vector<std::unique_ptr<proto::FlockNode::Stub>> stubs_;
   std::mutex boxes_mu_;
+  bool shutting_down_{false};
   std::unordered_map<ChannelKey, std::shared_ptr<ChannelBox>, ChannelKeyHash>
       boxes_;
 };

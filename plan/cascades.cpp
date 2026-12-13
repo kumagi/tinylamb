@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
@@ -51,7 +52,6 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
-#include "query/query_data.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -4979,7 +4979,7 @@ const RuleSet& RuleSet::Default() {
                 grouping.push_back(out);
               }
             }
-            grouping.reserve(grouping.size() + group_key_cols.size());
+            ReserveGeometric(grouping, group_key_cols.size());
             for (const Expression& key : aggregation.grouping_sets) {
               if (key && key->Type() == TypeTag::kColumnValue) {
                 const ColumnName& col = key->AsColumnValue().GetColumnName();

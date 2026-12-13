@@ -4731,46 +4731,63 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return WithPlanExplain(std::move(executor), std::move(relational_plan),
                            &result_column_types_, &result_columns_);
   };
-  if (grouped_pipeline_enabled && !depends_on_representative_row) {
-    OptimizerOptions opt_options = OptimizerOptions::Default();
-    opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-    StatusOr<Plan> pipe_core =
-        shared_core ? StatusOr<Plan>(shared_core)
-                    : Optimizer::Optimize(core, ctx, opt_options);
-    if (!pipe_core.HasValue()) {
-      WarnOnUnexpectedOptimizerFailure(pipe_core.GetStatus(),
-                                       "Optimizer::Optimize");
-    }
-    if (pipe_core.HasValue()) {
-      Plan core_plan = std::move(pipe_core.Value());
-      if (!shared_core && !core_fingerprint.empty() &&
-          shared_grouping_cores_.size() < 8 &&
-          GroupingCoreCovers(core_plan->GetSchema(), core.select_)) {
+  std::optional<size_t> finite_limit;
+  if (select.HasLimit() && !select.WithTies() &&
+      select.Offset() <= std::numeric_limits<size_t>::max() - select.Limit()) {
+    finite_limit = select.Offset() + select.Limit();
+  }
+  OptimizerOptions core_opt_options = OptimizerOptions::Default();
+  core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  std::optional<StatusOr<Plan>> cached_core_plan;
+  const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
+    if (!cached_core_plan.has_value()) {
+      StatusOr<Plan> res =
+          shared_core ? StatusOr<Plan>(shared_core)
+                      : Optimizer::Optimize(core, ctx, core_opt_options);
+      if (!res.HasValue()) {
+        WarnOnUnexpectedOptimizerFailure(res.GetStatus(),
+                                         "Optimizer::Optimize");
+      } else if (!shared_core && !core_fingerprint.empty() &&
+                 shared_grouping_cores_.size() < 8 &&
+                 GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
         shared_grouping_cores_.push_back(SharedGroupingCore{
-            .fingerprint = core_fingerprint, .plan = core_plan});
+            .fingerprint = core_fingerprint, .plan = res.Value()});
       }
-      StatusOr<Plan> opt_rel = Optimizer::OptimizeRelational(
-          statement, Schema("", output_columns), ctx);
-      Plan explain_target =
-          opt_rel.HasValue() && opt_rel.Value() ? opt_rel.Value() : core_plan;
-      std::function<std::string()> explain_producer;
-      if (opt_rel.HasValue() && opt_rel.Value()) {
-        Plan rel_plan = opt_rel.Value();
-        explain_producer = [rel_plan = std::move(rel_plan), &ctx]() {
-          Executor rel_exec = rel_plan->EmitExecutor(ctx);
-          if (!rel_exec) {
-            return std::string();
-          }
-          std::ostringstream oss;
-          rel_exec->Explain(oss, 0);
-          return oss.str();
-        };
-      }
+      cached_core_plan.emplace(std::move(res));
+    }
+    return *cached_core_plan;
+  };
+  bool tried_grouped_pipeline = false;
+  if (grouped_pipeline_enabled && !depends_on_representative_row) {
+    const StatusOr<Plan>& pipe_core = optimize_core_once();
+    if (pipe_core.HasValue()) {
+      const Plan& core_plan = pipe_core.Value();
+      const Schema out_schema("", output_columns);
+      std::function<std::string()> explain_producer = [statement, out_schema,
+                                                       &ctx]() {
+        StatusOr<Plan> opt_rel =
+            Optimizer::OptimizeRelational(statement, out_schema, ctx);
+        if (!opt_rel.HasValue() || !opt_rel.Value()) {
+          return std::string();
+        }
+        Executor rel_exec = opt_rel.Value()->EmitExecutor(ctx);
+        if (!rel_exec) {
+          return std::string();
+        }
+        std::ostringstream oss;
+        rel_exec->Explain(oss, 0);
+        return oss.str();
+      };
+      tried_grouped_pipeline = true;
       ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
                        TryLowerGroupedStatementToPipeline(
                            *statement, core_plan, ctx,
                            std::move(explain_producer), substitute_aliases));
       if (grouped_graph.has_value()) {
+        Plan explain_target = std::make_shared<GroupByPlan>(
+            core_plan, statement, out_schema, !select.GroupBy().empty(),
+            finite_limit);
+        explain_target->SetExplainInfo(core_plan->ExplainInfo());
         Executor exec =
             std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
         return WithPlanExplain(std::move(exec), std::move(explain_target),
@@ -4784,14 +4801,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       return relational_executor.MoveValue();
     }
   }
-  OptimizerOptions core_opt_options = OptimizerOptions::Default();
-  core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-  StatusOr<Plan> core_plan_or =
-      shared_core ? StatusOr<Plan>(shared_core)
-                  : Optimizer::Optimize(core, ctx, core_opt_options);
+  const StatusOr<Plan>& core_plan_or = optimize_core_once();
   if (!core_plan_or.HasValue()) {
-    WarnOnUnexpectedOptimizerFailure(core_plan_or.GetStatus(),
-                                     "Optimizer::Optimize");
     StatusOr<Executor> optimized =
         emit_relational(FormatOptimizerFallbackReason(
             "Optimizer::Optimize", core_plan_or.GetStatus()));
@@ -4803,18 +4814,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     return optimized.MoveValue();
   }
-  Plan core_plan = std::move(core_plan_or.Value());
-  if (!shared_core && !core_fingerprint.empty() &&
-      shared_grouping_cores_.size() < 8 &&
-      GroupingCoreCovers(core_plan->GetSchema(), core.select_)) {
-    shared_grouping_cores_.push_back(
-        SharedGroupingCore{.fingerprint = core_fingerprint, .plan = core_plan});
-  }
-  std::optional<size_t> finite_limit;
-  if (select.HasLimit() && !select.WithTies() &&
-      select.Offset() <= std::numeric_limits<size_t>::max() - select.Limit()) {
-    finite_limit = select.Offset() + select.Limit();
-  }
+  Plan core_plan = core_plan_or.Value();
   // Simple grouped SQL uses the same costed hash/sort/stream alternatives
   // as the memo API. Rich finish semantics keep the established bridge.
   if (core.from_.size() == 1 && !select.GroupBy().empty() && !select.Having() &&
@@ -4847,7 +4847,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   finish->SetExplainInfo(core_plan->ExplainInfo());
   if (PipelineEngineEnabled()) {
     const auto* gb = dynamic_cast<const GroupByPlan*>(finish.get());
-    if (gb != nullptr && gb->Statement() != nullptr) {
+    if (!tried_grouped_pipeline && gb != nullptr &&
+        gb->Statement() != nullptr) {
       ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
                        TryLowerGroupedStatementToPipeline(
                            *gb->Statement(), core_plan, ctx,

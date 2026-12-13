@@ -20,6 +20,11 @@ int main(int argc, char** argv) {
     }
     tinylamb::flock::FlockNodeServer server;
     std::string bound = server.Start(listen);
+    if (bound.empty()) {
+      std::cerr << "tinylamb_flock_node error: failed to start on " << listen
+                << "\n";
+      return 1;
+    }
     std::cout << "READY " << bound << "\n" << std::flush;
     server.Wait();
     return 0;

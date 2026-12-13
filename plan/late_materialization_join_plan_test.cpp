@@ -28,6 +28,7 @@
 #include "plan/implementation_rules.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/values_plan.hpp"
+#include "query/query_data.hpp"
 #include "table/table.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"

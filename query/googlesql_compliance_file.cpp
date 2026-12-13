@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/container_util.hpp"
 #include "common/string_util.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
@@ -215,8 +216,8 @@ bool ConsumeOptionLine(std::string_view line, GoogleSqlComplianceCase* out,
     return true;
   }
   if (key == "required_features" || key == "required_feature") {
-    out->required_features.reserve(out->required_features.size() +
-                                   std::ranges::count(value, ',') + 1);
+    ReserveGeometric(out->required_features,
+                     static_cast<size_t>(std::ranges::count(value, ',') + 1));
     std::string feature;
     std::istringstream features(value);
     while (std::getline(features, feature, ',')) {
@@ -230,8 +231,8 @@ bool ConsumeOptionLine(std::string_view line, GoogleSqlComplianceCase* out,
   if (key == "forbidden_features" || key == "forbidden_feature") {
     // The case is only valid while the engine LACKS every listed capability
     // (reference-driver contract); the runner gates on the parsed set.
-    out->forbidden_features.reserve(out->forbidden_features.size() +
-                                    std::ranges::count(value, ',') + 1);
+    ReserveGeometric(out->forbidden_features,
+                     static_cast<size_t>(std::ranges::count(value, ',') + 1));
     std::string feature;
     std::istringstream features(value);
     while (std::getline(features, feature, ',')) {
@@ -281,8 +282,8 @@ bool ConsumeOptionLine(std::string_view line, GoogleSqlComplianceCase* out,
     return true;
   }
   if (key == "parameters" || key == "parameter") {
-    out->unparseable_parameters.reserve(out->unparseable_parameters.size() +
-                                        std::ranges::count(value, ',') + 1);
+    ReserveGeometric(out->unparseable_parameters,
+                     static_cast<size_t>(std::ranges::count(value, ',') + 1));
     for (const auto& item : SplitTopLevel(value)) {
       const std::string s = Trim(item);
       const std::string lower = ToLower(s);

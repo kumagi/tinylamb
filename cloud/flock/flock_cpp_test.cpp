@@ -23,6 +23,14 @@ namespace {
 
 namespace fs = std::filesystem;
 
+template <typename T>
+T Take(StatusOr<T> result) {
+  ASSIGN_OR_CRASH(T, value, std::move(result));
+  return value;
+}
+
+void Check(const Status& status) { COERCE(status); }
+
 std::vector<Row> RunSingleNodeSql(Database& db, const std::string& sql) {
   auto ctx = db.BeginReadOnlyContext();
   SqlEngine engine(db);
@@ -77,9 +85,10 @@ class FlockCppTest : public ::testing::Test {
     {
       auto ctx = db->BeginContext();
       SqlEngine engine(*db);
-      Take(engine.Execute(ctx,
-                          "CREATE TABLE orders ("
-                          "id INT64, cust_id INT64, price INT64, status STRING)"));
+      Take(engine.Execute(
+          ctx,
+          "CREATE TABLE orders ("
+          "id INT64, cust_id INT64, price INT64, status STRING)"));
       Take(engine.Execute(ctx,
                           "CREATE TABLE customer ("
                           "c_id INT64, region_id INT64, seg STRING)"));
@@ -97,16 +106,17 @@ class FlockCppTest : public ::testing::Test {
       auto t_cust = Take(db->GetTable(ctx, "customer"));
       for (size_t i = 0; i < n_cust; ++i) {
         Take(t_cust.Insert(
-            ctx.txn_,
-            Row({Value(static_cast<int64_t>(i)),
-                 Value(static_cast<int64_t>(i % 10)),
-                 Value(i % 2 == 0 ? std::string("BUILDING")
-                                  : std::string("MACHINERY"))})));
+            ctx.txn_, Row({Value(static_cast<int64_t>(i)),
+                           Value(static_cast<int64_t>(i % 10)),
+                           Value(i % 2 == 0 ? std::string("BUILDING")
+                                            : std::string("MACHINERY"))})));
       }
       auto t_ord = Take(db->GetTable(ctx, "orders"));
       for (size_t i = 0; i < n_orders; ++i) {
         // Skewed cust_id distribution for Top-K testing.
-        int64_t cid = (i % 5 == 0) ? 1 : (i % 7 == 0) ? 2 : static_cast<int64_t>(i % n_cust);
+        int64_t cid = (i % 5 == 0)   ? 1
+                      : (i % 7 == 0) ? 2
+                                     : static_cast<int64_t>(i % n_cust);
         Take(t_ord.Insert(
             ctx.txn_,
             Row({Value(static_cast<int64_t>(i)), Value(cid),
@@ -201,7 +211,7 @@ TEST_F(FlockCppTest, DomainFilterExactAndBloom) {
   proto::DomainFilter p2;
   f2.ToProto(&p2);
   EXPECT_EQ(p2.encoding(), proto::DomainFilter::EXACT);
-  f1.MergeFromProto(p2);
+  Check(f1.MergeFromProto(p2));
   EXPECT_FALSE(f1.IsBloom());
   for (int64_t i = 0; i < 150; ++i) {
     EXPECT_TRUE(f1.Contains(i));
@@ -223,7 +233,7 @@ TEST_F(FlockCppTest, DomainFilterExactAndBloom) {
   big2.ToProto(&pb);
   EXPECT_EQ(pb.encoding(), proto::DomainFilter::BLOOM);
   EXPECT_EQ(pb.bloom_bits().size(), FlockDomainFilter::kBloomBytes);
-  big1.MergeFromProto(pb);
+  Check(big1.MergeFromProto(pb));
   for (int64_t i = 0; i < 6000; ++i) {
     EXPECT_TRUE(big1.Contains(i));
   }
@@ -237,7 +247,8 @@ TEST_F(FlockCppTest, EndToEndCatalogQueriesTwoNodes) {
   std::string ep1 = n1.Start("127.0.0.1:0");
 
   FlockCoordinator coord({ep0, ep1});
-  coord.PrepareCluster(src_prefix, (temp_dir_ / "work").string(), {"orders"});
+  Check(coord.PrepareCluster(src_prefix, (temp_dir_ / "work").string(),
+                             {"orders"}));
   auto ref_db = Take(Database::Create(src_prefix));
 
   // 1. Partial scalar aggregate.
@@ -245,7 +256,7 @@ TEST_F(FlockCppTest, EndToEndCatalogQueriesTwoNodes) {
     const std::string sql =
         "SELECT COUNT(*), SUM(price), MIN(price), MAX(price) FROM orders";
     auto expected = RunSingleNodeSql(*ref_db, sql);
-    auto actual = coord.ExecuteSql(sql);
+    auto actual = Take(coord.ExecuteSql(sql));
     EXPECT_EQ(actual.strategy, "partial-aggregate");
     EXPECT_EQ(RowsToSortedStrings(actual.rows), RowsToSortedStrings(expected));
   }
@@ -257,21 +268,21 @@ TEST_F(FlockCppTest, EndToEndCatalogQueriesTwoNodes) {
         "ORDER BY 2 DESC LIMIT 5";
     auto expected = RunSingleNodeSql(*ref_db, sql);
 
-    auto res_partial = coord.ExecuteSql(sql);
+    auto res_partial = Take(coord.ExecuteSql(sql));
     EXPECT_EQ(res_partial.strategy, "partial-aggregate");
     EXPECT_EQ(res_partial.rows.size(), 5U);
     EXPECT_EQ(res_partial.rows[0][1].AsInt64(), expected[0][1].AsInt64());
 
     PlannerOptions opt_shuffle;
     opt_shuffle.group_shuffle = true;
-    auto res_shuffle = coord.ExecuteSql(sql, opt_shuffle);
+    auto res_shuffle = Take(coord.ExecuteSql(sql, opt_shuffle));
     EXPECT_EQ(res_shuffle.strategy, "hash-shuffle-top-k");
     EXPECT_EQ(res_shuffle.rows.size(), 5U);
     EXPECT_EQ(res_shuffle.rows[0][1].AsInt64(), expected[0][1].AsInt64());
 
     PlannerOptions opt_thresh;
     opt_thresh.count_threshold = true;
-    auto res_thresh = coord.ExecuteSql(sql, opt_thresh);
+    auto res_thresh = Take(coord.ExecuteSql(sql, opt_thresh));
     EXPECT_EQ(res_thresh.strategy, "count-threshold-top-k");
     EXPECT_EQ(res_thresh.rows.size(), 5U);
     EXPECT_EQ(res_thresh.rows[0][1].AsInt64(), expected[0][1].AsInt64());
@@ -283,17 +294,16 @@ TEST_F(FlockCppTest, EndToEndCatalogQueriesTwoNodes) {
         "SELECT id, price FROM orders WHERE price > 500 "
         "ORDER BY price DESC, id ASC LIMIT 10";
     auto expected = RunSingleNodeSql(*ref_db, sql);
-    auto actual = coord.ExecuteSql(sql);
+    auto actual = Take(coord.ExecuteSql(sql));
     EXPECT_EQ(actual.strategy, "local-top-k");
     EXPECT_EQ(RowsToSortedStrings(actual.rows), RowsToSortedStrings(expected));
   }
 
   // 4. Filtered scan.
   {
-    const std::string sql =
-        "SELECT id, status FROM orders WHERE status = 'O'";
+    const std::string sql = "SELECT id, status FROM orders WHERE status = 'O'";
     auto expected = RunSingleNodeSql(*ref_db, sql);
-    auto actual = coord.ExecuteSql(sql);
+    auto actual = Take(coord.ExecuteSql(sql));
     EXPECT_EQ(actual.strategy, "filtered-scan");
     EXPECT_EQ(RowsToSortedStrings(actual.rows), RowsToSortedStrings(expected));
   }
@@ -305,7 +315,7 @@ TEST_F(FlockCppTest, EndToEndCatalogQueriesTwoNodes) {
         "INNER JOIN customer ON orders.cust_id = customer.c_id "
         "WHERE orders.price > 800";
     auto expected = RunSingleNodeSql(*ref_db, sql);
-    auto actual = coord.ExecuteSql(sql);
+    auto actual = Take(coord.ExecuteSql(sql));
     EXPECT_EQ(RowsToSortedStrings(actual.rows), RowsToSortedStrings(expected));
   }
 
@@ -321,8 +331,8 @@ TEST_F(FlockCppTest, EndToEndShardsJoinShuffleAndBroadcast) {
   std::string ep1 = n1.Start("127.0.0.1:0");
 
   FlockCoordinator coord({ep0, ep1});
-  coord.PrepareCluster(src_prefix, (temp_dir_ / "work_join").string(),
-                       {"orders", "customer"});
+  Check(coord.PrepareCluster(src_prefix, (temp_dir_ / "work_join").string(),
+                             {"orders", "customer"}));
   auto ref_db = Take(Database::Create(src_prefix));
 
   const std::string sql_rows =
@@ -338,7 +348,7 @@ TEST_F(FlockCppTest, EndToEndShardsJoinShuffleAndBroadcast) {
   {
     PlannerOptions opt;
     opt.broadcast_budget_bytes = 64ULL << 20;
-    auto actual = coord.ExecuteJoinSql(sql_rows, opt);
+    auto actual = Take(coord.ExecuteJoinSql(sql_rows, opt));
     EXPECT_EQ(actual.strategy, "shards-join-broadcast");
     EXPECT_EQ(RowsToSortedStrings(actual.rows),
               RowsToSortedStrings(expected_rows));
@@ -348,12 +358,12 @@ TEST_F(FlockCppTest, EndToEndShardsJoinShuffleAndBroadcast) {
   {
     PlannerOptions opt;
     opt.broadcast_budget_bytes = 0;
-    auto actual = coord.ExecuteJoinSql(sql_rows, opt);
+    auto actual = Take(coord.ExecuteJoinSql(sql_rows, opt));
     EXPECT_EQ(actual.strategy, "shards-join-shuffle");
     EXPECT_EQ(RowsToSortedStrings(actual.rows),
               RowsToSortedStrings(expected_rows));
 
-    auto actual_cnt = coord.ExecuteJoinSql(sql_count, opt);
+    auto actual_cnt = Take(coord.ExecuteJoinSql(sql_count, opt));
     EXPECT_EQ(actual_cnt.strategy, "shards-join-shuffle");
     EXPECT_EQ(RowsToSortedStrings(actual_cnt.rows),
               RowsToSortedStrings(expected_count));
@@ -381,8 +391,8 @@ TEST_F(FlockCppTest, EndToEndShardedTransferModes) {
   std::string ep1 = n1.Start("127.0.0.1:0");
 
   FlockCoordinator coord({ep0, ep1});
-  coord.PrepareCluster(src_prefix, (temp_dir_ / "work_xfer").string(),
-                       {"orders", "customer", "region"});
+  Check(coord.PrepareCluster(src_prefix, (temp_dir_ / "work_xfer").string(),
+                             {"orders", "customer", "region"}));
   auto ref_db = Take(Database::Create(src_prefix));
 
   const std::string sql =
@@ -396,7 +406,7 @@ TEST_F(FlockCppTest, EndToEndShardedTransferModes) {
   for (const std::string mode : {"off", "forward", "both"}) {
     PlannerOptions opt;
     opt.transfer_mode = mode;
-    auto actual = coord.ExecuteTransferSql(sql, opt);
+    auto actual = Take(coord.ExecuteTransferSql(sql, opt));
     EXPECT_EQ(actual.strategy, "sharded-transfer-" + mode);
     EXPECT_EQ(RowsToSortedStrings(actual.rows), RowsToSortedStrings(expected));
   }
@@ -412,8 +422,8 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
   std::string ep0 = n0.Start("127.0.0.1:0");
 
   FlockCoordinator coord({ep0});
-  coord.PrepareCluster(src_prefix, (temp_dir_ / "work_1n").string(),
-                       {"orders", "customer", "region"});
+  Check(coord.PrepareCluster(src_prefix, (temp_dir_ / "work_1n").string(),
+                             {"orders", "customer", "region"}));
   auto ref_db = Take(Database::Create(src_prefix));
 
   auto check_local_only = [](const QueryResult& res) {
@@ -434,7 +444,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
            "ORDER BY price DESC, id ASC LIMIT 10",
        }) {
     auto expected = RunSingleNodeSql(*ref_db, sql);
-    auto actual = coord.ExecuteSql(sql);
+    auto actual = Take(coord.ExecuteSql(sql));
     EXPECT_EQ(RowsToSortedStrings(actual.rows), RowsToSortedStrings(expected));
     check_local_only(actual);
   }
@@ -448,7 +458,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
 
     PlannerOptions opt_bcast;
     opt_bcast.broadcast_budget_bytes = 64ULL << 20;
-    auto res_bcast = coord.ExecuteJoinSql(sql_rows, opt_bcast);
+    auto res_bcast = Take(coord.ExecuteJoinSql(sql_rows, opt_bcast));
     EXPECT_EQ(res_bcast.strategy, "shards-join-shuffle");
     EXPECT_EQ(RowsToSortedStrings(res_bcast.rows),
               RowsToSortedStrings(expected));
@@ -456,7 +466,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
 
     PlannerOptions opt_shuf;
     opt_shuf.broadcast_budget_bytes = 0;
-    auto res_shuf = coord.ExecuteJoinSql(sql_rows, opt_shuf);
+    auto res_shuf = Take(coord.ExecuteJoinSql(sql_rows, opt_shuf));
     EXPECT_EQ(res_shuf.strategy, "shards-join-shuffle");
     EXPECT_EQ(RowsToSortedStrings(res_shuf.rows),
               RowsToSortedStrings(expected));
@@ -476,7 +486,7 @@ TEST_F(FlockCppTest, EndToEndSingleNodeLocalBypass) {
     for (const std::string mode : {"off", "both"}) {
       PlannerOptions opt;
       opt.transfer_mode = mode;
-      auto actual = coord.ExecuteTransferSql(sql, opt);
+      auto actual = Take(coord.ExecuteTransferSql(sql, opt));
       EXPECT_EQ(actual.strategy, "sharded-transfer-" + mode);
       EXPECT_EQ(RowsToSortedStrings(actual.rows),
                 RowsToSortedStrings(expected));

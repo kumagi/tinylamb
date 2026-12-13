@@ -7,41 +7,35 @@
 #include <future>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
+#include <string>
+#include <vector>
 
+#include "common/constants.hpp"
 #include "common/join_hash.hpp"
 #include "common/json_string.hpp"
 #include "common/platform/hash.hpp"
+#include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb::flock {
 
-inline void Check(const Status& status) {
-  if (!status.ok()) {
-    throw std::runtime_error(ToString(status));
-  }
-}
-
-template <class T>
-T Take(StatusOr<T> result) {
-  Check(result.GetStatus());
-  return result.MoveValue();
-}
-
-inline std::string ReadText(const char* path) {
+inline StatusOr<std::string> ReadText(const char* path) {
   std::ifstream file(path);
   if (!file) {
-    throw std::runtime_error("missing installed catalog file");
+    return StatusError(StatusCode::kIOError, "missing installed catalog file");
   }
-  return {std::istreambuf_iterator<char>(file), {}};
+  return std::string(std::istreambuf_iterator<char>(file), {});
 }
 
-inline void Inspect(Database& db) {
+inline Status Inspect(Database& db) {
   auto ctx = db.BeginReadOnlyContext();
-  for (const auto& name : Take(db.TryListTables(ctx))) {
-    const auto table = Take(db.GetTable(ctx, name));
+  ASSIGN_OR_RETURN(std::vector<std::string>, names, db.TryListTables(ctx));
+  for (const auto& name : names) {
+    ASSIGN_OR_RETURN(Table, table, db.GetTable(ctx, name));
     auto stats = db.GetStatistics(ctx, name);
     std::cout << "{\"name\":" << json_text::EncodeJsonString(name)
               << ",\"rows\":" << (stats.HasValue() ? stats.Value().Rows() : 0)
@@ -91,38 +85,47 @@ inline void Inspect(Database& db) {
     }
     std::cout << "]}\n";
   }
-  Check(ctx.PreCommit());
+  return ctx.PreCommit();
 }
 
-inline void CreateInput(Database& db, const Schema& schema) {
+inline Status CreateInput(Database& db, const Schema& schema) {
   auto ctx = db.BeginContext();
-  Take(db.CreateTable(ctx, schema));
-  Check(ctx.PreCommit());
+  RETURN_IF_FAIL(db.CreateTable(ctx, schema).GetStatus());
+  return ctx.PreCommit();
 }
 
 template <class Next>
-inline void LoadRows(Database& db, const std::string& name, Next next) {
+inline Status LoadRows(Database& db, const std::string& name, Next next) {
   auto ctx = db.BeginContext();
-  auto target = Take(db.GetTable(ctx, name));
+  ASSIGN_OR_RETURN(Table, target, db.GetTable(ctx, name));
   Row row;
   size_t count = 0;
-  while (Take(next(row))) {
-    Take(target.Insert(ctx.txn_, row));
+  for (;;) {
+    ASSIGN_OR_RETURN(bool, has_row, next(row));
+    if (!has_row) {
+      break;
+    }
+    RETURN_IF_FAIL(target.Insert(ctx.txn_, row).GetStatus());
     if (++count % 10000 == 0) {
-      Check(ctx.PreCommit());
+      RETURN_IF_FAIL(ctx.PreCommit());
       ctx = db.BeginContext();
-      target = Take(db.GetTable(ctx, name));
+      ASSIGN_OR_RETURN(Table, next_target, db.GetTable(ctx, name));
+      target = std::move(next_target);
     }
   }
-  Check(ctx.PreCommit());
+  RETURN_IF_FAIL(ctx.PreCommit());
   auto compact = db.BeginContext();
-  Check(db.CompactTableToTlcs(compact, name, false, true));
-  Check(compact.PreCommit());
+  RETURN_IF_FAIL(db.CompactTableToTlcs(compact, name, false, true));
+  return compact.PreCommit();
 }
 
-inline size_t GroupOwner(const Value& key, size_t partitions) {
+inline StatusOr<size_t> GroupOwner(const Value& key, size_t partitions) {
+  if (partitions == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "partition count must be positive");
+  }
   if (key.IsNull()) {
-    return 0;
+    return size_t{0};
   }
   if (key.type == ValueType::kInt64) {
     return MixJoinHash(static_cast<uint64_t>(key.value.int_value)) % partitions;
@@ -131,18 +134,19 @@ inline size_t GroupOwner(const Value& key, size_t partitions) {
       !key.IsInterval()) {
     return platform::StableHashBytes(key.AsStringView()) % partitions;
   }
-  throw std::runtime_error("unsupported shuffle grouping key");
+  return StatusError(StatusCode::kInvalidArgument,
+                     "unsupported shuffle grouping key");
 }
 
 // Each image is a private clone of one quiescent snapshot. Partition the
 // stable base scan before applying any predicates or duplicating join rows.
-inline void AddShard(Database& db, Database& source, const std::string& name,
-                     size_t rank, size_t peers, const std::string& key = {}) {
+inline Status AddShard(Database& db, Database& source, const std::string& name,
+                       size_t rank, size_t peers, const std::string& key = {}) {
   if (peers == 0 || rank >= peers) {
-    throw std::runtime_error("invalid rank");
+    return StatusError(StatusCode::kInvalidArgument, "invalid rank");
   }
   auto read = source.BeginReadOnlyContext();
-  auto table = Take(source.GetTable(read, name));
+  ASSIGN_OR_RETURN(Table, table, source.GetTable(read, name));
   std::vector<Column> cols;
   cols.reserve(table.GetSchema().ColumnCount());
   for (size_t i = 0; i < table.GetSchema().ColumnCount(); ++i) {
@@ -156,18 +160,25 @@ inline void AddShard(Database& db, Database& source, const std::string& name,
     }
     if (key_slot == cols.size() || cols[key_slot].Type() != ValueType::kInt64 ||
         cols[key_slot].IsUnsigned()) {
-      throw std::runtime_error("expected signed integer partition key");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "expected signed integer partition key");
     }
     target =
         "tlflock_owned_" + std::to_string(name.size()) + "_" + name + "_" + key;
   }
-  CreateInput(db, Schema(name, std::move(cols)).WithName(target));
+  RETURN_IF_FAIL(
+      CreateInput(db, Schema(name, std::move(cols)).WithName(target)));
   auto it = table.BeginFullScan(read.txn_);
   uint64_t ordinal = 0;
-  LoadRows(db, target, [&](Row& row) -> StatusOr<bool> {
+  RETURN_IF_FAIL(LoadRows(db, target, [&](Row& row) -> StatusOr<bool> {
     while (it.IsValid()) {
-      const size_t owner =
-          key.empty() ? ordinal++ % peers : GroupOwner((*it)[key_slot], peers);
+      size_t owner = 0;
+      if (key.empty()) {
+        owner = ordinal++ % peers;
+      } else {
+        ASSIGN_OR_RETURN(size_t, computed, GroupOwner((*it)[key_slot], peers));
+        owner = computed;
+      }
       const bool owns = owner == rank;
       if (owns) {
         row = *it;
@@ -179,8 +190,8 @@ inline void AddShard(Database& db, Database& source, const std::string& name,
     }
     RETURN_IF_FAIL(it.GetStatus());
     return false;
-  });
-  Check(read.PreCommit());
+  }));
+  return read.PreCommit();
 }
 
 inline void WriteLength(uint32_t n) {
@@ -192,23 +203,23 @@ inline void WriteLength(uint32_t n) {
 }
 
 template <class Next>
-inline void StreamRows(Next next, size_t partitions = 0,
-                       std::mutex* shared_output = nullptr) {
+inline Status StreamRows(Next next, size_t partitions = 0,
+                         std::mutex* shared_output = nullptr) {
   struct Buffer {
     std::vector<Row> rows;
     size_t bytes = 0;
   };
   std::vector<Buffer> buffers(partitions ? partitions : 1);
-  auto flush = [&](size_t dest) {
+  auto flush = [&](size_t dest) -> Status {
     auto& buffer = buffers[dest];
     if (buffer.rows.empty()) {
-      return;
+      return Status::kSuccess;
     }
     std::string block;
-    Check(EncodeRowBlock(buffer.rows, &block));
+    RETURN_IF_FAIL(EncodeRowBlock(buffer.rows, &block));
     size_t size = block.size() + (partitions ? 4 : 0);
     if (size > (4U << 20)) {
-      throw std::runtime_error("oversized exchange block");
+      return StatusError(StatusCode::kTooBigData, "oversized exchange block");
     }
     std::unique_lock<std::mutex> lock;
     if (shared_output) {
@@ -221,69 +232,78 @@ inline void StreamRows(Next next, size_t partitions = 0,
     std::cout.write(block.data(), static_cast<std::streamsize>(block.size()));
     buffer.rows.clear();
     buffer.bytes = 0;
+    return Status::kSuccess;
   };
   while (true) {
     Row row;
     if (!next(row)) {
       break;
     }
-    const size_t dest = partitions ? GroupOwner(row[0], partitions) : 0;
+    size_t dest = 0;
+    if (partitions != 0) {
+      ASSIGN_OR_RETURN(size_t, owner, GroupOwner(row[0], partitions));
+      dest = owner;
+    }
     auto& buffer = buffers[dest];
     buffer.bytes += EstimateRowMemoryBytes(row);
     buffer.rows.push_back(std::move(row));
     if (buffer.bytes >= (128U << 10) || buffer.rows.size() == 1024) {
-      flush(dest);
+      RETURN_IF_FAIL(flush(dest));
     }
   }
   for (size_t dest = 0; dest < buffers.size(); ++dest) {
-    flush(dest);
+    RETURN_IF_FAIL(flush(dest));
   }
   if (!shared_output) {
     WriteLength(0);
     std::cout.flush();
   }
+  return Status::kSuccess;
 }
 
-inline void Map(Database& db, const std::string& sql, size_t partitions = 0,
-                std::mutex* shared_output = nullptr) {
+inline Status Map(Database& db, const std::string& sql, size_t partitions = 0,
+                  std::mutex* shared_output = nullptr) {
   auto ctx = db.BeginReadOnlyContext();
   SqlEngine engine(db);
-  auto result = Take(engine.Execute(ctx, sql));
-  StreamRows([&](Row& row) { return result.Next(&row); }, partitions,
-             shared_output);
-  Check(result.GetStatus());
-  Check(ctx.PreCommit());
+  ASSIGN_OR_RETURN(QueryResult, result, engine.Execute(ctx, sql));
+  RETURN_IF_FAIL(StreamRows([&](Row& row) { return result.Next(&row); },
+                            partitions, shared_output));
+  RETURN_IF_FAIL(result.GetStatus());
+  return ctx.PreCommit();
 }
 
 // All cursors read the same private, pinned catalog. Interleave complete
 // RowBlocks and emit a single End only after every branch has succeeded.
-inline void MapBranches(Database& db, int count, char** paths) {
+inline Status MapBranches(Database& db, int count, char** paths) {
   std::mutex output;
   constexpr int concurrency = 3;
   for (int i = 0; i < count; i += concurrency) {
-    std::vector<std::future<void>> tasks;
+    std::vector<std::future<Status>> tasks;
     for (int j = i; j < std::min(count, i + concurrency); ++j) {
-      tasks.push_back(std::async(std::launch::async, [&, path = paths[j]] {
-        Map(db, ReadText(path), 0, &output);
+      tasks.push_back(std::async(std::launch::async, [&, path = paths[j]]() {
+        ASSIGN_OR_RETURN(std::string, sql, ReadText(path));
+        return Map(db, sql, 0, &output);
       }));
     }
     for (auto& task : tasks) {
-      task.get();
+      RETURN_IF_FAIL(task.get());
     }
   }
   WriteLength(0);
   std::cout.flush();
+  return Status::kSuccess;
 }
 
-inline void Scan(Database& db, const char* layout, const char* nonempty) {
+inline Status Scan(Database& db, const char* layout, const char* nonempty) {
   auto ctx = db.BeginReadOnlyContext();
-  std::istringstream fields(ReadText(layout));
+  ASSIGN_OR_RETURN(std::string, layout_text, ReadText(layout));
+  std::istringstream fields(layout_text);
   std::string source, column, label;
   std::vector<std::string> names;
   while (fields >> source >> column >> label) {
     names.push_back(column);
   }
-  auto table = Take(db.GetTable(ctx, "tlflock_shard_" + source));
+  ASSIGN_OR_RETURN(Table, table, db.GetTable(ctx, "tlflock_shard_" + source));
   const auto& schema = table.GetSchema();
   std::vector<slot_t> offsets;
   for (const auto& name : names) {
@@ -293,7 +313,7 @@ inline void Scan(Database& db, const char* layout, const char* nonempty) {
       ++i;
     }
     if (i == schema.ColumnCount()) {
-      throw std::runtime_error("unknown scan column");
+      return StatusError(StatusCode::kInvalidArgument, "unknown scan column");
     }
     offsets.push_back(static_cast<slot_t>(i));
   }
@@ -306,7 +326,7 @@ inline void Scan(Database& db, const char* layout, const char* nonempty) {
     }
   }
   auto it = table.BeginFullScan(ctx.txn_, offsets);
-  StreamRows([&](Row& out) {
+  RETURN_IF_FAIL(StreamRows([&](Row& out) {
     while (it.IsValid()) {
       out = *it;
       ++it;
@@ -316,9 +336,9 @@ inline void Scan(Database& db, const char* layout, const char* nonempty) {
       }
     }
     return false;
-  });
-  Check(it.GetStatus());
-  Check(ctx.PreCommit());
+  }));
+  RETURN_IF_FAIL(it.GetStatus());
+  return ctx.PreCommit();
 }
 
 // Pull one validated native row at a time. The pipe owns at most one block.
@@ -374,19 +394,20 @@ class RowBlockInput {
   uint64_t bytes_read_{0};
 };
 
-inline Schema ExchangeSchema(Database& db, const char* layout) {
+inline StatusOr<Schema> ExchangeSchema(Database& db, const char* layout) {
   // Preserve column type domains (including timestamp, date and unsigned)
   // from the pinned catalog rather than inferring them from JSON values.
   auto ctx = db.BeginReadOnlyContext();
   std::vector<Column> cols;
-  std::istringstream in(ReadText(layout));
+  ASSIGN_OR_RETURN(std::string, layout_text, ReadText(layout));
+  std::istringstream in(layout_text);
   std::string table, col, label;
   while (in >> table >> col >> label) {
     Column c(label, table == "-" && col == "double"   ? ValueType::kDouble
                     : table == "-" && col == "string" ? ValueType::kVarChar
                                                       : ValueType::kInt64);
     if (table != "-") {
-      auto src = Take(db.GetTable(ctx, table));
+      ASSIGN_OR_RETURN(Table, src, db.GetTable(ctx, table));
       size_t i = 0;
       for (; i < src.GetSchema().ColumnCount(); ++i) {
         if (src.GetSchema().GetColumn(i).Name().name == col) {
@@ -394,24 +415,26 @@ inline Schema ExchangeSchema(Database& db, const char* layout) {
         }
       }
       if (i == src.GetSchema().ColumnCount()) {
-        throw std::runtime_error("unknown exchange column");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unknown exchange column");
       }
       c = src.GetSchema().GetColumn(i).WithConstraint({});
     }
     c.Name() = ColumnName("tlflock_exchange", label);
     cols.push_back(std::move(c));
   }
-  Check(ctx.PreCommit());
-  return {"tlflock_exchange", std::move(cols)};
+  RETURN_IF_FAIL(ctx.PreCommit());
+  return Schema("tlflock_exchange", std::move(cols));
 }
 
-inline void ImportMap(Database& db, const char* layout) {
-  CreateInput(db, ExchangeSchema(db, layout));
+inline Status ImportMap(Database& db, const char* layout) {
+  ASSIGN_OR_RETURN(Schema, schema, ExchangeSchema(db, layout));
+  RETURN_IF_FAIL(CreateInput(db, std::move(schema)));
   RowBlockInput source;
   auto next = [&](Row& row) { return source.Next(row); };
   auto load = db.BeginContext();
-  Check(db.ImportOfflineTable(load, "tlflock_exchange", next));
-  Check(load.PreCommit());
+  RETURN_IF_FAIL(db.ImportOfflineTable(load, "tlflock_exchange", next));
+  return load.PreCommit();
 }
 
 }  // namespace tinylamb::flock

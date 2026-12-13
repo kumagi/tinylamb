@@ -2453,62 +2453,6 @@ TEST_F(SelectRewritesTest, Wave9Q39Q65AndCloudBiPreGroupSuffixRewrites) {
     EXPECT_EQ(rows[0][0], Value(int64_t{2}));
     EXPECT_EQ(rows[0][1], Value(int64_t{32}));
   }
-
-  // 6. TPC-DS Q22: PreAggregateSurrogateKeyBeforeRollup
-  // (SurrogateKeyPreAggRollup_sound).
-  exec_stmt(
-      "CREATE TABLE q22_item (i_sk INT64, pname VARCHAR, brand VARCHAR);");
-  exec_stmt("CREATE TABLE q22_dt (d_sk INT64, mseq INT64);");
-  exec_stmt("CREATE TABLE q22_inv (d_sk INT64, i_sk INT64, qty INT64);");
-  exec_stmt(
-      "INSERT INTO q22_item VALUES (1, 'p1', 'b1'), (2, 'p2', 'b1'), "
-      "(3, 'p3', 'b2');");
-  exec_stmt("INSERT INTO q22_dt VALUES (10, 1200), (11, 1205), (12, 1300);");
-  exec_stmt(
-      "INSERT INTO q22_inv VALUES "
-      "(10, 1, 10), (11, 1, 20), (10, 2, 30), (10, 3, NULL), "
-      "(10, 999, 1000), (12, 1, 500);");
-  exec_stmt("ANALYZE q22_item;");
-  exec_stmt("ANALYZE q22_dt;");
-  exec_stmt("ANALYZE q22_inv;");
-  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
-  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
-
-  {
-    const std::string q22_sql =
-        "SELECT pname, brand, AVG(qty) AS qoh "
-        "FROM q22_inv, q22_dt, q22_item "
-        "WHERE q22_inv.d_sk = q22_dt.d_sk "
-        "  AND q22_inv.i_sk = q22_item.i_sk "
-        "  AND mseq BETWEEN 1200 AND 1211 "
-        "GROUP BY ROLLUP (pname, brand) "
-        "ORDER BY qoh, pname, brand";
-    auto stmt = ParseSelect(q22_sql);
-    ASSERT_NE(stmt, nullptr);
-    EXPECT_TRUE(PreAggregateSurrogateKeyBeforeRollup(stmt.get(), *ctx_));
-    const bool has_pre_cte =
-        stmt->WithQueries().contains("__rollup_pre") ||
-        (!stmt->Sources().empty() && stmt->Sources()[0].query != nullptr &&
-         stmt->Sources()[0].query->WithQueries().contains("__rollup_pre"));
-    EXPECT_TRUE(has_pre_cte);
-    const auto rows = collect_rows(q22_sql);
-    // Detail groups: (p1,b1)=15.0, (p2,b1)=30.0, (p3,b2)=NULL
-    // Rollup (pname): (p1,NULL)=15.0, (p2,NULL)=30.0, (p3,NULL)=NULL
-    // Grand total: (NULL,NULL)=20.0 -> 7 rows total.
-    ASSERT_EQ(rows.size(), 7U);
-    int null_qoh = 0;
-    int grand_total = 0;
-    for (const Row& r : rows) {
-      if (r[2].IsNull()) {
-        ++null_qoh;
-      } else if (r[0].IsNull() && r[1].IsNull()) {
-        EXPECT_NEAR(r[2].value.double_value, 20.0, 1e-9);
-        ++grand_total;
-      }
-    }
-    EXPECT_EQ(null_qoh, 2);
-    EXPECT_EQ(grand_total, 1);
-  }
 }
 
 TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {

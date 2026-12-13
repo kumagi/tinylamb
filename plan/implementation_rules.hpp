@@ -7,9 +7,9 @@
 #include "common/status_or.hpp"
 #include "expression/named_expression.hpp"
 #include "plan/cascades.hpp"
-#include "query/query_data.hpp"
 
 namespace tinylamb {
+struct QueryData;
 
 // Default physical implementation rules: scans, joins and the
 // root-layer operators read their filter / condition payloads from the memo
