@@ -83,6 +83,9 @@ struct LogicalExpression {
   std::vector<bool> sort_ascending{};
   std::vector<std::optional<bool>> sort_nulls_first{};
   std::vector<Row> values{};
+  // Shared immutable row backing for lifted/materialized CTE kValues nodes
+  // (avoids per-reference-site deep copies across Memo and ValuesPlan).
+  std::shared_ptr<const std::vector<Row>> shared_values{};
   size_t limit_count{0};
   size_t limit_offset{0};
   // Prefix rows already skipped by a lower operator (e.g. window_halo_topn's
@@ -116,6 +119,10 @@ struct LogicalExpression {
   std::string sample_weight_alias{};
   size_t depth_limit{0};
   std::optional<RecursiveDepthSpec> depth_spec{};
+
+  [[nodiscard]] const std::vector<Row>& ValuesRows() const {
+    return shared_values ? *shared_values : values;
+  }
 
   [[nodiscard]] std::string Fingerprint() const;
 };

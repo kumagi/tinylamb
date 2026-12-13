@@ -6582,4 +6582,128 @@ TEST(PostgresServerExtraTest,
   }
 }
 
+TEST(PostgresServerExtraTest,
+     HighReadWorkerCountAboveOldSixteenCapAndAffinityRestore) {
+  const std::string path = "postgres_high_workers_" + RandomString();
+  const auto cleanup_path = [](const std::string& db_path) {
+    auto database = Database::Create(db_path).MoveValue();
+    if (database != nullptr) {
+      database->DeleteAll();
+    }
+  };
+
+  {
+    PostgresServerOptions clamped;
+    clamped.port = 0;
+    clamped.read_worker_threads = 1024;
+    PostgresServer clamp_server(path + "_clamp", clamped);
+    std::string err;
+    ASSERT_TRUE(clamp_server.Listen(&err)) << err;
+    EXPECT_EQ(clamp_server.ReadWorkerCount(), kMaxReadWorkers);
+    clamp_server.RequestStop();
+  }
+  cleanup_path(path + "_clamp");
+
+  std::optional<platform::CpuSet> affinity_before;
+  std::optional<platform::CpuSet> affinity_after_run;
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 24;
+    PostgresServer server(path, options);
+    std::string err;
+    ASSERT_TRUE(server.Listen(&err)) << err;
+    EXPECT_EQ(server.ReadWorkerCount(), 24U);
+
+    std::jthread server_thread([&] {
+      affinity_before = platform::CpuSet::CurrentThread();
+      std::string run_err;
+      EXPECT_EQ(server.Run(&run_err), 0) << run_err;
+      affinity_after_run = platform::CpuSet::CurrentThread();
+    });
+
+    {
+      const int setup_fd = ConnectClient(server.BoundPort());
+      ASSERT_GE(setup_fd, 0);
+      ASSERT_TRUE(
+          SendAll(setup_fd, QueryMessage("CREATE TABLE hw_t (id INT64);")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup_fd)), 'I');
+      ASSERT_TRUE(
+          SendAll(setup_fd, QueryMessage("INSERT INTO hw_t VALUES (1), (2);")));
+      ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(setup_fd)), 'I');
+      close(setup_fd);
+    }
+
+    auto make_frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(4 + body.size()));
+      out += body;
+      return out;
+    };
+
+    std::vector<std::jthread> clients;
+    std::atomic<int> ok_clients{0};
+    clients.reserve(8);
+    for (int c = 0; c < 8; ++c) {
+      clients.emplace_back([&, c] {
+        const int fd = ConnectClient(server.BoundPort());
+        if (fd < 0) {
+          return;
+        }
+        const std::string stmt_name = "s_" + std::to_string(c);
+        std::string parse_body;
+        parse_body.append(stmt_name.c_str(), stmt_name.size() + 1);
+        const std::string sql = "SELECT SUM(id) FROM hw_t";
+        parse_body.append(sql.c_str(), sql.size() + 1);
+        pgwire::AppendUint16(&parse_body, 0);
+
+        std::string bind_body;
+        bind_body.push_back('\0');
+        bind_body.append(stmt_name.c_str(), stmt_name.size() + 1);
+        pgwire::AppendUint16(&bind_body, 0);
+        pgwire::AppendUint16(&bind_body, 0);
+        pgwire::AppendUint16(&bind_body, 0);
+
+        std::string exec_body;
+        exec_body.push_back('\0');
+        pgwire::AppendUint32(&exec_body, 0);
+
+        bool client_ok = true;
+        for (int iter = 0; iter < 4; ++iter) {
+          const std::string batch =
+              (iter == 0 ? make_frame('P', parse_body) : std::string()) +
+              make_frame('B', bind_body) + make_frame('E', exec_body) +
+              make_frame('S', {});
+          if (!SendAll(fd, batch)) {
+            client_ok = false;
+            break;
+          }
+          const std::string reply = ReadUntilReady(fd);
+          if (ReadyForQueryStatus(reply) != 'I' ||
+              reply.find(pgwire::DataRow(Row({Value(int64_t{3})}))) ==
+                  std::string::npos) {
+            client_ok = false;
+            break;
+          }
+        }
+        close(fd);
+        if (client_ok) {
+          ok_clients.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    clients.clear();
+
+    EXPECT_EQ(ok_clients.load(), 8);
+    server.RequestStop();
+    server_thread.join();
+  }
+
+  if (affinity_before.has_value() && affinity_after_run.has_value()) {
+    EXPECT_TRUE(*affinity_after_run == *affinity_before);
+  }
+  cleanup_path(path);
+}
+
 }  // namespace tinylamb

@@ -1933,9 +1933,10 @@ std::string LogicalExpression::Fingerprint() const {
     }
   }
   if (operation == LogicalOperator::kValues) {
-    out << "#v:" << output_schema.ColumnCount() << ':' << values.size();
+    const std::vector<Row>& value_rows = ValuesRows();
+    out << "#v:" << output_schema.ColumnCount() << ':' << value_rows.size();
     rule_detail::IdentityBuffer val_buf;
-    for (const Row& row : values) {
+    for (const Row& row : value_rows) {
       val_buf << ':' << row.Count() << ':';
       for (size_t c = 0; c < row.Count(); ++c) {
         rule_detail::AppendIdentityValue(val_buf, row[c]);
@@ -2933,6 +2934,7 @@ void EnumerateJoinGroup(Memo& memo, GroupId group,
     const GroupId left_group = memo.EnsureGroup(std::move(left));
     const GroupId right_group = memo.EnsureGroup(std::move(right));
     memo.AddExpression(group, memo.NewJoin(left_group, right_group));
+    memo.AddExpression(group, memo.NewJoin(right_group, left_group));
   }
 }
 }  // namespace

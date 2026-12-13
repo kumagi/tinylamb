@@ -6181,6 +6181,8 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
         }
       }
     }
+    auto shared_rows =
+        std::make_shared<const std::vector<Row>>(std::move(lifted_body.rows));
     for (SelectSource& source : sources) {
       if (source.table != lifted_body.name) {
         continue;
@@ -6196,7 +6198,7 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
       }
       auto cell = std::make_shared<MaterializedCte>();
       cell->schema = Schema(alias, std::move(columns));
-      cell->rows = lifted_body.rows;
+      cell->rows = shared_rows;
       if (!cells.emplace(alias, std::move(cell)).second) {
         // Defensive: the gate above rejects cross-CTE alias collisions before
         // any body is executed, so this must never trigger.

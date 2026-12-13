@@ -814,9 +814,22 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   // A wide GROUP BY key needs a larger floor than the historical flat 64 KiB;
   // keep it below the request clamp so the coordinator can still shrink it.
   graph.min_grant_bytes = std::clamp<size_t>(core_cols, 64, 256) << 10;
-  const size_t dop_tasks =
-      raw_emit_rows == 0 ? 8 : std::max<size_t>(1, raw_emit_rows / 4096);
-  graph.requested_dop = ParallelWorkerCount(dop_tasks);
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.AlwaysSpillEnabled()) {
+    graph.requested_dop = 1;
+  } else {
+    const size_t work_rows =
+        std::max(core_plan->AccessRowCount(), raw_emit_rows);
+    const size_t dop_tasks = work_rows == 0
+                                 ? std::numeric_limits<size_t>::max()
+                                 : std::max<size_t>(1, work_rows / 4096);
+    size_t requested = ParallelWorkerCount(dop_tasks);
+    if (budget.OpMemoryOverrideBytes() > 0) {
+      requested = QueryMemoryGrant::ComputeEffectiveDop(
+          requested, budget.OpMemoryOverrideBytes(), graph.min_grant_bytes);
+    }
+    graph.requested_dop = std::max<size_t>(1, requested);
+  }
   if (select.Sources().size() == 3 && select.GroupBy().size() == 3 &&
       select.HasLimit() && select.SelectList().size() == 4) {
     relational_detail::PlanPartitionedRevenueTopN(ctx, select, graph);

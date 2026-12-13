@@ -4129,7 +4129,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // default -- the fixpoint size is unknown until execution.
   for (const auto& [alias, cell] : query.lifted_ctes_.cells) {
     if (cell != nullptr) {
-      relation_rows.emplace(alias, static_cast<double>(cell->rows.size()));
+      relation_rows.emplace(alias, static_cast<double>(cell->Rows().size()));
     }
   }
   memo.SetRelationRows(std::move(relation_rows));
@@ -4203,7 +4203,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     memo.AddExpression(singleton,
                        cascades::LogicalExpression{
                            .operation = cascades::LogicalOperator::kValues,
-                           .values = cell->rows,
+                           .shared_values = cell->rows,
                            .output_schema = cell->schema});
   }
   // Opaque recursive leaves (M4): one childless kRecursiveCte alternative

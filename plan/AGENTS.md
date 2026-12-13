@@ -72,11 +72,12 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   The `aggregation` implementation rule builds the payload from the node's
   `grouping_sets`/`partition_by` and offers hash + sort always, and the stream
   shape only when the child already delivers the group-key order
-  (`ChildDeliversGroupKeyOrder`). The choice between the two grouped shapes is
-  that memory contract priced as a cost: the hash alternative is one pass plus
-  the spill its own group table would need (`EstimateMemorySpillCost` over
-  `AggregateMemoryBudget()`), so it wins while the estimated groups fit
-  `AggregateGroupCapacity()` and the sort runs win once they do not. Each plan
+  (`ChildDeliversGroupKeyOrder`). Both grouped shapes price their spill
+  symmetrically with `EstimateMemorySpillCost` (`O(N * log_F(N / M))` over
+  `AggregateMemoryBudget()`): neither pays spill while estimated groups fit
+  `AggregateGroupCapacity()`, partitioned hash stays cheaper when unordered
+  output is requested, and sort runs win when group-key order avoids a
+  downstream `Sort` enforcer. Each plan
   type owns one half of the policy (`HashAggregatePlan::SpillPartitionCount`,
   `SortAggregatePlan::SpillThresholdRows` / `MergeWindowRows`) and the factory
   hands each half to its own operator.

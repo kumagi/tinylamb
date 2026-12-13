@@ -265,22 +265,80 @@ std::chrono::seconds ParseTimeoutSeconds() {
 
 constexpr size_t kMaxChildOutputBytes = 64U << 20;
 
+struct ParseCacheKey {
+  std::string bin_id;
+  std::string sql;
+
+  [[nodiscard]] size_t ByteSize() const noexcept {
+    return bin_id.size() + 1U + sql.size();
+  }
+};
+
+struct ParseCacheKeyView {
+  std::string_view bin_id;
+  std::string_view sql;
+
+  [[nodiscard]] size_t ByteSize() const noexcept {
+    return bin_id.size() + 1U + sql.size();
+  }
+};
+
+struct ParseCacheKeyHash {
+  using is_transparent = void;
+
+  static size_t HashParts(std::string_view bin_id,
+                          std::string_view sql) noexcept {
+    const size_t h1 = std::hash<std::string_view>{}(bin_id);
+    const size_t h2 = std::hash<std::string_view>{}(sql);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+  }
+
+  size_t operator()(const ParseCacheKey& key) const noexcept {
+    return HashParts(key.bin_id, key.sql);
+  }
+  size_t operator()(const ParseCacheKeyView& key) const noexcept {
+    return HashParts(key.bin_id, key.sql);
+  }
+};
+
+struct ParseCacheKeyEqual {
+  using is_transparent = void;
+
+  bool operator()(const ParseCacheKey& a,
+                  const ParseCacheKey& b) const noexcept {
+    return a.bin_id == b.bin_id && a.sql == b.sql;
+  }
+  bool operator()(const ParseCacheKey& a,
+                  const ParseCacheKeyView& b) const noexcept {
+    return a.bin_id == b.bin_id && a.sql == b.sql;
+  }
+  bool operator()(const ParseCacheKeyView& a,
+                  const ParseCacheKey& b) const noexcept {
+    return a.bin_id == b.bin_id && a.sql == b.sql;
+  }
+};
+
 struct CachedParseEntry {
   std::string ast;
   std::string source_sql;
 };
 
-size_t CachedEntryBytes(const std::string& key, const CachedParseEntry& entry) {
-  return key.size() + entry.ast.size() + entry.source_sql.size();
+size_t CachedEntryBytes(const ParseCacheKey& key,
+                        const CachedParseEntry& entry) {
+  return key.ByteSize() + entry.ast.size() + entry.source_sql.size();
 }
 
-struct ParseShard {
+struct alignas(64) ParseShard {
   std::mutex mutex;
   std::condition_variable parse_finished;
-  std::unordered_set<std::string> pending;
-  std::unordered_map<std::string, CachedParseEntry> cache;
+  std::unordered_set<ParseCacheKey, ParseCacheKeyHash, ParseCacheKeyEqual>
+      pending;
+  std::unordered_map<ParseCacheKey, CachedParseEntry, ParseCacheKeyHash,
+                     ParseCacheKeyEqual>
+      cache;
   size_t cached_bytes{0};
-  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+  std::unordered_map<ParseCacheKey, std::chrono::steady_clock::time_point,
+                     ParseCacheKeyHash, ParseCacheKeyEqual>
       negative_cache;
   size_t negative_key_bytes{0};
 };
@@ -320,8 +378,8 @@ std::atomic<std::chrono::steady_clock::time_point> zygote_retry_after{
     std::chrono::steady_clock::time_point::min()};
 #endif
 
-ParseShard& ShardFor(std::string_view sql) {
-  return parse_shards[std::hash<std::string_view>{}(sql) % kParseCacheShards];
+ParseShard& ShardFor(const ParseCacheKeyView& key) {
+  return parse_shards[ParseCacheKeyHash{}(key) % kParseCacheShards];
 }
 
 std::filesystem::path ResolveGoogleSqlExecutable() {
@@ -349,8 +407,7 @@ std::filesystem::path ResolveGoogleSqlExecutable() {
   return configured;
 }
 
-std::string ParserBinaryIdentity() {
-  const std::filesystem::path exe_path = ResolveGoogleSqlExecutable();
+std::string BuildParserBinaryIdentity(const std::filesystem::path& exe_path) {
   std::string id = exe_path.string();
 #ifdef TINYLAMB_OS_POSIX
   struct stat st{};
@@ -385,11 +442,49 @@ std::string ParserBinaryIdentity() {
   return id;
 }
 
-std::string MakeParseCacheKey(std::string_view sql) {
-  std::string key = ParserBinaryIdentity();
-  key.push_back('\0');
-  key.append(sql);
-  return key;
+// Single-stat computation of the default binary identity (cached process-wide
+// so cache-hit lookups incur zero stat() syscalls and zero allocations).
+const std::string& DefaultParserBinaryIdentity() {
+  static const std::string kIdentity = []() {
+#ifdef TINYLAMB_OS_POSIX
+    std::filesystem::path chosen(TINYLAMB_GOOGLESQL_EXECUTABLE);
+    struct stat st{};
+    if (::stat(chosen.c_str(), &st) != 0) {
+      const std::filesystem::path exe_dir =
+          platform::CurrentExecutablePath().parent_path();
+      if (!exe_dir.empty()) {
+        const std::filesystem::path sibling = exe_dir / "execute_query";
+        if (::stat(sibling.c_str(), &st) == 0) {
+          chosen = sibling;
+        }
+      }
+    }
+    return BuildParserBinaryIdentity(chosen);
+#else
+    return BuildParserBinaryIdentity(ResolveGoogleSqlExecutable());
+#endif
+  }();
+  return kIdentity;
+}
+
+// Returns a stable string_view to the active parser binary identity without
+// performing stat() on the cache-hit fast path. When TINYLAMB_GOOGLESQL_BIN is
+// set, caches the stat identity per thread for the active path string and
+// re-stats only if the env path changes (or when force_refresh is requested on
+// a cache miss).
+std::string_view CachedParserBinaryIdentityView(bool force_refresh = false) {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
+  if (env == nullptr || *env == '\0') {
+    return DefaultParserBinaryIdentity();
+  }
+  thread_local std::string tl_env_path;
+  thread_local std::string tl_identity;
+  const std::string_view env_view(env);
+  if (force_refresh || tl_env_path != env_view || tl_identity.empty()) {
+    tl_env_path.assign(env_view);
+    tl_identity = BuildParserBinaryIdentity(std::filesystem::path(tl_env_path));
+  }
+  return tl_identity;
 }
 
 #ifdef TINYLAMB_OS_WINDOWS
@@ -3096,9 +3191,44 @@ bool IsFrontendIdentChar(char c) {
   return std::isalnum(u) != 0 || c == '_';
 }
 
+bool ContainsAsciiCaseInsensitive(std::string_view haystack,
+                                  std::string_view lower_needle) noexcept {
+  if (lower_needle.empty() || haystack.size() < lower_needle.size()) {
+    return false;
+  }
+  const auto first = static_cast<unsigned char>(lower_needle[0]);
+  const size_t limit = haystack.size() - lower_needle.size();
+  for (size_t i = 0; i <= limit; ++i) {
+    const auto c = static_cast<unsigned char>(haystack[i]);
+    const unsigned char cl =
+        (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+    if (cl != first) {
+      continue;
+    }
+    bool match = true;
+    for (size_t j = 1; j < lower_needle.size(); ++j) {
+      const auto h = static_cast<unsigned char>(haystack[i + j]);
+      const unsigned char hl = (h >= 'A' && h <= 'Z')
+                                   ? static_cast<unsigned char>(h - 'A' + 'a')
+                                   : h;
+      if (hl != static_cast<unsigned char>(lower_needle[j])) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ContainsJsonTableCall(std::string_view sql) {
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
   constexpr std::string_view kNeedle = "json_table";
+  if (!ContainsAsciiCaseInsensitive(sql, kNeedle)) {
+    return false;
+  }
+  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
   size_t pos = 0;
   while ((pos = mask.find(kNeedle, pos)) != std::string::npos) {
     const bool boundary_before =
@@ -3627,31 +3757,26 @@ bool GoogleSqlFrontend::Available() {
 GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
 #if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
     (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  if (ContainsJsonTableCall(sql)) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error = "JSON_TABLE is not implemented",
-            .retryable = false,
-            .not_implemented = true};
-  }
-  const std::string cache_key = MakeParseCacheKey(sql);
-  ParseShard& shard = ShardFor(cache_key);
+  // Zero-copy, zero-stat lookup path: probe the sharded cache using a
+  // string_view pair before running any SQL copy, JSON_TABLE scan, or stat().
+  std::string_view bin_id = CachedParserBinaryIdentityView();
+  ParseCacheKeyView key_view{.bin_id = bin_id, .sql = sql};
+  ParseShard& shard = ShardFor(key_view);
   std::unique_lock cache_lock(shard.mutex);
   shard.parse_finished.wait(cache_lock,
-                            [&] { return !shard.pending.contains(cache_key); });
+                            [&] { return !shard.pending.contains(key_view); });
   const size_t max_per_shard = MaxCachedStatementsPerShard();
   const auto neg_ttl = NegativeCacheTtlSeconds();
   const auto now = std::chrono::steady_clock::now();
   {
-    const auto cached = shard.cache.find(cache_key);
+    const auto cached = shard.cache.find(key_view);
     if (cached != shard.cache.end()) {
       return {.ok = true,
               .ast = cached->second.ast,
               .source_sql = cached->second.source_sql,
               .error = {}};
     }
-    const auto failed = shard.negative_cache.find(cache_key);
+    const auto failed = shard.negative_cache.find(key_view);
     if (failed != shard.negative_cache.end()) {
       if (now - failed->second < neg_ttl) {
         return {.ok = false,
@@ -3660,13 +3785,26 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
                 .error = "GoogleSQL parse failed (recently cached)"};
       }
       shard.negative_key_bytes -=
-          std::min(shard.negative_key_bytes, failed->first.size());
+          std::min(shard.negative_key_bytes, failed->first.ByteSize());
       shard.negative_cache.erase(failed);
     }
   }
 
-  // Record an owning key in pending and erase it on scope exit, including when
-  // parsing or cache insertion throws.
+  // Cache miss: reject unsupported JSON_TABLE before spawning a parser child
+  // (fast zero-alloc case-insensitive precheck inside ContainsJsonTableCall).
+  if (ContainsJsonTableCall(sql)) {
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error = "JSON_TABLE is not implemented",
+            .retryable = false,
+            .not_implemented = true};
+  }
+
+  // Materialize an owning key only on cache miss and erase from pending on
+  // scope exit, including when parsing or cache insertion throws.
+  ParseCacheKey cache_key{.bin_id = std::string(bin_id),
+                          .sql = std::string(sql)};
   shard.pending.insert(cache_key);
   const UnwindGuard finish_parse([&] {
     if (!cache_lock.owns_lock()) {
@@ -3684,7 +3822,7 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
   }
   if (parsed.ok) {
     const size_t entry_bytes =
-        cache_key.size() + parsed.ast.size() + parsed.source_sql.size();
+        cache_key.ByteSize() + parsed.ast.size() + parsed.source_sql.size();
     if (entry_bytes > kMaxParseCacheBytesPerShard) {
       return parsed;
     }
@@ -3707,7 +3845,7 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
       shard.cached_bytes += entry_bytes;
     }
   } else {
-    if (cache_key.size() > kMaxParseCacheKeyBytesPerShard) {
+    if (cache_key.ByteSize() > kMaxParseCacheKeyBytesPerShard) {
       return parsed;
     }
     cache_lock.lock();
@@ -3719,20 +3857,21 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
         (diagnostic.starts_with("ERROR: INVALID_ARGUMENT: Syntax error:") ||
          diagnostic.starts_with("ERROR: Syntax error:") ||
          diagnostic.starts_with("Syntax error:"))) {
-      const size_t spare = kMaxParseCacheKeyBytesPerShard - cache_key.size();
+      const size_t spare =
+          kMaxParseCacheKeyBytesPerShard - cache_key.ByteSize();
       while (!shard.negative_cache.empty() &&
              (shard.negative_cache.size() >= max_per_shard ||
               shard.negative_key_bytes > spare)) {
         const auto victim = shard.negative_cache.begin();
         shard.negative_key_bytes -=
-            std::min(shard.negative_key_bytes, victim->first.size());
+            std::min(shard.negative_key_bytes, victim->first.ByteSize());
         shard.negative_cache.erase(victim);
       }
       const auto failed_at = std::chrono::steady_clock::now();
       const auto [it, inserted] =
           shard.negative_cache.emplace(cache_key, failed_at);
       if (inserted) {
-        shard.negative_key_bytes += cache_key.size();
+        shard.negative_key_bytes += cache_key.ByteSize();
       } else {
         it->second = failed_at;
       }

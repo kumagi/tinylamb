@@ -3035,4 +3035,26 @@ TEST_F(SqlEngineExtraTest, PerSplitThreeWayChainIsOptInByDefault) {
   EXPECT_EQ(default_rows, opt_in_rows);
 }
 
+TEST_F(SqlEngineExtraTest, MultiBatchUnionAllGeometricGrowthPreservesAllRows) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE mb_u (id INT64)");
+  std::string ins = "INSERT INTO mb_u VALUES ";
+  for (int i = 1; i <= 5000; ++i) {
+    if (i > 1) {
+      ins += ", ";
+    }
+    ins += "(" + std::to_string(i) + ")";
+  }
+  RunSql(engine_.get(), context_.get(), ins);
+
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT id FROM mb_u UNION ALL SELECT id FROM mb_u");
+
+  ASSERT_EQ(rows.size(), 10000U);
+  int64_t sum = 0;
+  for (const Row& row : rows) {
+    sum += row[0].AsInt64();
+  }
+  EXPECT_EQ(sum, int64_t{25005000});
+}
+
 }  // namespace tinylamb

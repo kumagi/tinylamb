@@ -1227,12 +1227,13 @@ TEST_F(AggregateShapeTest, EveryAlternativeIsExactlyOneStrategy) {
 
 TEST_F(AggregateShapeTest,
        TheStrategyChoiceFollowsTheGroupTableMemoryContract) {
-  // The two grouped shapes are priced by their own memory contract, so which
-  // one the search prefers follows the group table's fit: while the estimated
-  // groups stay inside the budget's group capacity the hash table is the
-  // cheaper single pass, and once they outgrow it the partitioning it would
-  // have to do costs more than the sort runs -- which is the whole reason the
-  // sort shape exists.
+  // Both grouped shapes price their own memory contract symmetrically via
+  // EstimateMemorySpillCost (O(N * log_F(N / M))): while estimated groups stay
+  // inside AggregateGroupCapacity() neither pays spill, and once they outgrow
+  // it both partitioned hash aggregation and external sort aggregation price
+  // their spill I/O. Without an ordering requirement, partitioned hash stays
+  // cheaper than external sort; when output order is required, SortAggregate
+  // avoids the downstream Sort enforcer and its spill cost.
   const size_t kCapacity = AggregateGroupCapacity();
   const std::vector<PlanAlternative> narrow =
       ApplyAggregationRule(WideLeaf(1000), {K()}, 1000.0);
@@ -1241,20 +1242,22 @@ TEST_F(AggregateShapeTest,
       ApplyAggregationRule(WideLeaf(20000000), {K()}, 20000000.0);
   ASSERT_EQ(wide.size(), 2U) << ShapeList(wide);
 
-  // 1000 estimated groups fit the capacity, so the hash table pays nothing for
-  // the spill it does not do.
+  // 1000 estimated groups fit the capacity, so neither shape pays spill.
   EXPECT_LT(narrow[0].plan->EmitRowCount(), kCapacity);
   EXPECT_DOUBLE_EQ(narrow[0].local_cost, 1000.0)
       << "a group table inside the budget costs one pass over the input";
   EXPECT_GT(narrow[1].local_cost, narrow[0].local_cost);
-  // 20M estimated groups do not, so the hash table's own spill is priced in and
-  // the sort runs win: the decision is the memory contract, not a preference.
+  // 20M estimated groups outgrow the budget, so BOTH hash partitioning and
+  // external sort runs price their own sub-quadratic spill costs.
   EXPECT_GT(wide[0].plan->EmitRowCount(), kCapacity);
   EXPECT_GT(wide[0].local_cost, 20000000.0)
       << "an oversized group table must not be priced as one pass";
-  EXPECT_LT(wide[1].local_cost, wide[0].local_cost)
-      << "the sort runs must become the cheaper shape once the hash table has "
-         "to partition";
+  const double sort_in_mem_cost = 20000000.0 * std::log2(20000000.0);
+  EXPECT_GT(wide[1].local_cost, sort_in_mem_cost)
+      << "external sort aggregation must symmetrically price its spill cost";
+  EXPECT_LT(wide[0].local_cost, wide[1].local_cost)
+      << "partitioned hash aggregation stays cheaper than external sort when "
+         "group-key order is not required";
   // Whichever shape wins, both deliver the same estimated output.
   EXPECT_EQ(wide[0].estimated_rows, wide[1].estimated_rows);
   EXPECT_EQ(wide[0].plan->EmitRowCount(), wide[1].plan->EmitRowCount());
@@ -1270,9 +1273,13 @@ TEST_F(AggregateShapeTest,
   EXPECT_DOUBLE_EQ(cascades::EstimateMemorySpillCost(
                        cascades::OperatorCostKind::kSort, 1000.0, budget),
                    0.0);
-  EXPECT_GT(cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
-                                              20000000.0, budget),
-            0.0);
+  const double wide_sort_spill = cascades::EstimateMemorySpillCost(
+      cascades::OperatorCostKind::kSort, 20000000.0, budget);
+  EXPECT_GT(wide_sort_spill, 0.0);
+  // Adding a downstream Sort enforcer (plus its spill) on top of HashAggregate
+  // costs more than SortAggregate alone, so ordered requests prefer sort.
+  EXPECT_LT(wide[1].local_cost,
+            wide[0].local_cost + sort_in_mem_cost + wide_sort_spill);
   EXPECT_EQ(AggregateGroupCapacity(),
             kAggregateDefaultMemoryBudgetBytes / kAggregateEstimatedRowBytes);
 }

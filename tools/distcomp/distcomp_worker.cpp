@@ -960,7 +960,10 @@ int main(int argc, char** argv) {
       continue;
     }
     try {
-      client_threads.reserve(client_threads.size() + 1);
+      if (client_threads.size() == client_threads.capacity()) {
+        client_threads.reserve(
+            std::max<size_t>(16, client_threads.capacity() * 2));
+      }
       auto done = std::make_shared<std::atomic<bool>>(false);
       std::thread worker([cfd, token = expected_token, shm_root,
                           job_timeout_sec, &job_cache, done] {

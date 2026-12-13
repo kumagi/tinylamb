@@ -1188,4 +1188,96 @@ TEST(GoogleSqlFrontendTest, NormalizeCreateTableEngineWithLeadingComment) {
   }
 }
 
+TEST(GoogleSqlFrontendTest, ZeroCopyCacheHitJsonTablePrecheckAndBinIsolation) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::string literal_sql = "SELECT 'JSON_TABLE(x)' AS s, 10203040 AS n;";
+  const GoogleSqlParseResult first = GoogleSqlFrontend::Parse(literal_sql);
+  const GoogleSqlParseResult second = GoogleSqlFrontend::Parse(literal_sql);
+  const GoogleSqlParseResult rejected = GoogleSqlFrontend::Parse(
+      "SELECT * FROM Json_Table(doc, '$' COLUMNS (a INT64 PATH '$.a'))");
+
+  ASSERT_TRUE(first.ok) << first.error;
+  ASSERT_TRUE(second.ok) << second.error;
+  EXPECT_EQ(second.ast, first.ast);
+  EXPECT_EQ(second.source_sql, first.source_sql);
+  EXPECT_FALSE(rejected.ok);
+  EXPECT_TRUE(rejected.not_implemented);
+
+#ifdef TINYLAMB_OS_POSIX
+  const auto dir =
+      std::filesystem::absolute("parser_zero_copy_" + RandomString());
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const UnwindGuard remove_files([&] {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  });
+  const auto stub_a = dir / "stub_a";
+  const auto stub_b = dir / "stub_b";
+  const auto count_a = dir / "count_a";
+  const auto count_b = dir / "count_b";
+  for (const auto& [stub, counter, tag] :
+       std::vector<std::tuple<std::filesystem::path, std::filesystem::path,
+                              std::string>>{
+           {stub_a, count_a, "QueryStatement [a]\n"},
+           {stub_b, count_b, "QueryStatement [b]\n"}}) {
+    std::ofstream script(stub);
+    script << "#!/bin/sh\nprintf x >> \"" << counter.string() << "\"\nprintf '"
+           << tag << "'\n";
+    ASSERT_TRUE(script.good());
+    std::filesystem::permissions(stub, std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add);
+  }
+  const char* old_bin = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
+  const std::optional<std::string> prev_bin =
+      old_bin != nullptr ? std::optional<std::string>(old_bin) : std::nullopt;
+  const char* old_sock =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const std::optional<std::string> prev_sock =
+      old_sock != nullptr ? std::optional<std::string>(old_sock) : std::nullopt;
+  const UnwindGuard restore_env([&] {
+    if (prev_bin) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", prev_bin->c_str(),
+                                   1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN");
+    }
+    if (prev_sock) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK",
+                                   prev_sock->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+    }
+  });
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+
+  const std::string probe_sql = "SELECT /* sql02_" + RandomString() + " */ 1;";
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub_a.c_str(), 1),
+      0);
+  const auto res_a1 = GoogleSqlFrontend::Parse(probe_sql);
+  const auto res_a2 = GoogleSqlFrontend::Parse(probe_sql);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub_b.c_str(), 1),
+      0);
+  const auto res_b1 = GoogleSqlFrontend::Parse(probe_sql);
+
+  ASSERT_TRUE(res_a1.ok) << res_a1.error;
+  ASSERT_TRUE(res_a2.ok) << res_a2.error;
+  ASSERT_TRUE(res_b1.ok) << res_b1.error;
+  EXPECT_EQ(res_a1.ast, "QueryStatement [a]\n");
+  EXPECT_EQ(res_a2.ast, res_a1.ast);
+  EXPECT_EQ(res_b1.ast, "QueryStatement [b]\n");
+  std::string marks_a;
+  std::getline(std::ifstream(count_a), marks_a);
+  std::string marks_b;
+  std::getline(std::ifstream(count_b), marks_b);
+  EXPECT_EQ(marks_a.size(), 1U);
+  EXPECT_EQ(marks_b.size(), 1U);
+#endif
+}
+
 }  // namespace tinylamb

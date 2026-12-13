@@ -29,8 +29,13 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/named_expression.hpp"
 #include "gtest/gtest.h"
 #include "index/index.hpp"
+#include "plan/cascades.hpp"
+#include "plan/implementation_rules.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "table/iterator.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -436,6 +441,100 @@ TEST_F(FullScanClusteredOrderTest, ContextScopeReportsTheClaim) {
     EXPECT_FALSE(AnyResolvedTableHasClusteredOrder(ctx));
     ASSERT_SUCCESS(ctx.PreCommit());
   }
+}
+
+TEST_F(FullScanClusteredOrderTest,
+       WideTableFilteredScanWithIntegerPeekStillNarrowsProjection) {
+  std::vector<Column> cols;
+  cols.reserve(20);
+  for (int i = 0; i < 20; ++i) {
+    cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, wide, database_->CreateTable(ctx, Schema("WidePeek", cols)));
+    for (int r = 0; r < 50; ++r) {
+      std::vector<Value> vals;
+      vals.reserve(20);
+      for (int c = 0; c < 20; ++c) {
+        vals.emplace_back(int64_t{r + c * 100});
+      }
+      ASSERT_SUCCESS(wide.Insert(ctx.txn_, Row(std::move(vals))).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  Analyze("WidePeek");
+
+  auto ctx = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        ctx.GetTable("WidePeek"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("WidePeek"));
+  cascades::Memo memo;
+  const cascades::GroupId scan_g = memo.Build({"WidePeek"});
+  memo.SetTableSchemas({{"WidePeek", table->GetSchema()}});
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("WidePeek", "c1")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(int64_t{125})));
+  memo.MergeScanFilter(scan_g, pred);
+  const cascades::GroupId proj_g =
+      memo.EnsureDerivedGroup({"WidePeek"}, "wide_peek_proj");
+  memo.AddExpression(
+      proj_g,
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .children = {scan_g},
+          .target_list = {NamedExpression("c0", ColumnValueExp(ColumnName(
+                                                    "WidePeek", "c0"))),
+                          NamedExpression("c2", ColumnValueExp(ColumnName(
+                                                    "WidePeek", "c2")))}});
+  cascades::RuleContext rctx;
+  rctx.tables = {{"WidePeek", table}};
+  rctx.statistics = {{"WidePeek", stats}};
+  const cascades::RuleSet empty_rules;
+  cascades::SearchEngine search(std::move(memo), empty_rules);
+
+  const auto best = search.Optimize(proj_g, cascades::PhysicalProperties{},
+                                    DefaultImplementationRules(), rctx);
+
+  ASSERT_TRUE(best.has_value());
+  ASSERT_NE(best->plan, nullptr);
+  const FullScanPlan* leaf = nullptr;
+  const PlanBase* cur = best->plan.get();
+  while (cur != nullptr) {
+    if (const auto* fs = dynamic_cast<const FullScanPlan*>(cur)) {
+      leaf = fs;
+      break;
+    }
+    if (const auto* p = dynamic_cast<const ProjectionPlan*>(cur)) {
+      cur = p->GetSource().get();
+    } else if (const auto* s = dynamic_cast<const SelectionPlan*>(cur)) {
+      cur = s->Src().get();
+    } else {
+      break;
+    }
+  }
+  ASSERT_NE(leaf, nullptr) << best->plan->ToString();
+  ASSERT_TRUE(leaf->Projection().has_value()) << best->plan->ToString();
+  EXPECT_EQ(leaf->Projection()->size(), 3U) << best->plan->ToString();
+  EXPECT_FALSE(leaf->PeekCompares().empty()) << best->plan->ToString();
+
+  Executor exec = best->plan->EmitExecutor(ctx);
+  ASSERT_EQ(exec->GetStatus(), Status::kSuccess);
+  std::vector<Row> rows;
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+    rows.push_back(row);
+  }
+  ASSERT_EQ(exec->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rows.size(), 25U);
+  for (const Row& out : rows) {
+    ASSERT_EQ(out.Count(), 2U);
+    EXPECT_LT(out[0].AsInt64(), 25);
+    EXPECT_EQ(out[1].AsInt64(), out[0].AsInt64() + 200);
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 }  // namespace tinylamb

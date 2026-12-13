@@ -3886,8 +3886,9 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
               folded_schema = branch.output_schema;
               first = false;
             }
+            const auto& branch_rows = branch.ValuesRows();
             if (branch.output_schema.ColumnCount() != width ||
-                branch.values.size() != 1) {
+                branch_rows.size() != 1) {
               return;
             }
             for (size_t col = 0; col < width; ++col) {
@@ -3902,8 +3903,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 // it verbatim under the first branch's schema would not.
                 return;
               }
-              if (col < branch.values[0].Count()) {
-                const Value& val = branch.values[0][col];
+              if (col < branch_rows[0].Count()) {
+                const Value& val = branch_rows[0][col];
                 if (!val.IsNull() &&
                     (val.type != folded_col.Type() ||
                      val.IsUnsigned() != folded_col.IsUnsigned() ||
@@ -3914,7 +3915,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
               }
             }
             found_values = true;
-            for (const Row& row : branch.values) {
+            for (const Row& row : branch_rows) {
               folded.push_back(row);
             }
             break;

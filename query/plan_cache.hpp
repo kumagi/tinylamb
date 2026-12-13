@@ -59,6 +59,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -95,27 +96,27 @@ class Database;
 // log PlanCacheStats() snapshots to expose hit rates.
 // ---------------------------------------------------------------------------
 struct PlanCacheCounters {
-  std::atomic<uint64_t> hits{0};
+  alignas(64) std::atomic<uint64_t> hits{0};
   // A lookup hit is not necessarily executable: specialized OLTP plans bake
   // constants into their index bounds.  Keep replay and literal-mismatch
   // counts separate so a busy fingerprint cannot masquerade as a useful
   // cache hit merely because its last artifact was found.
-  std::atomic<uint64_t> replays{0};
-  std::atomic<uint64_t> parameter_mismatches{0};
-  std::atomic<uint64_t> misses{0};
-  std::atomic<uint64_t> fills{0};
-  std::atomic<uint64_t> evictions{0};
-  std::atomic<uint64_t> epoch_invalidations{0};
+  alignas(64) std::atomic<uint64_t> replays{0};
+  alignas(64) std::atomic<uint64_t> parameter_mismatches{0};
+  alignas(64) std::atomic<uint64_t> misses{0};
+  alignas(64) std::atomic<uint64_t> fills{0};
+  alignas(64) std::atomic<uint64_t> evictions{0};
+  alignas(64) std::atomic<uint64_t> epoch_invalidations{0};
   // The parsed-tree cache (`FindTemplate`/`RememberTemplate` in sql_engine) is
   // separate from compiled plans and is keyed by the literal-free fingerprint.
   // `template_fills` counts a stored tree; `template_hits` counts a lookup
   // whose literals rebound successfully (a failed rebind parses the SQL
   // verbatim, so it is neither a hit nor a fill).
-  std::atomic<uint64_t> template_fills{0};
-  std::atomic<uint64_t> template_hits{0};
+  alignas(64) std::atomic<uint64_t> template_fills{0};
+  alignas(64) std::atomic<uint64_t> template_hits{0};
   // Shard-capacity evictions from the parsed-tree cache (distinct from the
   // compiled-plan `evictions` above).
-  std::atomic<uint64_t> template_evictions{0};
+  alignas(64) std::atomic<uint64_t> template_evictions{0};
 };
 
 inline PlanCacheCounters& PlanCacheStats() {
@@ -562,11 +563,39 @@ class
   const bool fresh_;
 };
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
-//   (sound)
-[[nodiscard]] inline uint64_t CurrentPlanOptToggleBits() noexcept {
+namespace plan_cache_detail {
+
+namespace env_gen_fallback {
+struct FallbackEnvGenTag {};
+template <typename... Args>
+[[nodiscard]] inline FallbackEnvGenTag EnvGeneration(Args...) noexcept {
+  return {};
+}
+}  // namespace env_gen_fallback
+
+[[nodiscard]] inline std::optional<uint64_t> WrapEnvGenResult(
+    env_gen_fallback::FallbackEnvGenTag) noexcept {
+  return std::nullopt;
+}
+
+[[nodiscard]] inline std::optional<uint64_t> WrapEnvGenResult(
+    uint64_t gen) noexcept {
+  return gen;
+}
+
+// Picks ::tinylamb::platform::EnvGeneration() automatically when available
+// (non-template beats fallback template in overload resolution), or returns
+// std::nullopt when built against an older common/platform/process.hpp.
+[[nodiscard]] inline std::optional<uint64_t> PlatformEnvGeneration() noexcept {
+  using namespace ::tinylamb::platform;
+  using namespace env_gen_fallback;
+  return WrapEnvGenResult(EnvGeneration());
+}
+
+[[nodiscard]] inline uint64_t ComputePlanOptToggleBits(
+    bool bytecode_enabled) noexcept {
   auto bits = static_cast<uint64_t>(BytecodeOptToggleBits());
-  if (!BytecodeEnabled()) {
+  if (!bytecode_enabled) {
     bits |= uint64_t{1} << 8U;
   }
   const auto env_on = [](const char* name) noexcept {
@@ -654,6 +683,43 @@ class
     bits |= uint64_t{1} << 30U;
   }
   return bits;
+}
+
+struct CachedPlanOptToggleBits {
+  bool valid{false};
+  uint64_t env_gen{0};
+  bool bytecode_enabled{true};
+  uint64_t bits{0};
+};
+
+[[nodiscard]] inline uint64_t LookupOrComputePlanOptToggleBits(
+    CachedPlanOptToggleBits* cache, std::optional<uint64_t> env_gen,
+    bool bytecode_enabled) noexcept {
+  if (env_gen.has_value() && cache->valid && cache->env_gen == *env_gen &&
+      cache->bytecode_enabled == bytecode_enabled) {
+    return cache->bits;
+  }
+  const uint64_t bits = ComputePlanOptToggleBits(bytecode_enabled);
+  if (env_gen.has_value()) {
+    cache->valid = true;
+    cache->env_gen = *env_gen;
+    cache->bytecode_enabled = bytecode_enabled;
+    cache->bits = bits;
+  }
+  return bits;
+}
+
+}  // namespace plan_cache_detail
+
+// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
+//   (sound)
+[[nodiscard]] inline uint64_t CurrentPlanOptToggleBits() noexcept {
+  const std::optional<uint64_t> env_gen =
+      plan_cache_detail::PlatformEnvGeneration();
+  const bool bytecode_enabled = BytecodeEnabled();
+  thread_local plan_cache_detail::CachedPlanOptToggleBits tl_cache;
+  return plan_cache_detail::LookupOrComputePlanOptToggleBits(&tl_cache, env_gen,
+                                                             bytecode_enabled);
 }
 
 [[nodiscard]] inline std::string PlanCacheKeyWithOptBits(

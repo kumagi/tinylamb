@@ -117,6 +117,14 @@ class FullScanPlan : public PlanBase {
            max_rows_ == std::numeric_limits<size_t>::max() &&
            !ReportsClusteredOrder() && !projection_.has_value();
   }
+  // Variant for planner projection pushdown rules that preserve the residual
+  // SelectionPlan stack and include every peek-compare column in the narrowed
+  // scan projection (ParallelScan and FullScanIterator evaluate peek_compares_
+  // on physical table slots while decoding only the projected slots).
+  [[nodiscard]] bool CanNarrowForProjection() const {
+    return !lock_rows_ && max_rows_ == std::numeric_limits<size_t>::max() &&
+           !ReportsClusteredOrder() && !projection_.has_value();
+  }
 
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;

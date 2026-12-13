@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -577,6 +578,47 @@ TEST_F(PipelineP3aSqlTest,
         << tight_analyze;
     EXPECT_EQ(default_rows, tight_rows) << q;
   }
+}
+
+TEST_F(PipelineP3aSqlTest, PipelineLoweringScalesDopAndClampsUnderAlwaysSpill) {
+  OocKnobsResetGuard reset_knobs;
+  PopulateJoinAggDataset(this, /*fact_rows=*/9000, /*dim_rows=*/200);
+  ASSERT_TRUE(Run("ANALYZE TABLE fact;").HasValue());
+  ASSERT_TRUE(Run("ANALYZE TABLE dim;").HasValue());
+  EnvVarGuard mode_guard("TINYLAMB_EXEC_ENGINE", "pipeline");
+  EnvVarGuard grouped_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", "1");
+  const auto parse_dop = [](const std::string& explain) -> size_t {
+    const size_t pos = explain.find("dop=");
+    if (pos == std::string::npos) {
+      return 0;
+    }
+    return static_cast<size_t>(
+        std::strtoull(explain.c_str() + pos + 4, nullptr, 10));
+  };
+  const std::string sort_query =
+      "SELECT f_id, amount FROM fact ORDER BY amount DESC, f_id ASC;";
+  const std::string grouped_query =
+      "SELECT f_key, COUNT(*), SUM(amount) AS s "
+      "FROM fact GROUP BY f_key ORDER BY f_key ASC;";
+
+  const std::string sort_normal = ExplainText("EXPLAIN ANALYZE " + sort_query);
+  const std::string grouped_normal =
+      ExplainText("EXPLAIN ANALYZE " + grouped_query);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const std::string sort_spill = ExplainText("EXPLAIN ANALYZE " + sort_query);
+  const std::string grouped_spill =
+      ExplainText("EXPLAIN ANALYZE " + grouped_query);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+
+  if (ParallelWorkerCount(8) > 1) {
+    EXPECT_GT(parse_dop(sort_normal), 1U) << sort_normal;
+    EXPECT_GT(parse_dop(grouped_normal), 1U) << grouped_normal;
+  } else {
+    EXPECT_EQ(parse_dop(sort_normal), 1U) << sort_normal;
+    EXPECT_EQ(parse_dop(grouped_normal), 1U) << grouped_normal;
+  }
+  EXPECT_EQ(parse_dop(sort_spill), 1U) << sort_spill;
+  EXPECT_EQ(parse_dop(grouped_spill), 1U) << grouped_spill;
 }
 
 }  // namespace
