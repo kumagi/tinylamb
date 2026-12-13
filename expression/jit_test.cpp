@@ -2361,9 +2361,9 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
 }
 
 TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
-  Schema schema("tpde", {Column("a", ValueType::kInt64),
-                         Column("b", ValueType::kInt64),
-                         Column("c", ValueType::kInt64)});
+  Schema schema("tpde",
+                {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+                 Column("c", ValueType::kInt64)});
   // Test arithmetic, comparisons, range, NULL propagation, and overflow check.
   const Expression expr = BinaryExpressionExp(
       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
@@ -2374,6 +2374,7 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
                           ColumnValueExp("b")),
       BinaryOperation::kLessThan, ColumnValueExp("c"));
 
+  const ScopedEnvVar enable_tpde_correctness("TINYLAMB_ENABLE_TPDE_JIT", "1");
   auto prog = JitBranchlessProgram::TryCompile(expr, schema);
   if (!(prog.has_value())) {
     FAIL() << "Expected a value for prog";
@@ -2393,8 +2394,8 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   std::array<int64_t, 5> out_v{};
   std::array<uint8_t, 5> out_n{};
   bool any_null = false;
-  ASSERT_TRUE(prog->Evaluate(eval_cols, 5, out_v.data(), out_n.data(),
-                             &any_null));
+  ASSERT_TRUE(
+      prog->Evaluate(eval_cols, 5, out_v.data(), out_n.data(), &any_null));
   EXPECT_TRUE(any_null);
   EXPECT_EQ(out_n[0], 0);
   EXPECT_EQ(out_v[0], 5);
@@ -2406,7 +2407,8 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   EXPECT_EQ(out_n[4], 0);
   EXPECT_EQ(out_v[4], 7);
 
-  // Overflow check must trip when a * 3 overflows signed INT64 on a non-null row.
+  // Overflow check must trip when a * 3 overflows signed INT64 on a non-null
+  // row.
   const std::array<int64_t, 2> ov_a{std::numeric_limits<int64_t>::max(), 1};
   const std::array<int64_t, 2> ov_b{0, 2};
   const std::array<JitColumnInput, 2> ov_cols{
@@ -2434,10 +2436,9 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   auto build_distinct_expr = [](int k) -> Expression {
     Expression cur = ColumnValueExp("a");
     for (int i = 0; i < k; ++i) {
-      cur = BinaryExpressionExp(cur,
-                                i % 2 == 0 ? BinaryOperation::kAdd
-                                           : BinaryOperation::kSubtract,
-                                ColumnValueExp(i % 3 == 0 ? "b" : "c"));
+      cur = BinaryExpressionExp(
+          cur, i % 2 == 0 ? BinaryOperation::kAdd : BinaryOperation::kSubtract,
+          ColumnValueExp(i % 3 == 0 ? "b" : "c"));
     }
     return BinaryExpressionExp(cur, BinaryOperation::kGreaterThan,
                                ConstantValueExp(Value(int64_t{42 + k})));
@@ -2446,12 +2447,15 @@ TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
   double tpde_total_ms = 0.0;
   double llvm_total_ms = 0.0;
   const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
-  for (int k = 1; k <= 8; ++k) {
-    auto p = JitBranchlessProgram::TryCompile(build_distinct_expr(k), schema);
-    if (!(p.has_value())) {
-      FAIL() << "Expected a value for p";
+  {
+    const ScopedEnvVar enable_tpde("TINYLAMB_ENABLE_TPDE_JIT", "1");
+    for (int k = 1; k <= 8; ++k) {
+      auto p = JitBranchlessProgram::TryCompile(build_distinct_expr(k), schema);
+      if (!(p.has_value())) {
+        FAIL() << "Expected a value for p";
+      }
+      tpde_total_ms += p->CompileMilliseconds();
     }
-    tpde_total_ms += p->CompileMilliseconds();
   }
   const ScopedEnvVar disable_tpde("TINYLAMB_DISABLE_TPDE_JIT", "1");
   for (int k = 9; k <= 16; ++k) {

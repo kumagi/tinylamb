@@ -649,6 +649,82 @@ TEST(OutOfLineStorageTest, MvccVersionChainPreservedAcrossGc) {
   db->DeleteAll();
 }
 
+TEST(OutOfLineStorageTest,
+     ConcurrentUpdateBetweenVersionScanAndTableScanPreservesOldBlob) {
+  const std::string db_name = "ool_toctou_gc_" + RandomString();
+  auto db_or = Database::Create(db_name);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = std::move(db_or.Value());
+  OutOfLineStore* store = db->GetOutOfLineStore();
+  ASSERT_NE(store, nullptr);
+  store->SetSegmentCapacity(size_t{64} * 1024);
+
+  const std::string old_val(80000, 'A');
+  const std::string new_val(80000, 'B');
+  RowPosition row_pos{};
+
+  {
+    auto ctx = db->BeginContext();
+    Schema sc("m", {Column("id", ValueType::kInt64),
+                    Column("body", ValueType::kVarChar)});
+    ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+    auto tbl = ctx.GetTable("m").MoveValue();
+    auto pos_or =
+        tbl->Insert(ctx.txn_, Row({Value(int64_t{1}), StrVal(old_val)}));
+    ASSERT_TRUE(pos_or.HasValue());
+    row_pos = pos_or.Value();
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(db->WriteCheckpoint(false).HasValue());
+
+  std::optional<TransactionContext> old_snap(db->BeginReadOnlyContext());
+
+  // Deterministically reproduce the DB-01 TOCTOU interleaving:
+  // After the initial VisitLiveVersionImages() pass and right before the
+  // CommittedPacked() table scan, commit an UPDATE that overwrites `old_val`
+  // with `new_val`, moving `old_val` out of CommittedPacked() into the MVCC
+  // version chain. GC must still preserve `old_val` for `old_snap`.
+  bool hook_fired = false;
+  db->SetBeforeOolGcTableScanHookForTest([&] {
+    hook_fired = true;
+    auto wctx = db->BeginContext();
+    auto tbl = wctx.GetTable("m").MoveValue();
+    ASSERT_TRUE(tbl->Update(wctx.txn_, row_pos,
+                            Row({Value(int64_t{1}), StrVal(new_val)}))
+                    .HasValue());
+    ASSERT_EQ(wctx.PreCommit(), Status::kSuccess);
+  });
+
+  auto gc1 = db->CollectOutOfLineGarbage();
+  db->SetBeforeOolGcTableScanHookForTest({});
+
+  ASSERT_TRUE(hook_fired);
+  ASSERT_TRUE(gc1.HasValue()) << gc1.GetStatus();
+  EXPECT_EQ(gc1.Value().dead_values_removed, 0U);
+  {
+    auto rows = ExecCollect(*db, *old_snap, "SELECT body FROM m WHERE id = 1");
+    ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+    ASSERT_EQ(rows.Value().size(), 1U);
+    EXPECT_EQ(rows.Value()[0][0], StrVal(old_val));
+  }
+  {
+    auto fresh = db->BeginReadOnlyContext();
+    auto rows = ExecCollect(*db, fresh, "SELECT body FROM m WHERE id = 1");
+    ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+    ASSERT_EQ(rows.Value().size(), 1U);
+    EXPECT_EQ(rows.Value()[0][0], StrVal(new_val));
+  }
+
+  // Once `old_snap` closes, a subsequent GC can reclaim `old_val`.
+  old_snap.reset();
+  auto gc2 = db->CollectOutOfLineGarbage();
+  ASSERT_TRUE(gc2.HasValue()) << gc2.GetStatus();
+  EXPECT_EQ(gc2.Value().dead_values_removed, 1U);
+  EXPECT_EQ(gc2.Value().live_values, 1U);
+
+  db->DeleteAll();
+}
+
 TEST(OutOfLineStorageTest, StartupTruncatesUnsealedTailAndUnlinksOrphanBlob) {
   const std::string db_name = "ool_orphan_" + RandomString();
   const std::string payload(80000, 'Z');

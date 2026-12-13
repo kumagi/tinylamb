@@ -574,8 +574,11 @@ Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
   c.max_length_ = 0;
   c.numeric_precision_ = 0;
   c.numeric_scale_ = Column::kUnspecifiedNumericScale;
+  c.not_null_ = false;
+  c.is_vector_ = false;
   c.is_bool_ = false;
-  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) ||
+  c.default_value_.reset();
+  if (raw_type > static_cast<uint8_t>(ValueType::kStruct) ||
       (has_bit7 && !is_int64 && (!is_varchar || c.interval_)) ||
       (decoded_collation > 2) ||
       (has_text_domain && (!is_varchar || c.interval_)) ||

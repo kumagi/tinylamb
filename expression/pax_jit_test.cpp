@@ -5838,5 +5838,98 @@ TEST(PaxCompressedJitTest, FusedQ1AndMonoAggI128OverflowFallbackMatchesScalar) {
   }
 }
 
+TEST(PaxCompressedJitTest,
+     ParallelTaskFailuresPropagateStatusWithoutPartialResults) {
+  std::vector<Column> cols;
+  cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  cols.emplace_back(ColumnName("qty"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("ext"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("disc"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("tax"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("shipdate"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("rf"), ValueType::kVarChar);
+  cols.emplace_back(ColumnName("ls"), ValueType::kVarChar);
+  const Schema sc("jit03_err_test", std::move(cols), 0, 1);
+
+  constexpr uint32_t kN = 2048;
+  std::vector<Row> rows;
+  rows.reserve(kN);
+  std::vector<int64_t> int_col(kN);
+  std::vector<int64_t> dbl_bits(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const double ext = 100.0 + static_cast<double>(i % 50);
+    int_col[i] = static_cast<int64_t>(9000 + (i % 100));
+    std::memcpy(&dbl_bits[i], &ext, sizeof(ext));
+    rows.emplace_back(std::vector<Value>{
+        Value(static_cast<int64_t>(i)), Value(1.0), Value(ext), Value(0.05),
+        Value(0.02), Value(int_col[i]), Value("A"), Value("F")});
+  }
+  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+
+  const PaxNativeBlock int_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, int_col, {});
+  const PaxNativeBlock dbl_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 2> grid_cols = {{
+      {.raw_bytes = {}, .owned_block = &int_blk},
+      {.raw_bytes = {}, .owned_block = &dbl_blk},
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 2,
+                           .block_rows = block_rows.data(),
+                           .cols = grid_cols.data()};
+
+  const std::array<PaxIntRangePred, 1> ipreds = {
+      {{.col = 5, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9100}}};
+  const std::array<PaxIntRangePred, 1> grid_ipreds = {
+      {{.col = 0, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9100}}};
+  const PaxDoubleAggSpec chunk_agg{.shape = PaxDoubleAggShape::kSingleCol,
+                                   .col0 = 2};
+  const PaxDoubleAggSpec grid_agg{.shape = PaxDoubleAggShape::kSingleCol,
+                                  .col0 = 1};
+
+  struct ClearGuard {
+    ~ClearGuard() {
+      PaxCompressedJit::SetInjectParallelFailureForTest(StatusCode::kSuccess);
+    }
+  } clear_guard;
+
+  PaxCompressedJit::SetInjectParallelFailureForTest(
+      StatusCode::kMemoryLimitExceeded);
+
+  const auto r1 = PaxCompressedJit::FusedDoubleFilterAggregate(
+      chunk, ipreds, {}, {}, chunk_agg, /*threads=*/2);
+  const auto r2 = PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 9100, 6, 7, 1,
+                                                      2, 3, 4, /*threads=*/2);
+  const auto r3 =
+      PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, /*threads=*/2);
+  const auto r4 = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, grid_ipreds, {}, {}, grid_agg, /*threads=*/2);
+  const auto r5 = PaxCompressedJit::FilterRowIndicesNativeGrid(
+      grid, grid_ipreds, {}, {}, /*threads=*/2);
+
+  EXPECT_EQ(r1.status.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(r1.count, 0U);
+  EXPECT_DOUBLE_EQ(r1.sum, 0.0);
+
+  EXPECT_EQ(r2.status.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_TRUE(r2.groups.empty());
+  EXPECT_GT(r2.stats.rgs_fallback, 0U);
+
+  EXPECT_EQ(r3.status.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_TRUE(r3.row_indices.empty());
+
+  EXPECT_EQ(r4.status.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(r4.count, 0U);
+  EXPECT_DOUBLE_EQ(r4.sum, 0.0);
+
+  EXPECT_EQ(r5.status.GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_TRUE(r5.row_indices.empty());
+}
+
 }  // namespace
 }  // namespace tinylamb

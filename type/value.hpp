@@ -445,7 +445,9 @@ class Value {
   // EqualsSlow.
   bool operator==(const Value& rhs) const {
     if (type != rhs.type) [[unlikely]] {
-      if (type == ValueType::kNumeric || rhs.type == ValueType::kNumeric) {
+      if (type == ValueType::kNumeric || rhs.type == ValueType::kNumeric ||
+          (type == ValueType::kInt64 && rhs.type == ValueType::kDouble) ||
+          (type == ValueType::kDouble && rhs.type == ValueType::kInt64)) {
         return EqualsSlow(rhs);
       }
       return false;
@@ -761,7 +763,12 @@ class Value {
   [[nodiscard]] bool IsInterval() const {
     return type == ValueType::kVarChar && collation_ == 4;
   }
-  void SetInterval() { collation_ = 4; }
+  void SetInterval() {
+    if (type != ValueType::kVarChar) {
+      return;
+    }
+    collation_ = 4;
+  }
   [[nodiscard]] Value WithInterval() const {
     Value copy = *this;
     copy.SetInterval();

@@ -297,8 +297,8 @@ TEST(ColumnTest, IndependentNotNullAndDefaultSurviveSerializationAndCombine) {
   Column col("x", ValueType::kInt64);
   col.SetNotNull(true);
   col.SetDefaultValue(Value(int64_t{42}));
-  col = col.WithConstraint(Constraint(Constraint::kForeign,
-                                      Value("parent(id)")));
+  col =
+      col.WithConstraint(Constraint(Constraint::kForeign, Value("parent(id)")));
   EXPECT_TRUE(col.IsNotNull());
   EXPECT_TRUE(col.HasDefault());
   EXPECT_EQ(col.DefaultValue(), std::optional(Value(int64_t{42})));
@@ -333,5 +333,25 @@ TEST(ColumnTest, ValidateStringRejectsInvalidUtf8) {
   Column bytes_col("b", ValueType::kBytes);
   Value raw_bytes = Value::Bytes(std::string("\xff\xfe", 2));
   EXPECT_EQ(bytes_col.ValidateAndCoerceValue(&raw_bytes), Status::kSuccess);
+}
+
+TEST(ColumnTest, StructColumnSurvivesCurrentAndLegacyDecoding) {
+  Column struct_col("payload", ValueType::kStruct);
+  SerializeDeserializeTest(struct_col);
+
+  std::stringstream legacy_ss;
+  Encoder enc(legacy_ss);
+  enc << ColumnName("", "legacy_payload")
+      << static_cast<uint8_t>(ValueType::kStruct) << Constraint();
+  Decoder dec(legacy_ss);
+  Column legacy_out;
+  DecodeLegacyColumn(dec, legacy_out);
+
+  EXPECT_FALSE(dec.Failed());
+  EXPECT_EQ(legacy_out.Name().name, "legacy_payload");
+  EXPECT_EQ(legacy_out.Type(), ValueType::kStruct);
+  EXPECT_EQ(legacy_out.IntegerBits(), 64U);
+  EXPECT_FALSE(legacy_out.IsUnsigned());
+  EXPECT_FALSE(legacy_out.IsInterval());
 }
 }  // namespace tinylamb
