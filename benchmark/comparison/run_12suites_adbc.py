@@ -22,6 +22,7 @@ import adbc_support as adbc
 import analytics_bench as analytics
 import clickbench
 import cloud_bi_bench as cloud
+import suite_metrics
 import tpcds
 from reports.lakeserve import run_lakeserve_12suites as lakeserve
 
@@ -450,9 +451,34 @@ def write_group(output, suite, scale, records, sizes=None):
             if value is not None and math.isfinite(value) and value > 0:
                 medians[record["engine"]][key] = value
     common = set.intersection(*(set(m) for m in medians.values()))
+    all_keys = sorted(measures, key=lambda item: (str(item[0]), "" if item[1] is None else str(item[1])))
+    per_engine_ms = {
+        name: {
+            (f"{q}:{mode}" if mode else str(q)): medians[name].get((q, mode))
+            for q, mode in all_keys
+        }
+        for name in ENGINES
+    }
+    comparisons = {
+        name: suite_metrics.compare_suite_timings(
+            per_engine_ms[name],
+            per_engine_ms["duckdb"],
+            candidate_name=name,
+            baseline_name="duckdb",
+        )
+        for name in ENGINES
+        if name != "duckdb"
+    }
+    complete = bool(measures) and len(common) == len(measures)
     summary = dict(suite=suite, scale=scale, measured=len(measures), common=len(common),
+                   complete=complete,
                    totals_seconds={name: math.fsum(m[q] for q in common) / 1000 if common else None
                                    for name, m in medians.items()},
+                   complete_totals_seconds={
+                       name: math.fsum(m[q] for q in common) / 1000 if complete else None
+                       for name, m in medians.items()
+                   },
+                   comparisons_vs_duckdb=comparisons,
                    storage_bytes=sizes or {})
     path = group_path(output, suite, scale)
     write_json(path, dict(summary=summary, records=records))
@@ -495,6 +521,7 @@ def main():
     args.output = args.output.resolve()
     os.environ.update(TINYLAMB_BENCH_QUERY_DRIVER="adbc", TZ="UTC",
                       TINYLAMB_TEMP=str(args.output),
+                      TINYLAMB_TEMP_DIR=str(args.output),
                       TINYLAMB_MEMORY_LIMIT_BYTES=str(args.memory_mib << 20),
                       TINYLAMB_COLUMNAR_CACHE_BYTES=str(args.memory_mib << 20))
     time.tzset()

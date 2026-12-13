@@ -329,11 +329,17 @@ def cell_equal(a, b):
     return a == b
 
 
-def compare(a, b):
+def compare(a, b, *, ordered=False):
     # Bag comparison preserves duplicate multiplicities; ORDER BY ties are legal.
     # Strict LIMIT boundary discrepancies remain failures, never silently dropped.
+    # Pass ordered=True to enforce exact output row ordering.
     if len(a) != len(b):
         return f'row count {len(a)} != {len(b)}'
+    if ordered:
+        for idx, (row_a, row_b) in enumerate(zip(a, b)):
+            if len(row_a) != len(row_b) or not all(cell_equal(x, y) for x, y in zip(row_a, row_b)):
+                return f'row {idx} order/value mismatch: {row_a!r} != {row_b!r}'
+        return None
     # Fast exact-match pass for identical rows (avoids quadratic work on large results).
     def _exact_key(row):
         parts = []

@@ -25,6 +25,9 @@ OUT_DIR = LS_ROOT / "results"
 WORK_ROOT = LS_ROOT / "work"
 
 COMPARISON_DIR = Path(os.environ.get("COMPARISON_DIR", str(Path(__file__).resolve().parents[2])))
+if str(COMPARISON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMPARISON_DIR))
+import suite_metrics
 
 duckdb = None
 ab = None
@@ -288,52 +291,35 @@ def _normalize_value(value):
     return value
 
 
-def _summarize_rows(rows: list) -> dict:
-    norm_rows = [_normalize_value(r) for r in rows]
-    canonical = sorted(
-        json.dumps(r, sort_keys=True, separators=(",", ":"), default=str)
-        for r in norm_rows
-    )
-    h = hashlib.sha256()
-    for line in canonical:
-        h.update(line.encode("utf-8"))
-        h.update(b"\n")
-    return {
-        "row_count": len(norm_rows),
-        "checksum": h.hexdigest(),
-        "sample": norm_rows[:3],
-    }
+def _summarize_rows(rows: list, *, ordered: bool = False) -> dict:
+    return suite_metrics.summarize_rows(rows, ordered=ordered)
 
 
 def _cells_equal(a, b) -> bool:
-    if a is None or b is None:
-        return a is None and b is None
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        if math.isnan(a) and math.isnan(b):
-            return True
-        return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-7)
-    if isinstance(a, str) and isinstance(b, (int, float)):
-        try:
-            return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-7)
-        except ValueError:
-            return False
-    return str(a) == str(b)
+    return suite_metrics.cells_equal(a, b)
 
 
-def _validate_expected_rows(rows: list, expected: list) -> str | None:
-    if len(rows) != len(expected):
-        return f"row count mismatch: got {len(rows)}, expected {len(expected)}"
-    for idx, (act_row, exp_row) in enumerate(zip(rows, expected)):
-        if not isinstance(act_row, (list, tuple)) or len(act_row) != len(exp_row):
-            return f"row {idx} width mismatch: got {act_row!r}, expected {exp_row!r}"
-        if not all(_cells_equal(a, b) for a, b in zip(act_row, exp_row)):
-            return f"row {idx} mismatch: got {act_row!r}, expected {exp_row!r}"
-    return None
+def _validate_expected_rows(rows: list, expected: list, *, ordered: bool = True) -> str | None:
+    return suite_metrics.compare_result_rows(rows, expected, ordered=ordered, cell_eq=_cells_equal)
 
 
-def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int = 3, warmup: int = 1, timeout: float = 180.0, expected=None):
+def _fmt_total_s(rec: dict) -> str:
+    if rec.get("total_s") is not None:
+        return f"{rec['total_s']:.3f}s"
+    return f"INCOMPLETE(partial={rec.get('partial_total_s', 0.0):.3f}s,failed={rec.get('failed', '?')})"
+
+
+def run_sql_timed(
+    srv: LakeserveServer,
+    sql: str,
+    suite: str = "",
+    repeats: int = 3,
+    warmup: int = 1,
+    timeout: float = 180.0,
+    expected=None,
+    ordered: bool | None = None,
+):
+    is_ordered = suite_metrics.has_top_level_order_by(sql) if ordered is None else bool(ordered)
     s = adapt_sql_for_lakeserve(sql, suite, pgwire=srv.arrow is not None)
     samples = []
     first_summary = None
@@ -348,11 +334,11 @@ def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int 
             rows = res.get("rows")
             if not isinstance(rows, list):
                 raise RuntimeError("Missing or invalid 'rows' in Lakeserve response")
-        summary = _summarize_rows(rows)
+        summary = _summarize_rows(rows, ordered=is_ordered)
         if first_summary is None:
             first_summary = summary
             if expected is not None:
-                mismatch = _validate_expected_rows(rows, expected)
+                mismatch = _validate_expected_rows(rows, expected, ordered=is_ordered)
                 if mismatch is not None:
                     raise RuntimeError(f"Validation failed: {mismatch}")
         elif (
@@ -369,6 +355,32 @@ def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int 
     return statistics.median(samples), first_summary
 
 
+def _duckdb_reference_rows(db_path: Path, q_dir: Path, n_q: int, suite: str) -> dict[str, list]:
+    expected_by_q: dict[str, list] = {}
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        con.execute(f"SET threads={THREADS}")
+        con.execute("SET memory_limit='24GB'")
+        for q in range(1, n_q + 1):
+            sql = (q_dir / f"q{q}.sql").read_text().strip()
+            if suite == "clickbench":
+                sql = re.sub(r"\bFLOAT64\b", "DOUBLE", sql)
+                sql = re.sub(r"\bBYTE_LENGTH\s*\(", "STRLEN(", sql, flags=re.IGNORECASE)
+                sql = re.sub(
+                    r"TIMESTAMP_TRUNC\s*\(\s*([^,]+?)\s*,\s*(?:MINUTE|'MINUTE')\s*\)",
+                    r"DATE_TRUNC('minute', \1)",
+                    sql,
+                    flags=re.IGNORECASE,
+                )
+            try:
+                expected_by_q[str(q)] = con.execute(sql).fetchall()
+            except Exception as exc:
+                print(f"    [oracle WARN] {suite} q{q}: {exc}", flush=True)
+    finally:
+        con.close()
+    return expected_by_q
+
+
 def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
     suite_dir = OUT_DIR / suite
     suite_dir.mkdir(parents=True, exist_ok=True)
@@ -377,14 +389,15 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
         out_path = suite_dir / f"{tag}.json"
         if out_path.exists():
             d = json.loads(out_path.read_text())
-            if d.get("threads", 8) == THREADS and d.get("transport", "http-json") == TRANSPORT:
-                print(f"[ls:{suite}] SF={sf_label(sf):4s} (cached): {d['total_s']:.3f}s ({d['ok']}/{n_q}), size={d['bytes']/1024**2:.2f}MiB", flush=True)
+            if d.get("threads", 8) == THREADS and d.get("transport", "http-json") == TRANSPORT and d.get("validation_version", 1) >= 2:
+                print(f"[ls:{suite}] SF={sf_label(sf):4s} (cached): {_fmt_total_s(d)} ({d['ok']}/{n_q}), size={d['bytes']/1024**2:.2f}MiB", flush=True)
                 continue
         db_path = duck_cb_db(sf) if suite == "clickbench" else duck_tpc_db(suite, sf)
         pq_dir = WORK_ROOT / f"pq_{suite}_{tag}"
         ls_dir = WORK_ROOT / f"ls_{suite}_{tag}"
         t_load0 = time.monotonic()
         tables = export_duckdb_to_parquet(db_path, pq_dir)
+        expected_by_q = _duckdb_reference_rows(db_path, q_dir, n_q, suite)
         per_q = {}
         q_results = {}
         errors = {}
@@ -402,7 +415,15 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
                 for q in range(1, n_q + 1):
                     q_sql = (q_dir / f"q{q}.sql").read_text()
                     try:
-                        ms, summary = run_sql_timed(srv, q_sql, suite=suite, repeats=3, warmup=1, timeout=timeout)
+                        ms, summary = run_sql_timed(
+                            srv,
+                            q_sql,
+                            suite=suite,
+                            repeats=3,
+                            warmup=1,
+                            timeout=timeout,
+                            expected=expected_by_q.get(str(q)),
+                        )
                         per_q[str(q)] = ms
                         q_results[str(q)] = summary
                     except Exception as e:
@@ -411,11 +432,20 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
         finally:
             shutil.rmtree(pq_dir, ignore_errors=True)
             shutil.rmtree(ls_dir, ignore_errors=True)
-        ok = sum(1 for v in per_q.values() if v is not None)
-        tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        rec = {"sf": sf, "threads": THREADS, "transport": TRANSPORT, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
+        agg = suite_metrics.summarize_engine_timings(per_q, total_q=n_q)
+        rec = {
+            "sf": sf,
+            "threads": THREADS,
+            "transport": TRANSPORT,
+            "validation_version": 2,
+            **agg,
+            "bytes": wh_bytes,
+            "per_q": per_q,
+            "results": q_results,
+            "errors": errors,
+        }
         out_path.write_text(json.dumps(rec, indent=2))
-        print(f"[ls:{suite}] SF={sf_label(sf):4s}: {tot:.3f}s ({ok}/{n_q}), size={wh_bytes/1024**2:.2f}MiB", flush=True)
+        print(f"[ls:{suite}] SF={sf_label(sf):4s}: {_fmt_total_s(rec)} ({agg['ok']}/{n_q}), size={wh_bytes/1024**2:.2f}MiB", flush=True)
         if errors:
             for k, v in list(errors.items())[:5]:
                 print(f"    ERR q{k}: {v}", flush=True)
@@ -436,8 +466,8 @@ def bench_analytics(sfs: list[float]):
         if out_path.exists():
             d = json.loads(out_path.read_text())
             first = d.get(fams[0], {})
-            if first.get("threads", 8) == THREADS and first.get("transport", "http-json") == TRANSPORT:
-                print(f"[ls:analytics] SF={sf_label(sf):4s} (cached): " + " | ".join(f"{f}={d[f]['total_s']:.3f}s({d[f]['ok']})" for f in fams), flush=True)
+            if first.get("threads", 8) == THREADS and first.get("transport", "http-json") == TRANSPORT and first.get("validation_version", 1) >= 2:
+                print(f"[ls:analytics] SF={sf_label(sf):4s} (cached): " + " | ".join(f"{f}={_fmt_total_s(d[f])}({d[f]['ok']})" for f in fams), flush=True)
                 continue
         ds_root = BASE / "sf_scaling_12/analytics" / tag / "dataset"
         tmp_gen = None
@@ -472,6 +502,9 @@ def bench_analytics(sfs: list[float]):
                     )
                     con.execute(f"COPY {tbl.name} TO '{pq_dir / (tbl.name + '.parquet')}' (FORMAT PARQUET)")
                     tbl_names.append(tbl.name)
+                expected_by_q = {}
+                for q in spec.queries:
+                    expected_by_q[q.name] = con.execute(q.sql).fetchall()
                 con.close()
 
                 per_q = {}
@@ -486,7 +519,15 @@ def bench_analytics(sfs: list[float]):
                         wh_bytes = srv.warehouse_bytes()
                         for q in spec.queries:
                             try:
-                                ms, summary = run_sql_timed(srv, q.sql, suite="analytics", repeats=3, warmup=1, timeout=180.0)
+                                ms, summary = run_sql_timed(
+                                    srv,
+                                    q.sql,
+                                    suite="analytics",
+                                    repeats=3,
+                                    warmup=1,
+                                    timeout=180.0,
+                                    expected=expected_by_q.get(q.name),
+                                )
                                 per_q[q.name] = ms
                                 q_results[q.name] = summary
                             except Exception as e:
@@ -495,14 +536,12 @@ def bench_analytics(sfs: list[float]):
                 finally:
                     shutil.rmtree(pq_dir, ignore_errors=True)
                     shutil.rmtree(ls_dir, ignore_errors=True)
-                ok = sum(1 for v in per_q.values() if v is not None)
-                tot = sum(v for v in per_q.values() if v is not None) / 1000.0
+                agg = suite_metrics.summarize_engine_timings(per_q, total_q=len(spec.queries))
                 sf_res[fam] = {
                     "threads": THREADS,
                     "transport": TRANSPORT,
-                    "total_s": tot,
-                    "ok": ok,
-                    "total_q": len(spec.queries),
+                    "validation_version": 2,
+                    **agg,
                     "bytes": wh_bytes,
                     "per_q": per_q,
                     "results": q_results,
@@ -515,7 +554,7 @@ def bench_analytics(sfs: list[float]):
         out_path.write_text(json.dumps(sf_res, indent=2))
         print(
             f"[ls:analytics] SF={sf_label(sf):4s}: " + " | ".join(
-                f"{f}={sf_res[f]['total_s']:.3f}s({sf_res[f]['ok']}/{sf_res[f]['total_q']},{sf_res[f]['bytes']/1024**2:.1f}MiB)"
+                f"{f}={_fmt_total_s(sf_res[f])}({sf_res[f]['ok']}/{sf_res[f]['total_q']},{sf_res[f]['bytes']/1024**2:.1f}MiB)"
                 for f in fams
             ),
             flush=True,
@@ -531,8 +570,8 @@ def bench_cloud_bi():
     if out_path.exists():
         d = json.loads(out_path.read_text())
         first_val = next(iter(d.values()), {})
-        if first_val.get("threads", 8) == THREADS and first_val.get("transport", "http-json") == TRANSPORT:
-            print(f"[ls:cloud_bi] (cached): {json.dumps({k: round(v['total_s']*1000, 2) for k, v in d.items()})}", flush=True)
+        if first_val.get("threads", 8) == THREADS and first_val.get("transport", "http-json") == TRANSPORT and first_val.get("validation_version", 1) >= 2:
+            print(f"[ls:cloud_bi] (cached): {json.dumps({k: (round(v['total_s']*1000, 2) if v.get('total_s') is not None else None) for k, v in d.items()})}", flush=True)
             return
 
     cache = Path.home() / ".cache/tinylamb-cloud-bi"
@@ -589,10 +628,18 @@ def bench_cloud_bi():
             shutil.rmtree(pq_dir, ignore_errors=True)
             shutil.rmtree(ls_dir, ignore_errors=True)
 
-        ok = sum(1 for v in per_q.values() if v is not None)
-        tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        res[label] = {"threads": THREADS, "transport": TRANSPORT, "total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
-        print(f"[ls:cloud_bi] {label:26s}: {tot*1000:.2f}ms ({ok}/{len(cases)}), size={wh_bytes/1024:.1f}KiB", flush=True)
+        agg = suite_metrics.summarize_engine_timings(per_q, total_q=len(cases))
+        res[label] = {
+            "threads": THREADS,
+            "transport": TRANSPORT,
+            "validation_version": 2,
+            **agg,
+            "bytes": wh_bytes,
+            "per_q": per_q,
+            "results": q_results,
+            "errors": errors,
+        }
+        print(f"[ls:cloud_bi] {label:26s}: {_fmt_total_s(res[label])} ({agg['ok']}/{len(cases)}), size={wh_bytes/1024:.1f}KiB", flush=True)
         if errors:
             for k, v in errors.items():
                 print(f"    ERR {k}: {v}", flush=True)

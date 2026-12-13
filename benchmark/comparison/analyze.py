@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 import statistics
 
+import suite_metrics
+
 
 ENGINES = ("tinylamb", "postgresql", "mysql")
 LABELS = ("tinylamb", "PostgreSQL", "MySQL")
@@ -249,14 +251,36 @@ def main():
     ratios = {}
     for suite, group in (("micro_largest", micro), ("tpch", tpch)):
         for baseline in ENGINES[1:]:
+            cand_ms = {
+                w: (engines["tinylamb"]["median_ms"]
+                    if "tinylamb" in engines and engines["tinylamb"]["correct"] else None)
+                for w, engines in group.items()
+            }
+            base_ms = {
+                w: (engines[baseline]["median_ms"]
+                    if baseline in engines and engines[baseline]["correct"] else None)
+                for w, engines in group.items()
+            }
             pairs = [(engines[baseline]["median_ms"], engines["tinylamb"]["median_ms"])
                      for engines in group.values()
                      if baseline in engines and "tinylamb" in engines
                      and engines[baseline]["correct"] and engines["tinylamb"]["correct"]]
             if pairs:
                 positive_pairs = [(a, b) for a, b in pairs if a > 0 and b > 0]
+                cmp = suite_metrics.compare_suite_timings(
+                    cand_ms, base_ms, candidate_name="tinylamb", baseline_name=baseline
+                )
                 ratio = {"n": len(pairs), "tinylamb_faster": sum(a > b for a, b in pairs),
-                         "geomean_n": len(positive_pairs)}
+                         "geomean_n": len(positive_pairs),
+                         "total_queries": cmp["total_queries"],
+                         "missing_tinylamb": cmp["candidate_missing"],
+                         "missing_baseline": cmp["baseline_missing"],
+                         "sum_ratio": cmp["sum_ratio"],
+                         "geomean_ratio": cmp["geomean_ratio"],
+                         "median_ratio": cmp["median_ratio"],
+                         "p90_ratio": cmp["p90_ratio"],
+                         "win_rate": cmp["win_rate"],
+                         "drop_best_1_sum_ratio": cmp["drop_best_1_sum_ratio"]}
                 if positive_pairs:
                     ratio["geomean_baseline_over_tinylamb"] = math.exp(
                         statistics.mean(math.log(a / b) for a, b in positive_pairs))
