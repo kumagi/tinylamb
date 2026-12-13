@@ -129,6 +129,9 @@ class FilterOp final : public PipelineOperator {
     return always_true_;
   }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return false;
+  }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override {
     return std::make_unique<FilterOp>(predicate_, input_schema_);
@@ -170,6 +173,9 @@ class ProjectOp final : public PipelineOperator {
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override {
     return std::make_unique<ProjectOp>(expressions_, input_schema_);
@@ -228,6 +234,9 @@ class FusedFilterProjectOp final : public PipelineOperator {
   [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override {
     return std::make_unique<FusedFilterProjectOp>(
@@ -274,6 +283,9 @@ class RenameOp final : public PipelineOperator {
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   [[nodiscard]] bool IsPassThrough() const noexcept override { return true; }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return false;
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
@@ -292,6 +304,9 @@ class LimitOp final : public PipelineOperator {
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override;
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::optional<size_t> MaxInputDemand() const noexcept override {
     if (!has_limit_) {
       return std::nullopt;
@@ -326,6 +341,9 @@ class AdjacentDistinctOp final : public PipelineOperator {
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override { return "SortDistinct"; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
 
  private:
   bool have_prev_{false};

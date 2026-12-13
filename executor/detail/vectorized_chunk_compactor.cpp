@@ -18,8 +18,32 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
+
+#include "common/platform/process.hpp"
 
 namespace tinylamb {
+
+namespace {
+
+bool EnvTruthy(const char* name) noexcept {
+  const char* env = ::tinylamb::platform::GetEnv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return false;
+  }
+  const std::string_view sv(env);
+  return sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" &&
+         sv != "OFF";
+}
+
+}  // namespace
+
+bool ChunkCompactionEnabled() noexcept {
+  if (EnvTruthy("TINYLAMB_DISABLE_CHUNK_COMPACTION")) {
+    return false;
+  }
+  return EnvTruthy("TINYLAMB_ENABLE_CHUNK_COMPACTION");
+}
 
 AdaptiveCompactionController::AdaptiveCompactionController(size_t vector_size)
     : vector_size_(std::max<size_t>(1, vector_size)) {
@@ -58,10 +82,11 @@ void AdaptiveCompactionController::ObserveWindow(
     }
   }
 
-  // Periodic lightweight re-exploration every 16 windows to adapt to
-  // selectivity shifts within the same query.
+  // Periodic lightweight round-robin re-exploration every 16 windows so all
+  // arms (not just best + 1) are revisited under selectivity drift (PIPE-08).
   if ((total_windows_ % 16) == 0) {
-    active_arm_ = (active_arm_ + 1) % kNumArms;
+    active_arm_ = next_explore_arm_;
+    next_explore_arm_ = (next_explore_arm_ + 1) % kNumArms;
     return;
   }
 
@@ -75,30 +100,6 @@ void AdaptiveCompactionController::ObserveWindow(
     }
   }
   active_arm_ = best_arm;
-}
-
-LogicalChunkCompactor::LogicalChunkCompactor(size_t vector_size,
-                                             size_t threshold_rows)
-    : vector_size_(std::max<size_t>(1, vector_size)),
-      threshold_rows_(std::min(threshold_rows, vector_size_)) {
-  keys_.reserve(vector_size_);
-  refs_.reserve(vector_size_);
-}
-
-void LogicalChunkCompactor::SetThresholdRows(size_t threshold_rows) noexcept {
-  threshold_rows_ = std::min(threshold_rows, vector_size_);
-}
-
-PhysicalChunkCompactor::PhysicalChunkCompactor(size_t num_payload_cols,
-                                               size_t vector_size,
-                                               size_t threshold_rows)
-    : vector_size_(std::max<size_t>(1, vector_size)),
-      threshold_rows_(std::min(threshold_rows, vector_size_)) {
-  staging_.join_keys.reserve(vector_size_);
-  staging_.payload_cols.resize(num_payload_cols);
-  for (auto& col : staging_.payload_cols) {
-    col.reserve(vector_size_);
-  }
 }
 
 }  // namespace tinylamb

@@ -17,6 +17,7 @@
 #include "selection.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -739,26 +740,33 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
     };
     if (polar_compiled_router_.has_value()) {
       const size_t arm = polar_compiled_router_->SelectArm();
-      const auto& order = polar_compiled_router_->ArmOrder(arm);
+      // Copy the arm permutation before iterating: for m >= 4,
+      // RecordPredicateObservation() refreshes arms_.back() via in-place
+      // std::sort, which would mutate a const reference mid-loop and skip
+      // conjuncts (PAPER-01).
+      const auto& arm_order = polar_compiled_router_->ArmOrder(arm);
+      std::array<size_t, PolarAdaptiveRouter::kMaxPredicates> order_buf{};
+      const size_t order_len =
+          std::min(arm_order.size(), PolarAdaptiveRouter::kMaxPredicates);
+      std::copy_n(arm_order.begin(), order_len, order_buf.begin());
       const auto t0 = std::chrono::steady_clock::now();
-      for (size_t local_idx : order) {
+      for (size_t oi = 0; oi < order_len; ++oi) {
         if (selection_vector_.empty()) {
           break;
         }
+        const size_t local_idx = order_buf[oi];
         const size_t in_n = selection_vector_.size();
         const auto pt0 = std::chrono::steady_clock::now();
         eval_compiled_conjunct(polar_compiled_indices_[local_idx]);
-        const double p_ns =
-            std::chrono::duration<double, std::nano>(
-                std::chrono::steady_clock::now() - pt0)
-                .count();
+        const double p_ns = std::chrono::duration<double, std::nano>(
+                                std::chrono::steady_clock::now() - pt0)
+                                .count();
         polar_compiled_router_->RecordPredicateObservation(
             local_idx, in_n, selection_vector_.size(), p_ns);
       }
-      const double elapsed_ns =
-          std::chrono::duration<double, std::nano>(
-              std::chrono::steady_clock::now() - t0)
-              .count();
+      const double elapsed_ns = std::chrono::duration<double, std::nano>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
       polar_compiled_router_->RecordFeedback(arm, input.Size(), elapsed_ns);
       RecordPolarRouterActivation();
       for (size_t c : polar_uncompiled_indices_) {
@@ -790,7 +798,8 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         }
       }
       const size_t survivors_in = selection_vector_.size();
-      const auto t0 = std::chrono::steady_clock::now();
+      const auto t0 = use_polar_row ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
       scratch_indices_.clear();
       for (uint32_t idx : selection_vector_) {
         StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
@@ -806,10 +815,9 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         }
       }
       if (use_polar_row) {
-        const double elapsed_ns =
-            std::chrono::duration<double, std::nano>(
-                std::chrono::steady_clock::now() - t0)
-                .count();
+        const double elapsed_ns = std::chrono::duration<double, std::nano>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count();
         polar_per_row_router_->RecordFeedback(row_arm, survivors_in,
                                               elapsed_ns);
         RecordPolarRouterActivation();
@@ -858,10 +866,9 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         selection_vector_.push_back(static_cast<uint32_t>(i));
       }
     }
-    const double elapsed_ns =
-        std::chrono::duration<double, std::nano>(
-            std::chrono::steady_clock::now() - t0)
-            .count();
+    const double elapsed_ns = std::chrono::duration<double, std::nano>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
     polar_per_row_router_->RecordFeedback(row_arm, input.Size(), elapsed_ns);
     RecordPolarRouterActivation();
   } else {

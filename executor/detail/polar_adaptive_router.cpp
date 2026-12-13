@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <string_view>
 
 #include "common/platform/process.hpp"
 
@@ -13,11 +14,23 @@ namespace tinylamb {
 
 namespace {
 std::atomic<uint64_t> g_polar_router_activations{0};
+
+bool EnvTruthy(const char* name) noexcept {
+  const char* env = ::tinylamb::platform::GetEnv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return false;
+  }
+  const std::string_view sv(env);
+  return sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" &&
+         sv != "OFF";
+}
 }  // namespace
 
 bool PolarRouterEnabled() noexcept {
-  return ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_POLAR_ROUTER") ==
-         nullptr;
+  if (EnvTruthy("TINYLAMB_DISABLE_POLAR_ROUTER")) {
+    return false;
+  }
+  return EnvTruthy("TINYLAMB_ENABLE_POLAR_ROUTER");
 }
 
 uint64_t PolarRouterActivationsForTest() noexcept {
@@ -148,8 +161,7 @@ void PolarAdaptiveRouter::RecordPredicateObservation(size_t pred_idx,
   }
   const auto denom = static_cast<double>(in_rows);
   const double c = std::max(0.0, cost) / denom;
-  const double s =
-      std::clamp(static_cast<double>(out_rows) / denom, 0.0, 1.0);
+  const double s = std::clamp(static_cast<double>(out_rows) / denom, 0.0, 1.0);
   PredStat& ps = pred_stats_[pred_idx];
   if (!ps.initialized) {
     ps.ema_cost = c;

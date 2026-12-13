@@ -84,8 +84,8 @@ class PolarAdaptiveRouter {
   double total_eff_pulls_{0.0};
 };
 
-// Returns true unless `TINYLAMB_DISABLE_POLAR_ROUTER` is set in the
-// environment.
+// Default OFF (opt-in): returns true only when `TINYLAMB_ENABLE_POLAR_ROUTER`
+// is set to a truthy value and `TINYLAMB_DISABLE_POLAR_ROUTER` is not truthy.
 bool PolarRouterEnabled() noexcept;
 
 // Process-wide observability counters for E2E activation tests.
