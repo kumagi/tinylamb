@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/batch_nested_loop_join.hpp"
@@ -226,18 +227,182 @@ void AttachJoinDynamicFilter(const ProductPlan& prod,
   }
 }
 
-size_t EstimatePlanMemoryBytes(const Plan& plan) noexcept {
+size_t SaturatingAdd(size_t a, size_t b) noexcept {
+  if (a > std::numeric_limits<size_t>::max() - b) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return a + b;
+}
+
+size_t EstimateRowSetMemoryBytes(size_t rows, size_t cols,
+                                 size_t extra_per_row = 0) noexcept {
+  if (rows == 0) {
+    return 0;
+  }
+  const size_t width = std::max<size_t>(1, cols);
+  // Account for Value cells (~40 B + string/aux slack) plus Row container
+  // overhead so in-memory grant requests match real resident working sets.
+  constexpr size_t kEstCellBytes = 48;
+  constexpr size_t kEstRowOverhead = 64;
+  if (width >
+      (std::numeric_limits<size_t>::max() - kEstRowOverhead) / kEstCellBytes) {
+    return std::numeric_limits<size_t>::max();
+  }
+  const size_t per_row =
+      SaturatingAdd((width * kEstCellBytes) + kEstRowOverhead, extra_per_row);
+  if (rows > std::numeric_limits<size_t>::max() / per_row) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return rows * per_row;
+}
+
+size_t EstimateStreamMemoryBytes(const Plan& plan,
+                                 size_t extra_per_row = 0) noexcept {
   if (!plan) {
     return 0;
   }
-  const size_t rows = plan->EmitRowCount();
-  const size_t cols = std::max<size_t>(1, plan->GetSchema().ColumnCount());
-  constexpr size_t kEstCellBytes = 24;
-  if (rows > std::numeric_limits<size_t>::max() / (cols * kEstCellBytes)) {
-    // An overflowing estimate wants everything the grant ceiling allows.
-    return std::numeric_limits<size_t>::max();
+  return EstimateRowSetMemoryBytes(
+      plan->EmitRowCount(), plan->GetSchema().ColumnCount(), extra_per_row);
+}
+
+bool ShouldBuildLeftForHashJoin(const ProductPlan& prod);
+
+// Recursively sums the working-set memory estimates of every blocking operator
+// in `plan` (OOC-01) so scalar aggregates (`SELECT COUNT(*) FROM 100M JOIN
+// 50M`) and `LIMIT` wrappers never crush the pipeline's memory grant down to
+// the root node's tiny emitted row count.
+size_t EstimatePlanMemoryBytes(const Plan& plan, size_t depth = 0) noexcept {
+  constexpr size_t kMaxPlanDepth = 256;
+  if (!plan || depth >= kMaxPlanDepth) {
+    return 0;
   }
-  return rows * cols * kEstCellBytes;
+  const PlanBase* base = plan.get();
+  if (const auto* rn = dynamic_cast<const RelationRenamePlan*>(base)) {
+    return EstimatePlanMemoryBytes(rn->GetSource(), depth + 1);
+  }
+  if (const auto* sel = dynamic_cast<const SelectionPlan*>(base)) {
+    return EstimatePlanMemoryBytes(sel->Src(), depth + 1);
+  }
+  if (const auto* proj = dynamic_cast<const ProjectionPlan*>(base)) {
+    return EstimatePlanMemoryBytes(proj->GetSource(), depth + 1);
+  }
+  if (const auto* lim = dynamic_cast<const LimitPlan*>(base)) {
+    return EstimatePlanMemoryBytes(lim->Src(), depth + 1);
+  }
+  if (const auto* sd = dynamic_cast<const SortDistinctPlan*>(base)) {
+    return EstimatePlanMemoryBytes(sd->Child(), depth + 1);
+  }
+  if (const auto* sort = dynamic_cast<const SortPlan*>(base)) {
+    return SaturatingAdd(EstimatePlanMemoryBytes(sort->Child(), depth + 1),
+                         EstimateStreamMemoryBytes(sort->Child()));
+  }
+  if (const auto* topn = dynamic_cast<const TopNPlan*>(base)) {
+    const size_t child_rows = topn->Child() ? topn->Child()->EmitRowCount() : 0;
+    const size_t keep_cap = SaturatingAdd(topn->Limit(), topn->Offset());
+    const size_t buffered_rows =
+        topn->WithTies() ? child_rows : std::min(child_rows, keep_cap);
+    const size_t cols = topn->Child() ? topn->Child()->GetSchema().ColumnCount()
+                                      : topn->GetSchema().ColumnCount();
+    return SaturatingAdd(EstimatePlanMemoryBytes(topn->Child(), depth + 1),
+                         EstimateRowSetMemoryBytes(buffered_rows, cols));
+  }
+  if (const auto* dist = dynamic_cast<const DistinctPlan*>(base)) {
+    const size_t own = std::max(
+        EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32),
+        EstimateStreamMemoryBytes(dist->Child(), /*extra_per_row=*/32));
+    return SaturatingAdd(EstimatePlanMemoryBytes(dist->Child(), depth + 1),
+                         own);
+  }
+  if (const auto* agg = dynamic_cast<const AggregationPlan*>(base)) {
+    const size_t child_mem = EstimatePlanMemoryBytes(agg->Child(), depth + 1);
+    bool needs_full_input_buffer = false;
+    for (const NamedExpression& ne : agg->Aggregates()) {
+      if (ne.expression && ne.expression->Type() == TypeTag::kAggregateExp) {
+        const auto& ae = ne.expression->AsAggregateExpression();
+        if (ae.Distinct() || ae.NeedsGroupContext()) {
+          needs_full_input_buffer = true;
+          break;
+        }
+      }
+    }
+    size_t own = 0;
+    if (!agg->GroupKeys().empty() || needs_full_input_buffer) {
+      own = std::max(
+          EstimateStreamMemoryBytes(plan, /*extra_per_row=*/64),
+          needs_full_input_buffer
+              ? EstimateStreamMemoryBytes(agg->Child(), /*extra_per_row=*/32)
+              : size_t{0});
+    }
+    return SaturatingAdd(child_mem, own);
+  }
+  if (const auto* prod = dynamic_cast<const ProductPlan*>(base)) {
+    size_t total =
+        SaturatingAdd(EstimatePlanMemoryBytes(prod->Left(), depth + 1),
+                      EstimatePlanMemoryBytes(prod->Right(), depth + 1));
+    if (prod->Right() != nullptr) {
+      if (!prod->LeftKeys().empty() &&
+          prod->LeftKeys().size() == prod->RightKeys().size()) {
+        const Plan& build_plan =
+            ShouldBuildLeftForHashJoin(*prod) ? prod->Left() : prod->Right();
+        total = SaturatingAdd(
+            total, EstimateStreamMemoryBytes(build_plan, /*extra_per_row=*/32));
+      } else {
+        // Cross / nested-loop join materializes its right input.
+        total = SaturatingAdd(total, EstimateStreamMemoryBytes(prod->Right()));
+      }
+    }
+    return total;
+  }
+  if (const auto* win = dynamic_cast<const WindowPlan*>(base)) {
+    return SaturatingAdd(EstimatePlanMemoryBytes(win->GetSource(), depth + 1),
+                         EstimateStreamMemoryBytes(win->GetSource()));
+  }
+  if (const auto* inc = dynamic_cast<const IncrementalSortPlan*>(base)) {
+    return SaturatingAdd(EstimatePlanMemoryBytes(inc->Child(), depth + 1),
+                         EstimateStreamMemoryBytes(inc->Child()));
+  }
+  if (const auto* setop = dynamic_cast<const SetOperationPlan*>(base)) {
+    size_t total = 0;
+    const bool buffers_branches =
+        setop->Operation() != SetOperationKind::kUnionAll;
+    for (const Plan& child : setop->Children()) {
+      total = SaturatingAdd(total, EstimatePlanMemoryBytes(child, depth + 1));
+      if (buffers_branches) {
+        total = SaturatingAdd(
+            total, EstimateStreamMemoryBytes(child, /*extra_per_row=*/32));
+      }
+    }
+    return total;
+  }
+  if (const auto* mj = dynamic_cast<const MergeJoinPlan*>(base)) {
+    return SaturatingAdd(EstimatePlanMemoryBytes(mj->Left(), depth + 1),
+                         EstimatePlanMemoryBytes(mj->Right(), depth + 1));
+  }
+  if (const auto* bj = dynamic_cast<const BandJoinPlan*>(base)) {
+    return SaturatingAdd(EstimatePlanMemoryBytes(bj->Left(), depth + 1),
+                         EstimatePlanMemoryBytes(bj->Right(), depth + 1));
+  }
+  if (const auto* lm = dynamic_cast<const LateMaterializationJoinPlan*>(base)) {
+    return EstimatePlanMemoryBytes(lm->Left(), depth + 1);
+  }
+  if (const auto* zz = dynamic_cast<const ZigZagJoinPlan*>(base)) {
+    return SaturatingAdd(EstimatePlanMemoryBytes(zz->Left(), depth + 1),
+                         EstimatePlanMemoryBytes(zz->Right(), depth + 1));
+  }
+  if (const auto* app = dynamic_cast<const ApplyPlan*>(base)) {
+    size_t total =
+        SaturatingAdd(EstimatePlanMemoryBytes(app->Child(), depth + 1),
+                      EstimatePlanMemoryBytes(app->InnerChild(), depth + 1));
+    return SaturatingAdd(total, EstimateStreamMemoryBytes(plan));
+  }
+  if (dynamic_cast<const RecursiveCtePlan*>(base) != nullptr) {
+    return EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32);
+  }
+  if (dynamic_cast<const BitmapScanPlan*>(base) != nullptr ||
+      dynamic_cast<const MultiIndexCoveringScanPlan*>(base) != nullptr) {
+    return EstimateRowSetMemoryBytes(plan->EmitRowCount(), 1);
+  }
+  return 0;
 }
 
 bool ChildHasAnyOrder(const Plan& child) {
@@ -2031,7 +2196,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                 spec.build_left ? prod->Left() : prod->Right();
             const Plan& probe_plan =
                 spec.build_left ? prod->Right() : prod->Left();
-            spec.estimated_build_bytes = EstimatePlanMemoryBytes(build_plan);
+            spec.estimated_build_bytes =
+                EstimateStreamMemoryBytes(build_plan, /*extra_per_row=*/32);
             spec.estimated_probe_rows = std::max<size_t>(
                 1, probe_plan ? probe_plan->EmitRowCount() : 1);
 
@@ -2315,7 +2481,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
       const Plan& build_plan = spec.build_left ? prod->Left() : prod->Right();
       const Plan& probe_plan = spec.build_left ? prod->Right() : prod->Left();
-      spec.estimated_build_bytes = EstimatePlanMemoryBytes(build_plan);
+      spec.estimated_build_bytes =
+          EstimateStreamMemoryBytes(build_plan, /*extra_per_row=*/32);
       spec.estimated_probe_rows =
           std::max<size_t>(1, probe_plan ? probe_plan->EmitRowCount() : 1);
 
@@ -2595,9 +2762,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                   const Schema& right_schema = rtbl->GetSchema();
                   auto full_right =
                       std::make_shared<FullScan>(pctx->txn->txn_, *rtbl);
-                  const size_t workers = std::min<size_t>(
-                      16,
-                      std::max<size_t>(1, std::thread::hardware_concurrency()));
+                  const size_t workers = ParallelWorkerCount(size_t{256});
                   auto join = std::make_shared<HashJoin>(
                       std::move(left_exec), lkeys, std::move(full_right), rkeys,
                       HashJoinMode::kInMemory, kind, workers,
@@ -3274,6 +3439,7 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
     const PipelineLoweringOptions& options) {
   PipelineGraph graph;
   graph.requested_dop = std::max<size_t>(1, options.requested_dop);
+  graph.capture_explain = options.capture_explain;
   if (options.keep_plan_explain_text && plan != nullptr) {
     std::ostringstream oss;
     plan->Dump(oss, 0);
@@ -3496,6 +3662,10 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
        graph.stages.back().source->RequiresBufferMemoryGrant());
   if (has_blocking_stage) {
     size_t raw_est = EstimatePlanMemoryBytes(plan);
+    if (options.apply_post_distinct || !options.post_sort_keys.empty()) {
+      raw_est = SaturatingAdd(raw_est, EstimateStreamMemoryBytes(plan));
+    }
+    raw_est = std::max(raw_est, EstimateStreamMemoryBytes(plan));
     for (const PipelineStage& stage : graph.stages) {
       if (const auto* sort =
               dynamic_cast<const OocSortSink*>(stage.sink.get())) {

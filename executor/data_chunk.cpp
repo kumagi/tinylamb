@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,6 +30,24 @@ namespace tinylamb {
 namespace {
 
 enum class BitAggKind : uint8_t { kAnd, kOr, kXor };
+
+template <typename Vec>
+void ReserveGeometric(Vec& vec, size_t extra) {
+  if (extra == 0) {
+    return;
+  }
+  const size_t cur = vec.size();
+  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
+                            ? std::numeric_limits<size_t>::max()
+                            : cur + extra;
+  if (needed <= vec.capacity()) {
+    return;
+  }
+  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
+                             ? std::numeric_limits<size_t>::max()
+                             : vec.capacity() * 2;
+  vec.reserve(std::max(needed, doubled));
+}
 
 bool EqualIgnoreCase(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) {
@@ -975,7 +994,7 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
     }
     case ValueType::kVarChar:
     case ValueType::kBytes: {
-      strings_.reserve(old_size + count);
+      ReserveGeometric(strings_, count);
       for (size_t i = 0; i < count; ++i) {
         strings_.push_back(source.strings_[selection[i]]);
       }
@@ -985,7 +1004,7 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
     case ValueType::kArray:
     case ValueType::kStruct:
     case ValueType::kNumeric: {
-      nested_.reserve(old_size + count);
+      ReserveGeometric(nested_, count);
       for (size_t i = 0; i < count; ++i) {
         nested_.push_back(source.nested_[selection[i]]);
       }
@@ -1019,7 +1038,7 @@ void ColumnVector::AppendBoolBatch(const uint8_t* bits, size_t count) {
   const size_t old_size = size_;
   size_ = old_size + count;
   null_bitmap_.resize((size_ + 63) / 64, 0);
-  integers_.reserve(size_);
+  ReserveGeometric(integers_, count);
   for (size_t i = 0; i < count; ++i) {
     integers_.push_back(bits[i] != 0 ? int64_t{1} : int64_t{0});
   }
@@ -1107,7 +1126,7 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
   const size_t old_size = size_;
   size_ = old_size + count;
   null_bitmap_.resize((size_ + 63) / 64, 0);
-  integers_.reserve(size_);
+  ReserveGeometric(integers_, count);
   size_t null_cnt = 0;
   size_t non_null = 0;
   int64_t mn = 0;
@@ -1187,7 +1206,7 @@ void ColumnVector::AppendDoubleBatch(const double* values, const uint8_t* nulls,
   const size_t old_size = size_;
   size_ = old_size + count;
   null_bitmap_.resize((size_ + 63) / 64, 0);
-  doubles_.reserve(size_);
+  ReserveGeometric(doubles_, count);
   size_t null_cnt = 0;
   size_t non_null = 0;
   bool has_bounds = false;
@@ -1264,7 +1283,7 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
   const size_t old_size = size_;
   size_ = old_size + count;
   null_bitmap_.resize((size_ + 63) / 64, 0);
-  strings_.reserve(size_);
+  ReserveGeometric(strings_, count);
   size_t null_cnt = 0;
   size_t non_null = 0;
   std::string_view mn;
@@ -1361,6 +1380,46 @@ void ColumnVector::Reserve(size_t capacity) {
     case ValueType::kStruct:
     case ValueType::kNumeric:
       nested_.reserve(capacity);
+      break;
+    case ValueType::kNull:
+      break;
+  }
+}
+
+void ColumnVector::ReserveAdditional(size_t extra) {
+  if (extra == 0) {
+    return;
+  }
+  const size_t total = (extra > std::numeric_limits<size_t>::max() - size_)
+                           ? std::numeric_limits<size_t>::max()
+                           : size_ + extra;
+  const size_t needed_null_words =
+      (total > std::numeric_limits<size_t>::max() - 63)
+          ? (std::numeric_limits<size_t>::max() / 64)
+          : (total + 63) / 64;
+  if (needed_null_words > null_bitmap_.size()) {
+    ReserveGeometric(null_bitmap_, needed_null_words - null_bitmap_.size());
+  }
+  if (heterogeneous_) {
+    ReserveGeometric(nested_, extra);
+    return;
+  }
+  switch (type_) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+      ReserveGeometric(integers_, extra);
+      break;
+    case ValueType::kDouble:
+      ReserveGeometric(doubles_, extra);
+      break;
+    case ValueType::kVarChar:
+    case ValueType::kBytes:
+      ReserveGeometric(strings_, extra);
+      break;
+    case ValueType::kArray:
+    case ValueType::kStruct:
+    case ValueType::kNumeric:
+      ReserveGeometric(nested_, extra);
       break;
     case ValueType::kNull:
       break;
@@ -1478,11 +1537,50 @@ DataChunk::DataChunk(const std::vector<ValueType>& types, size_t capacity) {
 }
 
 void DataChunk::Initialize(const Schema& schema, size_t capacity) {
+  const size_t n = schema.ColumnCount();
+  bool can_reuse = columns_.size() == n;
+  for (size_t i = 0; can_reuse && i < n; ++i) {
+    if (columns_[i].Type() != schema.GetColumn(i).Type()) {
+      can_reuse = false;
+    }
+  }
+  if (can_reuse) {
+    if (zone_maps_.size() != n) {
+      zone_maps_.resize(n);
+    }
+    if (column_names_.size() != n) {
+      column_names_.resize(n);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const Column& col = schema.GetColumn(i);
+      const ValueType col_type = col.Type();
+      columns_[i].Reset();
+      if (col.IsUnsigned()) {
+        columns_[i].SetUnsigned(true);
+      }
+      columns_[i].SetAllowHeterogeneous(col_type == ValueType::kNull);
+      if (capacity > 0) {
+        columns_[i].Reserve(capacity);
+      }
+      zone_maps_[i].Reset();
+      if (column_names_[i] != col.Name().name) {
+        column_names_[i] = col.Name().name;
+      }
+    }
+    positions_.clear();
+    if (positions_.capacity() < capacity) {
+      positions_.reserve(capacity);
+    }
+    size_ = 0;
+    schema_fixed_ = true;
+    rebind_on_first_row_ = false;
+    return;
+  }
   columns_.clear();
   column_names_.clear();
-  columns_.reserve(schema.ColumnCount());
-  column_names_.reserve(schema.ColumnCount());
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+  columns_.reserve(n);
+  column_names_.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
     const ValueType col_type = schema.GetColumn(i).Type();
     columns_.emplace_back(col_type, capacity);
     if (schema.GetColumn(i).IsUnsigned()) {
@@ -1492,7 +1590,7 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
     column_names_.push_back(schema.GetColumn(i).Name().name);
   }
   zone_maps_.clear();
-  zone_maps_.resize(schema.ColumnCount());
+  zone_maps_.resize(n);
   positions_.clear();
   positions_.reserve(capacity);
   size_ = 0;
@@ -1502,16 +1600,50 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
 
 void DataChunk::Initialize(const std::vector<ValueType>& types,
                            size_t capacity) {
+  const size_t n = types.size();
+  bool can_reuse = columns_.size() == n;
+  for (size_t i = 0; can_reuse && i < n; ++i) {
+    if (columns_[i].Type() != types[i]) {
+      can_reuse = false;
+    }
+  }
+  if (can_reuse) {
+    if (zone_maps_.size() != n) {
+      zone_maps_.resize(n);
+    }
+    if (column_names_.size() != n) {
+      column_names_.resize(n);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      columns_[i].Reset();
+      columns_[i].SetAllowHeterogeneous(types[i] == ValueType::kNull);
+      if (capacity > 0) {
+        columns_[i].Reserve(capacity);
+      }
+      zone_maps_[i].Reset();
+      if (!column_names_[i].empty()) {
+        column_names_[i].clear();
+      }
+    }
+    positions_.clear();
+    if (positions_.capacity() < capacity) {
+      positions_.reserve(capacity);
+    }
+    size_ = 0;
+    schema_fixed_ = !types.empty();
+    rebind_on_first_row_ = types.empty();
+    return;
+  }
   columns_.clear();
   column_names_.clear();
-  columns_.reserve(types.size());
-  column_names_.resize(types.size());
+  columns_.reserve(n);
+  column_names_.resize(n);
   for (ValueType type : types) {
     columns_.emplace_back(type, capacity);
     columns_.back().SetAllowHeterogeneous(type == ValueType::kNull);
   }
   zone_maps_.clear();
-  zone_maps_.resize(types.size());
+  zone_maps_.resize(n);
   positions_.clear();
   positions_.reserve(capacity);
   size_ = 0;
@@ -1608,13 +1740,39 @@ void DataChunk::CommitBatchAppend(size_t appended_rows) {
 
 void DataChunk::EnsureLayout(const Row& row) {
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
-    std::vector<ValueType> types;
-    types.reserve(row.values_.size());
-    for (const Value& value : row.values_) {
-      types.push_back(value.IsNull() ? ValueType::kNull : value.type);
+    const size_t n = row.values_.size();
+    bool same_types = columns_.size() == n;
+    for (size_t i = 0; same_types && i < n; ++i) {
+      const ValueType vt =
+          row.values_[i].IsNull() ? ValueType::kNull : row.values_[i].type;
+      if (columns_[i].Type() != vt) {
+        same_types = false;
+      }
     }
-    Initialize(types);
-    for (size_t i = 0; i < row.values_.size(); ++i) {
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(n);
+      for (const Value& value : row.values_) {
+        types.push_back(value.IsNull() ? ValueType::kNull : value.type);
+      }
+      Initialize(types);
+    } else {
+      if (zone_maps_.size() != n) {
+        zone_maps_.resize(n);
+      }
+      if (column_names_.size() != n) {
+        column_names_.resize(n);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        columns_[i].Reset();
+        zone_maps_[i].Reset();
+        if (!column_names_[i].empty()) {
+          column_names_[i].clear();
+        }
+      }
+      positions_.clear();
+    }
+    for (size_t i = 0; i < n; ++i) {
       columns_[i].SetAllowHeterogeneous(true);
       if (row.values_[i].IsUnsigned()) {
         columns_[i].SetUnsigned(true);
@@ -1657,13 +1815,37 @@ void DataChunk::AppendFrom(const DataChunk& source, size_t row_index) {
     CHECK_MSG(false, "data chunk append row out of range");
   }
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
-    std::vector<ValueType> types;
-    types.reserve(source.ColumnCount());
-    for (size_t i = 0; i < source.ColumnCount(); ++i) {
-      types.push_back(source.ColumnAt(i).Type());
+    const size_t n = source.ColumnCount();
+    bool same_types = columns_.size() == n;
+    for (size_t i = 0; same_types && i < n; ++i) {
+      if (columns_[i].Type() != source.ColumnAt(i).Type()) {
+        same_types = false;
+      }
     }
-    Initialize(types);
-    for (size_t i = 0; i < source.ColumnCount(); ++i) {
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        types.push_back(source.ColumnAt(i).Type());
+      }
+      Initialize(types);
+    } else {
+      if (zone_maps_.size() != n) {
+        zone_maps_.resize(n);
+      }
+      if (column_names_.size() != n) {
+        column_names_.resize(n);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        columns_[i].Reset();
+        zone_maps_[i].Reset();
+        if (!column_names_[i].empty()) {
+          column_names_[i].clear();
+        }
+      }
+      positions_.clear();
+    }
+    for (size_t i = 0; i < n; ++i) {
       columns_[i].SetAllowHeterogeneous(true);
       if (source.ColumnAt(i).IsUnsigned()) {
         columns_[i].SetUnsigned(true);
@@ -1693,13 +1875,37 @@ void DataChunk::AppendRowFromColumns(
     }
   }
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
-    std::vector<ValueType> types;
-    types.reserve(sources.size());
-    for (const ColumnVector* source : sources) {
-      types.push_back(source->Type());
+    const size_t n = sources.size();
+    bool same_types = columns_.size() == n;
+    for (size_t i = 0; same_types && i < n; ++i) {
+      if (columns_[i].Type() != sources[i]->Type()) {
+        same_types = false;
+      }
     }
-    Initialize(types);
-    for (size_t i = 0; i < sources.size(); ++i) {
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(n);
+      for (const ColumnVector* source : sources) {
+        types.push_back(source->Type());
+      }
+      Initialize(types);
+    } else {
+      if (zone_maps_.size() != n) {
+        zone_maps_.resize(n);
+      }
+      if (column_names_.size() != n) {
+        column_names_.resize(n);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        columns_[i].Reset();
+        zone_maps_[i].Reset();
+        if (!column_names_[i].empty()) {
+          column_names_[i].clear();
+        }
+      }
+      positions_.clear();
+    }
+    for (size_t i = 0; i < n; ++i) {
       columns_[i].SetAllowHeterogeneous(true);
       if (sources[i]->IsUnsigned()) {
         columns_[i].SetUnsigned(true);
@@ -1728,13 +1934,37 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
     }
   }
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
-    std::vector<ValueType> types;
-    types.reserve(source.ColumnCount());
-    for (size_t i = 0; i < source.ColumnCount(); ++i) {
-      types.push_back(source.ColumnAt(i).Type());
+    const size_t n = source.ColumnCount();
+    bool same_types = columns_.size() == n;
+    for (size_t i = 0; same_types && i < n; ++i) {
+      if (columns_[i].Type() != source.ColumnAt(i).Type()) {
+        same_types = false;
+      }
     }
-    Initialize(types);
-    for (size_t i = 0; i < source.ColumnCount(); ++i) {
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        types.push_back(source.ColumnAt(i).Type());
+      }
+      Initialize(types);
+    } else {
+      if (zone_maps_.size() != n) {
+        zone_maps_.resize(n);
+      }
+      if (column_names_.size() != n) {
+        column_names_.resize(n);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        columns_[i].Reset();
+        zone_maps_[i].Reset();
+        if (!column_names_[i].empty()) {
+          column_names_[i].clear();
+        }
+      }
+      positions_.clear();
+    }
+    for (size_t i = 0; i < n; ++i) {
       columns_[i].SetAllowHeterogeneous(true);
       if (source.ColumnAt(i).IsUnsigned()) {
         columns_[i].SetUnsigned(true);
@@ -1778,7 +2008,7 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
           source.positions_.begin() + static_cast<ptrdiff_t>(start),
           source.positions_.begin() + static_cast<ptrdiff_t>(start + count));
     } else {
-      positions_.reserve(positions_.size() + count);
+      ReserveGeometric(positions_, count);
       for (size_t i = 0; i < count; ++i) {
         positions_.push_back(source.PositionAt(start + i));
       }
@@ -1807,7 +2037,7 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
   if (!runs.empty() && runs.size() * 4 <= count) {
     for (size_t c = 0; c < columns_.size(); ++c) {
       const ColumnVector& column = source.ColumnAt(c);
-      columns_[c].Reserve(columns_[c].Size() + count);
+      columns_[c].ReserveAdditional(count);
       for (const Run& r : runs) {
         columns_[c].AppendSlice(column, r.start, r.len);
         UpdateZoneMapRange(column, r.start, r.len, &zone_maps_[c]);
@@ -1820,7 +2050,7 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
       UpdateZoneMapGather(column, selection, count, &zone_maps_[c]);
     }
   }
-  positions_.reserve(positions_.size() + count);
+  ReserveGeometric(positions_, count);
   for (size_t i = 0; i < count; ++i) {
     positions_.push_back(source.PositionAt(selection[i]));
   }
@@ -1833,14 +2063,34 @@ void DataChunk::AppendChunk(const DataChunk& source) {
     return;
   }
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
-    std::vector<ValueType> types;
-    types.reserve(source.ColumnCount());
-    for (size_t i = 0; i < source.ColumnCount(); ++i) {
-      types.push_back(source.ColumnAt(i).Type());
+    const size_t n = source.ColumnCount();
+    bool same_types = columns_.size() == n;
+    for (size_t i = 0; same_types && i < n; ++i) {
+      if (columns_[i].Type() != source.ColumnAt(i).Type()) {
+        same_types = false;
+      }
     }
-    Initialize(types);
-    column_names_ = source.column_names_;
-    for (size_t i = 0; i < source.ColumnCount(); ++i) {
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        types.push_back(source.ColumnAt(i).Type());
+      }
+      Initialize(types);
+    } else {
+      if (zone_maps_.size() != n) {
+        zone_maps_.resize(n);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        columns_[i].Reset();
+        zone_maps_[i].Reset();
+      }
+      positions_.clear();
+    }
+    if (column_names_ != source.column_names_) {
+      column_names_ = source.column_names_;
+    }
+    for (size_t i = 0; i < n; ++i) {
       columns_[i].SetAllowHeterogeneous(true);
       if (source.ColumnAt(i).IsUnsigned()) {
         columns_[i].SetUnsigned(true);
@@ -1862,10 +2112,11 @@ void DataChunk::AppendChunk(const DataChunk& source) {
     }
   }
   if (count <= source.positions_.size()) {
-    positions_.insert(positions_.end(), source.positions_.begin(),
-                      source.positions_.begin() + static_cast<ptrdiff_t>(count));
+    positions_.insert(
+        positions_.end(), source.positions_.begin(),
+        source.positions_.begin() + static_cast<ptrdiff_t>(count));
   } else {
-    positions_.reserve(positions_.size() + count);
+    ReserveGeometric(positions_, count);
     for (size_t i = 0; i < count; ++i) {
       positions_.push_back(source.PositionAt(i));
     }
@@ -1887,13 +2138,38 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
     }
   }
   if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
-    std::vector<ValueType> types;
-    types.reserve(projected_cols.size());
-    for (size_t src_col : projected_cols) {
-      types.push_back(source.ColumnAt(src_col).Type());
+    const size_t n = projected_cols.size();
+    bool same_types = columns_.size() == n;
+    for (size_t dst_c = 0; same_types && dst_c < n; ++dst_c) {
+      if (columns_[dst_c].Type() !=
+          source.ColumnAt(projected_cols[dst_c]).Type()) {
+        same_types = false;
+      }
     }
-    Initialize(types);
-    for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
+    if (!same_types) {
+      std::vector<ValueType> types;
+      types.reserve(n);
+      for (size_t src_col : projected_cols) {
+        types.push_back(source.ColumnAt(src_col).Type());
+      }
+      Initialize(types);
+    } else {
+      if (zone_maps_.size() != n) {
+        zone_maps_.resize(n);
+      }
+      if (column_names_.size() != n) {
+        column_names_.resize(n);
+      }
+      for (size_t dst_c = 0; dst_c < n; ++dst_c) {
+        columns_[dst_c].Reset();
+        zone_maps_[dst_c].Reset();
+        if (!column_names_[dst_c].empty()) {
+          column_names_[dst_c].clear();
+        }
+      }
+      positions_.clear();
+    }
+    for (size_t dst_c = 0; dst_c < n; ++dst_c) {
       const ColumnVector& src_vec = source.ColumnAt(projected_cols[dst_c]);
       columns_[dst_c].SetAllowHeterogeneous(true);
       if (src_vec.IsUnsigned()) {
@@ -1939,7 +2215,7 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
           source.positions_.begin() + static_cast<ptrdiff_t>(start),
           source.positions_.begin() + static_cast<ptrdiff_t>(start + count));
     } else {
-      positions_.reserve(positions_.size() + count);
+      ReserveGeometric(positions_, count);
       for (size_t i = 0; i < count; ++i) {
         positions_.push_back(source.PositionAt(start + i));
       }
@@ -1968,7 +2244,7 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
   if (!runs.empty() && runs.size() * 4 <= count) {
     for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
       const ColumnVector& column = source.ColumnAt(projected_cols[dst_c]);
-      columns_[dst_c].Reserve(columns_[dst_c].Size() + count);
+      columns_[dst_c].ReserveAdditional(count);
       for (const Run& r : runs) {
         columns_[dst_c].AppendSlice(column, r.start, r.len);
         UpdateZoneMapRange(column, r.start, r.len, &zone_maps_[dst_c]);
@@ -1981,7 +2257,7 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
       UpdateZoneMapGather(column, selection, count, &zone_maps_[dst_c]);
     }
   }
-  positions_.reserve(positions_.size() + count);
+  ReserveGeometric(positions_, count);
   for (size_t i = 0; i < count; ++i) {
     positions_.push_back(source.PositionAt(selection[i]));
   }

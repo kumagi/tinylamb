@@ -13,9 +13,31 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
+namespace {
+
+constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
+
+void ObserveBatchedPeakMemory(size_t current_bytes,
+                              size_t* last_reported) noexcept {
+  if (current_bytes >= *last_reported + kPeakReportStepBytes) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
+
+void FlushBatchedPeakMemory(size_t current_bytes,
+                            size_t* last_reported) noexcept {
+  if (current_bytes > *last_reported) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
+
+}  // namespace
 
 StatusOr<Value> EvalRowExpression(const Expression& expr, const Schema& schema,
                                   const Row& row) {
@@ -101,9 +123,12 @@ class ColumnarIntSortOutput final : public PipelineSource {
     }
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
+    if (ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     const size_t count =
         std::min({max_rows, kDefaultVectorSize, order_.size() - cursor_});
     if (count == 0) {
@@ -184,9 +209,12 @@ class ExternalSorterOutputSource final : public PipelineSource {
     guard_.reset();
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
+    if (ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     if (max_rows == 0) {
       return false;
     }
@@ -327,9 +355,12 @@ class KWayExternalSorterOutputSource final : public PipelineSource {
     guard_.reset();
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
+    if (ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     if (max_rows == 0) {
       return false;
     }
@@ -593,7 +624,7 @@ class DistinctOutputSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
     if (!open_error_.ok()) {
@@ -620,9 +651,16 @@ class DistinctOutputSource final : public PipelineSource {
       return !out->Empty();
     }
     while (out->Empty()) {
+      if (ctx != nullptr) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
       if (skew_sorter_ != nullptr) {
         Row row;
+        size_t skew_iter = 0;
         while (out->Size() < max_rows) {
+          if (ctx != nullptr && (skew_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+          }
           ASSIGN_OR_RETURN(bool, has, skew_sorter_->NextRow(&row));
           if (!has) {
             skew_sorter_.reset();
@@ -706,6 +744,7 @@ class DistinctOutputSource final : public PipelineSource {
       opts.memory_budget_bytes = sorter_budget;
       opts.grant = grant_;
       opts.keys = std::move(keys);
+      opts.register_consumer_guard = false;
       auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf, [&](Row&& r) -> Status {
@@ -750,6 +789,7 @@ class DistinctOutputSource final : public PipelineSource {
     opts.memory_budget_bytes = sorter_budget;
     opts.grant = grant_;
     opts.keys = sort_keys;
+    opts.register_consumer_guard = false;
     auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
     bool rebuilt_keys = sort_keys.empty();
     RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
@@ -786,6 +826,7 @@ class DistinctOutputSource final : public PipelineSource {
             o2.memory_budget_bytes = sorter_budget;
             o2.grant = grant_;
             o2.keys = std::move(keys);
+            o2.register_consumer_guard = false;
             sorter = std::make_unique<ExternalSorter>(std::move(o2));
           }
           return sorter->AddRow(std::move(r));
@@ -1047,6 +1088,10 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
   opts.grant = &ctx->grant;
   opts.keys = std::move(sorter_keys);
   opts.limit = effective_limit;
+  // OocSortSink already holds `consumer_guard_` for the stage (and hands it
+  // off to the output source at Finalize); skip per-worker guards so active
+  // consumers are not over-counted as W + 1.
+  opts.register_consumer_guard = false;
   w.sorter = std::make_unique<ExternalSorter>(std::move(opts));
   return Status::kSuccess;
 }
@@ -1431,7 +1476,7 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
     ++w.next_seq;
     w.mem_bytes += add_bytes;
-    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(w.mem_bytes);
+    ObserveBatchedPeakMemory(w.mem_bytes, &w.last_reported_peak_bytes);
   }
   return Status::kSuccess;
 }
@@ -1441,6 +1486,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
   std::vector<size_t> active_workers;
   bool any_spilled = false;
   for (size_t i = 0; i < workers_.size(); ++i) {
+    FlushBatchedPeakMemory(workers_[i].mem_bytes,
+                           &workers_[i].last_reported_peak_bytes);
     RETURN_IF_FAIL(workers_[i].partition_key_status);
     if (workers_[i].spilled || !workers_[i].unique_rows.empty()) {
       active_workers.push_back(i);
@@ -1512,6 +1559,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     relational_detail::GroupKeyMap merged_map = std::move(base.index_map);
     std::vector<Row> merged_rows = std::move(base.unique_rows);
     size_t merged_mem = base.mem_bytes;
+    size_t merged_last_reported_peak = base.last_reported_peak_bytes;
     std::optional<QueryMemoryGrant::LocalBatchCache> merged_cache =
         std::move(base.grant_cache);
     base.index_map.clear();
@@ -1519,6 +1567,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     base.mem_bytes = 0;
 
     bool overflowed = false;
+    size_t merge_iter = 0;
     for (size_t idx = 1; idx < active_workers.size(); ++idx) {
       WorkerState& w = workers_[active_workers[idx]];
       // Release this worker's grant share before reserving into merged_cache so
@@ -1529,6 +1578,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
       }
       w.index_map.clear();
       for (auto& unique_row : w.unique_rows) {
+        if (ctx != nullptr && (merge_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
         Row row = std::move(unique_row);
         if (overflowed) {
           RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(row)));
@@ -1543,6 +1595,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
             EstimateRowMemoryBytes(row) + EstimateRowMemoryBytes(key) + 64;
         if ((budget_bytes_ > 0 && merged_mem + add_bytes > budget_bytes_) ||
             (merged_cache.has_value() && !merged_cache->Reserve(add_bytes))) {
+          FlushBatchedPeakMemory(merged_mem, &merged_last_reported_peak);
           merged_partitioner = make_merged_partitioner();
           for (Row& mr : merged_rows) {
             RETURN_IF_FAIL(merged_partitioner->AddRow(std::move(mr)));
@@ -1564,13 +1617,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
         merged_rows.push_back(std::move(row));
         merged_map.emplace(std::move(key), new_index);
         merged_mem += add_bytes;
-        ProcessMemoryBudget::Global().RecordOperatorPeakBytes(merged_mem);
+        ObserveBatchedPeakMemory(merged_mem, &merged_last_reported_peak);
       }
       std::vector<Row>().swap(w.unique_rows);
       w.mem_bytes = 0;
     }
 
     if (!overflowed) {
+      FlushBatchedPeakMemory(merged_mem, &merged_last_reported_peak);
       merged_map.clear();
       workers_.clear();
       auto out_guard = std::move(consumer_guard_);

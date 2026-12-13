@@ -19,11 +19,30 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/rewrite.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
 namespace {
+
+constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
+
+void ObserveBatchedPeakMemory(size_t current_bytes,
+                              size_t* last_reported) noexcept {
+  if (current_bytes >= *last_reported + kPeakReportStepBytes) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
+
+void FlushBatchedPeakMemory(size_t current_bytes,
+                            size_t* last_reported) noexcept {
+  if (current_bytes > *last_reported) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
 
@@ -1596,6 +1615,7 @@ class
         opts.grant = grant_;
         opts.keys = {
             OocSortKey{.column_index = 0, .ignore_collation_tags = true}};
+        opts.register_consumer_guard = false;
         ExternalSorter sorter(std::move(opts));
         RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& raw) -> Status {
@@ -1703,6 +1723,7 @@ class
         opts.memory_budget_bytes = per_sorter_budget;
         opts.grant = grant_;
         opts.keys = std::move(keys);
+        opts.register_consumer_guard = false;
         state->non_distinct_sorter =
             std::make_unique<ExternalSorter>(std::move(opts));
         return Status::kSuccess;
@@ -1750,6 +1771,7 @@ class
       opts.memory_budget_bytes = per_sorter_budget;
       opts.grant = grant_;
       opts.keys = std::move(keys);
+      opts.register_consumer_guard = false;
       auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf, [&](Row&& raw) -> Status {
@@ -1826,6 +1848,7 @@ class
       opts.memory_budget_bytes = budget_bytes_;
       opts.grant = grant_;
       opts.keys = std::move(sort_keys);
+      opts.register_consumer_guard = false;
       local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf,
@@ -1869,6 +1892,7 @@ class
         opts.memory_budget_bytes = budget_bytes_;
         opts.grant = grant_;
         opts.keys = std::move(keys);
+        opts.register_consumer_guard = false;
         local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
         return Status::kSuccess;
       };
@@ -2362,6 +2386,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   int64_fast_key_rows_ = 0;
   flushed_groups_ = 0;
   mem_bytes_ = 0;
+  last_reported_peak_bytes_ = 0;
   total_input_rows_ = 0;
   filtered_input_rows_ = 0;
   input_filter_selected_.clear();
@@ -2372,8 +2397,11 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
 Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   workers_.clear();
   worker_count_ = std::max<size_t>(1, worker_count);
+  // Register consumer_guard_ BEFORE reading OperatorBudgetBytes() so the
+  // per-operator budget reflects this consumer in ActiveConsumerCount.
+  consumer_guard_.emplace(&ctx->grant);
   RETURN_IF_FAIL(InitSingleWorker(ctx, ctx->OperatorBudgetBytes(),
-                                  /*register_consumer_guard=*/true));
+                                  /*register_consumer_guard=*/false));
   if (worker_count_ > 1) {
     if (!all_combinable_) {
       worker_count_ = 1;
@@ -2827,7 +2855,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                 80;
             mem_bytes_ += group_cost;
             if (!spilled_) {
-              ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_);
+              ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
             }
             if (grant_cache_.has_value()) {
               if (!grant_cache_->Reserve(group_cost)) {
@@ -2885,7 +2913,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             64;
         mem_bytes_ += group_cost;
         if (!spilled_) {
-          ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_);
+          ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
         }
         if (grant_cache_.has_value()) {
           if (!grant_cache_->Reserve(group_cost)) {
@@ -2925,16 +2953,18 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
     mem_bytes_ += rb;
     raw_rows_.push_back(std::move(row));
-    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_);
+    ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
   }
   return Status::kSuccess;
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
+  FlushBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
   if (!workers_.empty()) {
     bool any_spilled = false;
     for (const auto& w : workers_) {
+      FlushBatchedPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
       total_input_rows_ += w->total_input_rows_;
       filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
@@ -3008,7 +3038,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                  (sizeof(relational_detail::AggregateAccumulator) + 16)) +
                 64;
             mem_bytes_ += group_cost;
-            ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_);
+            ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
             const bool grant_exhausted =
                 grant_cache_.has_value() && !grant_cache_->Reserve(group_cost);
             if ((budget_bytes_ > 0 && mem_bytes_ > budget_bytes_ &&
@@ -3044,29 +3074,54 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     }
   }
   if (!spilled_) {
+    size_t non_combinable_agg_bytes = 0;
     if (!all_combinable_) {
-      // P689: release each buffered row as its fold consumes it.  The
-      // accumulators own every value they keep (DISTINCT sets, collection
-      // buffers, concatenated strings are copied in), so holding all raw
-      // rows until the whole fold finished double-charged the peak: raw
-      // bytes (up to budget_bytes_) plus the fully grown agg_table_.
+      // Keep agg_table_'s accumulated working set charged in grant_cache_
+      // until agg_table_.reset() below instead of releasing the grant to 0 B
+      // while DISTINCT sets / collection accumulators are still live (OOC-04).
+      size_t fold_iter = 0;
       for (Row& row : raw_rows_) {
+        if (ctx != nullptr && (fold_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
         const size_t rb = EstimateRowMemoryBytes(row);
         Row key;
         RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
+        const size_t prev_groups = agg_table_->size();
         ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(std::move(key)));
+        const bool created_group = (agg_table_->size() > prev_groups);
         RETURN_IF_FAIL(agg_table_->Accumulate(gid, row));
         row = Row();
-        if (grant_cache_.has_value()) {
-          grant_cache_->Release(rb);
+        const size_t group_overhead =
+            created_group
+                ? (EstimateRowMemoryBytes(agg_table_->Key(gid)) +
+                   (aggregates_.size() *
+                    (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+                   64)
+                : 0;
+        const size_t agg_delta = group_overhead + rb;
+        if (agg_delta <= rb) {
+          const size_t delta_release = rb - agg_delta;
+          if (grant_cache_.has_value() && delta_release > 0) {
+            grant_cache_->Release(delta_release);
+          }
+          non_combinable_agg_bytes += agg_delta;
+        } else {
+          const size_t extra = agg_delta - rb;
+          if (!grant_cache_.has_value() || grant_cache_->Reserve(extra)) {
+            non_combinable_agg_bytes += agg_delta;
+          } else {
+            // Keep `rb` already reserved from Consume so agg_table_ remains
+            // charged without over-releasing.
+            non_combinable_agg_bytes += rb;
+          }
         }
         mem_bytes_ = mem_bytes_ > rb ? mem_bytes_ - rb : 0;
       }
       raw_rows_.clear();
       std::vector<Row>().swap(raw_rows_);
-      if (grant_cache_.has_value()) {
-        grant_cache_->ReleaseAll();
-      }
+      mem_bytes_ = non_combinable_agg_bytes;
+      FlushBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
     }
     if (group_keys_.empty() && agg_table_->empty()) {
       RETURN_IF_FAIL(agg_table_->FindOrCreate(Row{}).GetStatus());
@@ -3074,12 +3129,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     std::vector<Row> out_rows;
     std::unique_ptr<SpillableStore> ready_store;
     size_t out_count = 0;
+    size_t out_rows_bytes = 0;
     const size_t total_groups = agg_table_->size();
     const size_t reserve_groups = output_limit_.has_value()
                                       ? std::min(total_groups, *output_limit_)
                                       : total_groups;
     out_rows.reserve(reserve_groups);
     for (size_t g = 0; g < total_groups; ++g) {
+      if (ctx != nullptr && (g & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
       if (output_limit_.has_value() && out_count >= *output_limit_) {
         break;
       }
@@ -3109,12 +3168,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               RETURN_IF_FAIL(ready_store->AppendRow(rr));
             }
             std::vector<Row>().swap(out_rows);
-            grant_cache_->ReleaseAll();
+            if (out_rows_bytes > 0) {
+              grant_cache_->Release(out_rows_bytes);
+              out_rows_bytes = 0;
+            }
             RETURN_IF_FAIL(ready_store->AppendRow(finished));
             ++out_count;
             continue;
           }
         }
+        out_rows_bytes += out_rb;
       }
       out_rows.push_back(std::move(finished));
       ++out_count;
@@ -3123,6 +3186,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     finalized_ = true;
     agg_table_.reset();
     ResetInt64KeyIndex();
+    if (!all_combinable_ && non_combinable_agg_bytes > 0 &&
+        grant_cache_.has_value()) {
+      grant_cache_->Release(non_combinable_agg_bytes);
+    }
     mem_bytes_ = 0;
     if (ready_store != nullptr) {
       RETURN_IF_FAIL(ready_store->Seal());

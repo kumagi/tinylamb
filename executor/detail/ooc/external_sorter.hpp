@@ -57,6 +57,10 @@ class ExternalSorter {
     std::vector<OocSortKey> keys;
     std::optional<size_t> limit;
     bool force_spill{false};
+    // When false, the caller (e.g. OocSortSink) already holds an
+    // ActiveConsumerGuard for this operator and ExternalSorter does not
+    // register a second guard that would double-count active consumers.
+    bool register_consumer_guard{true};
   };
 
   explicit ExternalSorter(Options options);
@@ -156,6 +160,7 @@ class ExternalSorter {
   void ComputeMergeGeometry(size_t* merge_fan_in_out, size_t* reader_buf_out,
                             size_t* writer_buf_out) const noexcept;
   void ObservePeakMemory(size_t bytes) noexcept;
+  void FlushPeakMemoryMetric() noexcept;
   void DropRunSegments() noexcept;
 
   Options options_;
@@ -174,6 +179,8 @@ class ExternalSorter {
   std::vector<SpillSegmentId> run_segments_;
   std::vector<MergeStream> final_streams_;
   std::unique_ptr<LoserMerge> final_merge_;  // stream-idx loser tree
+  std::vector<Value> key_refresh_cells_;
+  std::vector<uint8_t> key_refresh_present_;
   std::vector<Row> next_chunk_pushback_;
   size_t next_chunk_pushback_idx_{0};
 
@@ -182,6 +189,7 @@ class ExternalSorter {
   uint64_t emitted_rows_{0};
   uint64_t spilled_bytes_{0};
   size_t peak_mem_bytes_{0};
+  size_t last_reported_peak_bytes_{0};
   uint32_t run_count_{0};
   uint32_t merge_passes_{0};
   bool spilled_{false};

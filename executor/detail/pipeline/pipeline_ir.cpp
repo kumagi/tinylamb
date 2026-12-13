@@ -52,6 +52,16 @@ size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
   return std::max<size_t>(b_min, size_t{64} << 20);
 }
 
+Status PipelineContext::CheckCancelled() const noexcept {
+  if (txn != nullptr) {
+    const Status st = txn->txn_.CheckStatementTimeout();
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  return Transaction::CheckThreadStatementTimeout();
+}
+
 PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   PipelineExecutionMetrics m;
   m.legacy_source_ms =
@@ -140,8 +150,38 @@ std::optional<uint64_t> StreamingExecutorSource::TryExactUnfilteredRowCount(
 
 namespace {
 
-std::atomic<uint64_t> g_compacted_flushes{0};
+alignas(64) std::atomic<uint64_t> g_compacted_flushes{0};
+alignas(64) std::atomic<bool> g_track_compacted_flushes{false};
 thread_local const PipelineExecutor* tl_render_executor = nullptr;
+
+std::string FormatStageDescription(const PipelineStage& s) {
+  std::string out;
+  out.reserve(96);
+  out.append("Stage ");
+  out.append(std::to_string(s.id));
+  if (!s.name.empty()) {
+    out.append(" (");
+    out.append(s.name);
+    out.push_back(')');
+  }
+  out.append(": ");
+  if (s.source) {
+    out.append(s.source->Describe());
+  }
+  for (const auto& op : s.operators) {
+    if (op) {
+      out.append(" -> ");
+      out.append(op->Describe());
+    }
+  }
+  if (s.sink) {
+    out.append(" -> ");
+    out.append(s.sink->Describe());
+  } else {
+    out.append(" -> Output");
+  }
+  return out;
+}
 
 class ScopedRenderExecutor {
  public:
@@ -249,41 +289,34 @@ PipelineExecutor::PipelineExecutor(
     std::optional<QueryMemoryGrant> pre_acquired_grant)
     : txn_(txn),
       graph_(std::move(graph)),
-      pre_acquired_grant_(std::move(pre_acquired_grant)) {
-  std::ostringstream oss;
-  stage_descriptions_.reserve(graph_.stages.size());
-  for (size_t i = 0; i < graph_.stages.size(); ++i) {
-    const PipelineStage& s = graph_.stages[i];
-    std::ostringstream line;
-    line << "Stage " << s.id;
-    if (!s.name.empty()) {
-      line << " (" << s.name << ")";
-    }
-    line << ": ";
-    if (s.source) {
-      line << s.source->Describe();
-    }
-    for (const auto& op : s.operators) {
-      line << " -> " << op->Describe();
-    }
-    if (s.sink) {
-      line << " -> " << s.sink->Describe();
-    } else {
-      line << " -> Output";
-    }
-    std::string stage_str = line.str();
-    if (i > 0) {
-      oss << " | ";
-    }
-    oss << stage_str;
-    stage_descriptions_.push_back(std::move(stage_str));
+      pre_acquired_grant_(std::move(pre_acquired_grant)) {}
+
+void PipelineExecutor::EnsureStageDescriptions() const {
+  if (stage_descriptions_built_) {
+    return;
   }
-  pipeline_summary_cache_ = oss.str();
+  const size_t n = graph_.stages.size();
+  if (stage_descriptions_.size() < n) {
+    stage_descriptions_.resize(n);
+  }
+  pipeline_summary_cache_.clear();
+  for (size_t i = 0; i < n; ++i) {
+    if (stage_descriptions_[i].empty()) {
+      stage_descriptions_[i] = FormatStageDescription(graph_.stages[i]);
+    }
+    if (i > 0) {
+      pipeline_summary_cache_.append(" | ");
+    }
+    pipeline_summary_cache_.append(stage_descriptions_[i]);
+  }
+  stage_descriptions_built_ = true;
 }
 
 PipelineExecutor::~PipelineExecutor() {
   root_source_.reset();
   root_ops_.clear();
+  root_batch_scratch_ = DataChunk{};
+  scratch_chunk_ = DataChunk{};
   graph_.stages.clear();
   ctx_.reset();
 }
@@ -298,13 +331,17 @@ Status PipelineExecutor::ApplyOperators(
     if (op->IsPassThrough()) {
       continue;
     }
+    bool passed_through = false;
     scratch_chunk_.Reset();
-    RETURN_IF_FAIL(op->Process(ctx_.get(), *chunk, &scratch_chunk_, exhausted));
-    // Swap rather than move so `scratch_chunk_` keeps the consumed chunk's
-    // allocated column storage for the next operator's Reset() reuse path
-    // (a move would leave it a capacity-0 husk and re-allocate every column).
-    std::swap(*chunk, scratch_chunk_);
-    scratch_chunk_.Reset();
+    RETURN_IF_FAIL(op->ProcessPassThrough(ctx_.get(), *chunk, &scratch_chunk_,
+                                          exhausted, &passed_through));
+    if (!passed_through) {
+      // Swap rather than move so `scratch_chunk_` keeps the consumed chunk's
+      // allocated column storage for the next operator's Reset() reuse path
+      // (a move would leave it a capacity-0 husk and re-allocate every column).
+      std::swap(*chunk, scratch_chunk_);
+      scratch_chunk_.Reset();
+    }
   }
   return Status::kSuccess;
 }
@@ -338,11 +375,17 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         if (stage->output_binding != nullptr) {
           stage->output_binding->Bind(std::move(fast_src));
         }
-        if (stage->id < stage_source_dumps_.size()) {
-          ScopedRenderExecutor render_guard(this);
-          std::ostringstream oss;
-          RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
-          stage_source_dumps_[stage->id] = oss.str();
+        if (graph_.capture_explain) {
+          if (stage->id < stage_descriptions_.size() &&
+              stage_descriptions_[stage->id].empty()) {
+            stage_descriptions_[stage->id] = FormatStageDescription(*stage);
+          }
+          if (stage->id < stage_source_dumps_.size()) {
+            ScopedRenderExecutor render_guard(this);
+            std::ostringstream oss;
+            RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
+            stage_source_dumps_[stage->id] = oss.str();
+          }
         }
         return Status::kSuccess;
       }
@@ -392,7 +435,8 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         const uint64_t total_ns =
             static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns;
         compactor_ctrl.ObserveWindow(total_ns, chunk.Size());
-        if (compacted) {
+        if (compacted &&
+            g_track_compacted_flushes.load(std::memory_order_relaxed)) {
           g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
         }
       }
@@ -404,10 +448,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     };
     bool exhausted = false;
     while (!exhausted) {
-      if (ctx_->txn != nullptr) {
-        RETURN_IF_FAIL(ctx_->txn->txn_.CheckStatementTimeout());
-      }
-      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      RETURN_IF_FAIL(ctx_->CheckCancelled());
       batch.Reset();
       ASSIGN_OR_RETURN(bool, has_batch,
                        stage->source->NextBatch(ctx_.get(), &batch));
@@ -523,7 +564,8 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           const uint64_t total_ns =
               static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns;
           compactor_ctrl.ObserveWindow(total_ns, chunk.Size());
-          if (compacted) {
+          if (compacted &&
+              g_track_compacted_flushes.load(std::memory_order_relaxed)) {
             g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -537,27 +579,22 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           if (op->IsPassThrough()) {
             continue;
           }
+          bool passed_through = false;
           scratch.Reset();
-          RETURN_IF_FAIL(op->Process(ctx_.get(), *chunk, &scratch, exhausted));
-          std::swap(*chunk, scratch);
-          scratch.Reset();
+          RETURN_IF_FAIL(op->ProcessPassThrough(ctx_.get(), *chunk, &scratch,
+                                                exhausted, &passed_through));
+          if (!passed_through) {
+            std::swap(*chunk, scratch);
+            scratch.Reset();
+          }
         }
         return Status::kSuccess;
       };
       try {
         while (!stop.load(std::memory_order_acquire)) {
-          if (ctx_->txn != nullptr) {
-            const Status timeout_st = ctx_->txn->txn_.CheckStatementTimeout();
-            if (!timeout_st.ok()) {
-              worker_statuses[worker_id] = timeout_st;
-              stop.store(true, std::memory_order_release);
-              break;
-            }
-          }
-          if (const Status thread_timeout_st =
-                  Transaction::CheckThreadStatementTimeout();
-              !thread_timeout_st.ok()) {
-            worker_statuses[worker_id] = thread_timeout_st;
+          if (const Status cancel_st = ctx_->CheckCancelled();
+              !cancel_st.ok()) {
+            worker_statuses[worker_id] = cancel_st;
             stop.store(true, std::memory_order_release);
             break;
           }
@@ -689,11 +726,17 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   if (stage->output_binding != nullptr) {
     stage->output_binding->Bind(std::move(out_src));
   }
-  if (stage->id < stage_source_dumps_.size()) {
-    ScopedRenderExecutor render_guard(this);
-    std::ostringstream oss;
-    RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
-    stage_source_dumps_[stage->id] = oss.str();
+  if (graph_.capture_explain) {
+    if (stage->id < stage_descriptions_.size() &&
+        stage_descriptions_[stage->id].empty()) {
+      stage_descriptions_[stage->id] = FormatStageDescription(*stage);
+    }
+    if (stage->id < stage_source_dumps_.size()) {
+      ScopedRenderExecutor render_guard(this);
+      std::ostringstream oss;
+      RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
+      stage_source_dumps_[stage->id] = oss.str();
+    }
   }
   // Release upstream operators/source immediately so completed stage memory is
   // reclaimed before downstream stages begin.
@@ -744,19 +787,25 @@ Status PipelineExecutor::Initialize() {
                      graph_.try_fused_root(*ctx_));
     graph_.try_fused_root = {};
     if (source) {
-      stage_descriptions_ = {source->Describe()};
-      pipeline_summary_cache_ = stage_descriptions_.front();
+      stage_descriptions_.clear();
+      pipeline_summary_cache_.clear();
+      stage_descriptions_built_ = false;
       graph_.stages.clear();
       graph_.stages.emplace_back().source = std::move(source);
     }
   }
 
-  const auto ensure_init = [&]() {
+  const bool has_blocking_stage =
+      graph_.stages.size() > 1 ||
+      (!graph_.stages.empty() && graph_.stages.back().sink != nullptr);
+  if (graph_.capture_explain && has_blocking_stage) {
     if (graph_.stages.size() > stage_source_dumps_.size()) {
       stage_source_dumps_.resize(graph_.stages.size());
     }
-  };
-  ensure_init();
+    if (graph_.stages.size() > stage_descriptions_.size()) {
+      stage_descriptions_.resize(graph_.stages.size());
+    }
+  }
 
   // Saving Private Hash Join (PVLDB 2025, opt-in via
   // TINYLAMB_ENABLE_JOIN_MEMORY_PLANNER=1): when 2+ concurrent hash joins share
@@ -853,21 +902,12 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     }
 
     OocQueryScope ooc_scope(&ctx_->ooc_metrics);
-    DataChunk batch;
     while (destination->Empty() && !root_exhausted_) {
-      if (ctx_->txn != nullptr) {
-        const Status timeout_st = ctx_->txn->txn_.CheckStatementTimeout();
-        if (timeout_st != Status::kSuccess) {
-          completed_metrics_ = ctx_->Snapshot();
-          FailWith(timeout_st);
-          return 0;
-        }
-      }
-      if (const Status thread_timeout_st =
-              Transaction::CheckThreadStatementTimeout();
-          thread_timeout_st != Status::kSuccess) {
+      if (const Status cancel_st = ctx_->CheckCancelled(); !cancel_st.ok()) {
+        root_batch_scratch_ = DataChunk{};
+        scratch_chunk_ = DataChunk{};
         completed_metrics_ = ctx_->Snapshot();
-        FailWith(thread_timeout_st);
+        FailWith(cancel_st);
         return 0;
       }
       size_t fetch_rows = max_rows;
@@ -884,9 +924,12 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         root_exhausted_ = true;
         break;
       }
-      batch.Reset();
-      auto next_or = root_source_->NextBatch(ctx_.get(), &batch, fetch_rows);
+      root_batch_scratch_.Reset();
+      auto next_or =
+          root_source_->NextBatch(ctx_.get(), &root_batch_scratch_, fetch_rows);
       if (!next_or.HasValue()) {
+        root_batch_scratch_ = DataChunk{};
+        scratch_chunk_ = DataChunk{};
         completed_metrics_ = ctx_->Snapshot();
         FailWith(next_or.GetStatus());
         return 0;
@@ -896,8 +939,11 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         break;
       }
       bool exhausted = false;
-      const Status op_st = ApplyOperators(root_ops_, &batch, &exhausted);
+      const Status op_st =
+          ApplyOperators(root_ops_, &root_batch_scratch_, &exhausted);
       if (op_st != Status::kSuccess) {
+        root_batch_scratch_ = DataChunk{};
+        scratch_chunk_ = DataChunk{};
         completed_metrics_ = ctx_->Snapshot();
         FailWith(op_st);
         return 0;
@@ -905,16 +951,22 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       if (exhausted) {
         root_exhausted_ = true;
       }
-      if (!batch.Empty()) {
-        // Swap keeps `batch`'s (now destination's old) storage for reuse by the
-        // next `root_source_->NextBatch` instead of moving it into a husk.
-        std::swap(*destination, batch);
+      if (!root_batch_scratch_.Empty()) {
+        // Swap keeps destination's previous column storage in
+        // `root_batch_scratch_` for the next `NextBatch` call.
+        std::swap(*destination, root_batch_scratch_);
       }
+    }
+    if (root_exhausted_) {
+      root_batch_scratch_ = DataChunk{};
+      scratch_chunk_ = DataChunk{};
     }
     completed_metrics_ = ctx_->Snapshot();
     return destination->Size();
   } catch (const std::bad_alloc&) {
     destination->Reset();
+    root_batch_scratch_ = DataChunk{};
+    scratch_chunk_ = DataChunk{};
     root_exhausted_ = true;
     if (ctx_ != nullptr) {
       completed_metrics_ = ctx_->Snapshot();
@@ -923,6 +975,8 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     return 0;
   } catch (const std::exception& e) {
     destination->Reset();
+    root_batch_scratch_ = DataChunk{};
+    scratch_chunk_ = DataChunk{};
     root_exhausted_ = true;
     if (ctx_ != nullptr) {
       completed_metrics_ = ctx_->Snapshot();
@@ -985,6 +1039,7 @@ bool PipelineExecutor::AttachCompositeRuntimeFilter(
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {
+  EnsureStageDescriptions();
   const PipelineExecutionMetrics m = Metrics();
   std::ostringstream oss;
   for (const std::string& line : stage_descriptions_) {
@@ -1010,7 +1065,12 @@ uint64_t PipelineExecutor::CompactedFlushCountForTest() noexcept {
 }
 
 void PipelineExecutor::ResetCompactedFlushCountForTest() noexcept {
+  g_track_compacted_flushes.store(true, std::memory_order_relaxed);
   g_compacted_flushes.store(0, std::memory_order_relaxed);
+}
+
+void PipelineExecutor::SetTrackCompactedFlushesForTest(bool enabled) noexcept {
+  g_track_compacted_flushes.store(enabled, std::memory_order_relaxed);
 }
 
 void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
@@ -1125,6 +1185,7 @@ const std::string& PipelineExecutor::PlanExplainText() const {
 }
 
 void PipelineExecutor::Dump(std::ostream& output, int indent) const {
+  EnsureStageDescriptions();
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
   const std::string pad(static_cast<size_t>(indent), ' ');

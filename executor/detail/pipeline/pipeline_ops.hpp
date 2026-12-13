@@ -115,6 +115,9 @@ class FilterOp final : public PipelineOperator {
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
+  Status ProcessPassThrough(PipelineContext* ctx, const DataChunk& input,
+                            DataChunk* output, bool* exhausted,
+                            bool* passed_through) override;
   [[nodiscard]] std::string Describe() const override { return "Selection"; }
   [[nodiscard]] const Expression& Predicate() const noexcept {
     return predicate_;
@@ -229,7 +232,10 @@ class FusedFilterProjectOp final : public PipelineOperator {
     return evaluate_expressions_;
   }
   [[nodiscard]] bool HasStageJit() const noexcept {
-    return stage_jit_.has_value();
+    return stage_jit_ != nullptr;
+  }
+  [[nodiscard]] const JitStageProgram* StageJitForTest() const noexcept {
+    return stage_jit_.get();
   }
   [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -238,13 +244,16 @@ class FusedFilterProjectOp final : public PipelineOperator {
     return true;
   }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override {
-    return std::make_unique<FusedFilterProjectOp>(
-        predicate_, expressions_, projected_cols_, input_schema_,
-        narrow_schema_, output_schema_, evaluate_expressions_);
-  }
+      const override;
 
  private:
+  FusedFilterProjectOp(Expression predicate,
+                       std::vector<NamedExpression> expressions,
+                       std::vector<size_t> needed_cols, Schema input_schema,
+                       Schema narrow_schema, Schema output_schema,
+                       bool evaluate_expressions,
+                       std::shared_ptr<const JitStageProgram> shared_jit,
+                       Schema jit_output_schema);
   [[nodiscard]] bool TryProcessJit(const DataChunk& input, DataChunk* output);
 
   Expression predicate_;
@@ -256,8 +265,13 @@ class FusedFilterProjectOp final : public PipelineOperator {
   bool evaluate_expressions_{false};
   std::unique_ptr<Selection> selection_;
   std::unique_ptr<Projection> projection_;
-  std::optional<JitStageProgram> stage_jit_;
+  std::shared_ptr<const JitStageProgram> stage_jit_;
   Schema jit_output_schema_;
+  DataChunk narrow_scratch_;
+  std::vector<JitColumnInput> jit_col_inputs_;
+  std::vector<int64_t*> jit_out_val_ptrs_;
+  std::vector<uint8_t*> jit_out_null_ptrs_;
+  std::vector<uint32_t> jit_selected_indices_;
   std::vector<std::vector<uint8_t>> jit_in_nulls_;
   std::vector<std::vector<int64_t>> jit_out_values_;
   std::vector<std::vector<uint8_t>> jit_out_nulls_;
@@ -277,6 +291,13 @@ class RenameOp final : public PipelineOperator {
   Status Process(PipelineContext* /*ctx*/, const DataChunk& input,
                  DataChunk* output, bool* /*exhausted*/) override {
     *output = input;
+    return Status::kSuccess;
+  }
+  Status ProcessPassThrough(PipelineContext* /*ctx*/,
+                            const DataChunk& /*input*/, DataChunk* /*output*/,
+                            bool* /*exhausted*/,
+                            bool* passed_through) override {
+    *passed_through = true;
     return Status::kSuccess;
   }
   [[nodiscard]] std::string Describe() const override { return "Rename"; }
@@ -303,6 +324,9 @@ class LimitOp final : public PipelineOperator {
   Status Open(PipelineContext* ctx) override;
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
+  Status ProcessPassThrough(PipelineContext* ctx, const DataChunk& input,
+                            DataChunk* output, bool* exhausted,
+                            bool* passed_through) override;
   [[nodiscard]] std::string Describe() const override;
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return true;

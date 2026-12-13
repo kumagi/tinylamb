@@ -160,6 +160,7 @@ class RecursivePartitioner {
       const PendingPartition& part, uint32_t fanout_bits, size_t writer_buf,
       std::vector<PendingPartition>* children_out);
   void CleanupInternal() noexcept;
+  void FlushPeakMemoryMetric() noexcept;
 
   Options options_;
   SpillStore::LifetimeTokenHandle store_alive_;
@@ -171,6 +172,7 @@ class RecursivePartitioner {
   std::vector<Row> mem_rows_;
   size_t mem_bytes_{0};
   size_t peak_mem_bytes_{0};
+  size_t last_reported_peak_bytes_{0};
   uint64_t total_rows_{0};
 
   std::vector<BucketWriter> root_writers_;

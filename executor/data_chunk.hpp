@@ -58,6 +58,7 @@ class ColumnVector {
                              ZoneMap* zone_map = nullptr);
   void Reset();
   void Reserve(size_t capacity);
+  void ReserveAdditional(size_t extra);
 
   [[nodiscard]] ValueType Type() const { return type_; }
   [[nodiscard]] size_t Size() const { return size_; }

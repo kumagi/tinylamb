@@ -28,6 +28,28 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb {
+namespace {
+
+template <typename Vec>
+void ReserveGeometric(Vec& vec, size_t extra) {
+  if (extra == 0) {
+    return;
+  }
+  const size_t cur = vec.size();
+  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
+                            ? std::numeric_limits<size_t>::max()
+                            : cur + extra;
+  if (needed <= vec.capacity()) {
+    return;
+  }
+  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
+                             ? std::numeric_limits<size_t>::max()
+                             : vec.capacity() * 2;
+  vec.reserve(std::max(needed, doubled));
+}
+
+}  // namespace
+
 Status TopNExecutor::Materialize() {
   if (limit_ == 0) {
     output_end_ = 0;
@@ -185,7 +207,7 @@ Status TopNExecutor::Materialize() {
           FailWith(st);
           return st;
         }
-        rows_.reserve(rows_.size() + chunk.Size());
+        ReserveGeometric(rows_, chunk.Size());
         for (size_t i = 0; i < chunk.Size(); ++i) {
           ++input_rows_;
           Candidate candidate{.row = chunk.RowAt(i),

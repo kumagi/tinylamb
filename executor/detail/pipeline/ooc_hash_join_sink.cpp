@@ -29,6 +29,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/unary_expression.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 
@@ -37,8 +38,43 @@ namespace {
 
 constexpr size_t kGraceWriteBatchRows = 256;
 constexpr size_t kGraceWriteBatchBytes = 16ULL << 10;
+constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
 constexpr uint32_t kMaxGraceDepth = 8;
 constexpr char kJoinNegativeIntTag = '\x7f';
+
+template <typename Vec>
+void ReserveGeometric(Vec& vec, size_t extra) {
+  if (extra == 0) {
+    return;
+  }
+  const size_t cur = vec.size();
+  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
+                            ? std::numeric_limits<size_t>::max()
+                            : cur + extra;
+  if (needed <= vec.capacity()) {
+    return;
+  }
+  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
+                             ? std::numeric_limits<size_t>::max()
+                             : vec.capacity() * 2;
+  vec.reserve(std::max(needed, doubled));
+}
+
+void ObserveBatchedPeakMemory(size_t current_bytes,
+                              size_t* last_reported) noexcept {
+  if (current_bytes >= *last_reported + kPeakReportStepBytes) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
+
+void FlushBatchedPeakMemory(size_t current_bytes,
+                            size_t* last_reported) noexcept {
+  if (current_bytes > *last_reported) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
 
 uint64_t HashInt64Key(int64_t key) noexcept {
   return MixJoinHash(static_cast<uint64_t>(key));
@@ -852,13 +888,14 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* /*ctx*/,
     domain_->Insert(k.hash, 0, key_scratch_, domain_keys_);
     ++domain_keys_;
     domain_bytes_ += est;
-    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(domain_bytes_);
+    ObserveBatchedPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
   }
   return Status::kSuccess;
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
     PipelineContext* /*ctx*/) {
+  FlushBatchedPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
   CaptureSourceDumpSnapshot(join_ctx_->probe_source_weak,
                             &join_ctx_->probe_explain_snapshot);
   if (join_ctx_->reduced_probe_store != nullptr) {
@@ -1169,13 +1206,18 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     w->build_rows.push_back(std::move(row));
     w->build_positions.push_back(pos);
     w->mem_bytes += rb;
-    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(w->mem_bytes +
-                                                          next_index_bytes);
+    ObserveBatchedPeakMemory(w->mem_bytes + next_index_bytes,
+                             &w->last_reported_peak_bytes);
   }
   return Status::kSuccess;
 }
 
 Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
+  for (WorkerState& w : workers_) {
+    FlushBatchedPeakMemory(
+        w.mem_bytes + EstimateJoinHashIndexBytes(w.build_rows.size()),
+        &w.last_reported_peak_bytes);
+  }
   const std::vector<slot_t>& build_cols = join_ctx_->spec.build_left
                                               ? join_ctx_->spec.left_cols
                                               : join_ctx_->spec.right_cols;
@@ -1324,7 +1366,11 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       }
       SpillSegmentReader reader(&ctx->spill_store, wb.segment_id, io_buf);
       RETURN_IF_FAIL(reader.Open());
+      size_t copy_blocks = 0;
       while (true) {
+        if ((copy_blocks++ & 63U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
         ASSIGN_OR_RETURN(size_t, got,
                          reader.ReadUpTo(copy_buf.data(), copy_buf.size()));
         if (got == 0) {
@@ -1502,14 +1548,17 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
     join_ctx_->build_rows.push_back(std::move(row));
     join_ctx_->build_positions.push_back(pos);
     mem_bytes_ += rb;
-    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_ +
-                                                          next_index_bytes);
+    ObserveBatchedPeakMemory(mem_bytes_ + next_index_bytes,
+                             &last_reported_peak_bytes_);
   }
   return Status::kSuccess;
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     PipelineContext* ctx) {
+  FlushBatchedPeakMemory(
+      mem_bytes_ + EstimateJoinHashIndexBytes(join_ctx_->build_rows.size()),
+      &last_reported_peak_bytes_);
   if (!workers_.empty()) {
     RETURN_IF_FAIL(MergeWorkersIntoContext(ctx));
   }
@@ -1629,13 +1678,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   }
   const std::vector<slot_t>& probe_cols =
       spec.build_left ? spec.right_cols : spec.left_cols;
-  const bool rf_kind_ok =
-      spec.kind == JoinKind::kInner ||
-      (spec.kind == JoinKind::kSemi && !spec.build_left);
+  const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
+                          (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool collect_rf = spec.dynamic_filter && !join_ctx_->any_null_safe &&
-                          rf_kind_ok &&
-                          build_cols.size() == 1 && probe_cols.size() == 1 &&
-                          all_same_int;
+                          rf_kind_ok && build_cols.size() == 1 &&
+                          probe_cols.size() == 1 && all_same_int;
   if (collect_rf) {
     rf_builder.Reserve(join_ctx_->build_rows.size());
   }
@@ -1749,9 +1796,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       std::shared_ptr<const RuntimeFilterGroup> rf =
           str_builder.Build(/*allow_reject_all=*/true);
       if (rf != nullptr && !rf->empty()) {
-        bool pushed =
-            spec.runtime_filter_probe_target->AttachRuntimeFilter(
-                rf, *spec.runtime_filter_probe_col, ValueType::kVarChar);
+        bool pushed = spec.runtime_filter_probe_target->AttachRuntimeFilter(
+            rf, *spec.runtime_filter_probe_col, ValueType::kVarChar);
         for (const auto& binding : spec.runtime_filter_bindings) {
           if (binding.key_index != 0 || !binding.probe_target ||
               binding.probe_type != ValueType::kVarChar) {
@@ -1775,9 +1821,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     } else {
       join_ctx_->dynamic_filter_description = "skipped=incompatible_key_type";
     }
-  } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
-             rf_kind_ok && build_cols.size() > 1 &&
-             !spec.runtime_filter_bindings.empty()) {
+  } else if (spec.dynamic_filter && !join_ctx_->any_null_safe && rf_kind_ok &&
+             build_cols.size() > 1 && !spec.runtime_filter_bindings.empty()) {
     bool any_pushed = false;
     size_t total_keys = 0;
     std::string combined_desc;
@@ -1830,8 +1875,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         continue;
       }
       RuntimeFilterBuilder comp_builder;
-      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") ==
-          nullptr) {
+      if (::tinylamb::platform::GetEnv(
+              "TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") == nullptr) {
         comp_builder.EnableDynamicFlatOnOverflow(true);
       }
       comp_builder.Reserve(join_ctx_->build_rows.size());
@@ -2155,8 +2200,8 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* /*ctx*/,
   return Status::kSuccess;
 }
 
-StatusOr<std::shared_ptr<PipelineSource>>
-OocTransferFilterBuildSink::Finalize(PipelineContext* /*ctx*/) {
+StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
+    PipelineContext* /*ctx*/) {
   if (targets_.empty()) {
     filter_description_ = "skipped=no_target";
     return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
@@ -2455,6 +2500,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       work_row = 0;
     }
     while (true) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       if (work_row >= work_chunk.Size()) {
         ASSIGN_OR_RETURN(bool, has,
                          ReadDataChunk(build_slice_reader.get(), &work_chunk,
@@ -2893,12 +2939,19 @@ Status OocAdaptiveHashProbeSource::PullNextProbeChunk(PipelineContext* ctx,
       if (i == filtered_probe_filter_idx_ && StartFilteredProbe(cur)) {
         break;
       }
+      if (probe_ops_[i]->IsPassThrough()) {
+        continue;
+      }
       next.Reset();
       bool op_exhausted = false;
-      RETURN_IF_FAIL(probe_ops_[i]->Process(ctx, cur, &next, &op_exhausted));
-      // Swap so `next` keeps the consumed chunk's storage for the next
-      // operator's `Reset` reuse path instead of moving into a husk.
-      std::swap(cur, next);
+      bool passed_through = false;
+      RETURN_IF_FAIL(probe_ops_[i]->ProcessPassThrough(
+          ctx, cur, &next, &op_exhausted, &passed_through));
+      if (!passed_through) {
+        // Swap so `next` keeps the consumed chunk's storage for the next
+        // operator's `Reset` reuse path instead of moving into a husk.
+        std::swap(cur, next);
+      }
       if (op_exhausted) {
         probe_eof_ = true;
       }
@@ -3197,6 +3250,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
 
   DataChunk batch;
   while (true) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
     RETURN_IF_FAIL(PullNextProbeChunk(ctx, &batch));
     if (batch.Empty()) {
       break;
@@ -3257,7 +3311,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   }
 
   try {
-    pending_pairs_.reserve(pending_pairs_.size() + fanout);
+    ReserveGeometric(pending_pairs_, fanout);
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "Grace hash join pending_pairs_ out of memory");
@@ -3475,6 +3529,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
           join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
       DataChunk c;
       while (true) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
         ASSIGN_OR_RETURN(bool, has, ReadDataChunk(&reader, &c, &scratch));
         if (!has) {
           break;
@@ -3522,7 +3577,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   std::vector<SpillSegmentId> b_segs, p_segs;
   std::vector<uint64_t> b_cnts, p_cnts, b_bytes, p_bytes;
   try {
-    pending_pairs_.reserve(pending_pairs_.size() - 1 + fanout);
+    ReserveGeometric(pending_pairs_, fanout);
   } catch (const std::bad_alloc&) {
     return Status::kMemoryLimitExceeded;
   }
@@ -3673,6 +3728,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
 
   if (join_ctx_->spilled) {
     while (out->Size() < max_rows) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
       if (active_pair_cursor_ != nullptr) {
         RETURN_IF_FAIL(active_pair_cursor_->NextBatch(out, max_rows));
         if (active_pair_cursor_->finished) {
@@ -3705,6 +3761,11 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
       join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
 
   while (out->Size() < max_rows) {
+    if (ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    } else {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     if (drain_unmatched_build_) {
       const size_t null_probe_w = spec.build_left
                                       ? spec.right_schema.ColumnCount()
@@ -4527,10 +4588,14 @@ Status OocFusedHashProbeAggSink::FlushJoinedChunk(PipelineContext* ctx,
       if (op->IsPassThrough()) {
         continue;
       }
+      bool passed_through = false;
       w->post_scratch.Reset();
-      RETURN_IF_FAIL(op->Process(ctx, *target, &w->post_scratch, &exhausted));
-      std::swap(*target, w->post_scratch);
-      w->post_scratch.Reset();
+      RETURN_IF_FAIL(op->ProcessPassThrough(ctx, *target, &w->post_scratch,
+                                            &exhausted, &passed_through));
+      if (!passed_through) {
+        std::swap(*target, w->post_scratch);
+        w->post_scratch.Reset();
+      }
     }
   }
   if (!target->Empty()) {
@@ -4885,6 +4950,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
 
     WorkerState* w = workers_.data();
     while (true) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
       w->joined_scratch.Reset();
       ASSIGN_OR_RETURN(
           bool, has,

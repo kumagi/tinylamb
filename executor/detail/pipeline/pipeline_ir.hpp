@@ -57,6 +57,7 @@ class PipelineContext {
   PipelineContext& operator=(PipelineContext&&) = delete;
 
   [[nodiscard]] size_t OperatorBudgetBytes(size_t b_min = 0) const noexcept;
+  [[nodiscard]] Status CheckCancelled() const noexcept;
   [[nodiscard]] PipelineExecutionMetrics Snapshot() const noexcept;
 
   TransactionContext* txn{nullptr};
@@ -161,6 +162,17 @@ class PipelineOperator {
   [[nodiscard]] virtual Status Process(PipelineContext* ctx,
                                        const DataChunk& input,
                                        DataChunk* output, bool* exhausted) = 0;
+  // Zero-copy pass-through fast path: when every input row survives unchanged,
+  // an operator may set `*passed_through = true` and leave `*output` untouched
+  // so the caller retains `input` without a deep copy.
+  [[nodiscard]] virtual Status ProcessPassThrough(PipelineContext* ctx,
+                                                  const DataChunk& input,
+                                                  DataChunk* output,
+                                                  bool* exhausted,
+                                                  bool* passed_through) {
+    *passed_through = false;
+    return Process(ctx, input, output, exhausted);
+  }
   [[nodiscard]] virtual std::string Describe() const = 0;
   // True when this operator emits exactly one output row per input row
   // (e.g. ProjectionOp, RenameOp), allowing downstream LimitOp demand to bound
@@ -420,6 +432,10 @@ struct PipelineGraph {
   size_t estimated_grant_bytes{0};
   size_t min_grant_bytes{0};
   size_t requested_dop{1};
+  // When true, blocking stages snapshot DumpExplain/stage descriptions before
+  // StageCleanupGuard clears stage state. When false, blocking stages skip
+  // explain string capture completely.
+  bool capture_explain{true};
   // Optional fused execution after admission. A null source declines before
   // publishing any rows and leaves the ordinary stages ready to execute.
   std::function<StatusOr<std::shared_ptr<PipelineSource>>(PipelineContext&)>
@@ -481,6 +497,7 @@ class PipelineExecutor final : public ExecutorBase {
   // ExecuteBlockingStage (used by E2E tests).
   [[nodiscard]] static uint64_t CompactedFlushCountForTest() noexcept;
   static void ResetCompactedFlushCountForTest() noexcept;
+  static void SetTrackCompactedFlushesForTest(bool enabled) noexcept;
 
  private:
   friend class DeferredPipelineSource;
@@ -489,6 +506,7 @@ class PipelineExecutor final : public ExecutorBase {
   [[nodiscard]] Status ApplyOperators(
       const std::vector<std::shared_ptr<PipelineOperator>>& ops,
       DataChunk* chunk, bool* exhausted);
+  void EnsureStageDescriptions() const;
   void RenderStageTree(size_t stage_idx, std::ostream& out, int indent,
                        bool is_dump) const;
   [[nodiscard]] const std::string& PlanExplainText() const;
@@ -504,10 +522,12 @@ class PipelineExecutor final : public ExecutorBase {
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;
   bool initialized_{false};
   bool root_exhausted_{false};
+  DataChunk root_batch_scratch_;
   DataChunk scratch_chunk_;
-  std::vector<std::string> stage_descriptions_;
+  mutable std::vector<std::string> stage_descriptions_;
   std::vector<std::string> stage_source_dumps_;
-  std::string pipeline_summary_cache_;
+  mutable std::string pipeline_summary_cache_;
+  mutable bool stage_descriptions_built_{false};
   mutable PipelineExecutionMetrics completed_metrics_;
 };
 

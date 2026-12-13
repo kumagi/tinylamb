@@ -56,6 +56,9 @@ StatusOr<bool> PullStreamChunk(
     return false;
   }
   while (true) {
+    if (ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     DataChunk cur;
     ASSIGN_OR_RETURN(bool, got, src->NextBatch(ctx, &cur, max_rows));
     if (!got || cur.Empty()) {
@@ -67,12 +70,19 @@ StatusOr<bool> PullStreamChunk(
       if (cur.Empty()) {
         break;
       }
+      if (op->IsPassThrough()) {
+        continue;
+      }
       next.Reset();
       bool op_exhausted = false;
-      RETURN_IF_FAIL(op->Process(ctx, cur, &next, &op_exhausted));
-      // Swap so `next` keeps the consumed chunk's storage for the next
-      // operator's `Reset` reuse path instead of moving into a husk.
-      std::swap(cur, next);
+      bool passed_through = false;
+      RETURN_IF_FAIL(op->ProcessPassThrough(ctx, cur, &next, &op_exhausted,
+                                            &passed_through));
+      if (!passed_through) {
+        // Swap so `next` keeps the consumed chunk's storage for the next
+        // operator's `Reset` reuse path instead of moving into a husk.
+        std::swap(cur, next);
+      }
       if (op_exhausted) {
         *stream_eof = true;
       }
@@ -1131,8 +1141,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
                        SetRowPrefixEq>
         counts(16, hasher, eq);
     std::vector<Row> ordered;
+    size_t finalize_iter = 0;
     for (size_t s = 0; s < in_mem_rows_.size(); ++s) {
       for (Row& r : in_mem_rows_[s]) {
+        if (ctx != nullptr && (finalize_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
         RETURN_IF_FAIL(CoerceRowToTypes(&r, common_types_));
         auto it = counts.find(r);
         if (it == counts.end()) {
@@ -1149,6 +1163,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     std::vector<Row> ready;
     size_t ready_bytes = 0;
     for (Row& key : ordered) {
+      if (ctx != nullptr && (finalize_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
       auto it = counts.find(key);
       if (it == counts.end()) {
         continue;
@@ -1496,12 +1513,17 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
   opts.grant = &ctx->grant;
   opts.keys = sort_keys;
   opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  opts.register_consumer_guard = false;
   auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
 
   RETURN_IF_FAIL(sorter->AddRow(std::move(first_row)));
   RETURN_IF_FAIL(sorter->AddRow(std::move(second_row)));
 
+  size_t group_rows = 2;
   while (true) {
+    if ((group_rows++ & 4095U) == 0) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     Row nxt;
     ASSIGN_OR_RETURN(bool, got, next_upstream_row(&nxt));
     if (!got) {
@@ -1833,7 +1855,11 @@ Status OocBitmapScanSource::Open(PipelineContext* ctx) {
 
     IndexScanIterator it(*table_, *range.index, txn_->txn_, range.begin_key,
                          range.end_key, true, false, &found->second);
+    size_t scanned_iter = 0;
     for (; it.IsValid(); ++it) {
+      if ((scanned_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
       if (it.Position().IsValid()) {
         RETURN_IF_FAIL(sorter->AddRow(EncodeRowPositionKey(it.Position())));
       }
@@ -2103,7 +2129,11 @@ Status OocMultiIndexCoveringSource::Open(PipelineContext* ctx) {
     IndexScanIterator iter(*table_, *ps.range.index, txn_->txn_,
                            ps.range.begin_key, ps.range.end_key, true, false,
                            &found->second);
+    size_t scanned_iter = 0;
     for (; iter.IsValid(); ++iter) {
+      if ((scanned_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
       const RowPosition pos = iter.Position();
       if (!pos.IsValid()) {
         continue;

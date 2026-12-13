@@ -49,7 +49,8 @@ constexpr uint8_t kFlagEncodingBit1 = 1U << 7;
 constexpr uint32_t kMaxFrameRows = 1U << 16;
 constexpr uint32_t kMinCompactRows = 4;
 // Sentinel run_count inside kRle for FOR+BitPacking (Saving Private Hash Join,
-// VLDB 2025). Never collides with valid RLE runs because run_count <= kMaxFrameRows.
+// VLDB 2025). Never collides with valid RLE runs because run_count <=
+// kMaxFrameRows.
 constexpr uint32_t kForBitPackSentinel = 0xFFFFFFFEU;
 constexpr size_t kMaxDictEntries = 256;
 constexpr size_t kDictHashSlots = 512;
@@ -107,8 +108,18 @@ struct IntColumnPlan {
   uint8_t for_bit_width{0};
 };
 
+bool OocForBpDisabled() noexcept {
+  const char* val = platform::GetEnv("TINYLAMB_DISABLE_OOC_FOR_BP");
+  if (val == nullptr || val[0] == '\0') {
+    return false;
+  }
+  const std::string_view sv(val);
+  return sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" &&
+         sv != "OFF";
+}
+
 IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
-                               bool any_null) {
+                               bool any_null, bool allow_for_bp) {
   IntColumnPlan plan;
   if (row_count < kMinCompactRows) {
     return plan;
@@ -202,8 +213,7 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
           : std::numeric_limits<size_t>::max();
   size_t for_bp_bytes = std::numeric_limits<size_t>::max();
   uint8_t for_bw = 0;
-  if (has_non_null &&
-      platform::GetEnv("TINYLAMB_DISABLE_OOC_FOR_BP") == nullptr) {
+  if (has_non_null && allow_for_bp) {
     const uint64_t span =
         static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
     for_bw = span == 0 ? 0 : static_cast<uint8_t>(64 - std::countl_zero(span));
@@ -485,6 +495,7 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
     }
   }
 
+  const bool allow_for_bp = !OocForBpDisabled();
   for (uint32_t c = 0; c < col_count; ++c) {
     const ColumnVector& col = chunk.ColumnAt(c);
     const ValueType vt = col.Type();
@@ -531,7 +542,7 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
               StatusCode::kInvalidArgument,
               "inconsistent integer column width in DataChunk spill input");
         }
-        int_plan = AnalyzeIntColumn(col, row_count, any_null);
+        int_plan = AnalyzeIntColumn(col, row_count, any_null, allow_for_bp);
         col_encoding = int_plan.encoding;
       } else if (vt == ValueType::kVarChar || vt == ValueType::kBytes) {
         if (col.StringData().size() < row_count) {
@@ -590,7 +601,8 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
           dst->resize(codes_off + row_count);
           std::memcpy(dst->data() + codes_off, int_plan.dict_codes.data(),
                       row_count);
-        } else if (col_encoding == ColumnEncoding::kRle && int_plan.use_for_bp) {
+        } else if (col_encoding == ColumnEncoding::kRle &&
+                   int_plan.use_for_bp) {
           AppendPod(kForBitPackSentinel, dst);
           AppendPod(int_plan.for_base, dst);
           AppendPod(int_plan.for_bit_width, dst);
@@ -1003,8 +1015,7 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
                 ++word_idx;
                 bit_pos -= 64U;
                 if (word_idx < packed_words) {
-                  std::memcpy(&cur_word,
-                              packed + (word_idx * sizeof(uint64_t)),
+                  std::memcpy(&cur_word, packed + (word_idx * sizeof(uint64_t)),
                               sizeof(uint64_t));
                   if (bit_pos > 0) {
                     delta |= (cur_word & ((uint64_t{1} << bit_pos) - 1ULL))
