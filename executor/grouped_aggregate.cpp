@@ -22,6 +22,7 @@
 
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
+#include "common/parallel_work.hpp"
 #include "common/status_or.hpp"
 #include "executor/aggregation.hpp"
 #include "executor/data_chunk.hpp"
@@ -800,110 +801,89 @@ Status HashAggregateExecutor::BuildSerial() {
 
 Status HashAggregateExecutor::BuildParallel() {
   const size_t workers = options_.worker_count;
-  std::vector<std::unique_ptr<AggregateGroupTable>> locals;
-  locals.reserve(workers);
-  for (size_t w = 0; w < workers; ++w) {
-    locals.push_back(std::make_unique<AggregateGroupTable>(&input_schema_,
-                                                           &aggregate_nodes_));
-  }
-  std::mutex input_mutex;
-  std::deque<std::condition_variable> turn_cvs(workers);
-  const auto wake_all_workers = [&] {
-    for (auto& cv : turn_cvs) {
-      cv.notify_one();
-    }
-  };
-  // Turn-taking under input_mutex: worker w may pull a batch only on its
-  // turn, so batch i is always accumulated by worker i % workers.  The
-  // per-worker partial contents are then a deterministic function of the
-  // child's batch sequence, and the worker-order merge below turns the
-  // whole aggregation into one — a DOUBLE partial sum can no longer depend
-  // on which worker happened to win a mutex race (rank boundaries read
-  // these bits).  Each worker waits on its own condition variable so normal
-  // handoff wakes only the next worker (O(1) futex wake instead of O(W)
-  // thundering herd).  Stop/error flags are written under input_mutex so a
-  // waiter blocked on the turn predicate can never miss the wakeup.
-  size_t turn = 0;
-  bool input_exhausted = false;
-  bool stopped = false;
-  std::mutex error_mutex;
-  Status error = Status::kSuccess;
-  // Each worker owns its slot. The owner folds these into peak_groups_ after
-  // join, so the lock-free public PeakResidentGroups() accessor can never
-  // race with a worker writing the shared peak.
+  // Lazily construct worker-local group tables and wave DataChunks on first
+  // claimed batch so small inputs on high-core-count machines touch 0B for
+  // unused workers.
+  std::vector<std::unique_ptr<AggregateGroupTable>> locals(workers);
+  // Pull waves of up to `workers` batches on the caller thread, then fold
+  // wave[w] into locals[w] via RunParallelTasks.  Batch i always lands in
+  // worker i % workers, preserving bit-identical floating-point partial sums
+  // and deterministic group order without condition-variable turn-taking
+  // (which would deadlock inside a serialized or pool-bounded RunParallelTasks
+  // team).
+  std::vector<DataChunk> wave;
+  std::vector<Status> worker_errors(workers, Status::kSuccess);
   std::vector<size_t> worker_peaks(workers, 0);
-  std::vector<std::jthread> threads;
-  threads.reserve(workers);
-  const auto stop_under_lock = [&](Status failure) {
-    {
-      std::scoped_lock input_guard(input_mutex);
-      stopped = true;
-      wake_all_workers();
-    }
-    std::scoped_lock error_guard(error_mutex);
-    if (error == Status::kSuccess) {
-      error = std::move(failure);
-    }
-  };
+  Status error = Status::kSuccess;
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  for (size_t w = 0; w < workers; ++w) {
+  while (error == Status::kSuccess) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      error = st;
+      break;
+    }
+    size_t wave_count = 0;
     try {
-      threads.emplace_back([&, w] {
-        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-        size_t local_peak = 0;
-        // EXC-SHIM bridge: a child may still surface errors by throwing
-        // (Phase 7 removes the last throwing executors); translate them into
-        // the Status channel so no exception escapes this executor.
-        try {
-          DataChunk batch;
-          while (true) {
-            if (const Status st = Transaction::CheckThreadStatementTimeout();
-                st != Status::kSuccess) {
-              stop_under_lock(st);
-              break;
-            }
-            size_t rows = 0;
-            {
-              std::unique_lock input_guard(input_mutex);
-              turn_cvs[w].wait(input_guard, [&] {
-                return stopped || input_exhausted || turn == w;
-              });
-              if (stopped || input_exhausted) {
-                break;
-              }
-              rows = child_->NextBatch(&batch);
-              if (rows == 0) {
-                input_exhausted = true;
-                wake_all_workers();
-                break;
-              }
-              input_rows_ += rows;
-              turn = (turn + 1) % workers;
-              turn_cvs[turn].notify_one();
-            }
-            const Status st = AccumulatePositional(locals[w].get(), batch);
-            if (st != Status::kSuccess) {
-              stop_under_lock(st);
-              break;
-            }
-            local_peak = std::max(local_peak, locals[w]->size());
-          }
-        } catch (...) {
-          stop_under_lock(
-              StatusFromCurrentException("grouped aggregation worker failed"));
+      for (size_t w = 0; w < workers; ++w) {
+        if (wave.size() <= w) {
+          wave.emplace_back();
         }
-        worker_peaks[w] = local_peak;
-      });
+        const size_t rows = child_->NextBatch(&wave[w]);
+        if (rows == 0) {
+          break;
+        }
+        input_rows_ += rows;
+        ++wave_count;
+      }
     } catch (...) {
-      stop_under_lock(
-          StatusError(StatusCode::kRuntimeError,
-                      "failed to start grouped aggregation worker"));
+      error = StatusFromCurrentException("grouped aggregation worker failed");
+      break;
+    }
+    if (child_->GetStatus() != Status::kSuccess) {
+      error = child_->GetStatus();
+      break;
+    }
+    if (wave_count == 0) {
+      break;
+    }
+    for (size_t w = 0; w < wave_count; ++w) {
+      if (!locals[w]) {
+        locals[w] = std::make_unique<AggregateGroupTable>(&input_schema_,
+                                                          &aggregate_nodes_);
+      }
+    }
+    const Status par_status = RunParallelTasks(wave_count, [&](size_t w) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        worker_errors[w] = st;
+        return;
+      }
+      const Status st = AccumulatePositional(locals[w].get(), wave[w]);
+      if (st != Status::kSuccess) {
+        worker_errors[w] = st;
+        return;
+      }
+      worker_peaks[w] = std::max(worker_peaks[w], locals[w]->size());
+    });
+    if (!par_status.ok()) {
+      error = par_status;
+      break;
+    }
+    for (size_t w = 0; w < wave_count; ++w) {
+      if (worker_errors[w] != Status::kSuccess) {
+        error = worker_errors[w];
+        break;
+      }
+    }
+    if (wave_count < workers) {
       break;
     }
   }
-  threads.clear();
   peak_groups_.store(
-      *std::max_element(worker_peaks.begin(), worker_peaks.end()),
+      worker_peaks.empty()
+          ? 0
+          : *std::max_element(worker_peaks.begin(), worker_peaks.end()),
       std::memory_order_relaxed);
   if (error == Status::kSuccess && child_->GetStatus() != Status::kSuccess) {
     error = child_->GetStatus();
@@ -914,6 +894,9 @@ Status HashAggregateExecutor::BuildParallel() {
   // Merge in worker order, so the group order is a deterministic function of
   // the input and a mis-estimated worker count never changes the answer.
   for (const std::unique_ptr<AggregateGroupTable>& local : locals) {
+    if (!local) {
+      continue;
+    }
     RETURN_IF_FAIL(table_.Merge(*local));
     NoteResidentGroups(table_);
   }

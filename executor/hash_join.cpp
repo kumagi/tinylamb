@@ -41,6 +41,7 @@
 #include "common/exception_status.hpp"
 #include "common/join_hash.hpp"
 #include "common/join_kind.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/engine_decisions.hpp"
@@ -760,27 +761,26 @@ struct HashJoin::JoinState {
       // when checking the spill threshold so tight budgets spill before index
       // allocation blows past QueryMemoryBudget.
       constexpr size_t kPerRowHashIndexReserveBytes = 48;
-      if (!Spilled() &&
-          !budget.CanReserve(bytes + kPerRowHashIndexReserveBytes)) {
+      if (!Spilled()) {
+        if (budget.CanReserve(bytes + kPerRowHashIndexReserveBytes) &&
+            charge.TryAdd(bytes)) {
+          rows.emplace_back(std::move(row), position);
+          return true;
+        }
         Flush(cols);
       }
-      if (Spilled()) {
-        Status st_sp = Status::kSuccess;
-        if (!EncodeJoinKeyInto(row, cols, &spill_key, null_safe)) {
-          st_sp = spills[0].Append(row, position);
-        } else {
-          st_sp =
-              spills[HashBytesKey(spill_key) % kReactiveSpillPartitions].Append(
-                  row, position);
-        }
-        if (st_sp != Status::kSuccess) {
-          spill_error = st_sp;
-          return false;
-        }
-        return true;
+      Status st_sp = Status::kSuccess;
+      if (!EncodeJoinKeyInto(row, cols, &spill_key, null_safe)) {
+        st_sp = spills[0].Append(row, position);
+      } else {
+        st_sp =
+            spills[HashBytesKey(spill_key) % kReactiveSpillPartitions].Append(
+                row, position);
       }
-      charge.Add(bytes);
-      rows.emplace_back(std::move(row), position);
+      if (st_sp != Status::kSuccess) {
+        spill_error = st_sp;
+        return false;
+      }
       return true;
     }
 
@@ -1568,12 +1568,16 @@ Status HashJoin::MaterializeOuter() {
   // D8 (docs/design.md): outer joins reprocess resident + spilled rows
   // together (no silent row loss); the reload is charged to the query budget
   // so RSS growth stays observable instead of vanishing from accounting.
+  size_t left_reload_bytes = 0;
   for (const PositionedRow& row : left_rows) {
-    s.left.charge.Add(EstimateRowBytes(row.first));
+    left_reload_bytes += EstimateRowBytes(row.first);
   }
+  s.left.charge.Add(left_reload_bytes);
+  size_t right_reload_bytes = 0;
   for (const PositionedRow& row : right_rows) {
-    s.right.charge.Add(EstimateRowBytes(row.first));
+    right_reload_bytes += EstimateRowBytes(row.first);
   }
+  s.right.charge.Add(right_reload_bytes);
 
   const bool preserve_left = kind_ != JoinKind::kRightOuter;
   const bool preserve_right = kind_ != JoinKind::kLeftOuter;
@@ -2306,22 +2310,24 @@ Status HashJoin::IntakeBothSides() {
   s.left.null_safe = NullSafeArg();
   s.right.null_safe = NullSafeArg();
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  std::jthread left_thread([&] {
+  RETURN_IF_FAIL(RunParallelTasks(2, [&](size_t side) {
     Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-    try {
-      JoinState::Consume(left_.get(), left_cols_, &s.left);
-    } catch (...) {
-      s.left.child_status =
-          StatusFromCurrentException("hash join left intake worker failed");
+    if (side == 0) {
+      try {
+        JoinState::Consume(right_.get(), right_cols_, &s.right);
+      } catch (...) {
+        s.right.child_status =
+            StatusFromCurrentException("hash join right intake worker failed");
+      }
+    } else {
+      try {
+        JoinState::Consume(left_.get(), left_cols_, &s.left);
+      } catch (...) {
+        s.left.child_status =
+            StatusFromCurrentException("hash join left intake worker failed");
+      }
     }
-  });
-  try {
-    JoinState::Consume(right_.get(), right_cols_, &s.right);
-  } catch (...) {
-    s.right.child_status =
-        StatusFromCurrentException("hash join right intake worker failed");
-  }
-  left_thread.join();
+  }));
   if (s.left.child_status != Status::kSuccess) {
     return s.left.child_status;
   }
@@ -2358,7 +2364,9 @@ Status HashJoin::BuildShards() {
       worker_count_ > 1 && rows.size() >= kParallelBuildMinRows;
   uint32_t bits = 0;
   if (parallel_build) {
-    const size_t want = std::min(worker_count_, size_t{64});
+    const size_t row_scaled = std::max<size_t>(1, (rows.size() + 8191) / 8192);
+    const size_t want =
+        std::min<size_t>({worker_count_, size_t{64}, row_scaled});
     while ((size_t{1} << bits) < want) {
       ++bits;
     }
@@ -2427,33 +2435,23 @@ Status HashJoin::BuildShards() {
     fill_range(0, ordered.size());
     return Status::kSuccess;
   }
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   Status error{Status::kSuccess};
   std::mutex error_mutex;
-  std::vector<std::jthread> threads;
-  threads.reserve(shard_count);
-  for (size_t k = 0; k < shard_count; ++k) {
-    const size_t begin = counts[k];
-    const size_t end = k + 1 < shard_count ? counts[k + 1] : ordered.size();
-    try {
-      threads.emplace_back([&, begin, end] {
-        try {
-          fill_range(begin, end);
-        } catch (...) {
-          std::scoped_lock lock(error_mutex);
-          if (error == Status::kSuccess) {
-            error = StatusFromCurrentException("hash join worker failed");
-          }
-        }
-      });
-    } catch (...) {
+  RETURN_IF_FAIL(RunParallelTasks(shard_count, [&](size_t k) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
       std::scoped_lock lock(error_mutex);
       if (error == Status::kSuccess) {
-        error = StatusFromCurrentException("hash join worker failed");
+        error = ts;
       }
-      break;
+      return;
     }
-  }
-  threads.clear();
+    const size_t begin = counts[k];
+    const size_t end = k + 1 < shard_count ? counts[k + 1] : ordered.size();
+    fill_range(begin, end);
+  }));
   return error;
 }
 
@@ -2644,49 +2642,38 @@ Status HashJoin::SetupBothSpilled() {
   // the next one. It is never held while taking another mutex, so the repeated
   // scoped_locks in this function cannot form an ABBA cycle.
   std::mutex error_mutex;
-  std::vector<std::jthread> threads;
-  threads.reserve(workers);
-  for (size_t worker = 0; worker < workers; ++worker) {
-    try {
-      threads.emplace_back([&] {
-        try {
-          for (;;) {
-            const size_t p = next_partition.fetch_add(1);
-            if (p >= kReactiveSpillPartitions) {
-              break;
-            }
-            StatusOr<std::vector<PositionedRow>> left_part =
-                s.left.spills[p].ReadAllPositioned();
-            StatusOr<std::vector<PositionedRow>> right_part =
-                s.right.spills[p].ReadAllPositioned();
-            if (!left_part.HasValue() || !right_part.HasValue()) {
-              std::scoped_lock lock(error_mutex);
-              if (error == Status::kSuccess) {
-                error = left_part.HasValue() ? right_part.GetStatus()
-                                             : left_part.GetStatus();
-              }
-              return;
-            }
-            JoinPartitionPair(left_part.Value(), right_part.Value(),
-                              &s.part_outputs[p]);
-          }
-        } catch (...) {
-          std::scoped_lock lock(error_mutex);
-          if (error == Status::kSuccess) {
-            error = StatusFromCurrentException("parallel spill worker failed");
-          }
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    for (;;) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        std::scoped_lock lock(error_mutex);
+        if (error == Status::kSuccess) {
+          error = ts;
         }
-      });
-    } catch (...) {
-      std::scoped_lock lock(error_mutex);
-      if (error == Status::kSuccess) {
-        error =
-            StatusFromCurrentException("failed to start parallel spill worker");
+        return;
       }
-      break;
+      const size_t p = next_partition.fetch_add(1);
+      if (p >= kReactiveSpillPartitions) {
+        break;
+      }
+      StatusOr<std::vector<PositionedRow>> left_part =
+          s.left.spills[p].ReadAllPositioned();
+      StatusOr<std::vector<PositionedRow>> right_part =
+          s.right.spills[p].ReadAllPositioned();
+      if (!left_part.HasValue() || !right_part.HasValue()) {
+        std::scoped_lock lock(error_mutex);
+        if (error == Status::kSuccess) {
+          error = left_part.HasValue() ? right_part.GetStatus()
+                                       : left_part.GetStatus();
+        }
+        return;
+      }
+      JoinPartitionPair(left_part.Value(), right_part.Value(),
+                        &s.part_outputs[p]);
     }
-  }
-  threads.clear();
+  }));
   if (error != Status::kSuccess) {
     return error;
   }
@@ -2705,7 +2692,8 @@ Status HashJoin::SetupBothSpilled() {
 Status HashJoin::RunStripedProbe() {
   JoinState& s = *state_;
   const size_t n = s.probe_rows->size();
-  const size_t workers = std::min(worker_count_, n);
+  const size_t row_scaled = std::max<size_t>(1, (n + 8191) / 8192);
+  const size_t workers = std::min<size_t>({worker_count_, n, row_scaled});
   const size_t chunk = (n + workers - 1) / workers;
   // Cap eager striped materialization so many-to-many or wide-row joins cannot
   // blow past RSS / operator budgets (e.g. a 300-row self-join with 6 KiB pad
@@ -2722,72 +2710,62 @@ Status HashJoin::RunStripedProbe() {
   // guard only `error`. They are never nested and no other mutex is taken while
   // this one is held, so there is no lock-order inversion here.
   std::mutex error_mutex;
-  std::vector<std::jthread> threads;
-  threads.reserve(workers);
-  for (size_t worker = 0; worker < workers; ++worker) {
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  const size_t active_workers = (n + chunk - 1) / chunk;
+  RETURN_IF_FAIL(RunParallelTasks(active_workers, [&](size_t worker) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
     const size_t begin = worker * chunk;
     const size_t end = std::min(n, begin + chunk);
-    if (begin >= end) {
-      break;
-    }
-    try {
-      threads.emplace_back([&, worker, begin, end] {
-        try {
-          std::string scratch;
-          for (size_t i = begin; i < end; ++i) {
-            if (budget_exceeded.load(std::memory_order_relaxed)) {
-              break;
-            }
-            PrefetchProbeRow(*s.probe_rows, i + 8);
-            const PositionedRow& probe = (*s.probe_rows)[i];
-            const KeyRef k = KeyOf(probe.first, *s.probe_cols, s.key_mode,
-                                   s.int_mode_type, &scratch, NullSafeArg());
-            if (!k.valid) {
-              continue;
-            }
-            const size_t shard =
-                s.shard_bits == 0 ? 0 : k.hash >> (64 - s.shard_bits);
-            const JoinHashIndex& table = s.shards[shard];
-            for (size_t e = table.Find(k.hash, k.int_key, k.byte_key);
-                 e != JoinHashIndex::kNil; e = table.ChainNext(e)) {
-              const PositionedRow& b = (*s.build_rows)[table.RowIndex(e)];
-              const size_t match_bytes =
-                  EstimateRowBytes(b.first) + EstimateRowBytes(probe.first);
-              const size_t prev_total =
-                  total_bytes.fetch_add(match_bytes, std::memory_order_relaxed);
-              const size_t next_total = prev_total + match_bytes;
-              // `outs` is not yet charged to `query_budget`, so check whether
-              // the accumulated uncharged output fits in remaining headroom
-              // (and restore `total_bytes` on rejection).
-              if (next_total > kMaxStripedOutputBytes ||
-                  !query_budget.CanReserve(next_total)) {
-                total_bytes.fetch_sub(match_bytes, std::memory_order_relaxed);
-                budget_exceeded.store(true, std::memory_order_relaxed);
-                break;
-              }
-              if (s.left_builds) {
-                outs[worker].emplace_back(b.first + probe.first, b.second);
-              } else {
-                outs[worker].emplace_back(probe.first + b.first, probe.second);
-              }
-            }
-          }
-        } catch (...) {
+    std::string scratch;
+    for (size_t i = begin; i < end; ++i) {
+      if ((i & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
           std::scoped_lock lock(error_mutex);
           if (error == Status::kSuccess) {
-            error = StatusFromCurrentException("hash join worker failed");
+            error = ts;
           }
+          return;
         }
-      });
-    } catch (...) {
-      std::scoped_lock lock(error_mutex);
-      if (error == Status::kSuccess) {
-        error = StatusFromCurrentException("hash join worker failed");
       }
-      break;
+      if (budget_exceeded.load(std::memory_order_relaxed)) {
+        break;
+      }
+      PrefetchProbeRow(*s.probe_rows, i + 8);
+      const PositionedRow& probe = (*s.probe_rows)[i];
+      const KeyRef k = KeyOf(probe.first, *s.probe_cols, s.key_mode,
+                             s.int_mode_type, &scratch, NullSafeArg());
+      if (!k.valid) {
+        continue;
+      }
+      const size_t shard =
+          s.shard_bits == 0 ? 0 : k.hash >> (64 - s.shard_bits);
+      const JoinHashIndex& table = s.shards[shard];
+      for (size_t e = table.Find(k.hash, k.int_key, k.byte_key);
+           e != JoinHashIndex::kNil; e = table.ChainNext(e)) {
+        const PositionedRow& b = (*s.build_rows)[table.RowIndex(e)];
+        const size_t match_bytes =
+            EstimateRowBytes(b.first) + EstimateRowBytes(probe.first);
+        const size_t prev_total =
+            total_bytes.fetch_add(match_bytes, std::memory_order_relaxed);
+        const size_t next_total = prev_total + match_bytes;
+        // `outs` is not yet charged to `query_budget`, so check whether
+        // the accumulated uncharged output fits in remaining headroom
+        // (and restore `total_bytes` on rejection).
+        if (next_total > kMaxStripedOutputBytes ||
+            !query_budget.CanReserve(next_total)) {
+          total_bytes.fetch_sub(match_bytes, std::memory_order_relaxed);
+          budget_exceeded.store(true, std::memory_order_relaxed);
+          break;
+        }
+        if (s.left_builds) {
+          outs[worker].emplace_back(b.first + probe.first, b.second);
+        } else {
+          outs[worker].emplace_back(probe.first + b.first, probe.second);
+        }
+      }
     }
-  }
-  threads.clear();
+  }));
   RETURN_IF_FAIL(error);
   if (budget_exceeded.load(std::memory_order_relaxed)) {
     return Status::kSuccess;
@@ -2798,11 +2776,13 @@ Status HashJoin::RunStripedProbe() {
       output_bytes += EstimateRowBytes(item.first);
     }
   }
+  if (!output_charge_.TryAdd(output_bytes)) {
+    return Status::kSuccess;
+  }
   join_matches_ = 0;
   for (const auto& stripe : outs) {
     join_matches_ += stripe.size();
   }
-  output_charge_.Add(output_bytes);
   s.stripe_outputs = std::move(outs);
   return Status::kSuccess;
 }
@@ -3324,7 +3304,6 @@ bool HashJoin::EmitNextMatch(Row* dst, RowPosition* rp) {
 }
 
 Status HashJoin::MaterializeHybrid() {
-  QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   state_ = std::make_unique<JoinState>();
   auto& h = state_->hybrid;
 
@@ -3359,8 +3338,8 @@ Status HashJoin::MaterializeHybrid() {
       ++right_total_rows;
       const size_t part = partition_of(key);
       const size_t bytes = EstimateRowBytes(row);
-      if (part == 0 && right_spill[0].Empty() && budget.CanReserve(bytes)) {
-        h.resident_charge.Add(bytes);
+      if (part == 0 && right_spill[0].Empty() &&
+          h.resident_charge.TryAdd(bytes)) {
         hybrid_peak_bytes =
             std::max(hybrid_peak_bytes, h.resident_charge.Bytes());
         resident_right.push_back(std::move(row));
@@ -3385,8 +3364,7 @@ Status HashJoin::MaterializeHybrid() {
       const size_t part = partition_of(key);
       const size_t bytes = EstimateRowBytes(row);
       if (part == 0 && right_spill[0].Empty() && left_spill[0].Empty() &&
-          budget.CanReserve(bytes)) {
-        h.resident_charge.Add(bytes);
+          h.resident_charge.TryAdd(bytes)) {
         hybrid_peak_bytes =
             std::max(hybrid_peak_bytes, h.resident_charge.Bytes());
         resident_left.emplace_back(std::move(row), position);

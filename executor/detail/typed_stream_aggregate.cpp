@@ -1407,11 +1407,18 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
 
   const size_t effective_morsels =
       use_direct_lstable
-          ? std::max<size_t>(1, direct_lstable_store->blocks.size())
+          ? std::max<size_t>(
+                1,
+                std::min<size_t>(
+                    direct_lstable_store->blocks.size(),
+                    std::max<size_t>(
+                        1, (direct_lstable_store->total_rows + 4095) / 4096)))
           : morsels.size();
-  auto worker_count = ParallelWorkerCount(
-      cached_relation != nullptr ? std::numeric_limits<size_t>::max()
-                                 : effective_morsels);
+  const size_t desired_tasks =
+      cached_relation != nullptr
+          ? std::max<size_t>(1, (cached_relation->TotalRows() + 4095) / 4096)
+          : effective_morsels;
+  auto worker_count = ParallelWorkerCount(desired_tasks);
   if (worker_count < 2) {
     worker_count = 1;
   }
@@ -6044,17 +6051,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
         emit_errors[w] = StatusFromCurrentException("emit worker failed");
       }
     };
-    std::vector<std::jthread> emit_threads;
-    emit_threads.reserve(worker_count - 1);
-    for (size_t w = 1; w < worker_count; ++w) {
-      try {
-        emit_threads.emplace_back([&, w] { emit_worker(w); });
-      } catch (...) {
-        emit_worker(w);
-      }
-    }
-    emit_worker(0);
-    emit_threads.clear();
+    RETURN_IF_FAIL(RunParallelTasks(worker_count, emit_worker));
     for (const Status& err : emit_errors) {
       if (err != Status::kSuccess) {
         return err;

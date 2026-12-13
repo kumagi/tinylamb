@@ -3122,12 +3122,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           if (nworkers <= 1) {
             run_col_lookup(0);
           } else {
-            std::vector<std::jthread> threads;
-            threads.reserve(nworkers - 1);
-            for (size_t w = 1; w < nworkers; ++w) {
-              threads.emplace_back([&, w] { run_col_lookup(w); });
-            }
-            run_col_lookup(0);
+            RETURN_IF_FAIL(RunParallelTasks(nworkers, run_col_lookup));
           }
         }
         size_t new_total = 0;
@@ -4365,12 +4360,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                     if (nworkers <= 1) {
                       run_col_absorb(0);
                     } else {
-                      std::vector<std::jthread> threads;
-                      threads.reserve(nworkers - 1);
-                      for (size_t w = 1; w < nworkers; ++w) {
-                        threads.emplace_back([&, w] { run_col_absorb(w); });
-                      }
-                      run_col_absorb(0);
+                      RETURN_IF_FAIL(
+                          RunParallelTasks(nworkers, run_col_absorb));
                     }
                     size_t new_total = 0;
                     for (const auto& ch : chunks) {
@@ -4665,12 +4656,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                     if (nworkers <= 1) {
                       run_absorb_shard(0);
                     } else {
-                      std::vector<std::jthread> threads;
-                      threads.reserve(nworkers - 1);
-                      for (size_t w = 1; w < nworkers; ++w) {
-                        threads.emplace_back([&, w] { run_absorb_shard(w); });
-                      }
-                      run_absorb_shard(0);
+                      RETURN_IF_FAIL(
+                          RunParallelTasks(nworkers, run_absorb_shard));
                     }
                     if (std::ranges::any_of(worker_had_unmatched,
                                             [](uint8_t u) { return u != 0; })) {
@@ -5927,13 +5914,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           std::vector<Value>().swap(rows[i].values_);
         }
       };
-      // Join the workers before destroying the callable they reference.
-      std::vector<std::jthread> threads;
-      threads.reserve(nw - 1);
-      for (size_t w = 1; w < nw; ++w) {
-        threads.emplace_back([&, w] { clear_chunk(w); });
-      }
-      clear_chunk(0);
+      (void)RunParallelTasks(nw, clear_chunk);
     }
     std::vector<Row>().swap(rows);
   };
@@ -6989,13 +6970,7 @@ run_zero_payload_first:
                 }
                 worker_had_unmatched[w] = had_unmatched;
               };
-              std::vector<std::jthread> threads;
-              threads.reserve(nworkers - 1);
-              for (size_t w = 1; w < nworkers; ++w) {
-                threads.emplace_back([&, w] { run_ptr_shard(w); });
-              }
-              run_ptr_shard(0);
-              threads.clear();
+              RETURN_IF_FAIL(RunParallelTasks(nworkers, run_ptr_shard));
               if (std::ranges::any_of(worker_had_unmatched,
                                       [](uint8_t u) { return u != 0; })) {
                 size_t out_idx = 0;
@@ -7084,108 +7059,100 @@ run_zero_payload_first:
                 bucket_hi[b] = static_cast<uint32_t>(di + 1);
               }
               std::vector<uint8_t> worker_had_unmatched(nworkers, 0);
-              {
-                std::vector<std::jthread> threads;
-                threads.reserve(nworkers);
-                for (size_t w = 0; w < nworkers; ++w) {
-                  threads.emplace_back([&, w] {
-                    const size_t r_begin = (tgt.rows.size() * w) / nworkers;
-                    const size_t r_end = (tgt.rows.size() * (w + 1)) / nworkers;
-                    uint8_t had_unmatched = 0;
-                    size_t cursor = 0;
-                    int64_t last_k = std::numeric_limits<int64_t>::min();
-                    bool have_last = false;
-                    size_t last_match = d_rows;
-                    const int64_t* const keys_ptr = mono_keys.data();
-                    for (size_t ri = r_begin; ri < r_end; ++ri) {
-                      Value& cell = tgt.rows[ri].values_[*target_col];
-                      if (cell.IsNull() || cell.value.int_value < min_k ||
-                          cell.value.int_value > max_k) [[unlikely]] {
-                        cell.type = ValueType::kNull;
-                        cell.SetCollation(1);
-                        had_unmatched = 1;
-                        continue;
-                      }
-                      const int64_t k = cell.value.int_value;
-                      size_t match_idx = d_rows;
-                      if (have_last && k == last_k) {
-                        match_idx = last_match;
-                      } else {
+              RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
+                const size_t r_begin = (tgt.rows.size() * w) / nworkers;
+                const size_t r_end = (tgt.rows.size() * (w + 1)) / nworkers;
+                uint8_t had_unmatched = 0;
+                size_t cursor = 0;
+                int64_t last_k = std::numeric_limits<int64_t>::min();
+                bool have_last = false;
+                size_t last_match = d_rows;
+                const int64_t* const keys_ptr = mono_keys.data();
+                for (size_t ri = r_begin; ri < r_end; ++ri) {
+                  Value& cell = tgt.rows[ri].values_[*target_col];
+                  if (cell.IsNull() || cell.value.int_value < min_k ||
+                      cell.value.int_value > max_k) [[unlikely]] {
+                    cell.type = ValueType::kNull;
+                    cell.SetCollation(1);
+                    had_unmatched = 1;
+                    continue;
+                  }
+                  const int64_t k = cell.value.int_value;
+                  size_t match_idx = d_rows;
+                  if (have_last && k == last_k) {
+                    match_idx = last_match;
+                  } else {
+                    if (cursor < d_rows && keys_ptr[cursor] == k) {
+                      match_idx = cursor;
+                    } else if (cursor < d_rows && k > keys_ptr[cursor]) {
+                      if (cursor + 1 < d_rows && keys_ptr[cursor + 1] == k) {
+                        match_idx = ++cursor;
+                      } else if (cursor + 64 < d_rows &&
+                                 keys_ptr[cursor + 64] >= k) {
+                        size_t lo = cursor + 1;
+                        size_t step = 4;
+                        while (lo + step < d_rows && keys_ptr[lo + step] < k) {
+                          lo += step;
+                          step <<= 1;
+                        }
+                        const size_t hi = std::min(d_rows, lo + step + 1);
+                        const int64_t* const found =
+                            std::lower_bound(keys_ptr + lo, keys_ptr + hi, k);
+                        cursor = static_cast<size_t>(found - keys_ptr);
                         if (cursor < d_rows && keys_ptr[cursor] == k) {
                           match_idx = cursor;
-                        } else if (cursor < d_rows && k > keys_ptr[cursor]) {
-                          if (cursor + 1 < d_rows &&
-                              keys_ptr[cursor + 1] == k) {
-                            match_idx = ++cursor;
-                          } else if (cursor + 64 < d_rows &&
-                                     keys_ptr[cursor + 64] >= k) {
-                            size_t lo = cursor + 1;
-                            size_t step = 4;
-                            while (lo + step < d_rows &&
-                                   keys_ptr[lo + step] < k) {
-                              lo += step;
-                              step <<= 1;
-                            }
-                            const size_t hi = std::min(d_rows, lo + step + 1);
-                            const int64_t* const found = std::lower_bound(
-                                keys_ptr + lo, keys_ptr + hi, k);
-                            cursor = static_cast<size_t>(found - keys_ptr);
-                            if (cursor < d_rows && keys_ptr[cursor] == k) {
-                              match_idx = cursor;
-                            }
-                          } else {
-                            const size_t b = bucket_of(k);
-                            const uint32_t lo = std::max<uint32_t>(
-                                bucket_lo[b], static_cast<uint32_t>(cursor));
-                            const uint32_t hi = bucket_hi[b];
-                            if (lo < hi) {
-                              const int64_t* const found = std::lower_bound(
-                                  keys_ptr + lo, keys_ptr + hi, k);
-                              cursor = static_cast<size_t>(found - keys_ptr);
-                              if (found != keys_ptr + hi && *found == k) {
-                                match_idx = cursor;
-                              }
-                            }
-                          }
-                        } else {
-                          const size_t b = bucket_of(k);
-                          const uint32_t lo = bucket_lo[b];
-                          const uint32_t hi = bucket_hi[b];
-                          if (lo < hi) {
-                            const int64_t* const found = std::lower_bound(
-                                keys_ptr + lo, keys_ptr + hi, k);
-                            cursor = static_cast<size_t>(found - keys_ptr);
-                            if (found != keys_ptr + hi && *found == k) {
-                              match_idx = cursor;
-                            }
-                          }
                         }
-                        have_last = true;
-                        last_k = k;
-                        last_match = match_idx;
-                      }
-                      if (match_idx == d_rows) [[unlikely]] {
-                        cell.type = ValueType::kNull;
-                        cell.SetCollation(1);
-                        had_unmatched = 1;
-                        continue;
-                      }
-                      const int32_t p_i32 = mono_payloads[match_idx];
-                      if (p_i32 == kNullPayloadI32) [[unlikely]] {
-                        cell = Value();
                       } else {
-                        cell.type = p_type;
-                        cell.SetCollation(0);
-                        if (p_unsigned) {
-                          cell.SetUnsigned();
+                        const size_t b = bucket_of(k);
+                        const uint32_t lo = std::max<uint32_t>(
+                            bucket_lo[b], static_cast<uint32_t>(cursor));
+                        const uint32_t hi = bucket_hi[b];
+                        if (lo < hi) {
+                          const int64_t* const found =
+                              std::lower_bound(keys_ptr + lo, keys_ptr + hi, k);
+                          cursor = static_cast<size_t>(found - keys_ptr);
+                          if (found != keys_ptr + hi && *found == k) {
+                            match_idx = cursor;
+                          }
                         }
-                        cell.value.int_value = static_cast<int64_t>(p_i32);
+                      }
+                    } else {
+                      const size_t b = bucket_of(k);
+                      const uint32_t lo = bucket_lo[b];
+                      const uint32_t hi = bucket_hi[b];
+                      if (lo < hi) {
+                        const int64_t* const found =
+                            std::lower_bound(keys_ptr + lo, keys_ptr + hi, k);
+                        cursor = static_cast<size_t>(found - keys_ptr);
+                        if (found != keys_ptr + hi && *found == k) {
+                          match_idx = cursor;
+                        }
                       }
                     }
-                    worker_had_unmatched[w] = had_unmatched;
-                  });
+                    have_last = true;
+                    last_k = k;
+                    last_match = match_idx;
+                  }
+                  if (match_idx == d_rows) [[unlikely]] {
+                    cell.type = ValueType::kNull;
+                    cell.SetCollation(1);
+                    had_unmatched = 1;
+                    continue;
+                  }
+                  const int32_t p_i32 = mono_payloads[match_idx];
+                  if (p_i32 == kNullPayloadI32) [[unlikely]] {
+                    cell = Value();
+                  } else {
+                    cell.type = p_type;
+                    cell.SetCollation(0);
+                    if (p_unsigned) {
+                      cell.SetUnsigned();
+                    }
+                    cell.value.int_value = static_cast<int64_t>(p_i32);
+                  }
                 }
-              }
+                worker_had_unmatched[w] = had_unmatched;
+              }));
               if (std::ranges::any_of(worker_had_unmatched,
                                       [](uint8_t u) { return u != 0; })) {
                 size_t out_idx = 0;
@@ -7261,79 +7228,66 @@ run_zero_payload_first:
               }
               const uint64_t epoch_tag =
                   static_cast<uint64_t>(dense_payload_pool->epoch) << 32;
-              {
-                std::vector<std::jthread> threads;
-                threads.reserve(nworkers);
-                for (size_t w = 0; w < nworkers; ++w) {
-                  threads.emplace_back([&, w] {
-                    const size_t d_begin = (d_rows * w) / nworkers;
-                    const size_t d_end = (d_rows * (w + 1)) / nworkers;
-                    for (size_t di = d_begin; di < d_end; ++di) {
-                      const Row& r = dim_rows[di];
-                      const Value& kv = r[*d_pk_col];
-                      if (kv.IsNull()) {
-                        continue;
-                      }
-                      const auto off = static_cast<size_t>(
-                          static_cast<uint64_t>(kv.value.int_value) -
-                          static_cast<uint64_t>(min_k));
-                      const Value& pv = r[*d_payload_col];
-                      const int32_t p_i32 =
-                          pv.IsNull()
-                              ? kNullPayloadI32
-                              : static_cast<int32_t>(pv.value.int_value);
-                      shared_dense_payload[off] =
-                          epoch_tag | static_cast<uint32_t>(p_i32);
-                    }
-                  });
+              RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
+                const size_t d_begin = (d_rows * w) / nworkers;
+                const size_t d_end = (d_rows * (w + 1)) / nworkers;
+                for (size_t di = d_begin; di < d_end; ++di) {
+                  const Row& r = dim_rows[di];
+                  const Value& kv = r[*d_pk_col];
+                  if (kv.IsNull()) {
+                    continue;
+                  }
+                  const auto off = static_cast<size_t>(
+                      static_cast<uint64_t>(kv.value.int_value) -
+                      static_cast<uint64_t>(min_k));
+                  const Value& pv = r[*d_payload_col];
+                  const int32_t p_i32 =
+                      pv.IsNull() ? kNullPayloadI32
+                                  : static_cast<int32_t>(pv.value.int_value);
+                  shared_dense_payload[off] =
+                      epoch_tag | static_cast<uint32_t>(p_i32);
                 }
-              }
+              }));
               std::vector<uint8_t> worker_had_unmatched(nworkers, 0);
-              {
-                std::vector<std::jthread> threads;
-                threads.reserve(nworkers);
-                for (size_t w = 0; w < nworkers; ++w) {
-                  threads.emplace_back([&, w] {
-                    const size_t r_begin = (tgt.rows.size() * w) / nworkers;
-                    const size_t r_end = (tgt.rows.size() * (w + 1)) / nworkers;
-                    uint8_t had_unmatched = 0;
-                    for (size_t ri = r_begin; ri < r_end; ++ri) {
-                      Value& cell = tgt.rows[ri].values_[*target_col];
-                      if (cell.IsNull() || cell.value.int_value < min_k ||
-                          cell.value.int_value > max_k) [[unlikely]] {
-                        cell.type = ValueType::kNull;
-                        cell.SetCollation(1);
-                        had_unmatched = 1;
-                        continue;
-                      }
-                      const auto off = static_cast<size_t>(
-                          static_cast<uint64_t>(cell.value.int_value) -
-                          static_cast<uint64_t>(min_k));
-                      const uint64_t word = shared_dense_payload[off];
-                      if ((word & 0xFFFFFFFF00000000ULL) != epoch_tag)
-                          [[unlikely]] {
-                        cell.type = ValueType::kNull;
-                        cell.SetCollation(1);
-                        had_unmatched = 1;
-                        continue;
-                      }
-                      const auto p_i32 =
-                          static_cast<int32_t>(static_cast<uint32_t>(word));
-                      if (p_i32 == kNullPayloadI32) [[unlikely]] {
-                        cell = Value();
-                      } else {
-                        cell.type = p_type;
-                        cell.SetCollation(0);
-                        if (p_unsigned) {
-                          cell.SetUnsigned();
-                        }
-                        cell.value.int_value = static_cast<int64_t>(p_i32);
-                      }
+              RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
+                const size_t r_begin = (tgt.rows.size() * w) / nworkers;
+                const size_t r_end = (tgt.rows.size() * (w + 1)) / nworkers;
+                uint8_t had_unmatched = 0;
+                for (size_t ri = r_begin; ri < r_end; ++ri) {
+                  Value& cell = tgt.rows[ri].values_[*target_col];
+                  if (cell.IsNull() || cell.value.int_value < min_k ||
+                      cell.value.int_value > max_k) [[unlikely]] {
+                    cell.type = ValueType::kNull;
+                    cell.SetCollation(1);
+                    had_unmatched = 1;
+                    continue;
+                  }
+                  const auto off = static_cast<size_t>(
+                      static_cast<uint64_t>(cell.value.int_value) -
+                      static_cast<uint64_t>(min_k));
+                  const uint64_t word = shared_dense_payload[off];
+                  if ((word & 0xFFFFFFFF00000000ULL) != epoch_tag)
+                      [[unlikely]] {
+                    cell.type = ValueType::kNull;
+                    cell.SetCollation(1);
+                    had_unmatched = 1;
+                    continue;
+                  }
+                  const auto p_i32 =
+                      static_cast<int32_t>(static_cast<uint32_t>(word));
+                  if (p_i32 == kNullPayloadI32) [[unlikely]] {
+                    cell = Value();
+                  } else {
+                    cell.type = p_type;
+                    cell.SetCollation(0);
+                    if (p_unsigned) {
+                      cell.SetUnsigned();
                     }
-                    worker_had_unmatched[w] = had_unmatched;
-                  });
+                    cell.value.int_value = static_cast<int64_t>(p_i32);
+                  }
                 }
-              }
+                worker_had_unmatched[w] = had_unmatched;
+              }));
               if (std::ranges::any_of(worker_had_unmatched,
                                       [](uint8_t u) { return u != 0; })) {
                 size_t out_idx = 0;
@@ -7982,6 +7936,54 @@ run_zero_payload_first:
   // smallest table is a leaf with only one connection.  Simulate the
   // greedy join from every candidate start and pick the one that
   // yields the lowest estimated peak intermediate row count.
+  // A truthy TINYLAMB_LEGACY_PLANNER restores per-call estimation behavior;
+  // an explicit "0"/"false" must leave the optimized path active.
+  const bool legacy_planner = [] {
+    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
+  std::unordered_map<const Relation*, std::vector<JoinKeyFrequencyMaps>>
+      frequency_cache;
+  // Pairwise equijoin estimate cache for start-table simulation (OPT-08):
+  // replaces the blind std::min(sim_current, cand_rows) assumption that ignored
+  // 1:N / M:N join expansion while sharing frequency_cache with the greedy
+  // loop below.
+  std::unordered_map<uint64_t, size_t> sim_pair_cache;
+  const auto estimate_sim_pair = [&](size_t u,
+                                     size_t v) -> std::optional<size_t> {
+    if (legacy_planner || relations.size() > 16 || u == deferred_probe_rel ||
+        v == deferred_probe_rel || relations[u].HasSpill() ||
+        relations[v].HasSpill()) {
+      return std::nullopt;
+    }
+    const size_t lo = std::min(u, v);
+    const size_t hi = std::max(u, v);
+    const uint64_t key =
+        (static_cast<uint64_t>(lo) << 32U) | static_cast<uint64_t>(hi);
+    if (const auto it = sim_pair_cache.find(key); it != sim_pair_cache.end()) {
+      return it->second;
+    }
+    std::vector<Expression> pair_preds;
+    for (const PredicateInfo& p : predicates) {
+      if (!p.resolved || p.contains_query || p.sources.size() != 2 ||
+          !p.sources.contains(lo) || !p.sources.contains(hi)) {
+        continue;
+      }
+      if (IsColumnEqualityPredicate(p.expression)) {
+        pair_preds.push_back(p.expression);
+      }
+    }
+    if (pair_preds.empty()) {
+      return std::nullopt;
+    }
+    // Always put the smaller relation on the cached build side when equal or
+    // larger, matching the greedy loop's candidate cache reuse.
+    const size_t est = EstimateJoinRowsCached(relations[lo], relations[hi],
+                                              pair_preds, &frequency_cache);
+    sim_pair_cache.emplace(key, est);
+    return est;
+  };
   size_t first = 0;
   size_t best_peak = std::numeric_limits<size_t>::max();
   size_t best_total_sim = std::numeric_limits<size_t>::max();
@@ -8023,8 +8025,37 @@ run_zero_payload_first:
         }
         const bool connected = app_count > 0;
         const size_t cand_rows = rel_row_count(cand);
-        const size_t est = has_equi ? std::min(sim_current, cand_rows)
-                                    : sim_current * cand_rows;
+        const size_t max_prod = SaturatingMul(sim_current, cand_rows);
+        size_t est = max_prod;
+        if (has_equi) {
+          if (sim_current == 0 || cand_rows == 0) {
+            est = 0;
+          } else {
+            bool used_pair_est = false;
+            size_t best_pair_bound = max_prod;
+            for (size_t u : sim_joined) {
+              const std::optional<size_t> pair_est = estimate_sim_pair(u, cand);
+              if (!pair_est.has_value()) {
+                continue;
+              }
+              used_pair_est = true;
+              if (sim_joined.size() == 1) {
+                best_pair_bound = std::min(best_pair_bound, *pair_est);
+              } else {
+                const size_t u_rows = std::max<size_t>(1, rel_row_count(u));
+                const double fanout = static_cast<double>(*pair_est) /
+                                      static_cast<double>(u_rows);
+                const double scaled = static_cast<double>(sim_current) * fanout;
+                const size_t bounded = scaled >= static_cast<double>(max_prod)
+                                           ? max_prod
+                                           : static_cast<size_t>(scaled + 0.5);
+                best_pair_bound = std::min(best_pair_bound, bounded);
+              }
+            }
+            est = used_pair_est ? best_pair_bound
+                                : std::min(sim_current, cand_rows);
+          }
+        }
         const bool cheaper =
             est < sim_est ||
             (est == sim_est && cand_rows < rel_row_count(sim_next));
@@ -8040,7 +8071,7 @@ run_zero_payload_first:
       }
       sim_current = sim_est;
       sim_peak = std::max(sim_peak, sim_current);
-      sim_total += sim_current;
+      sim_total = SaturatingAdd(sim_total, sim_current);
       sim_joined.insert(sim_next);
       sim_remaining.erase(sim_next);
     }
@@ -8062,6 +8093,9 @@ run_zero_payload_first:
   }
   Relation result =
       star_joined ? std::move(*star_joined) : std::move(relations[first]);
+  if (!star_joined) {
+    frequency_cache.erase(&relations[first]);
+  }
   std::unordered_set<size_t> joined{first};
   std::unordered_set<size_t> remaining;
   for (size_t i = 0; i < relations.size(); ++i) {
@@ -8069,16 +8103,6 @@ run_zero_payload_first:
       remaining.insert(i);
     }
   }
-
-  // A truthy TINYLAMB_LEGACY_PLANNER restores per-call estimation behavior;
-  // an explicit "0"/"false" must leave the optimized path active.
-  const bool legacy_planner = [] {
-    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  }();
-  std::unordered_map<const Relation*, std::vector<JoinKeyFrequencyMaps>>
-      frequency_cache;
   const auto collect_deduped_applicable =
       [&](size_t target_rel, const std::unordered_set<size_t>& after_set,
           std::vector<Expression>* out_applicable, bool mark) {
@@ -8800,8 +8824,6 @@ run_zero_payload_first:
       const size_t nw =
           ParallelWorkerCount(std::max<size_t>(1, total_dead_rows / 16384));
       if (nw > 1) {
-        std::vector<std::jthread> threads;
-        threads.reserve(nw - 1);
         auto clear_shard = [&](size_t w) {
           const size_t lo = (total_dead_rows * w) / nw;
           const size_t hi = (total_dead_rows * (w + 1)) / nw;
@@ -8818,10 +8840,7 @@ run_zero_payload_first:
             base = next_base;
           }
         };
-        for (size_t w = 1; w < nw; ++w) {
-          threads.emplace_back([&, w] { clear_shard(w); });
-        }
-        clear_shard(0);
+        (void)RunParallelTasks(nw, clear_shard);
       }
       for (Relation& rel : relations) {
         std::vector<Row>().swap(rel.rows);

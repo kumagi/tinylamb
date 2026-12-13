@@ -15,6 +15,7 @@
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
+#include "executor/query_memory.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 
@@ -491,6 +492,62 @@ TEST_F(SplitJoinTest,
   ASSERT_EQ(split_rows.size(), 1U);
   EXPECT_EQ(split_rows, baseline_rows);
   EXPECT_EQ(split_rows[0], Row({Value(int64_t{2}), Value(int64_t{20})}));
+}
+
+TEST_F(SplitJoinTest,
+       CyclicTriangleAndCorrelatedExistsReleaseQueryMemoryUnderTightBudget) {
+  Exec("CREATE TABLE r (a BIGINT, b BIGINT)");
+  Exec("CREATE TABLE s (b BIGINT, c BIGINT)");
+  Exec("CREATE TABLE t (c BIGINT, a BIGINT)");
+  {
+    std::string r_sql = "INSERT INTO r VALUES (0, 0)";
+    std::string s_sql = "INSERT INTO s VALUES (0, 0)";
+    std::string t_sql = "INSERT INTO t VALUES (0, 0)";
+    for (int i = 1; i < 64; ++i) {
+      r_sql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+      s_sql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+      t_sql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    Exec(r_sql);
+    Exec(s_sql);
+    Exec(t_sql);
+  }
+
+  QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+  const size_t prev_limit = budget.Limit();
+  const size_t baseline_used = budget.Used();
+  struct RestoreBudget {
+    QueryMemoryBudget& b;
+    size_t limit;
+    ~RestoreBudget() { b.ResetForTest(limit); }
+  } restore{.b = budget, .limit = prev_limit};
+  budget.ResetForTest(size_t{2} << 10, /*isolate_from_process=*/true);
+
+  const std::string tri_sql =
+      "SELECT r.a FROM r JOIN s ON r.b = s.b "
+      "JOIN t ON s.c = t.c AND t.a = r.a ORDER BY r.a";
+  {
+    TransactionContext ctx = db_->BeginContext();
+    auto res = engine_->Execute(ctx, tri_sql);
+    if (res.HasValue()) {
+      (void)res.Value().Collect();
+      const Status st = res.Value().GetStatus();
+      EXPECT_TRUE(st == Status::kSuccess ||
+                  st.GetCode() == StatusCode::kMemoryLimitExceeded)
+          << st;
+    }
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(budget.Used(), baseline_used);
+
+  budget.ResetForTest(size_t{256} << 10, /*isolate_from_process=*/true);
+  const auto exists_rows = QueryRows(
+      "SELECT COUNT(*) FROM r "
+      "WHERE EXISTS (SELECT 1 FROM s WHERE s.b = r.b AND s.c >= 0)");
+
+  ASSERT_EQ(exists_rows.size(), 1U);
+  EXPECT_EQ(exists_rows[0][0], Value(int64_t{64}));
+  EXPECT_EQ(budget.Used(), baseline_used);
 }
 
 }  // namespace

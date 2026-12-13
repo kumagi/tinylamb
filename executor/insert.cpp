@@ -35,6 +35,8 @@
 #include <utility>
 
 #include "common/constants.hpp"
+#include "common/parallel_work.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/query_memory.hpp"
@@ -42,6 +44,7 @@
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
 #include "type/column.hpp"
+#include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
@@ -86,14 +89,16 @@ const Index* FindFastUniqueIndex(const Table& target, const Transaction& txn,
     }
     const Column& col = target_schema.GetColumn(offset);
     return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
-           (col.Type() == ValueType::kVarChar && !col.IsInterval());
+           (col.Type() == ValueType::kVarChar && !col.IsInterval() &&
+            col.GetCollation() == 0);
   });
   if (!simple_types) {
     return nullptr;
   }
+  const Index* versioned_match = nullptr;
   for (size_t idx_i = 0; idx_i < target.IndexCount(); ++idx_i) {
     const Index& idx = target.GetIndex(idx_i);
-    if (!idx.StoresSingleValue() || idx.RetainsDeletedEntries() ||
+    if (!idx.IsUnique() || idx.IsSearch() ||
         idx.sc_.key_.size() != offsets.size()) {
       continue;
     }
@@ -104,11 +109,64 @@ const Index* FindFastUniqueIndex(const Table& target, const Transaction& txn,
         break;
       }
     }
-    if (match && !txn.IndexKeysMayBeStale(idx.Root())) {
+    if (!match || txn.IndexKeysMayBeStale(idx.Root())) {
+      continue;
+    }
+    if (idx.StoresSingleValue() && !idx.RetainsDeletedEntries()) {
       return &idx;
     }
+    if (versioned_match == nullptr) {
+      versioned_match = &idx;
+    }
   }
-  return nullptr;
+  return versioned_match;
+}
+
+bool BuildKeyProjection(const Schema& schema,
+                        const std::vector<size_t>& offsets,
+                        std::vector<slot_t>* projection,
+                        std::vector<size_t>* mapped_offsets) {
+  projection->clear();
+  mapped_offsets->clear();
+  if (offsets.empty()) {
+    return false;
+  }
+  const size_t col_count = schema.ColumnCount();
+  std::vector<slot_t> unique_slots;
+  unique_slots.reserve(offsets.size());
+  for (const size_t off : offsets) {
+    if (off >= col_count) {
+      return false;
+    }
+    unique_slots.push_back(static_cast<slot_t>(off));
+  }
+  std::sort(unique_slots.begin(), unique_slots.end());
+  unique_slots.erase(std::unique(unique_slots.begin(), unique_slots.end()),
+                     unique_slots.end());
+  mapped_offsets->reserve(offsets.size());
+  for (const size_t off : offsets) {
+    const auto it = std::lower_bound(unique_slots.begin(), unique_slots.end(),
+                                     static_cast<slot_t>(off));
+    mapped_offsets->push_back(
+        static_cast<size_t>(std::distance(unique_slots.begin(), it)));
+  }
+  *projection = std::move(unique_slots);
+  return true;
+}
+
+std::string EncodeRowKeyByOffsets(const Row& row,
+                                  const std::vector<size_t>& offsets) {
+  if (offsets.size() == 1) {
+    return KeyString(row[offsets[0]]);
+  }
+  std::string key;
+  for (const size_t offset : offsets) {
+    const std::string part = KeyString(row[offset]);
+    key += std::to_string(part.size());
+    key.push_back(':');
+    key += part;
+  }
+  return key;
 }
 
 std::vector<size_t> SortedOffsets(std::vector<size_t> offsets) {
@@ -195,13 +253,29 @@ struct UniqueKeyTracker {
       return Status::kSuccess;
     }
     full_table_scanned = true;
-    auto it = target.BeginFullScan(txn);
+    std::vector<slot_t> projection;
+    std::vector<size_t> mapped_offsets;
+    const bool use_projection = BuildKeyProjection(
+        target.GetSchema(), key_offsets, &projection, &mapped_offsets);
+    auto it = use_projection ? target.BeginFullScan(txn, projection)
+                             : target.BeginFullScan(txn);
+    const std::vector<size_t>& active_offsets =
+        use_projection ? mapped_offsets : key_offsets;
+    uint64_t scan_steps = 0;
     for (; it.IsValid(); ++it) {
+      if ((++scan_steps & 255U) == 0 && txn.HasStatementTimeout()) {
+        RETURN_IF_FAIL(txn.CheckStatementTimeout());
+      }
       const Row& current = *it;
-      if (!HasKeyColumns(current)) {
+      if (current.values_.empty() ||
+          !std::ranges::all_of(active_offsets, [&](size_t offset) {
+            return offset < current.values_.size() &&
+                   (is_primary_key || !current[offset].IsNull());
+          })) {
         continue;
       }
-      RETURN_IF_FAIL(Record(RowKey(current), it.Position(), charge));
+      RETURN_IF_FAIL(Record(EncodeRowKeyByOffsets(current, active_offsets),
+                            it.Position(), charge));
     }
     if (it.GetStatus() != Status::kSuccess) {
       return it.GetStatus();
@@ -326,23 +400,28 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
   std::unordered_map<std::string, RowPosition> existing_positions;
   QueryMemoryCharge pk_charge;
   // Keys inserted by this statement: a later row of the same statement
-  // colliding with them modifies the same logical row once.
+  // colliding with them modifies the same logical row once. Only needed for
+  // UPSERT/REPLACE (kDefault fails on duplicate, kIgnore skips it).
+  const bool track_batch_keys = mode_ == InsertExecutionMode::kUpsert ||
+                                mode_ == InsertExecutionMode::kReplace;
   std::unordered_set<std::string> batch_keys;
+  const auto record_batch_key = [&](const std::string& key) -> Status {
+    if (!track_batch_keys || batch_keys.contains(key)) {
+      return Status::kSuccess;
+    }
+    const size_t entry_bytes = key.size() + 40;
+    if (!pk_charge.TryAdd(entry_bytes)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "Insert batch-key state exceeds query memory budget");
+    }
+    batch_keys.insert(key);
+    return Status::kSuccess;
+  };
   // Length-prefixed composite so ("ab", "c") and ("a", "bc") cannot collide;
   // a single-column key stays the bare value (the kDefault diagnostic
   // prints it verbatim).
   const auto row_key = [&key_offsets](const Row& row) -> std::string {
-    if (key_offsets.size() == 1) {
-      return KeyString(row[key_offsets[0]]);
-    }
-    std::string key;
-    for (const size_t offset : key_offsets) {
-      const std::string part = KeyString(row[offset]);
-      key += std::to_string(part.size());
-      key.push_back(':');
-      key += part;
-    }
-    return key;
+    return EncodeRowKeyByOffsets(row, key_offsets);
   };
   // A PRIMARY KEY can reference any column (a composite key's later columns,
   // or a column not filled in by a narrow/listed INSERT source row). Only a
@@ -356,44 +435,13 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       return offset < row.values_.size();
     });
   };
-  const Index* pk_index = nullptr;
-  if (!key_offsets.empty()) {
-    const Schema& target_schema = target_->GetSchema();
-    const bool simple_pk_types =
-        std::ranges::all_of(key_offsets, [&](size_t offset) {
-          if (offset >= target_schema.ColumnCount()) {
-            return false;
-          }
-          const Column& col = target_schema.GetColumn(offset);
-          return col.Type() == ValueType::kInt64 ||
-                 col.Type() == ValueType::kDate ||
-                 (col.Type() == ValueType::kVarChar && !col.IsInterval());
-        });
-    if (simple_pk_types) {
-      for (size_t idx_i = 0; idx_i < target_->IndexCount(); ++idx_i) {
-        const Index& idx = target_->GetIndex(idx_i);
-        if (!idx.StoresSingleValue() || idx.RetainsDeletedEntries() ||
-            idx.sc_.key_.size() != key_offsets.size()) {
-          continue;
-        }
-        bool match = true;
-        for (size_t k = 0; k < key_offsets.size(); ++k) {
-          if (idx.sc_.key_[k] != key_offsets[k]) {
-            match = false;
-            break;
-          }
-        }
-        if (match && !txn_->IndexKeysMayBeStale(idx.Root())) {
-          pk_index = &idx;
-          break;
-        }
-      }
-    }
-  }
+  const Index* pk_index = FindFastUniqueIndex(*target_, *txn_, key_offsets);
   bool full_table_scanned = false;
   const auto record_existing_key = [&](std::string key,
                                        RowPosition pos) -> Status {
-    if (existing_positions.contains(key)) {
+    auto existing_it = existing_positions.find(key);
+    if (existing_it != existing_positions.end()) {
+      existing_it->second = pos;
       return Status::kSuccess;
     }
     const size_t entry_bytes = key.size() + sizeof(RowPosition) + 48;
@@ -410,13 +458,28 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       return Status::kSuccess;
     }
     full_table_scanned = true;
-    auto it = target_->BeginFullScan(*txn_);
+    std::vector<slot_t> projection;
+    std::vector<size_t> mapped_offsets;
+    const bool use_projection = BuildKeyProjection(
+        target_->GetSchema(), key_offsets, &projection, &mapped_offsets);
+    auto it = use_projection ? target_->BeginFullScan(*txn_, projection)
+                             : target_->BeginFullScan(*txn_);
+    const std::vector<size_t>& active_offsets =
+        use_projection ? mapped_offsets : key_offsets;
+    uint64_t scan_steps = 0;
     for (; it.IsValid(); ++it) {
+      if ((++scan_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
+        RETURN_IF_FAIL(txn_->CheckStatementTimeout());
+      }
       const Row& current = *it;
-      if (!has_key_columns(current)) {
+      if (current.values_.empty() ||
+          !std::ranges::all_of(active_offsets, [&](size_t offset) {
+            return offset < current.values_.size();
+          })) {
         continue;
       }
-      RETURN_IF_FAIL(record_existing_key(row_key(current), it.Position()));
+      RETURN_IF_FAIL(record_existing_key(
+          EncodeRowKeyByOffsets(current, active_offsets), it.Position()));
     }
     // IsValid() is false both at the end and after a read failure; judging
     // uniqueness against a prefix of the table would admit duplicates.
@@ -483,21 +546,6 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       return FailWith(scan_st);
     }
   }
-  // FOREIGN KEY child-side state: the parent key multiset is seeded once
-  // from the statement snapshot; rows this statement inserts extend it so
-  // self-referencing keys stay precise.
-  std::vector<ForeignKeyCounts> fk_counts;
-  if (!fk_checks_.empty()) {
-    fk_counts.reserve(fk_checks_.size());
-    for (const ForeignKeyCheck& check : fk_checks_) {
-      StatusOr<ForeignKeyCounts> counts =
-          BuildForeignKeyCounts(*check.parent, *txn_, check.parent_offset);
-      if (!counts.HasValue()) {
-        return FailWith(counts.GetStatus());
-      }
-      fk_counts.push_back(counts.MoveValue());
-    }
-  }
   // Table handles resolved through the txn cache may be distinct objects
   // for the same table (case-variant lookups), so self-references compare
   // by canonical schema name, not pointer.
@@ -518,6 +566,26 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     }
     return true;
   };
+  // FOREIGN KEY child-side state: non-self-referencing parents use the O(log N)
+  // index point-lookup fast path when a clean single-column index exists on
+  // parent_offset; self-referencing edges materialize counts from the snapshot
+  // so rows inserted by this statement extend the multiset precisely.
+  std::vector<ForeignKeyCounts> fk_counts;
+  if (!fk_checks_.empty()) {
+    fk_counts.reserve(fk_checks_.size());
+    for (const ForeignKeyCheck& check : fk_checks_) {
+      const bool self_ref = is_self_reference(check.parent);
+      StatusOr<ForeignKeyCounts> counts =
+          self_ref
+              ? BuildForeignKeyCounts(*check.parent, *txn_, check.parent_offset)
+              : BuildForeignKeyLookup(*check.parent, *txn_, check.parent_offset,
+                                      /*allow_index_lookup=*/true);
+      if (!counts.HasValue()) {
+        return FailWith(counts.GetStatus());
+      }
+      fk_counts.push_back(counts.MoveValue());
+    }
+  }
   const auto check_child_row = [&](const Row& row) -> Status {
     for (size_t c = 0; c < fk_checks_.size(); ++c) {
       const ForeignKeyCheck& check = fk_checks_[c];
@@ -722,6 +790,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     return Status::kSuccess;
   };
   std::vector<Row> materialized_rows;
+  QueryMemoryCharge materialized_charge;
   bool use_materialized_rows = false;
   const auto materialize_source_rows = [&]() -> Status {
     if (use_materialized_rows) {
@@ -734,7 +803,14 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
         if ((++mat_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
           RETURN_IF_FAIL(txn_->CheckStatementTimeout());
         }
-        materialized_rows.push_back(mat_batch.RowAt(i));
+        Row row = mat_batch.RowAt(i);
+        const size_t row_bytes = EstimateRowMemoryBytes(row) + sizeof(Row);
+        if (!materialized_charge.TryAdd(row_bytes)) {
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "Insert source materialization exceeds query memory budget");
+        }
+        materialized_rows.push_back(std::move(row));
       }
     }
     RETURN_IF_FAIL(src_->GetStatus());
@@ -747,6 +823,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
         mat_st != Status::kSuccess) {
       return FailWith(mat_st);
     }
+    QueryMemoryCharge sim_charge;
     std::unordered_map<std::string, Row> simulated_rows;
     std::unordered_map<std::string, std::pair<RowPosition, Row>>
         updated_existing;
@@ -780,15 +857,33 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           if (!existing.HasValue()) {
             return FailWith(existing.GetStatus());
           }
+          Row existing_row = existing.MoveValue();
+          const size_t upd_bytes = EstimateRowMemoryBytes(existing_row) +
+                                   key.size() + sizeof(RowPosition) + 64;
+          if (!sim_charge.TryAdd(upd_bytes)) {
+            return FailWith(StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "Insert upsert simulation exceeds query memory budget"));
+          }
           auto [it, _] = updated_existing.emplace(
-              key, std::make_pair(pos, existing.MoveValue()));
+              key, std::make_pair(pos, std::move(existing_row)));
           base_row = &it->second.second;
         }
         StatusOr<Row> post = apply_upsert(*base_row);
         if (!post.HasValue()) {
           return FailWith(post.GetStatus());
         }
-        simulated_rows.insert_or_assign(key, post.MoveValue());
+        Row post_row = post.MoveValue();
+        if (sim_it == simulated_rows.end()) {
+          const size_t post_bytes =
+              EstimateRowMemoryBytes(post_row) + key.size() + 64;
+          if (!sim_charge.TryAdd(post_bytes)) {
+            return FailWith(StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "Insert upsert simulation exceeds query memory budget"));
+          }
+        }
+        simulated_rows.insert_or_assign(key, std::move(post_row));
       } else if (has_key) {
         auto sim_it = simulated_rows.find(key);
         if (sim_it != simulated_rows.end()) {
@@ -798,9 +893,22 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           }
           sim_it->second = post.MoveValue();
         } else {
+          const size_t post_bytes =
+              EstimateRowMemoryBytes(src_row) + key.size() + 64;
+          if (!sim_charge.TryAdd(post_bytes)) {
+            return FailWith(StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "Insert upsert simulation exceeds query memory budget"));
+          }
           simulated_rows.emplace(key, src_row);
         }
       } else {
+        const size_t row_bytes = EstimateRowMemoryBytes(src_row) + sizeof(Row);
+        if (!sim_charge.TryAdd(row_bytes)) {
+          return FailWith(StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "Insert upsert simulation exceeds query memory budget"));
+        }
         new_without_key.push_back(src_row);
       }
     }
@@ -961,6 +1069,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       bool modified{false};
     };
     UniqueKeyTracker& target_tracker = conflict_trackers.front();
+    QueryMemoryCharge sim_charge;
     std::vector<SimOnConflictRow> sim_rows;
     std::unordered_map<std::string, size_t> sim_key_to_slot;
     std::unordered_set<std::string> sim_vacated_keys;
@@ -988,6 +1097,14 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
               return FailWith(existing.GetStatus());
             }
             const Row existing_row = existing.MoveValue();
+            const size_t sim_bytes =
+                (EstimateRowMemoryBytes(existing_row) * 2) +
+                sizeof(SimOnConflictRow) + conflict_key.size() + 64;
+            if (!sim_charge.TryAdd(sim_bytes)) {
+              return FailWith(StatusError(
+                  StatusCode::kMemoryLimitExceeded,
+                  "ON CONFLICT simulation exceeds query memory budget"));
+            }
             const size_t slot = sim_rows.size();
             sim_rows.push_back(SimOnConflictRow{
                 .existing_pos = found_pos,
@@ -1001,6 +1118,14 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
         }
       }
       if (!matched_slot.has_value()) {
+        const size_t sim_bytes = EstimateRowMemoryBytes(src_row) +
+                                 sizeof(SimOnConflictRow) +
+                                 conflict_key.size() + 64;
+        if (!sim_charge.TryAdd(sim_bytes)) {
+          return FailWith(StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "ON CONFLICT simulation exceeds query memory budget"));
+        }
         const size_t slot = sim_rows.size();
         sim_rows.push_back(SimOnConflictRow{
             .existing_pos = std::nullopt,
@@ -1647,7 +1772,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           }
           if (!in_batch) {
             ++insertion_count;
-            batch_keys.insert(key);
+            if (const Status bk_st = record_batch_key(key);
+                bk_st != Status::kSuccess) {
+              return FailWith(bk_st);
+            }
           }
           if (const Status ret_st = emit_returning(updated);
               ret_st != Status::kSuccess) {
@@ -1697,7 +1825,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           }
           if (!in_batch) {
             ++insertion_count;
-            batch_keys.insert(key);
+            if (const Status bk_st = record_batch_key(key);
+                bk_st != Status::kSuccess) {
+              return FailWith(bk_st);
+            }
           }
           if (const Status ret_st = emit_returning(new_row);
               ret_st != Status::kSuccess) {
@@ -1733,12 +1864,14 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     }
     wrote_any = true;
     if (has_key) {
-      batch_keys.insert(key);
+      if (const Status bk_st = record_batch_key(key);
+          bk_st != Status::kSuccess) {
+        return FailWith(bk_st);
+      }
       if (const Status rec_st = record_existing_key(key, inserted.Value());
           rec_st != Status::kSuccess) {
         return FailWith(rec_st);
       }
-      existing_positions[key] = inserted.Value();
     }
     const Status note_st = note_inserted_row(new_row);
     if (note_st != Status::kSuccess) {
@@ -1761,9 +1894,115 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       }
     }
   } else {
+    const bool allow_parallel_prep = mode_ == InsertExecutionMode::kDefault &&
+                                     !has_on_conflict && !has_self_ref_fk &&
+                                     returning_projections_.empty();
+    const bool parallel_fk_ready =
+        !fk_checks_.empty() &&
+        std::ranges::all_of(fk_counts, [](const ForeignKeyCounts& fc) {
+          return fc.IsThreadSafeReadOnly();
+        });
     DataChunk src_batch;
     while (src_->NextBatch(&src_batch) != 0) {
-      for (size_t row_idx = 0; row_idx < src_batch.Size(); ++row_idx) {
+      const size_t batch_size = src_batch.Size();
+      const size_t prep_workers =
+          allow_parallel_prep && batch_size >= 512 &&
+                  (!key_offsets.empty() || parallel_fk_ready)
+              ? ParallelWorkerCount((batch_size + 255) / 256)
+              : 1;
+      if (prep_workers > 1) {
+        // Parallelize read-only row extraction, PK string encoding, and
+        // immutable in-memory FK checks across the batch; keep heap/index
+        // writes and error order 100% deterministic and sequential.
+        std::vector<Row> batch_rows(batch_size);
+        std::vector<uint8_t> batch_has_key(batch_size, 0);
+        std::vector<std::string> batch_keys_pre(batch_size);
+        std::vector<Status> batch_fk_status(parallel_fk_ready ? batch_size : 0,
+                                            Status::kSuccess);
+        RunParallelTasks(prep_workers, [&](size_t w) {
+          const size_t begin = (batch_size * w) / prep_workers;
+          const size_t end = (batch_size * (w + 1)) / prep_workers;
+          for (size_t i = begin; i < end; ++i) {
+            Row r = src_batch.RowAt(i);
+            if (!key_offsets.empty() && has_key_columns(r)) {
+              batch_has_key[i] = 1;
+              batch_keys_pre[i] = row_key(r);
+            }
+            if (parallel_fk_ready) {
+              batch_fk_status[i] = check_child_row(r);
+            }
+            batch_rows[i] = std::move(r);
+          }
+        });
+        for (size_t row_idx = 0; row_idx < batch_size; ++row_idx) {
+          if ((++step_count & 255U) == 0 && txn_->HasStatementTimeout()) {
+            const Status ts = txn_->CheckStatementTimeout();
+            if (ts != Status::kSuccess) {
+              if (wrote_any) {
+                txn_->MarkFailed();
+              }
+              return FailWith(ts);
+            }
+          }
+          new_row = std::move(batch_rows[row_idx]);
+          const bool has_key = batch_has_key[row_idx] != 0;
+          std::string& key = batch_keys_pre[row_idx];
+          if (has_key) {
+            bool exists = false;
+            if (const Status lk_st = lookup_existing(new_row, key, &exists);
+                lk_st != Status::kSuccess) {
+              if (wrote_any) {
+                txn_->MarkFailed();
+              }
+              return FailWith(lk_st);
+            }
+            if (exists) {
+              if (wrote_any) {
+                txn_->MarkFailed();
+              }
+              return FailWith(StatusError(
+                  StatusCode::kDuplicates,
+                  "insert failed on table: duplicate primary key (" + key +
+                      ") due to previously existing row"));
+            }
+          }
+          const Status fk_status = parallel_fk_ready ? batch_fk_status[row_idx]
+                                                     : check_child_row(new_row);
+          if (fk_status != Status::kSuccess) {
+            if (wrote_any) {
+              txn_->MarkFailed();
+            }
+            return FailWith(fk_status);
+          }
+          StatusOr<RowPosition> inserted = target_->Insert(*txn_, new_row);
+          if (inserted.GetStatus() != Status::kSuccess) {
+            const Status failure = inserted.GetStatus();
+            std::string message = "insert failed on table " +
+                                  std::string(target_->GetSchema().Name());
+            if (!failure.GetMessage().empty()) {
+              message += ": " + failure.GetMessage();
+            }
+            if (wrote_any) {
+              txn_->MarkFailed();
+            }
+            return FailWith(StatusError(failure.GetCode(), std::move(message)));
+          }
+          wrote_any = true;
+          if (has_key) {
+            if (const Status rec_st =
+                    record_existing_key(std::move(key), inserted.Value());
+                rec_st != Status::kSuccess) {
+              if (wrote_any) {
+                txn_->MarkFailed();
+              }
+              return FailWith(rec_st);
+            }
+          }
+          insertion_count++;
+        }
+        continue;
+      }
+      for (size_t row_idx = 0; row_idx < batch_size; ++row_idx) {
         if (!process_row(src_batch.RowAt(row_idx))) {
           if (wrote_any) {
             txn_->MarkFailed();

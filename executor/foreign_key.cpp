@@ -96,6 +96,38 @@ size_t EstimateKeyEntryBytes(size_t key_len) noexcept {
   return (sizeof(uint64_t) * 4) + key_len + 16;
 }
 
+const Index* FindParentLookupIndex(const Table& parent, const Transaction& txn,
+                                   size_t parent_offset) {
+  const Schema& schema = parent.GetSchema();
+  if (parent_offset >= schema.ColumnCount()) {
+    return nullptr;
+  }
+  const Column& col = schema.GetColumn(parent_offset);
+  const bool simple_type = col.Type() == ValueType::kInt64 ||
+                           col.Type() == ValueType::kDate ||
+                           (col.Type() == ValueType::kVarChar &&
+                            !col.IsInterval() && col.GetCollation() == 0);
+  if (!simple_type) {
+    return nullptr;
+  }
+  const Index* fallback_idx = nullptr;
+  for (size_t i = 0; i < parent.IndexCount(); ++i) {
+    const Index& idx = parent.GetIndex(i);
+    if (idx.IsSearch() || idx.sc_.key_.size() != 1 ||
+        idx.sc_.key_[0] != parent_offset ||
+        txn.IndexKeysMayBeStale(idx.Root())) {
+      continue;
+    }
+    if (idx.StoresSingleValue() && !idx.RetainsDeletedEntries()) {
+      return &idx;
+    }
+    if (fallback_idx == nullptr) {
+      fallback_idx = &idx;
+    }
+  }
+  return fallback_idx;
+}
+
 Status ReserveOrFail(ProcessMemoryCharge* charge, size_t bytes) {
   if (bytes == 0) {
     return Status::kSuccess;
@@ -181,12 +213,28 @@ ForeignKeyCounts::ForeignKeyCounts(ForeignKeyCounts&& other) noexcept
       store_(std::move(other.store_)),
       segment_id_(other.segment_id_),
       two_level_(other.two_level_),
-      top_metas_(std::move(other.top_metas_)) {
+      top_metas_(std::move(other.top_metas_)),
+      parent_table_(other.parent_table_),
+      parent_txn_(other.parent_txn_),
+      parent_index_(other.parent_index_),
+      parent_offset_(other.parent_offset_),
+      index_backed_(other.index_backed_),
+      index_probe_cache_(std::move(other.index_probe_cache_)),
+      index_cache_bytes_(other.index_cache_bytes_),
+      index_probe_count_(other.index_probe_count_) {
+  other.ClearSpillBlockCaches();
   other.segment_id_ = kInvalidSpillSegmentId;
   other.spilled_ = false;
   other.in_mem_bytes_ = 0;
   other.delta_bytes_ = 0;
   other.two_level_ = false;
+  other.parent_table_ = nullptr;
+  other.parent_txn_ = nullptr;
+  other.parent_index_ = nullptr;
+  other.parent_offset_ = 0;
+  other.index_backed_ = false;
+  other.index_cache_bytes_ = 0;
+  other.index_probe_count_ = 0;
 }
 
 ForeignKeyCounts& ForeignKeyCounts::operator=(
@@ -206,15 +254,41 @@ ForeignKeyCounts& ForeignKeyCounts::operator=(
   segment_id_ = other.segment_id_;
   two_level_ = other.two_level_;
   top_metas_ = std::move(other.top_metas_);
+  parent_table_ = other.parent_table_;
+  parent_txn_ = other.parent_txn_;
+  parent_index_ = other.parent_index_;
+  parent_offset_ = other.parent_offset_;
+  index_backed_ = other.index_backed_;
+  index_probe_cache_ = std::move(other.index_probe_cache_);
+  index_cache_bytes_ = other.index_cache_bytes_;
+  index_probe_count_ = other.index_probe_count_;
+  other.ClearSpillBlockCaches();
   other.segment_id_ = kInvalidSpillSegmentId;
   other.spilled_ = false;
   other.in_mem_bytes_ = 0;
   other.delta_bytes_ = 0;
   other.two_level_ = false;
+  other.parent_table_ = nullptr;
+  other.parent_txn_ = nullptr;
+  other.parent_index_ = nullptr;
+  other.parent_offset_ = 0;
+  other.index_backed_ = false;
+  other.index_cache_bytes_ = 0;
+  other.index_probe_count_ = 0;
   return *this;
 }
 
+void ForeignKeyCounts::ClearSpillBlockCaches() const noexcept {
+  cached_dir_.Clear();
+  dir_read_buf_.clear();
+  for (DecodedLeafBlock& slot : cached_leaves_) {
+    slot.Clear();
+  }
+  leaf_cache_clock_ = 0;
+}
+
 void ForeignKeyCounts::ReleaseSpillSegment() noexcept {
+  ClearSpillBlockCaches();
   if (store_ != nullptr && segment_id_ != kInvalidSpillSegmentId) {
     // DropSegment is noexcept and returns void, so there is no Status to
     // propagate across this noexcept boundary (destructor / move assignment).
@@ -416,17 +490,39 @@ Status ForeignKeyCounts::BuildSortedSegment(
 Status ForeignKeyCounts::SpillInMemoryToSortedSegment() {
   std::unordered_map<std::string, int64_t> old_counts;
   old_counts.swap(counts_);
-  const size_t old_bytes = in_mem_bytes_;
+  size_t remaining_bytes = in_mem_bytes_;
   in_mem_bytes_ = 0;
-  mem_charge_.Release(old_bytes);
-  return BuildSortedSegment(
+  const auto release_remaining = [&]() {
+    decltype(old_counts){}.swap(old_counts);
+    if (remaining_bytes > 0) {
+      mem_charge_.Release(remaining_bytes);
+      remaining_bytes = 0;
+    }
+  };
+  const Status st = BuildSortedSegment(
       [&](const std::function<Status(std::string_view, int64_t)>& emit)
           -> Status {
-        for (const auto& [k, c] : old_counts) {
-          RETURN_IF_FAIL(emit(k, c));
+        size_t batch_released = 0;
+        while (!old_counts.empty()) {
+          auto node = old_counts.extract(old_counts.begin());
+          const size_t entry_bytes = EstimateKeyEntryBytes(node.key().size());
+          RETURN_IF_FAIL(emit(node.key(), node.mapped()));
+          const size_t drop = std::min(entry_bytes, remaining_bytes);
+          remaining_bytes -= drop;
+          batch_released += drop;
+          if (batch_released >= 4096) {
+            mem_charge_.Release(batch_released);
+            batch_released = 0;
+          }
         }
+        if (batch_released > 0) {
+          mem_charge_.Release(batch_released);
+        }
+        release_remaining();
         return Status::kSuccess;
       });
+  release_remaining();
+  return st;
 }
 
 Status ForeignKeyCounts::RebuildWithDeltas() {
@@ -435,10 +531,17 @@ Status ForeignKeyCounts::RebuildWithDeltas() {
   const bool old_two_level = two_level_;
   std::unordered_map<std::string, int64_t> old_deltas;
   old_deltas.swap(delta_counts_);
-  const size_t old_delta_bytes = delta_bytes_;
+  size_t remaining_delta_bytes = delta_bytes_;
   delta_bytes_ = 0;
-  mem_charge_.Release(old_delta_bytes);
+  const auto release_remaining_deltas = [&]() {
+    decltype(old_deltas){}.swap(old_deltas);
+    if (remaining_delta_bytes > 0) {
+      mem_charge_.Release(remaining_delta_bytes);
+      remaining_delta_bytes = 0;
+    }
+  };
 
+  ClearSpillBlockCaches();
   segment_id_ = kInvalidSpillSegmentId;
   top_metas_.clear();
   two_level_ = false;
@@ -511,11 +614,26 @@ Status ForeignKeyCounts::RebuildWithDeltas() {
             }
           }
         }
-        for (const auto& [k, c] : old_deltas) {
-          RETURN_IF_FAIL(emit(k, c));
+        size_t batch_released = 0;
+        while (!old_deltas.empty()) {
+          auto node = old_deltas.extract(old_deltas.begin());
+          const size_t entry_bytes = EstimateKeyEntryBytes(node.key().size());
+          RETURN_IF_FAIL(emit(node.key(), node.mapped()));
+          const size_t drop = std::min(entry_bytes, remaining_delta_bytes);
+          remaining_delta_bytes -= drop;
+          batch_released += drop;
+          if (batch_released >= 4096) {
+            mem_charge_.Release(batch_released);
+            batch_released = 0;
+          }
         }
+        if (batch_released > 0) {
+          mem_charge_.Release(batch_released);
+        }
+        release_remaining_deltas();
         return Status::kSuccess;
       });
+  release_remaining_deltas();
 
   if (old_seg != kInvalidSpillSegmentId && store_ != nullptr) {
     store_->DropSegment(old_seg);
@@ -549,88 +667,152 @@ StatusOr<int64_t> ForeignKeyCounts::LookupSpilledCount(
   uint64_t leaf_off = leaf->offset;
   uint32_t leaf_len = leaf->length;
   if (two_level_) {
-    // T4636: store_->Read overwrites every byte; the old
-    // std::string(leaf->length, '\0') memset the same block again for
-    // nothing. Default-new'ed char[] skips it, view keeps parsing identical.
-    // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized read buffer.
-    std::unique_ptr<char[]> dir_raw(new char[leaf->length]);
-    RETURN_IF_FAIL(
-        store_->Read(segment_id_, leaf->offset, dir_raw.get(), leaf->length));
-    std::string_view sv(dir_raw.get(), leaf->length);
-    uint32_t n = 0;
-    if (!ReadUint32(&sv, &n)) {
-      return StatusError(StatusCode::kCorrupt, "corrupt FK dir header");
+    if (cached_dir_.offset != leaf->offset ||
+        cached_dir_.length != leaf->length) {
+      dir_read_buf_.resize(leaf->length);
+      RETURN_IF_FAIL(store_->Read(segment_id_, leaf->offset,
+                                  dir_read_buf_.data(), leaf->length));
+      std::string_view sv(dir_read_buf_.data(), leaf->length);
+      uint32_t n = 0;
+      if (!ReadUint32(&sv, &n)) {
+        cached_dir_.Clear();
+        return StatusError(StatusCode::kCorrupt, "corrupt FK dir header");
+      }
+      std::vector<LeafMeta> decoded;
+      decoded.reserve(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        uint32_t klen = 0;
+        uint64_t loff = 0;
+        uint32_t llen = 0;
+        if (!ReadUint32(&sv, &klen) || sv.size() < klen) {
+          cached_dir_.Clear();
+          return StatusError(StatusCode::kCorrupt, "corrupt FK dir entry");
+        }
+        const std::string_view fk = sv.substr(0, klen);
+        sv.remove_prefix(klen);
+        if (!ReadUint64(&sv, &loff) || !ReadUint32(&sv, &llen)) {
+          cached_dir_.Clear();
+          return StatusError(StatusCode::kCorrupt, "corrupt FK dir pointer");
+        }
+        decoded.push_back(LeafMeta{
+            .first_key = std::string(fk),
+            .offset = loff,
+            .length = llen,
+        });
+      }
+      cached_dir_.offset = leaf->offset;
+      cached_dir_.length = leaf->length;
+      cached_dir_.entries = std::move(decoded);
     }
-    uint64_t chosen_off = 0;
-    uint32_t chosen_len = 0;
-    bool found_dir = false;
-    for (uint32_t i = 0; i < n; ++i) {
-      uint32_t klen = 0;
-      uint64_t loff = 0;
-      uint32_t llen = 0;
-      if (!ReadUint32(&sv, &klen) || sv.size() < klen) {
-        return StatusError(StatusCode::kCorrupt, "corrupt FK dir entry");
-      }
-      const std::string_view fk = sv.substr(0, klen);
-      sv.remove_prefix(klen);
-      if (!ReadUint64(&sv, &loff) || !ReadUint32(&sv, &llen)) {
-        return StatusError(StatusCode::kCorrupt, "corrupt FK dir pointer");
-      }
-      if (fk <= key) {
-        chosen_off = loff;
-        chosen_len = llen;
-        found_dir = true;
-      } else {
-        break;
-      }
-    }
-    if (!found_dir) {
+    const LeafMeta* dir_leaf = find_meta(cached_dir_.entries, key);
+    if (dir_leaf == nullptr) {
       return int64_t{0};
     }
-    leaf_off = chosen_off;
-    leaf_len = chosen_len;
+    leaf_off = dir_leaf->offset;
+    leaf_len = dir_leaf->length;
   }
 
-  // T4635: same uninit-buffer rule as the dir read above.
-  // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized read buffer.
-  std::unique_ptr<char[]> leaf_raw(new char[leaf_len]);
-  RETURN_IF_FAIL(store_->Read(segment_id_, leaf_off, leaf_raw.get(), leaf_len));
-  std::string_view sv(leaf_raw.get(), leaf_len);
-  uint32_t n = 0;
-  if (!ReadUint32(&sv, &n)) {
-    return StatusError(StatusCode::kCorrupt, "corrupt FK leaf block");
-  }
-  struct Entry {
-    std::string_view key;
-    int64_t count;
-  };
-  std::vector<Entry> entries;
-  entries.reserve(n);
-  for (uint32_t i = 0; i < n; ++i) {
-    uint32_t klen = 0;
-    if (!ReadUint32(&sv, &klen) || sv.size() < klen) {
-      return StatusError(StatusCode::kCorrupt, "corrupt FK leaf key");
+  const size_t active_slots =
+      budget_bytes_ >= (size_t{64} << 10) ? kLeafBlockCacheSlots : 1;
+  DecodedLeafBlock* cached_slot = nullptr;
+  for (size_t i = 0; i < active_slots; ++i) {
+    if (cached_leaves_[i].offset == leaf_off &&
+        cached_leaves_[i].length == leaf_len) {
+      cached_slot = &cached_leaves_[i];
+      cached_slot->stamp = ++leaf_cache_clock_;
+      break;
     }
-    const std::string_view k = sv.substr(0, klen);
-    sv.remove_prefix(klen);
-    int64_t cnt = 0;
-    if (!ReadInt64(&sv, &cnt)) {
-      return StatusError(StatusCode::kCorrupt, "corrupt FK leaf count");
-    }
-    entries.push_back({k, cnt});
   }
-  auto lb = std::lower_bound(
-      entries.begin(), entries.end(), key,
-      [](const Entry& e, std::string_view needle) { return e.key < needle; });
-  if (lb != entries.end() && lb->key == key) {
+  if (cached_slot == nullptr) {
+    size_t victim = 0;
+    for (size_t i = 1; i < active_slots; ++i) {
+      if (cached_leaves_[i].stamp < cached_leaves_[victim].stamp) {
+        victim = i;
+      }
+    }
+    DecodedLeafBlock& slot = cached_leaves_[victim];
+    slot.offset = std::numeric_limits<uint64_t>::max();
+    slot.length = 0;
+    slot.entries.clear();
+    slot.raw_buf.resize(leaf_len);
+    RETURN_IF_FAIL(
+        store_->Read(segment_id_, leaf_off, slot.raw_buf.data(), leaf_len));
+    std::string_view sv(slot.raw_buf.data(), leaf_len);
+    uint32_t n = 0;
+    if (!ReadUint32(&sv, &n)) {
+      return StatusError(StatusCode::kCorrupt, "corrupt FK leaf block");
+    }
+    slot.entries.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      uint32_t klen = 0;
+      if (!ReadUint32(&sv, &klen) || sv.size() < klen) {
+        slot.Clear();
+        return StatusError(StatusCode::kCorrupt, "corrupt FK leaf key");
+      }
+      const std::string_view k = sv.substr(0, klen);
+      sv.remove_prefix(klen);
+      int64_t cnt = 0;
+      if (!ReadInt64(&sv, &cnt)) {
+        slot.Clear();
+        return StatusError(StatusCode::kCorrupt, "corrupt FK leaf count");
+      }
+      slot.entries.push_back(LeafEntry{.key = k, .count = cnt});
+    }
+    slot.offset = leaf_off;
+    slot.length = leaf_len;
+    slot.stamp = ++leaf_cache_clock_;
+    cached_slot = &slot;
+  }
+
+  auto lb =
+      std::lower_bound(cached_slot->entries.begin(), cached_slot->entries.end(),
+                       key, [](const LeafEntry& e, std::string_view needle) {
+                         return e.key < needle;
+                       });
+  if (lb != cached_slot->entries.end() && lb->key == key) {
     return lb->count;
   }
   return int64_t{0};
 }
 
+Status ForeignKeyCounts::MaterializeFromParent() const {
+  if (!index_backed_) {
+    return Status::kSuccess;
+  }
+  decltype(index_probe_cache_){}.swap(index_probe_cache_);
+  if (index_cache_bytes_ > 0) {
+    mem_charge_.Release(index_cache_bytes_);
+    index_cache_bytes_ = 0;
+  }
+  index_backed_ = false;
+  if (parent_table_ == nullptr || parent_txn_ == nullptr) {
+    return Status::kSuccess;
+  }
+  ASSIGN_OR_RETURN(
+      ForeignKeyCounts, built,
+      BuildForeignKeyCounts(*parent_table_, *parent_txn_, parent_offset_));
+  spilled_ = built.spilled_;
+  counts_ = std::move(built.counts_);
+  in_mem_bytes_ = built.in_mem_bytes_;
+  mem_charge_ = std::move(built.mem_charge_);
+  store_ = std::move(built.store_);
+  segment_id_ = built.segment_id_;
+  two_level_ = built.two_level_;
+  top_metas_ = std::move(built.top_metas_);
+  built.segment_id_ = kInvalidSpillSegmentId;
+  built.spilled_ = false;
+  built.in_mem_bytes_ = 0;
+  built.two_level_ = false;
+  ClearSpillBlockCaches();
+  return Status::kSuccess;
+}
+
 Status ForeignKeyCounts::IncrementKey(const Value& key) {
   if (key.IsNull()) {
     return Status::kSuccess;
+  }
+  if (index_backed_) {
+    RETURN_IF_FAIL(MaterializeFromParent());
   }
   std::string encoded = ForeignKeyString(key);
   if (!spilled_) {
@@ -661,6 +843,9 @@ Status ForeignKeyCounts::IncrementKey(const Value& key) {
 Status ForeignKeyCounts::DecrementKey(const Value& key) {
   if (key.IsNull()) {
     return Status::kSuccess;
+  }
+  if (index_backed_) {
+    RETURN_IF_FAIL(MaterializeFromParent());
   }
   std::string encoded = ForeignKeyString(key);
   if (!spilled_) {
@@ -698,6 +883,51 @@ StatusOr<bool> ForeignKeyCounts::Contains(const Value& key) const {
     return false;
   }
   const std::string encoded = ForeignKeyString(key);
+  if (index_backed_) {
+    if (const auto cached = index_probe_cache_.find(encoded);
+        cached != index_probe_cache_.end()) {
+      return cached->second;
+    }
+    const Schema& parent_schema = parent_table_->GetSchema();
+    const bool probe_eligible =
+        parent_table_ != nullptr && parent_txn_ != nullptr &&
+        parent_index_ != nullptr &&
+        parent_offset_ < parent_schema.ColumnCount() &&
+        !parent_txn_->IndexKeysMayBeStale(parent_index_->Root()) &&
+        !key.IsCaseInsensitive() && !key.IsInterval() &&
+        key.type == parent_schema.GetColumn(parent_offset_).Type() &&
+        key.IsUnsigned() ==
+            parent_schema.GetColumn(parent_offset_).IsUnsigned();
+    if (!probe_eligible) {
+      RETURN_IF_FAIL(MaterializeFromParent());
+    } else {
+      ++index_probe_count_;
+      std::vector<Value> probe_vals = {key};
+      auto idx_it = parent_table_->BeginIndexScan(*parent_txn_, *parent_index_,
+                                                  probe_vals, probe_vals, true);
+      bool found = false;
+      for (; idx_it.IsValid(); ++idx_it) {
+        const Row& current = *idx_it;
+        if (parent_offset_ < current.values_.size() &&
+            !current[parent_offset_].IsNull() &&
+            ForeignKeyString(current[parent_offset_]) == encoded) {
+          found = true;
+          break;
+        }
+      }
+      RETURN_IF_FAIL(idx_it.GetStatus());
+      const size_t entry_bytes = EstimateKeyEntryBytes(encoded.size());
+      const size_t cache_cap =
+          std::min<size_t>(budget_bytes_ / 2, size_t{256} << 10);
+      if (index_probe_cache_.size() < 4096 &&
+          index_cache_bytes_ + entry_bytes <= cache_cap &&
+          mem_charge_.TryAdd(entry_bytes)) {
+        index_probe_cache_.emplace(encoded, found);
+        index_cache_bytes_ += entry_bytes;
+      }
+      return found;
+    }
+  }
   if (!spilled_) {
     const auto found = counts_.find(encoded);
     return found != counts_.end() && found->second > 0;
@@ -757,18 +987,41 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
 
   std::unordered_map<std::string, int64_t> prefix_counts;
   prefix_counts.swap(counts.counts_);
-  const size_t rel = counts.in_mem_bytes_;
+  size_t remaining_rel = counts.in_mem_bytes_;
   counts.in_mem_bytes_ = 0;
-  counts.mem_charge_.Release(rel);
+  const auto release_prefix = [&]() {
+    decltype(prefix_counts){}.swap(prefix_counts);
+    if (remaining_rel > 0) {
+      counts.mem_charge_.Release(remaining_rel);
+      remaining_rel = 0;
+    }
+  };
 
-  RETURN_IF_FAIL(counts.BuildSortedSegment(
+  const Status build_st = counts.BuildSortedSegment(
       [&](const std::function<Status(std::string_view, int64_t)>& emit)
           -> Status {
-        for (const auto& [k, c] : prefix_counts) {
-          RETURN_IF_FAIL(emit(k, c));
+        size_t batch_released = 0;
+        while (!prefix_counts.empty()) {
+          auto node = prefix_counts.extract(prefix_counts.begin());
+          const size_t entry_bytes = EstimateKeyEntryBytes(node.key().size());
+          RETURN_IF_FAIL(emit(node.key(), node.mapped()));
+          const size_t drop = std::min(entry_bytes, remaining_rel);
+          remaining_rel -= drop;
+          batch_released += drop;
+          if (batch_released >= 4096) {
+            counts.mem_charge_.Release(batch_released);
+            batch_released = 0;
+          }
         }
-        prefix_counts.clear();
+        if (batch_released > 0) {
+          counts.mem_charge_.Release(batch_released);
+        }
+        release_prefix();
+        uint64_t spill_scan_steps = 0;
         for (; it.IsValid(); ++it) {
+          if ((++spill_scan_steps & 255U) == 0 && txn.HasStatementTimeout()) {
+            RETURN_IF_FAIL(txn.CheckStatementTimeout());
+          }
           const Row& row = *it;
           if (row.values_.empty() || row[0].IsNull()) {
             continue;
@@ -776,8 +1029,30 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
           RETURN_IF_FAIL(emit(ForeignKeyString(row[0]), 1));
         }
         return it.GetStatus();
-      }));
+      });
+  release_prefix();
+  RETURN_IF_FAIL(build_st);
   return counts;
+}
+
+StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(Table& parent,
+                                                 Transaction& txn,
+                                                 size_t parent_offset,
+                                                 bool allow_index_lookup) {
+  if (allow_index_lookup &&
+      !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    if (const Index* idx = FindParentLookupIndex(parent, txn, parent_offset);
+        idx != nullptr) {
+      ForeignKeyCounts lookup;
+      lookup.parent_table_ = &parent;
+      lookup.parent_txn_ = &txn;
+      lookup.parent_index_ = idx;
+      lookup.parent_offset_ = parent_offset;
+      lookup.index_backed_ = true;
+      return lookup;
+    }
+  }
+  return BuildForeignKeyCounts(parent, txn, parent_offset);
 }
 
 StatusOr<bool> IsForeignKeyViolation(const ForeignKeyCounts& counts,
@@ -1094,7 +1369,11 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
   if (!spill_mode) {
     std::vector<slot_t> projection = {static_cast<slot_t>(child_offset)};
     auto it = child.BeginFullScan(txn, projection);
+    uint64_t child_scan_steps = 0;
     for (; it.IsValid(); ++it) {
+      if ((++child_scan_steps & 255U) == 0 && txn.HasStatementTimeout()) {
+        RETURN_IF_FAIL(txn.CheckStatementTimeout());
+      }
       if (!ignore_packed.empty() &&
           ignore_packed.contains(PackRowPosition(it.Position()))) {
         continue;
@@ -1194,7 +1473,11 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
   std::vector<slot_t> projection = {static_cast<slot_t>(child_offset)};
   if (!ignore_spilled) {
     auto it = child.BeginFullScan(txn, projection);
+    uint64_t child_scan_steps = 0;
     for (; it.IsValid(); ++it) {
+      if ((++child_scan_steps & 255U) == 0 && txn.HasStatementTimeout()) {
+        RETURN_IF_FAIL(txn.CheckStatementTimeout());
+      }
       if (!fast_ignore.empty() &&
           fast_ignore.contains(PackRowPosition(it.Position()))) {
         continue;
@@ -1239,7 +1522,11 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
                                      Value(int64_t{1}), Value("")}));
     }));
     auto it = child.BeginFullScan(txn, projection);
+    uint64_t child_scan_steps = 0;
     for (; it.IsValid(); ++it) {
+      if ((++child_scan_steps & 255U) == 0 && txn.HasStatementTimeout()) {
+        RETURN_IF_FAIL(txn.CheckStatementTimeout());
+      }
       const Row& row = *it;
       if (row.values_.empty() || row[0].IsNull()) {
         continue;

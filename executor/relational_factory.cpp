@@ -244,8 +244,8 @@ Executor FullScanPlan::EmitExecutor(TransactionContext& txn) const {
   if (!lock_rows_ && !parallel_scan_disabled &&
       MaxRows() == std::numeric_limits<size_t>::max() &&
       stats_.Rows() >= kParallelScanMinRows) {
-    const size_t workers =
-        ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    const size_t workers = ParallelWorkerCount(
+        std::max<size_t>(1, (stats_.Rows() + 16383) / 16384));
     return std::make_shared<ParallelScan>(txn.txn_, table_, workers, 8,
                                           projection_, peek_compares_,
                                           ReportsClusteredOrder());
@@ -1614,8 +1614,9 @@ Executor MergeJoinPlan::EmitExecutor(TransactionContext& ctx) const {
   if (Kind() == JoinKind::kInner && !Residual() &&
       Left()->EmitRowCount() + Right()->EmitRowCount() >=
           kParallelMergeJoinMinRows) {
+    const size_t total_rows = Left()->EmitRowCount() + Right()->EmitRowCount();
     const size_t workers =
-        ParallelWorkerCount(std::numeric_limits<size_t>::max());
+        ParallelWorkerCount(std::max<size_t>(1, (total_rows + 16383) / 16384));
     return std::make_shared<ParallelMergeJoin>(
         Left()->EmitExecutor(ctx), std::move(left), Right()->EmitExecutor(ctx),
         std::move(right), workers, Kind(), Residual(), residual_schema,
@@ -1911,8 +1912,10 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
   if (!dynamic_filter && !any_null_safe && fits_budget &&
       left_src_->EmitRowCount() + right_src_->EmitRowCount() >=
           kParallelHashJoinMinRows) {
+    const size_t total_rows =
+        left_src_->EmitRowCount() + right_src_->EmitRowCount();
     const size_t workers =
-        ParallelWorkerCount(std::numeric_limits<size_t>::max());
+        ParallelWorkerCount(std::max<size_t>(1, (total_rows + 16383) / 16384));
     auto join = std::make_shared<SharedBuildParallelHashJoin>(
         left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
         right, workers, JoinKind::kInner,

@@ -26,6 +26,7 @@
 #include "common/decoder.hpp"
 #include "common/exc_shim.hpp"
 #include "common/exception_status.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "executor/query_memory.hpp"
@@ -591,47 +592,57 @@ class KeyOrdering {
     }
 
     const size_t run_size = (sortable_rows + workers - 1) / workers;
+    const size_t run_count = (sortable_rows + run_size - 1) / run_size;
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
     Status error{Status::kSuccess};
     std::mutex error_mutex;
-    std::vector<std::jthread> threads;
-    threads.reserve(workers);
-    for (size_t worker = 0; worker < workers; ++worker) {
-      const size_t begin = worker * run_size;
-      const size_t end = std::min(sortable_rows, begin + run_size);
-      if (begin == end) {
-        break;
-      }
-      try {
-        threads.emplace_back([&, begin, end] {
-          try {
-            if (use_radix) {
-              RadixSortIndices(base + begin, base + end, raw_keys_);
-            } else {
-              std::stable_sort(base + begin, base + end, index_less);
-            }
-          } catch (...) {
-            std::scoped_lock lock(error_mutex);
-            if (error == Status::kSuccess) {
-              error = StatusFromCurrentException("parallel sort worker failed");
-            }
-          }
-        });
-      } catch (...) {
+    RETURN_IF_FAIL(RunParallelTasks(run_count, [&](size_t worker) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
         std::scoped_lock lock(error_mutex);
         if (error == Status::kSuccess) {
-          error = StatusFromCurrentException("parallel sort worker failed");
+          error = ts;
         }
-        break;
+        return;
       }
-    }
-    threads.clear();
+      const size_t begin = worker * run_size;
+      const size_t end = std::min(sortable_rows, begin + run_size);
+      if (use_radix) {
+        RadixSortIndices(base + begin, base + end, raw_keys_);
+      } else {
+        std::stable_sort(base + begin, base + end, index_less);
+      }
+    }));
     RETURN_IF_FAIL(error);
     for (size_t width = run_size; width < sortable_rows; width *= 2) {
-      for (size_t begin = 0; begin < sortable_rows; begin += width * 2) {
-        const size_t middle = std::min(sortable_rows, begin + width);
-        const size_t end = std::min(sortable_rows, begin + (width * 2));
-        if (middle != end) {
-          std::inplace_merge(base + begin, base + middle, base + end,
+      const size_t pair_stride = width * 2;
+      const size_t pair_count = (sortable_rows + pair_stride - 1) / pair_stride;
+      if (pair_count > 1) {
+        RETURN_IF_FAIL(RunParallelTasks(pair_count, [&](size_t pair_idx) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              deadline_ns);
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            std::scoped_lock lock(error_mutex);
+            if (error == Status::kSuccess) {
+              error = ts;
+            }
+            return;
+          }
+          const size_t begin = pair_idx * pair_stride;
+          const size_t middle = std::min(sortable_rows, begin + width);
+          const size_t end = std::min(sortable_rows, begin + pair_stride);
+          if (middle != end) {
+            std::inplace_merge(base + begin, base + middle, base + end,
+                               index_less);
+          }
+        }));
+        RETURN_IF_FAIL(error);
+      } else {
+        const size_t middle = std::min(sortable_rows, width);
+        if (middle != sortable_rows) {
+          std::inplace_merge(base, base + middle, base + sortable_rows,
                              index_less);
         }
       }

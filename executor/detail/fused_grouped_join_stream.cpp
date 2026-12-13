@@ -1642,19 +1642,14 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     }
   };
   const auto started = std::chrono::steady_clock::now();
-  std::vector<std::jthread> threads;
-  threads.reserve(workers);
-  try {
-    if (!key_counts) {
-      for (size_t w = 1; w < workers; ++w) {
-        threads.emplace_back(run, w);
-      }
+  if (!key_counts) {
+    if (const Status par_status = RunParallelTasks(workers, run);
+        !par_status.ok()) {
+      fail(par_status);
     }
+  } else {
     run(0);
-  } catch (const std::exception& exception) {
-    fail(StatusError(StatusCode::kRuntimeError, exception.what()));
   }
-  threads.clear();
   RETURN_IF_FAIL(error);
   const auto total_freq_of = [&](size_t i) -> uint64_t {
     if (key_counts) {

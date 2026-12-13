@@ -1573,6 +1573,18 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     }
   }
 
+  QueryMemoryCharge join_build_charge;
+  {
+    const size_t per_build_row = 64 + (want_build_nulls ? 1 : 0);
+    const size_t est_build_bytes =
+        n_build > std::numeric_limits<size_t>::max() / per_build_row
+            ? std::numeric_limits<size_t>::max()
+            : n_build * per_build_row;
+    if (est_build_bytes > 0 && !join_build_charge.TryAdd(est_build_bytes)) {
+      return std::optional<Relation>{};
+    }
+  }
+
   std::vector<uint32_t> build_chunk_of(n_build);
   std::vector<uint32_t> build_row_of(n_build);
   std::vector<uint32_t> chunk_base_bid(build_tbl->chunks.size(), 0);
@@ -2574,13 +2586,17 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   std::vector<uint8_t> shared_build_matched(want_build_nulls ? n_build : 0, 0);
   struct WorkerOutput {
     std::vector<ColumnarChunk> chunks;
+    QueryMemoryCharge charge;
     uint64_t comparisons{0};
   };
   std::vector<WorkerOutput> worker_outputs(workers);
   std::atomic<size_t> next_task{0};
   std::atomic<bool> probe_failed{false};
+  std::atomic<bool> budget_exceeded{false};
   std::mutex error_mutex;
   Status first_error{Status::kSuccess};
+  const size_t out_row_bytes =
+      std::max<size_t>(16, (num_build_groups + 1) * sizeof(uint32_t) * 2);
 
   // fill_build_side / emit_unmatched_slice only gather groups referenced by
   // non-all-null build columns; mark them once so the per-batch loops below
@@ -2873,6 +2889,11 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
         if (match_p_rows.size() >= kColumnarChunkRows) {
           size_t off = 0;
           while (match_p_rows.size() - off >= kColumnarChunkRows) {
+            if (!wout.charge.TryAdd(kColumnarChunkRows * out_row_bytes)) {
+              budget_exceeded.store(true, std::memory_order_relaxed);
+              probe_failed.store(true, std::memory_order_relaxed);
+              return;
+            }
             emit_matched_batch(
                 task.chunk_idx,
                 std::span<const uint32_t>(match_p_rows.data() + off,
@@ -3416,6 +3437,11 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
       }
 
       if (!match_p_rows.empty()) {
+        if (!wout.charge.TryAdd(match_p_rows.size() * out_row_bytes)) {
+          budget_exceeded.store(true, std::memory_order_relaxed);
+          probe_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
         emit_matched_batch(task.chunk_idx, match_p_rows, match_b_ids,
                            &wout.chunks);
       }
@@ -3426,6 +3452,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     RETURN_IF_FAIL(RunParallelTasks(workers, worker_fn));
   } else {
     worker_fn(0);
+  }
+  if (budget_exceeded.load(std::memory_order_acquire)) {
+    return std::optional<Relation>{};
   }
   RETURN_IF_FAIL(first_error);
 
@@ -3637,6 +3666,16 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
       }
       return std::optional<Relation>{std::move(spilled_out)};
     }
+  }
+
+  // Release temporary build/probe charges before transferring `out_table` to
+  // `Relation` (which accounts for `out_table->EstimatedBytes()` or spills).
+  join_build_charge.ReleaseAll();
+  for (WorkerOutput& wo : worker_outputs) {
+    wo.charge.ReleaseAll();
+  }
+  if (token_heads_charge != nullptr) {
+    token_heads_charge->ReleaseAll();
   }
 
   return std::optional<Relation>{FinalizeColumnarJoinResult(

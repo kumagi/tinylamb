@@ -279,16 +279,18 @@ class ExternalKeyedSorter {
           sortable_.clear();
         }
       }
-      if (!budget.Unlimited() && !sortable_.empty() &&
-          !budget.CanReserve(entry_bytes)) {
+      if ((!budget.Unlimited() && sortable_.empty() &&
+           !budget.CanReserve(entry_bytes)) ||
+          !charge_.TryAdd(entry_bytes)) {
         // Fall back to the ordinary external merge. WITH TIES is never a
         // bounded request (bounded_requested_ is false for LIMIT ... WITH
         // TIES), so neither EmitSorted's limit nor FlushRun's emit_limit can
         // truncate the peer group here; every tie survives the spill.
         top1_with_ties_ = false;
-        RETURN_IF_FAIL(FlushRun());
+        if (!sortable_.empty()) {
+          RETURN_IF_FAIL(FlushRun());
+        }
       } else {
-        charge_.Add(entry_bytes);
         buffered_bytes_ += entry_bytes;
         sortable_.push_back(std::move(keyed));
         return Status::kSuccess;
@@ -299,12 +301,12 @@ class ExternalKeyedSorter {
         return KeyedRowPrecedes(order_specs_, a, b);
       };
       if (sortable_.size() < topn_capacity_) {
-        if (!budget.Unlimited() && !sortable_.empty() &&
-            !budget.CanReserve(entry_bytes)) {
+        if (!charge_.TryAdd(entry_bytes)) {
           use_bounded_heap_ = false;
-          RETURN_IF_FAIL(FlushRun());
+          if (!sortable_.empty()) {
+            RETURN_IF_FAIL(FlushRun());
+          }
         } else {
-          charge_.Add(entry_bytes);
           buffered_bytes_ += entry_bytes;
           sortable_.push_back(std::move(keyed));
           std::push_heap(sortable_.begin(), sortable_.end(), precedes);
@@ -314,11 +316,10 @@ class ExternalKeyedSorter {
         const size_t old_bytes = EstimateKeyedRowBytes(sortable_.front());
         if (entry_bytes > old_bytes) {
           const size_t delta = entry_bytes - old_bytes;
-          if (!budget.Unlimited() && !budget.CanReserve(delta)) {
+          if (!charge_.TryAdd(delta)) {
             use_bounded_heap_ = false;
             RETURN_IF_FAIL(FlushRun());
           } else {
-            charge_.Add(delta);
             buffered_bytes_ += delta;
             std::pop_heap(sortable_.begin(), sortable_.end(), precedes);
             sortable_.back() = std::move(keyed);

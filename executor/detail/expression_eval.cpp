@@ -1929,8 +1929,29 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
         if (!correlated_apply_key.empty()) {
           correlated_apply_result =
               std::make_shared<Relation>(std::move(*executed));
-          context.execution_runtime()->correlated_apply_results.emplace(
-              correlated_apply_key, correlated_apply_result);
+          ExecutionRuntime* rt = context.execution_runtime();
+          // `correlated_apply_result` already tracks its own row bytes via
+          // Relation; charge only map-entry overhead here.
+          const size_t est = correlated_apply_key.size() + 64;
+          const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+          const size_t floor_cap =
+              budget.Unlimited()
+                  ? (size_t{32} << 20)
+                  : std::min<size_t>(budget.Limit(), size_t{16} << 10);
+          const size_t cap =
+              budget.Unlimited()
+                  ? (size_t{32} << 20)
+                  : std::min<size_t>(
+                        size_t{32} << 20,
+                        std::max<size_t>(budget.Limit() / 4, floor_cap));
+          if (rt->correlated_apply_results.size() <
+                  ExecutionRuntime::kMaxCorrelatedApplyEntries &&
+              est <= cap && rt->correlated_apply_bytes + est <= cap &&
+              rt->correlated_apply_charge.TryAdd(est)) {
+            rt->correlated_apply_bytes += est;
+            rt->correlated_apply_results.emplace(correlated_apply_key,
+                                                 correlated_apply_result);
+          }
           relation = correlated_apply_result.get();
         }
       }

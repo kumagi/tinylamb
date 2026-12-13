@@ -145,7 +145,7 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
           updated_row.values_[c] = Value(updated_row.values_[c].AsString());
         }
       }
-      const Status push_st = pending.PushBack(updated_row, position);
+      const Status push_st = pending.PushBack(std::move(updated_row), position);
       if (push_st != Status::kSuccess) {
         return FailWith(push_st);
       }
@@ -159,8 +159,11 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
   // claimed twice within this statement) is a duplicate-key error, and NULL
   // participates like any other key value.
   std::unordered_map<std::string, int64_t> live_keys;
-  if (enforce_primary_key_) {
-    auto it = target_->BeginFullScan(*txn_);
+  if (enforce_primary_key_ && !pending.Empty()) {
+    const std::vector<slot_t> pk_projection = {0};
+    auto it = target_->GetSchema().ColumnCount() > 0
+                  ? target_->BeginFullScan(*txn_, pk_projection)
+                  : target_->BeginFullScan(*txn_);
     size_t pk_scan_steps = 0;
     for (; it.IsValid(); ++it) {
       if ((++pk_scan_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
@@ -227,23 +230,14 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
       return FailWith(claim_st);
     }
   }
-  // FOREIGN KEY enforcement.  The parent multiset is seeded once; changed
-  // child keys probe it, and changed parent keys probe the referencing
+  // FOREIGN KEY enforcement.  Parent lookups are initialized lazily per FK
+  // check only when a pending row actually changes that child column to a
+  // non-null value, and non-self-referencing checks use the parent index point
+  // lookup fast path when available. Changed parent keys probe referencing
   // tables in a single pass via FindReferencedParentKey (NO ACTION: a
   // referenced old key rejects the statement).
-  std::vector<ForeignKeyCounts> fk_counts;
-  if (!fk_checks_.empty() || !ref_checks_.empty()) {
-    fk_counts.reserve(fk_checks_.size());
-    for (const ForeignKeyCheck& check : fk_checks_) {
-      StatusOr<ForeignKeyCounts> counts =
-          BuildForeignKeyCounts(*check.parent, *txn_, check.parent_offset);
-      if (!counts.HasValue()) {
-        return FailWith(counts.GetStatus());
-      }
-      fk_counts.push_back(counts.MoveValue());
-    }
-    // For self-references, validate children against the statement's final
-    // parent multiset, including keys supplied by other updated rows.
+  std::vector<std::optional<ForeignKeyCounts>> fk_counts;
+  if (!pending.Empty() && (!fk_checks_.empty() || !ref_checks_.empty())) {
     const auto same_table_name = [](std::string_view a, std::string_view b) {
       if (a.size() != b.size()) {
         return false;
@@ -256,16 +250,33 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
       }
       return true;
     };
-    for (size_t c = 0; c < fk_checks_.size(); ++c) {
-      const ForeignKeyCheck& check = fk_checks_[c];
-      if (check.parent != target_ &&
-          !same_table_name(check.parent->GetSchema().Name(),
-                           target_->GetSchema().Name())) {
-        continue;
-      }
-      size_t adjust_steps = 0;
-      const Status adjust_st = pending.ForEach(
-          [&](const Row& updated, const RowPosition& pos) -> Status {
+    if (!fk_checks_.empty()) {
+      fk_counts.resize(fk_checks_.size());
+      const auto ensure_fk_counts = [&](size_t c) -> Status {
+        if (fk_counts[c].has_value()) {
+          return Status::kSuccess;
+        }
+        const ForeignKeyCheck& check = fk_checks_[c];
+        const bool self_ref = check.parent == target_ ||
+                              same_table_name(check.parent->GetSchema().Name(),
+                                              target_->GetSchema().Name());
+        StatusOr<ForeignKeyCounts> counts =
+            self_ref ? BuildForeignKeyCounts(*check.parent, *txn_,
+                                             check.parent_offset)
+                     : BuildForeignKeyLookup(*check.parent, *txn_,
+                                             check.parent_offset,
+                                             /*allow_index_lookup=*/true);
+        if (!counts.HasValue()) {
+          return counts.GetStatus();
+        }
+        fk_counts[c] = counts.MoveValue();
+        if (self_ref) {
+          // For self-references, validate children against the statement's
+          // final parent multiset, including keys supplied by other updated
+          // rows.
+          size_t adjust_steps = 0;
+          RETURN_IF_FAIL(pending.ForEach([&](const Row& updated,
+                                             const RowPosition& pos) -> Status {
             if ((++adjust_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
               RETURN_IF_FAIL(txn_->CheckStatementTimeout());
             }
@@ -277,14 +288,12 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
               return Status::kSuccess;
             }
             RETURN_IF_FAIL(
-                fk_counts[c].DecrementKey((*old)[check.parent_offset]));
-            return fk_counts[c].IncrementKey(updated[check.parent_offset]);
-          });
-      if (!adjust_st.ok()) {
-        return FailWith(adjust_st);
-      }
-    }
-    if (!fk_checks_.empty()) {
+                fk_counts[c]->DecrementKey((*old)[check.parent_offset]));
+            return fk_counts[c]->IncrementKey(updated[check.parent_offset]);
+          }));
+        }
+        return Status::kSuccess;
+      };
       size_t fk_action_steps = 0;
       const Status child_fk_st =
           pending.ForEach([&](const Row& updated_row,
@@ -308,11 +317,12 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
               }
               const Value& new_key = updated_row[check.child_offset];
               const Value& old_key = old_row[check.child_offset];
-              if (new_key == old_key) {
+              if (new_key == old_key || new_key.IsNull()) {
                 continue;
               }
+              RETURN_IF_FAIL(ensure_fk_counts(c));
               StatusOr<bool> viol =
-                  IsForeignKeyViolation(fk_counts[c], new_key);
+                  IsForeignKeyViolation(*fk_counts[c], new_key);
               if (!viol.HasValue()) {
                 return viol.GetStatus();
               }
@@ -331,7 +341,7 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         return FailWith(child_fk_st);
       }
     }
-    if (!ref_checks_.empty() && !pending.Empty()) {
+    if (!ref_checks_.empty()) {
       for (const ReferencedByCheck& check : ref_checks_) {
         // A key the statement itself re-supplies is not vacated: a swap
         // (row1 A->B, row2 B->A) and a row that keeps its key both leave
@@ -340,8 +350,13 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         // and remove keys supplied by the post-images.
         std::unordered_set<std::string> supplied_keys;
         std::unordered_map<std::string, size_t> vacated_keys;
+        size_t ref_scan_steps = 0;
         const Status scan_st = pending.ForEach(
             [&](const Row& updated_row, const RowPosition& pos) -> Status {
+              if ((++ref_scan_steps & 255U) == 0 &&
+                  txn_->HasStatementTimeout()) {
+                RETURN_IF_FAIL(txn_->CheckStatementTimeout());
+              }
               if (check.parent_offset < updated_row.values_.size() &&
                   !updated_row[check.parent_offset].IsNull()) {
                 supplied_keys.insert(
@@ -507,8 +522,12 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
           // The probe skipped this statement's own rows (pre-images); a
           // rewritten row whose post-image still references a vacated key
           // is a violation the scan cannot see.
+          size_t post_steps = 0;
           const Status post_st = pending.ForEach(
               [&](const Row& updated_row, const RowPosition&) -> Status {
+                if ((++post_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
+                  RETURN_IF_FAIL(txn_->CheckStatementTimeout());
+                }
                 if (check.child_offset >= updated_row.values_.size()) {
                   return Status::kSuccess;
                 }

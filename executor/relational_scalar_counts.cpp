@@ -2006,11 +2006,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   if (nworkers == 1) {
     run_w(0);
   } else {
-    std::vector<std::jthread> threads;
-    threads.reserve(nworkers);
-    for (size_t w = 0; w < nworkers; ++w) {
-      threads.emplace_back([&, w] { run_w(w); });
-    }
+    RETURN_IF_FAIL(RunParallelTasks(nworkers, run_w));
   }
   if (w_err.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
@@ -2419,11 +2415,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
     if (nworkers == 1) {
       run_w(0);
     } else {
-      std::vector<std::jthread> threads;
-      threads.reserve(nworkers);
-      for (size_t w = 0; w < nworkers; ++w) {
-        threads.emplace_back([&, w] { run_w(w); });
-      }
+      RETURN_IF_FAIL(RunParallelTasks(nworkers, run_w));
     }
     if (w_err.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};

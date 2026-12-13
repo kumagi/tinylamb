@@ -1774,8 +1774,13 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
   std::vector<uint8_t> agg_bind_cols(store.column_has_null.size(), 0);
   agg_bind_cols[full_col] = 1;
   const size_t nblocks = store.blocks.size();
-  const size_t workers_used =
-      std::max<size_t>(1, std::min(worker_count, std::max<size_t>(1, nblocks)));
+  const size_t row_scaled_workers =
+      std::max<size_t>(1, (store.total_rows + 4095) / 4096);
+  const size_t workers_used = std::max<size_t>(
+      1, std::min<size_t>(
+             {worker_count, std::max<size_t>(1, nblocks), row_scaled_workers}));
+  const size_t morsel_blks =
+      std::clamp<size_t>(nblocks / std::max<size_t>(1, workers_used * 8), 1, 4);
   constexpr size_t kShards = 64;
   constexpr size_t kShardMask = kShards - 1;
 
@@ -1800,25 +1805,20 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
     std::vector<std::array<std::vector<StrSlice>, kShards>> worker_shards(
         workers_used);
     std::vector<uint8_t> worker_saw_empty(workers_used, 0);
+    alignas(64) std::atomic<size_t> next_blk{0};
 
     RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
       if (budget_exceeded.load(std::memory_order_relaxed)) {
         return;
       }
       QueryMemoryCharge& qcharge = worker_charges[w];
-      if (!qcharge.TryAdd(kCacheSlots * sizeof(StrCacheSlot))) {
-        budget_exceeded.store(true, std::memory_order_relaxed);
-        return;
-      }
-      std::vector<StrCacheSlot> cache(kCacheSlots);
+      std::vector<StrCacheSlot> cache;
       size_t charged_shard_bytes = 0;
       auto& shards = worker_shards[w];
 
       CompiledLSTableBlockFilter::Scratch ws;
-      filter.InitScratch(store.column_has_null.size(), &ws);
+      bool ws_init = false;
       std::vector<uint32_t> sel;
-      const size_t blk_begin = (nblocks * w) / workers_used;
-      const size_t blk_end = (nblocks * (w + 1)) / workers_used;
       bool saw_empty = false;
       size_t scanned = 0;
       size_t matching = 0;
@@ -1865,47 +1865,66 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
         return shard_vec.capacity() == old_cap || sync_charge();
       };
 
-      for (size_t bi = blk_begin; bi < blk_end; ++bi) {
-        if (budget_exceeded.load(std::memory_order_relaxed)) {
-          return;
+      while (!budget_exceeded.load(std::memory_order_relaxed)) {
+        const size_t blk_begin =
+            next_blk.fetch_add(morsel_blks, std::memory_order_relaxed);
+        if (blk_begin >= nblocks) {
+          break;
         }
-        const auto& blk = store.blocks[bi];
-        scanned += blk.row_count;
-        bool all_pass = false;
-        const uint32_t m =
-            filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
-        if (m == 0) {
-          continue;
+        const size_t blk_end = std::min(nblocks, blk_begin + morsel_blks);
+        if (!ws_init) {
+          filter.InitScratch(store.column_has_null.size(), &ws);
+          ws_init = true;
         }
-        matching += m;
-        const DirectBlockCol& col = ws.cols[full_col];
-        const uint32_t* sel_ptr = sel.data();
-        if (!col.has_null) {
-          if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              if (!push_sv(col.VarChar(r))) {
-                return;
-              }
-            }
-          } else {
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              if (!push_sv(col.VarChar(sel_ptr[idx]))) {
-                return;
-              }
-            }
+        for (size_t bi = blk_begin; bi < blk_end; ++bi) {
+          if (budget_exceeded.load(std::memory_order_relaxed)) {
+            return;
           }
-        } else {
-          if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              if (!col.IsNull(r) && !push_sv(col.VarChar(r))) {
-                return;
+          const auto& blk = store.blocks[bi];
+          scanned += blk.row_count;
+          bool all_pass = false;
+          const uint32_t m =
+              filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
+          if (m == 0) {
+            continue;
+          }
+          if (cache.empty()) {
+            if (!qcharge.TryAdd(kCacheSlots * sizeof(StrCacheSlot))) {
+              budget_exceeded.store(true, std::memory_order_relaxed);
+              return;
+            }
+            cache.resize(kCacheSlots);
+          }
+          matching += m;
+          const DirectBlockCol& col = ws.cols[full_col];
+          const uint32_t* sel_ptr = sel.data();
+          if (!col.has_null) {
+            if (all_pass) {
+              for (uint32_t r = 0; r < m; ++r) {
+                if (!push_sv(col.VarChar(r))) {
+                  return;
+                }
+              }
+            } else {
+              for (uint32_t idx = 0; idx < m; ++idx) {
+                if (!push_sv(col.VarChar(sel_ptr[idx]))) {
+                  return;
+                }
               }
             }
           } else {
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              const uint32_t r = sel_ptr[idx];
-              if (!col.IsNull(r) && !push_sv(col.VarChar(r))) {
-                return;
+            if (all_pass) {
+              for (uint32_t r = 0; r < m; ++r) {
+                if (!col.IsNull(r) && !push_sv(col.VarChar(r))) {
+                  return;
+                }
+              }
+            } else {
+              for (uint32_t idx = 0; idx < m; ++idx) {
+                const uint32_t r = sel_ptr[idx];
+                if (!col.IsNull(r) && !push_sv(col.VarChar(r))) {
+                  return;
+                }
               }
             }
           }
@@ -2014,25 +2033,20 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
   constexpr size_t kIntCacheMask = kIntCacheSlots - 1;
   std::vector<std::array<std::vector<int64_t>, kShards>> worker_shards(
       workers_used);
+  alignas(64) std::atomic<size_t> next_int_blk{0};
 
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
     if (budget_exceeded.load(std::memory_order_relaxed)) {
       return;
     }
     QueryMemoryCharge& qcharge = worker_charges[w];
-    if (!qcharge.TryAdd(kIntCacheSlots * sizeof(IntCacheSlot))) {
-      budget_exceeded.store(true, std::memory_order_relaxed);
-      return;
-    }
-    std::vector<IntCacheSlot> cache(kIntCacheSlots);
+    std::vector<IntCacheSlot> cache;
     size_t charged_shard_bytes = 0;
     auto& shards = worker_shards[w];
 
     CompiledLSTableBlockFilter::Scratch ws;
-    filter.InitScratch(store.column_has_null.size(), &ws);
+    bool ws_init = false;
     std::vector<uint32_t> sel;
-    const size_t blk_begin = (nblocks * w) / workers_used;
-    const size_t blk_end = (nblocks * (w + 1)) / workers_used;
     size_t scanned = 0;
     size_t matching = 0;
 
@@ -2064,46 +2078,52 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
       return shard_vec.capacity() == old_cap || sync_charge();
     };
 
-    for (size_t bi = blk_begin; bi < blk_end; ++bi) {
-      if (budget_exceeded.load(std::memory_order_relaxed)) {
-        return;
+    while (!budget_exceeded.load(std::memory_order_relaxed)) {
+      const size_t blk_begin =
+          next_int_blk.fetch_add(morsel_blks, std::memory_order_relaxed);
+      if (blk_begin >= nblocks) {
+        break;
       }
-      const auto& blk = store.blocks[bi];
-      scanned += blk.row_count;
-      bool all_pass = false;
-      const uint32_t m =
-          filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
-      if (m == 0) {
-        continue;
+      const size_t blk_end = std::min(nblocks, blk_begin + morsel_blks);
+      if (!ws_init) {
+        filter.InitScratch(store.column_has_null.size(), &ws);
+        ws_init = true;
       }
-      matching += m;
-      const DirectBlockCol& col = ws.cols[full_col];
-      const uint32_t* sel_ptr = sel.data();
-      if (!col.has_null) {
-        if (all_pass) {
-          for (uint32_t r = 0; r < m; ++r) {
-            const int64_t k = is_dbl
-                                  ? CanonicalDistinctDoubleBits(col.Double(r))
-                                  : col.Int(r);
-            if (!push_key(k)) {
-              return;
-            }
-          }
-        } else {
-          for (uint32_t idx = 0; idx < m; ++idx) {
-            const uint32_t r = sel_ptr[idx];
-            const int64_t k = is_dbl
-                                  ? CanonicalDistinctDoubleBits(col.Double(r))
-                                  : col.Int(r);
-            if (!push_key(k)) {
-              return;
-            }
-          }
+      for (size_t bi = blk_begin; bi < blk_end; ++bi) {
+        if (budget_exceeded.load(std::memory_order_relaxed)) {
+          return;
         }
-      } else {
-        if (all_pass) {
-          for (uint32_t r = 0; r < m; ++r) {
-            if (!col.IsNull(r)) {
+        const auto& blk = store.blocks[bi];
+        scanned += blk.row_count;
+        bool all_pass = false;
+        const uint32_t m =
+            filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
+        if (m == 0) {
+          continue;
+        }
+        if (cache.empty()) {
+          if (!qcharge.TryAdd(kIntCacheSlots * sizeof(IntCacheSlot))) {
+            budget_exceeded.store(true, std::memory_order_relaxed);
+            return;
+          }
+          cache.resize(kIntCacheSlots);
+        }
+        matching += m;
+        const DirectBlockCol& col = ws.cols[full_col];
+        const uint32_t* sel_ptr = sel.data();
+        if (!col.has_null) {
+          if (all_pass) {
+            for (uint32_t r = 0; r < m; ++r) {
+              const int64_t k = is_dbl
+                                    ? CanonicalDistinctDoubleBits(col.Double(r))
+                                    : col.Int(r);
+              if (!push_key(k)) {
+                return;
+              }
+            }
+          } else {
+            for (uint32_t idx = 0; idx < m; ++idx) {
+              const uint32_t r = sel_ptr[idx];
               const int64_t k = is_dbl
                                     ? CanonicalDistinctDoubleBits(col.Double(r))
                                     : col.Int(r);
@@ -2113,14 +2133,27 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
             }
           }
         } else {
-          for (uint32_t idx = 0; idx < m; ++idx) {
-            const uint32_t r = sel_ptr[idx];
-            if (!col.IsNull(r)) {
-              const int64_t k = is_dbl
-                                    ? CanonicalDistinctDoubleBits(col.Double(r))
-                                    : col.Int(r);
-              if (!push_key(k)) {
-                return;
+          if (all_pass) {
+            for (uint32_t r = 0; r < m; ++r) {
+              if (!col.IsNull(r)) {
+                const int64_t k =
+                    is_dbl ? CanonicalDistinctDoubleBits(col.Double(r))
+                           : col.Int(r);
+                if (!push_key(k)) {
+                  return;
+                }
+              }
+            }
+          } else {
+            for (uint32_t idx = 0; idx < m; ++idx) {
+              const uint32_t r = sel_ptr[idx];
+              if (!col.IsNull(r)) {
+                const int64_t k =
+                    is_dbl ? CanonicalDistinctDoubleBits(col.Double(r))
+                           : col.Int(r);
+                if (!push_key(k)) {
+                  return;
+                }
               }
             }
           }
@@ -2810,8 +2843,14 @@ StatusOr<std::optional<Relation>> TryRunFusedLinearIntSums(
 
   const size_t nblocks = store.blocks.size();
   const size_t ngroups = groups.size();
-  const size_t workers_used =
-      std::max<size_t>(1, std::min(worker_count, std::max<size_t>(1, nblocks)));
+  const size_t row_scaled_workers =
+      std::max<size_t>(1, (store.total_rows + 4095) / 4096);
+  const size_t workers_used = std::max<size_t>(
+      1, std::min<size_t>(
+             {worker_count, std::max<size_t>(1, nblocks), row_scaled_workers}));
+  const size_t morsel_blks =
+      std::clamp<size_t>(nblocks / std::max<size_t>(1, workers_used * 8), 1, 4);
+  alignas(64) std::atomic<size_t> next_blk{0};
   struct alignas(64) GroupWorkerState {
     std::vector<int64_t> sums;
     std::vector<int64_t> counts;
@@ -2827,57 +2866,67 @@ StatusOr<std::optional<Relation>> TryRunFusedLinearIntSums(
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
     GroupWorkerState& st = states[w];
     CompiledLSTableBlockFilter::Scratch ws;
-    filter.InitScratch(store.column_has_null.size(), &ws);
+    bool ws_init = false;
     std::vector<uint32_t> sel;
-    const size_t blk_begin = (nblocks * w) / workers_used;
-    const size_t blk_end = (nblocks * (w + 1)) / workers_used;
-    for (size_t bi = blk_begin; bi < blk_end; ++bi) {
-      const auto& blk = store.blocks[bi];
-      st.scanned_rows += blk.row_count;
-      bool all_pass = false;
-      const uint32_t m =
-          filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
-      if (m == 0) {
-        continue;
+    for (;;) {
+      const size_t blk_begin =
+          next_blk.fetch_add(morsel_blks, std::memory_order_relaxed);
+      if (blk_begin >= nblocks) {
+        break;
       }
-      st.matching_rows += m;
-      const uint32_t* sel_ptr = sel.data();
-      for (size_t gi = 0; gi < ngroups; ++gi) {
-        const DirectBlockCol& col = ws.cols[groups[gi].full_col];
-        int64_t tot = 0;
-        int64_t cnt = 0;
-        if (!col.has_null) {
-          if (all_pass) {
-            const int64_t* __restrict cells = col.cells;
-            for (uint32_t r = 0; r < m; ++r) {
-              tot += cells[r];
-            }
-            cnt = static_cast<int64_t>(m);
-          } else {
-            const int64_t* __restrict cells = col.cells;
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              tot += cells[sel_ptr[idx]];
-            }
-            cnt = static_cast<int64_t>(m);
-          }
-        } else if (all_pass) {
-          for (uint32_t r = 0; r < m; ++r) {
-            if (!col.IsNull(r)) {
-              tot += col.Int(r);
-              ++cnt;
-            }
-          }
-        } else {
-          for (uint32_t idx = 0; idx < m; ++idx) {
-            const uint32_t r = sel_ptr[idx];
-            if (!col.IsNull(r)) {
-              tot += col.Int(r);
-              ++cnt;
-            }
-          }
+      const size_t blk_end = std::min(nblocks, blk_begin + morsel_blks);
+      if (!ws_init) {
+        filter.InitScratch(store.column_has_null.size(), &ws);
+        ws_init = true;
+      }
+      for (size_t bi = blk_begin; bi < blk_end; ++bi) {
+        const auto& blk = store.blocks[bi];
+        st.scanned_rows += blk.row_count;
+        bool all_pass = false;
+        const uint32_t m =
+            filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
+        if (m == 0) {
+          continue;
         }
-        st.sums[gi] += tot;
-        st.counts[gi] += cnt;
+        st.matching_rows += m;
+        const uint32_t* sel_ptr = sel.data();
+        for (size_t gi = 0; gi < ngroups; ++gi) {
+          const DirectBlockCol& col = ws.cols[groups[gi].full_col];
+          int64_t tot = 0;
+          int64_t cnt = 0;
+          if (!col.has_null) {
+            if (all_pass) {
+              const int64_t* __restrict cells = col.cells;
+              for (uint32_t r = 0; r < m; ++r) {
+                tot += cells[r];
+              }
+              cnt = static_cast<int64_t>(m);
+            } else {
+              const int64_t* __restrict cells = col.cells;
+              for (uint32_t idx = 0; idx < m; ++idx) {
+                tot += cells[sel_ptr[idx]];
+              }
+              cnt = static_cast<int64_t>(m);
+            }
+          } else if (all_pass) {
+            for (uint32_t r = 0; r < m; ++r) {
+              if (!col.IsNull(r)) {
+                tot += col.Int(r);
+                ++cnt;
+              }
+            }
+          } else {
+            for (uint32_t idx = 0; idx < m; ++idx) {
+              const uint32_t r = sel_ptr[idx];
+              if (!col.IsNull(r)) {
+                tot += col.Int(r);
+                ++cnt;
+              }
+            }
+          }
+          st.sums[gi] += tot;
+          st.counts[gi] += cnt;
+        }
       }
     }
   }));
@@ -3409,19 +3458,31 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
       coalesce = false;
     }
   }
+  const size_t nblocks_preview =
+      coalesce ? (store.total_rows + kFlatBatchRows - 1) / kFlatBatchRows
+               : store.blocks.size();
+  const size_t row_scaled_workers_s =
+      std::max<size_t>(1, (store.total_rows + 4095) / 4096);
+  const size_t workers_preview = std::max<size_t>(
+      1, std::min<size_t>({worker_count, std::max<size_t>(1, nblocks_preview),
+                           row_scaled_workers_s}));
   std::shared_ptr<QueryMemoryCharge> flat_scratch_charge;
   if (coalesce) {
     flat_scratch_charge = TryReserveQueryMemory(
-        worker_count * (kFlatBatchRows * sizeof(uint32_t) +
-                        flat_needed.size() * sizeof(LSTableColumnBlock)));
+        workers_preview * (kFlatBatchRows * sizeof(uint32_t) +
+                           flat_needed.size() * sizeof(LSTableColumnBlock)));
     coalesce = flat_scratch_charge != nullptr;
   }
   const size_t nblocks =
       coalesce ? (store.total_rows + kFlatBatchRows - 1) / kFlatBatchRows
                : store.blocks.size();
   const size_t naggs = bindings.size();
-  const size_t workers_used =
-      std::max<size_t>(1, std::min(worker_count, std::max<size_t>(1, nblocks)));
+  const size_t workers_used = std::max<size_t>(
+      1, std::min<size_t>({worker_count, std::max<size_t>(1, nblocks),
+                           row_scaled_workers_s}));
+  const size_t scalar_morsel_blks =
+      std::clamp<size_t>(nblocks / std::max<size_t>(1, workers_used * 8), 1, 4);
+  alignas(64) std::atomic<size_t> next_scalar_blk{0};
   const bool use_compensated_double = workers_used > 1;
   struct alignas(64) ScalarWorkerState {
     std::vector<int64_t> counts;
@@ -3450,286 +3511,360 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
     ScalarWorkerState& st = states[w];
     CompiledLSTableBlockFilter::Scratch ws;
-    filter.InitScratch(store.column_has_null.size(), &ws);
+    bool ws_init = false;
     std::vector<uint32_t> sel;
-    const size_t blk_begin = (nblocks * w) / workers_used;
-    const size_t blk_end = (nblocks * (w + 1)) / workers_used;
 
     LSTablePageBlock flat_block;
-    if (coalesce) {
-      flat_block.columns.resize(flat_needed.size());
-      for (size_t c = 0; c < flat_needed.size(); ++c) {
-        if (flat_needed[c])
-          flat_block.columns[c].type = store.blocks.front().columns[c].type;
+    bool flat_block_init = false;
+    for (;;) {
+      const size_t blk_begin = next_scalar_blk.fetch_add(
+          scalar_morsel_blks, std::memory_order_relaxed);
+      if (blk_begin >= nblocks) {
+        break;
       }
-    }
-    for (size_t bi = blk_begin; bi < blk_end; ++bi) {
-      if (coalesce) {
-        const size_t begin = bi * kFlatBatchRows;
-        flat_block.row_count = static_cast<uint32_t>(
-            std::min<uint64_t>(kFlatBatchRows, store.total_rows - begin));
+      const size_t blk_end = std::min(nblocks, blk_begin + scalar_morsel_blks);
+      if (!ws_init) {
+        filter.InitScratch(store.column_has_null.size(), &ws);
+        ws_init = true;
+      }
+      if (coalesce && !flat_block_init) {
+        flat_block.columns.resize(flat_needed.size());
         for (size_t c = 0; c < flat_needed.size(); ++c) {
-          if (flat_needed[c])
-            flat_block.columns[c].int_cells =
-                store.IntegerColumn(c).subspan(begin, flat_block.row_count);
+          if (flat_needed[c]) {
+            flat_block.columns[c].type = store.blocks.front().columns[c].type;
+          }
         }
+        flat_block_init = true;
       }
-      const auto& blk = coalesce ? flat_block : store.blocks[bi];
-      st.scanned_rows += blk.row_count;
-      bool all_pass = false;
-      const uint32_t m =
-          filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
-      if (m == 0) {
-        continue;
-      }
-      st.matching_rows += m;
-      const uint32_t* sel_ptr = sel.data();
-
-      for (size_t a = 0; a < naggs; ++a) {
-        const DirectAggBinding& b = bindings[a];
-        if (b.is_count_star) {
-          st.counts[a] += static_cast<int64_t>(m);
-          ++st.updates;
+      for (size_t bi = blk_begin; bi < blk_end; ++bi) {
+        if (coalesce) {
+          const size_t begin = bi * kFlatBatchRows;
+          flat_block.row_count = static_cast<uint32_t>(
+              std::min<uint64_t>(kFlatBatchRows, store.total_rows - begin));
+          for (size_t c = 0; c < flat_needed.size(); ++c) {
+            if (flat_needed[c])
+              flat_block.columns[c].int_cells =
+                  store.IntegerColumn(c).subspan(begin, flat_block.row_count);
+          }
+        }
+        const auto& blk = coalesce ? flat_block : store.blocks[bi];
+        st.scanned_rows += blk.row_count;
+        bool all_pass = false;
+        const uint32_t m =
+            filter.FilterBlock(blk, agg_bind_cols, &ws, &all_pass, &sel);
+        if (m == 0) {
           continue;
         }
-        if (b.full_col.has_value()) {
-          const DirectBlockCol& col = ws.cols[*b.full_col];
-          if (b.kind == SlimAggKind::kCount) {
-            if (!col.has_null) {
-              st.counts[a] += static_cast<int64_t>(m);
-            } else {
+        st.matching_rows += m;
+        const uint32_t* sel_ptr = sel.data();
+
+        for (size_t a = 0; a < naggs; ++a) {
+          const DirectAggBinding& b = bindings[a];
+          if (b.is_count_star) {
+            st.counts[a] += static_cast<int64_t>(m);
+            ++st.updates;
+            continue;
+          }
+          if (b.full_col.has_value()) {
+            const DirectBlockCol& col = ws.cols[*b.full_col];
+            if (b.kind == SlimAggKind::kCount) {
+              if (!col.has_null) {
+                st.counts[a] += static_cast<int64_t>(m);
+              } else {
+                int64_t cnt = 0;
+                if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    cnt += static_cast<int64_t>(!col.IsNull(r));
+                  }
+                } else {
+                  for (uint32_t idx = 0; idx < m; ++idx) {
+                    cnt += static_cast<int64_t>(!col.IsNull(sel_ptr[idx]));
+                  }
+                }
+                st.counts[a] += cnt;
+              }
+              st.updates += m;
+              continue;
+            }
+            if (b.kind == SlimAggKind::kSumDouble ||
+                b.kind == SlimAggKind::kAvgDouble) {
+              double sum = 0.0;
+              double comp = 0.0;
               int64_t cnt = 0;
-              if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  cnt += static_cast<int64_t>(!col.IsNull(r));
+              uint8_t saw_inf = 0;
+              const auto add_sample = [&](double v) {
+                if (use_compensated_double) {
+                  NeumaierAdd(sum, comp, v);
+                } else {
+                  sum += v;
+                }
+              };
+              if (b.col_type == ValueType::kDouble) {
+                if (!col.has_null) {
+                  if (all_pass) {
+                    for (uint32_t r = 0; r < m; ++r) {
+                      const double v = col.Double(r);
+                      add_sample(v);
+                      saw_inf |= static_cast<uint8_t>(std::isinf(v));
+                    }
+                  } else {
+                    for (uint32_t idx = 0; idx < m; ++idx) {
+                      const double v = col.Double(sel_ptr[idx]);
+                      add_sample(v);
+                      saw_inf |= static_cast<uint8_t>(std::isinf(v));
+                    }
+                  }
+                  cnt = static_cast<int64_t>(m);
+                } else {
+                  if (all_pass) {
+                    for (uint32_t r = 0; r < m; ++r) {
+                      if (!col.IsNull(r)) {
+                        const double v = col.Double(r);
+                        add_sample(v);
+                        saw_inf |= static_cast<uint8_t>(std::isinf(v));
+                        ++cnt;
+                      }
+                    }
+                  } else {
+                    for (uint32_t idx = 0; idx < m; ++idx) {
+                      const uint32_t r = sel_ptr[idx];
+                      if (!col.IsNull(r)) {
+                        const double v = col.Double(r);
+                        add_sample(v);
+                        saw_inf |= static_cast<uint8_t>(std::isinf(v));
+                        ++cnt;
+                      }
+                    }
+                  }
                 }
               } else {
-                for (uint32_t idx = 0; idx < m; ++idx) {
-                  cnt += static_cast<int64_t>(!col.IsNull(sel_ptr[idx]));
+                if (!col.has_null) {
+                  if (all_pass) {
+                    for (uint32_t r = 0; r < m; ++r) {
+                      add_sample(static_cast<double>(col.Int(r)));
+                    }
+                  } else {
+                    for (uint32_t idx = 0; idx < m; ++idx) {
+                      add_sample(static_cast<double>(col.Int(sel_ptr[idx])));
+                    }
+                  }
+                  cnt = static_cast<int64_t>(m);
+                } else {
+                  if (all_pass) {
+                    for (uint32_t r = 0; r < m; ++r) {
+                      if (!col.IsNull(r)) {
+                        add_sample(static_cast<double>(col.Int(r)));
+                        ++cnt;
+                      }
+                    }
+                  } else {
+                    for (uint32_t idx = 0; idx < m; ++idx) {
+                      const uint32_t r = sel_ptr[idx];
+                      if (!col.IsNull(r)) {
+                        add_sample(static_cast<double>(col.Int(r)));
+                        ++cnt;
+                      }
+                    }
+                  }
                 }
+              }
+              if (use_compensated_double) {
+                NeumaierAdd(st.double_totals[a], st.double_comps[a], sum);
+                if (std::isfinite(st.double_totals[a])) {
+                  NeumaierAdd(st.double_totals[a], st.double_comps[a], comp);
+                }
+              } else {
+                st.double_totals[a] += sum;
               }
               st.counts[a] += cnt;
-            }
-            st.updates += m;
-            continue;
-          }
-          if (b.kind == SlimAggKind::kSumDouble ||
-              b.kind == SlimAggKind::kAvgDouble) {
-            double sum = 0.0;
-            double comp = 0.0;
-            int64_t cnt = 0;
-            uint8_t saw_inf = 0;
-            const auto add_sample = [&](double v) {
-              if (use_compensated_double) {
-                NeumaierAdd(sum, comp, v);
-              } else {
-                sum += v;
+              if (b.kind == SlimAggKind::kSumDouble) {
+                st.flags[a] |= saw_inf;
               }
-            };
-            if (b.col_type == ValueType::kDouble) {
+              st.updates += static_cast<size_t>(cnt);
+              continue;
+            }
+            if (b.kind == SlimAggKind::kSumInt64) {
+              int64_t tot = st.int_totals[a];
+              int64_t cnt = 0;
+              const auto add_int = [&](int64_t v) -> bool {
+                int64_t next = 0;
+                if (__builtin_add_overflow(tot, v, &next)) {
+                  st.err = StatusError(StatusCode::kIsInfinity,
+                                       "integer overflow in SUM");
+                  return false;
+                }
+                tot = next;
+                ++cnt;
+                return true;
+              };
               if (!col.has_null) {
                 if (all_pass) {
                   for (uint32_t r = 0; r < m; ++r) {
-                    const double v = col.Double(r);
-                    add_sample(v);
-                    saw_inf |= static_cast<uint8_t>(std::isinf(v));
-                  }
-                } else {
-                  for (uint32_t idx = 0; idx < m; ++idx) {
-                    const double v = col.Double(sel_ptr[idx]);
-                    add_sample(v);
-                    saw_inf |= static_cast<uint8_t>(std::isinf(v));
-                  }
-                }
-                cnt = static_cast<int64_t>(m);
-              } else {
-                if (all_pass) {
-                  for (uint32_t r = 0; r < m; ++r) {
-                    if (!col.IsNull(r)) {
-                      const double v = col.Double(r);
-                      add_sample(v);
-                      saw_inf |= static_cast<uint8_t>(std::isinf(v));
-                      ++cnt;
+                    if (!add_int(col.Int(r))) {
+                      return;
                     }
                   }
                 } else {
                   for (uint32_t idx = 0; idx < m; ++idx) {
-                    const uint32_t r = sel_ptr[idx];
-                    if (!col.IsNull(r)) {
-                      const double v = col.Double(r);
-                      add_sample(v);
-                      saw_inf |= static_cast<uint8_t>(std::isinf(v));
-                      ++cnt;
+                    if (!add_int(col.Int(sel_ptr[idx]))) {
+                      return;
                     }
                   }
                 }
-              }
-            } else {
-              if (!col.has_null) {
-                if (all_pass) {
-                  for (uint32_t r = 0; r < m; ++r) {
-                    add_sample(static_cast<double>(col.Int(r)));
-                  }
-                } else {
-                  for (uint32_t idx = 0; idx < m; ++idx) {
-                    add_sample(static_cast<double>(col.Int(sel_ptr[idx])));
-                  }
-                }
-                cnt = static_cast<int64_t>(m);
-              } else {
-                if (all_pass) {
-                  for (uint32_t r = 0; r < m; ++r) {
-                    if (!col.IsNull(r)) {
-                      add_sample(static_cast<double>(col.Int(r)));
-                      ++cnt;
-                    }
-                  }
-                } else {
-                  for (uint32_t idx = 0; idx < m; ++idx) {
-                    const uint32_t r = sel_ptr[idx];
-                    if (!col.IsNull(r)) {
-                      add_sample(static_cast<double>(col.Int(r)));
-                      ++cnt;
-                    }
-                  }
-                }
-              }
-            }
-            if (use_compensated_double) {
-              NeumaierAdd(st.double_totals[a], st.double_comps[a], sum);
-              if (std::isfinite(st.double_totals[a])) {
-                NeumaierAdd(st.double_totals[a], st.double_comps[a], comp);
-              }
-            } else {
-              st.double_totals[a] += sum;
-            }
-            st.counts[a] += cnt;
-            if (b.kind == SlimAggKind::kSumDouble) {
-              st.flags[a] |= saw_inf;
-            }
-            st.updates += static_cast<size_t>(cnt);
-            continue;
-          }
-          if (b.kind == SlimAggKind::kSumInt64) {
-            int64_t tot = st.int_totals[a];
-            int64_t cnt = 0;
-            const auto add_int = [&](int64_t v) -> bool {
-              int64_t next = 0;
-              if (__builtin_add_overflow(tot, v, &next)) {
-                st.err = StatusError(StatusCode::kIsInfinity,
-                                     "integer overflow in SUM");
-                return false;
-              }
-              tot = next;
-              ++cnt;
-              return true;
-            };
-            if (!col.has_null) {
-              if (all_pass) {
+              } else if (all_pass) {
                 for (uint32_t r = 0; r < m; ++r) {
-                  if (!add_int(col.Int(r))) {
+                  if (!col.IsNull(r) && !add_int(col.Int(r))) {
                     return;
                   }
                 }
               } else {
                 for (uint32_t idx = 0; idx < m; ++idx) {
-                  if (!add_int(col.Int(sel_ptr[idx]))) {
+                  const uint32_t r = sel_ptr[idx];
+                  if (!col.IsNull(r) && !add_int(col.Int(r))) {
                     return;
                   }
                 }
               }
-            } else if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                if (!col.IsNull(r) && !add_int(col.Int(r))) {
-                  return;
-                }
-              }
-            } else {
-              for (uint32_t idx = 0; idx < m; ++idx) {
-                const uint32_t r = sel_ptr[idx];
-                if (!col.IsNull(r) && !add_int(col.Int(r))) {
-                  return;
-                }
-              }
+              st.int_totals[a] = tot;
+              st.counts[a] += cnt;
+              st.updates += static_cast<size_t>(cnt);
+              continue;
             }
-            st.int_totals[a] = tot;
-            st.counts[a] += cnt;
-            st.updates += static_cast<size_t>(cnt);
-            continue;
-          }
-          if (b.kind == SlimAggKind::kCountDistinctInt64 ||
-              b.kind == SlimAggKind::kCountDistinctDouble) {
-            if (!st.distinct_maps[a]) {
-              st.distinct_maps[a] = std::make_unique<FlatIntKeyMap<uint8_t>>();
-              st.distinct_maps[a]->Reserve(std::min<size_t>(
-                  16384, std::max<size_t>(256, store.total_rows / 64)));
-            }
-            auto& dmap = *st.distinct_maps[a];
-            int64_t cnt = 0;
-            const bool is_dbl = (b.kind == SlimAggKind::kCountDistinctDouble);
-            const auto ins = [&](uint32_t r) {
-              const int64_t raw =
-                  is_dbl ? CanonicalDistinctDoubleBits(col.Double(r))
-                         : col.Int(r);
-              bool inserted = false;
-              uint8_t* slot = dmap.TryEmplace(raw, &inserted);
-              if (inserted) {
-                *slot = 1;
+            if (b.kind == SlimAggKind::kCountDistinctInt64 ||
+                b.kind == SlimAggKind::kCountDistinctDouble) {
+              if (!st.distinct_maps[a]) {
+                st.distinct_maps[a] =
+                    std::make_unique<FlatIntKeyMap<uint8_t>>();
+                st.distinct_maps[a]->Reserve(std::min<size_t>(
+                    16384, std::max<size_t>(256, store.total_rows / 64)));
               }
-              ++cnt;
-            };
-            if (!col.has_null) {
-              if (all_pass) {
+              auto& dmap = *st.distinct_maps[a];
+              int64_t cnt = 0;
+              const bool is_dbl = (b.kind == SlimAggKind::kCountDistinctDouble);
+              const auto ins = [&](uint32_t r) {
+                const int64_t raw =
+                    is_dbl ? CanonicalDistinctDoubleBits(col.Double(r))
+                           : col.Int(r);
+                bool inserted = false;
+                uint8_t* slot = dmap.TryEmplace(raw, &inserted);
+                if (inserted) {
+                  *slot = 1;
+                }
+                ++cnt;
+              };
+              if (!col.has_null) {
+                if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    ins(r);
+                  }
+                } else {
+                  for (uint32_t idx = 0; idx < m; ++idx) {
+                    ins(sel_ptr[idx]);
+                  }
+                }
+              } else if (all_pass) {
                 for (uint32_t r = 0; r < m; ++r) {
-                  ins(r);
+                  if (!col.IsNull(r)) {
+                    ins(r);
+                  }
                 }
               } else {
                 for (uint32_t idx = 0; idx < m; ++idx) {
-                  ins(sel_ptr[idx]);
+                  const uint32_t r = sel_ptr[idx];
+                  if (!col.IsNull(r)) {
+                    ins(r);
+                  }
                 }
               }
-            } else if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                if (!col.IsNull(r)) {
-                  ins(r);
-                }
-              }
-            } else {
-              for (uint32_t idx = 0; idx < m; ++idx) {
-                const uint32_t r = sel_ptr[idx];
-                if (!col.IsNull(r)) {
-                  ins(r);
-                }
-              }
+              st.updates += static_cast<size_t>(cnt);
+              continue;
             }
-            st.updates += static_cast<size_t>(cnt);
-            continue;
-          }
-          if (b.kind == SlimAggKind::kMinInt64 ||
-              b.kind == SlimAggKind::kMaxInt64 ||
-              b.kind == SlimAggKind::kMinDate ||
-              b.kind == SlimAggKind::kMaxDate) {
-            const bool is_min = (b.kind == SlimAggKind::kMinInt64 ||
-                                 b.kind == SlimAggKind::kMinDate);
+            if (b.kind == SlimAggKind::kMinInt64 ||
+                b.kind == SlimAggKind::kMaxInt64 ||
+                b.kind == SlimAggKind::kMinDate ||
+                b.kind == SlimAggKind::kMaxDate) {
+              const bool is_min = (b.kind == SlimAggKind::kMinInt64 ||
+                                   b.kind == SlimAggKind::kMinDate);
+              // Lean proof:
+              // lean/TinylambOpt/ResearchProofs/AnalyticalOperators/DictionarySlicesAndExtrema.lean
+              //   (sound_DominatedColumn).
+              // A block whose non-NULL range cannot improve the current
+              // extremum is skipped regardless of which rows survived the
+              // filter.
+              if (!coalesce && st.counts[a] > 0) {
+                const LSTableColumnBlock& raw_col = blk.columns[*b.full_col];
+                if (raw_col.has_min_max && !raw_col.is_unsigned) {
+                  if (is_min ? (raw_col.min_int >= st.int_totals[a])
+                             : (raw_col.max_int <= st.int_totals[a])) {
+                    continue;
+                  }
+                }
+              }
+              int64_t best = st.int_totals[a];
+              int64_t cnt = st.counts[a];
+              int64_t added = 0;
+              const auto upd = [&](int64_t v) {
+                if (cnt == 0 || (is_min ? v < best : best < v)) {
+                  best = v;
+                }
+                ++cnt;
+                ++added;
+              };
+              if (!col.has_null) {
+                if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    upd(col.Int(r));
+                  }
+                } else {
+                  for (uint32_t idx = 0; idx < m; ++idx) {
+                    upd(col.Int(sel_ptr[idx]));
+                  }
+                }
+              } else if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  if (!col.IsNull(r)) {
+                    upd(col.Int(r));
+                  }
+                }
+              } else {
+                for (uint32_t idx = 0; idx < m; ++idx) {
+                  const uint32_t r = sel_ptr[idx];
+                  if (!col.IsNull(r)) {
+                    upd(col.Int(r));
+                  }
+                }
+              }
+              st.int_totals[a] = best;
+              st.counts[a] = cnt;
+              st.updates += static_cast<size_t>(added);
+              continue;
+            }
+            // kMinDouble / kMaxDouble
+            const bool is_min = (b.kind == SlimAggKind::kMinDouble);
             // Lean proof:
             // lean/TinylambOpt/ResearchProofs/AnalyticalOperators/DictionarySlicesAndExtrema.lean
             //   (sound_DominatedColumn).
-            // A block whose non-NULL range cannot improve the current extremum
-            // is skipped regardless of which rows survived the filter.
-            if (!coalesce && st.counts[a] > 0) {
+            if (!coalesce && st.counts[a] > 0 && (st.flags[a] & 1) == 0 &&
+                !std::isnan(st.double_totals[a]) &&
+                st.double_totals[a] != 0.0) {
               const LSTableColumnBlock& raw_col = blk.columns[*b.full_col];
-              if (raw_col.has_min_max && !raw_col.is_unsigned) {
-                if (is_min ? (raw_col.min_int >= st.int_totals[a])
-                           : (raw_col.max_int <= st.int_totals[a])) {
+              if (raw_col.has_double_min_max && !raw_col.has_nan) {
+                const double bound =
+                    is_min ? raw_col.min_double : raw_col.max_double;
+                if (bound != 0.0 && (is_min ? (bound >= st.double_totals[a])
+                                            : (bound <= st.double_totals[a]))) {
                   continue;
                 }
               }
             }
-            int64_t best = st.int_totals[a];
+            double best = st.double_totals[a];
             int64_t cnt = st.counts[a];
+            uint8_t flags = st.flags[a];
             int64_t added = 0;
-            const auto upd = [&](int64_t v) {
-              if (cnt == 0 || (is_min ? v < best : best < v)) {
+            const auto upd = [&](double v) {
+              if (std::isnan(v)) {
+                flags |= 1;
+              } else if (cnt == 0 || (is_min ? v < best : best < v)) {
                 best = v;
               }
               ++cnt;
@@ -3738,299 +3873,242 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             if (!col.has_null) {
               if (all_pass) {
                 for (uint32_t r = 0; r < m; ++r) {
-                  upd(col.Int(r));
+                  upd(col.Double(r));
                 }
               } else {
                 for (uint32_t idx = 0; idx < m; ++idx) {
-                  upd(col.Int(sel_ptr[idx]));
+                  upd(col.Double(sel_ptr[idx]));
                 }
               }
             } else if (all_pass) {
               for (uint32_t r = 0; r < m; ++r) {
                 if (!col.IsNull(r)) {
-                  upd(col.Int(r));
+                  upd(col.Double(r));
                 }
               }
             } else {
               for (uint32_t idx = 0; idx < m; ++idx) {
                 const uint32_t r = sel_ptr[idx];
                 if (!col.IsNull(r)) {
-                  upd(col.Int(r));
+                  upd(col.Double(r));
                 }
               }
             }
-            st.int_totals[a] = best;
+            st.double_totals[a] = best;
             st.counts[a] = cnt;
+            st.flags[a] = flags;
             st.updates += static_cast<size_t>(added);
             continue;
           }
-          // kMinDouble / kMaxDouble
-          const bool is_min = (b.kind == SlimAggKind::kMinDouble);
-          // Lean proof:
-          // lean/TinylambOpt/ResearchProofs/AnalyticalOperators/DictionarySlicesAndExtrema.lean
-          //   (sound_DominatedColumn).
-          if (!coalesce && st.counts[a] > 0 && (st.flags[a] & 1) == 0 &&
-              !std::isnan(st.double_totals[a]) && st.double_totals[a] != 0.0) {
-            const LSTableColumnBlock& raw_col = blk.columns[*b.full_col];
-            if (raw_col.has_double_min_max && !raw_col.has_nan) {
-              const double bound =
-                  is_min ? raw_col.min_double : raw_col.max_double;
-              if (bound != 0.0 && (is_min ? (bound >= st.double_totals[a])
-                                          : (bound <= st.double_totals[a]))) {
+
+          if (b.double_expr != nullptr) {
+            const TypedDoubleExprInput& de = *b.double_expr;
+            double sum_or_best = st.double_totals[a];
+            double sum_comp = use_compensated_double ? st.double_comps[a] : 0.0;
+            int64_t cnt = st.counts[a];
+            uint8_t flags = st.flags[a];
+            int64_t added = 0;
+            // Recognized non-null arithmetic needs no per-row shape or NULL
+            // dispatch. Preserve operation order and SUM's infinity tracking.
+            if (b.kind == SlimAggKind::kSumDouble ||
+                b.kind == SlimAggKind::kAvgDouble) {
+              const auto fold = [&](auto evaluate) {
+                const auto run = [&]<bool selected, bool track_infinity>() {
+                  bool infinite = false;
+                  for (uint32_t i = 0; i < m; ++i) {
+                    const uint32_t row = selected ? sel_ptr[i] : i;
+                    const double value = evaluate(row);
+                    if (use_compensated_double) {
+                      NeumaierAdd(sum_or_best, sum_comp, value);
+                    } else {
+                      sum_or_best += value;
+                    }
+                    if constexpr (track_infinity) infinite |= std::isinf(value);
+                  }
+                  if (infinite) flags |= 1;
+                };
+                if (all_pass) {
+                  if (b.kind == SlimAggKind::kSumDouble)
+                    run.template operator()<false, true>();
+                  else
+                    run.template operator()<false, false>();
+                } else {
+                  if (b.kind == SlimAggKind::kSumDouble)
+                    run.template operator()<true, true>();
+                  else
+                    run.template operator()<true, false>();
+                }
+              };
+              bool folded = false;
+              if (de.shape != TypedDoubleExprInput::Shape::kGeneric) {
+                const auto& x = ws.cols[proj_to_full[de.col0]];
+                if (!x.has_null &&
+                    de.shape == TypedDoubleExprInput::Shape::kSingleDoubleCol) {
+                  fold([&](uint32_t row) { return x.Double(row); });
+                  folded = true;
+                } else if (!x.has_null) {
+                  const auto& y = ws.cols[proj_to_full[de.col1]];
+                  if (!y.has_null &&
+                      de.shape ==
+                          TypedDoubleExprInput::Shape::kMulTwoDoubleCols) {
+                    fold([&](uint32_t row) {
+                      return x.Double(row) * y.Double(row);
+                    });
+                    folded = true;
+                  } else if (!y.has_null && de.shape ==
+                                                TypedDoubleExprInput::Shape::
+                                                    kMulConstMinusCol) {
+                    fold([&](uint32_t row) {
+                      return x.Double(row) * (de.k0 - y.Double(row));
+                    });
+                    folded = true;
+                  } else if (!y.has_null &&
+                             de.shape == TypedDoubleExprInput::Shape::
+                                             kMulConstMinusColMulConstPlusCol) {
+                    const auto& z = ws.cols[proj_to_full[de.col2]];
+                    if (!z.has_null) {
+                      fold([&](uint32_t row) {
+                        return x.Double(row) * (de.k0 - y.Double(row)) *
+                               (de.k1 + z.Double(row));
+                      });
+                      folded = true;
+                    }
+                  }
+                }
+              }
+              if (folded) {
+                st.double_totals[a] = sum_or_best;
+                if (use_compensated_double) {
+                  st.double_comps[a] = sum_comp;
+                }
+                st.counts[a] = cnt + m;
+                st.flags[a] = flags;
+                st.updates += m;
                 continue;
               }
             }
-          }
-          double best = st.double_totals[a];
-          int64_t cnt = st.counts[a];
-          uint8_t flags = st.flags[a];
-          int64_t added = 0;
-          const auto upd = [&](double v) {
-            if (std::isnan(v)) {
-              flags |= 1;
-            } else if (cnt == 0 || (is_min ? v < best : best < v)) {
-              best = v;
-            }
-            ++cnt;
-            ++added;
-          };
-          if (!col.has_null) {
+            const auto handle_val = [&](double v) {
+              if (b.kind == SlimAggKind::kCount) {
+                ++cnt;
+                ++added;
+                return;
+              }
+              if (b.kind == SlimAggKind::kSumDouble ||
+                  b.kind == SlimAggKind::kAvgDouble) {
+                if (use_compensated_double) {
+                  NeumaierAdd(sum_or_best, sum_comp, v);
+                } else {
+                  sum_or_best += v;
+                }
+                if (b.kind == SlimAggKind::kSumDouble && std::isinf(v)) {
+                  flags |= 1;
+                }
+              } else {
+                const bool is_min = (b.kind == SlimAggKind::kMinDouble);
+                if (std::isnan(v)) {
+                  flags |= 1;
+                } else if (cnt == 0 ||
+                           (is_min ? v < sum_or_best : sum_or_best < v)) {
+                  sum_or_best = v;
+                }
+              }
+              ++cnt;
+              ++added;
+            };
             if (all_pass) {
               for (uint32_t r = 0; r < m; ++r) {
-                upd(col.Double(r));
+                double v = 0.0;
+                if (EvalDirectDoubleExpr(de, proj_to_full, ws.cols, r, &v)) {
+                  handle_val(v);
+                }
               }
             } else {
               for (uint32_t idx = 0; idx < m; ++idx) {
-                upd(col.Double(sel_ptr[idx]));
+                double v = 0.0;
+                if (EvalDirectDoubleExpr(de, proj_to_full, ws.cols,
+                                         sel_ptr[idx], &v)) {
+                  handle_val(v);
+                }
               }
             }
-          } else if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              if (!col.IsNull(r)) {
-                upd(col.Double(r));
-              }
+            st.double_totals[a] = sum_or_best;
+            if (use_compensated_double) {
+              st.double_comps[a] = sum_comp;
             }
-          } else {
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              const uint32_t r = sel_ptr[idx];
-              if (!col.IsNull(r)) {
-                upd(col.Double(r));
-              }
-            }
+            st.counts[a] = cnt;
+            st.flags[a] = flags;
+            st.updates += static_cast<size_t>(added);
+            continue;
           }
-          st.double_totals[a] = best;
-          st.counts[a] = cnt;
-          st.flags[a] = flags;
-          st.updates += static_cast<size_t>(added);
-          continue;
-        }
 
-        if (b.double_expr != nullptr) {
-          const TypedDoubleExprInput& de = *b.double_expr;
-          double sum_or_best = st.double_totals[a];
-          double sum_comp = use_compensated_double ? st.double_comps[a] : 0.0;
+          const TypedIntExprInput& ie = *b.int_expr;
           int64_t cnt = st.counts[a];
-          uint8_t flags = st.flags[a];
+          int64_t itot = st.int_totals[a];
+          double dtot = st.double_totals[a];
+          double dcomp = use_compensated_double ? st.double_comps[a] : 0.0;
           int64_t added = 0;
-          // Recognized non-null arithmetic needs no per-row shape or NULL
-          // dispatch. Preserve operation order and SUM's infinity tracking.
-          if (b.kind == SlimAggKind::kSumDouble ||
-              b.kind == SlimAggKind::kAvgDouble) {
-            const auto fold = [&](auto evaluate) {
-              const auto run = [&]<bool selected, bool track_infinity>() {
-                bool infinite = false;
-                for (uint32_t i = 0; i < m; ++i) {
-                  const uint32_t row = selected ? sel_ptr[i] : i;
-                  const double value = evaluate(row);
-                  if (use_compensated_double) {
-                    NeumaierAdd(sum_or_best, sum_comp, value);
-                  } else {
-                    sum_or_best += value;
-                  }
-                  if constexpr (track_infinity) infinite |= std::isinf(value);
-                }
-                if (infinite) flags |= 1;
-              };
-              if (all_pass) {
-                if (b.kind == SlimAggKind::kSumDouble)
-                  run.template operator()<false, true>();
-                else
-                  run.template operator()<false, false>();
-              } else {
-                if (b.kind == SlimAggKind::kSumDouble)
-                  run.template operator()<true, true>();
-                else
-                  run.template operator()<true, false>();
-              }
-            };
-            bool folded = false;
-            if (de.shape != TypedDoubleExprInput::Shape::kGeneric) {
-              const auto& x = ws.cols[proj_to_full[de.col0]];
-              if (!x.has_null &&
-                  de.shape == TypedDoubleExprInput::Shape::kSingleDoubleCol) {
-                fold([&](uint32_t row) { return x.Double(row); });
-                folded = true;
-              } else if (!x.has_null) {
-                const auto& y = ws.cols[proj_to_full[de.col1]];
-                if (!y.has_null &&
-                    de.shape ==
-                        TypedDoubleExprInput::Shape::kMulTwoDoubleCols) {
-                  fold([&](uint32_t row) {
-                    return x.Double(row) * y.Double(row);
-                  });
-                  folded = true;
-                } else if (!y.has_null &&
-                           de.shape ==
-                               TypedDoubleExprInput::Shape::kMulConstMinusCol) {
-                  fold([&](uint32_t row) {
-                    return x.Double(row) * (de.k0 - y.Double(row));
-                  });
-                  folded = true;
-                } else if (!y.has_null &&
-                           de.shape == TypedDoubleExprInput::Shape::
-                                           kMulConstMinusColMulConstPlusCol) {
-                  const auto& z = ws.cols[proj_to_full[de.col2]];
-                  if (!z.has_null) {
-                    fold([&](uint32_t row) {
-                      return x.Double(row) * (de.k0 - y.Double(row)) *
-                             (de.k1 + z.Double(row));
-                    });
-                    folded = true;
-                  }
-                }
-              }
-            }
-            if (folded) {
-              st.double_totals[a] = sum_or_best;
-              if (use_compensated_double) {
-                st.double_comps[a] = sum_comp;
-              }
-              st.counts[a] = cnt + m;
-              st.flags[a] = flags;
-              st.updates += m;
-              continue;
-            }
-          }
-          const auto handle_val = [&](double v) {
+          const auto handle_ival = [&](int64_t v) -> bool {
             if (b.kind == SlimAggKind::kCount) {
               ++cnt;
-              ++added;
-              return;
-            }
-            if (b.kind == SlimAggKind::kSumDouble ||
-                b.kind == SlimAggKind::kAvgDouble) {
+            } else if (b.kind == SlimAggKind::kSumInt64) {
+              int64_t next = 0;
+              if (__builtin_add_overflow(itot, v, &next)) {
+                st.err = StatusError(StatusCode::kIsInfinity,
+                                     "integer overflow in SUM");
+                return false;
+              }
+              itot = next;
+              ++cnt;
+            } else if (b.kind == SlimAggKind::kAvgDouble) {
               if (use_compensated_double) {
-                NeumaierAdd(sum_or_best, sum_comp, v);
+                NeumaierAdd(dtot, dcomp, static_cast<double>(v));
               } else {
-                sum_or_best += v;
+                dtot += static_cast<double>(v);
               }
-              if (b.kind == SlimAggKind::kSumDouble && std::isinf(v)) {
-                flags |= 1;
-              }
+              ++cnt;
             } else {
-              const bool is_min = (b.kind == SlimAggKind::kMinDouble);
-              if (std::isnan(v)) {
-                flags |= 1;
-              } else if (cnt == 0 ||
-                         (is_min ? v < sum_or_best : sum_or_best < v)) {
-                sum_or_best = v;
+              const bool is_min = (b.kind == SlimAggKind::kMinInt64);
+              if (cnt == 0 || (is_min ? v < itot : itot < v)) {
+                itot = v;
               }
+              ++cnt;
             }
-            ++cnt;
             ++added;
+            return true;
           };
           if (all_pass) {
             for (uint32_t r = 0; r < m; ++r) {
-              double v = 0.0;
-              if (EvalDirectDoubleExpr(de, proj_to_full, ws.cols, r, &v)) {
-                handle_val(v);
+              int64_t v = 0;
+              if (EvalDirectIntExpr(ie, proj_to_full, ws.cols, r, &v,
+                                    &st.err)) {
+                if (!handle_ival(v)) {
+                  return;
+                }
+              } else if (!st.err.ok()) {
+                return;
               }
             }
           } else {
             for (uint32_t idx = 0; idx < m; ++idx) {
-              double v = 0.0;
-              if (EvalDirectDoubleExpr(de, proj_to_full, ws.cols, sel_ptr[idx],
-                                       &v)) {
-                handle_val(v);
+              int64_t v = 0;
+              if (EvalDirectIntExpr(ie, proj_to_full, ws.cols, sel_ptr[idx], &v,
+                                    &st.err)) {
+                if (!handle_ival(v)) {
+                  return;
+                }
+              } else if (!st.err.ok()) {
+                return;
               }
             }
-          }
-          st.double_totals[a] = sum_or_best;
-          if (use_compensated_double) {
-            st.double_comps[a] = sum_comp;
           }
           st.counts[a] = cnt;
-          st.flags[a] = flags;
+          st.int_totals[a] = itot;
+          st.double_totals[a] = dtot;
+          if (use_compensated_double) {
+            st.double_comps[a] = dcomp;
+          }
           st.updates += static_cast<size_t>(added);
-          continue;
         }
-
-        const TypedIntExprInput& ie = *b.int_expr;
-        int64_t cnt = st.counts[a];
-        int64_t itot = st.int_totals[a];
-        double dtot = st.double_totals[a];
-        double dcomp = use_compensated_double ? st.double_comps[a] : 0.0;
-        int64_t added = 0;
-        const auto handle_ival = [&](int64_t v) -> bool {
-          if (b.kind == SlimAggKind::kCount) {
-            ++cnt;
-          } else if (b.kind == SlimAggKind::kSumInt64) {
-            int64_t next = 0;
-            if (__builtin_add_overflow(itot, v, &next)) {
-              st.err = StatusError(StatusCode::kIsInfinity,
-                                   "integer overflow in SUM");
-              return false;
-            }
-            itot = next;
-            ++cnt;
-          } else if (b.kind == SlimAggKind::kAvgDouble) {
-            if (use_compensated_double) {
-              NeumaierAdd(dtot, dcomp, static_cast<double>(v));
-            } else {
-              dtot += static_cast<double>(v);
-            }
-            ++cnt;
-          } else {
-            const bool is_min = (b.kind == SlimAggKind::kMinInt64);
-            if (cnt == 0 || (is_min ? v < itot : itot < v)) {
-              itot = v;
-            }
-            ++cnt;
-          }
-          ++added;
-          return true;
-        };
-        if (all_pass) {
-          for (uint32_t r = 0; r < m; ++r) {
-            int64_t v = 0;
-            if (EvalDirectIntExpr(ie, proj_to_full, ws.cols, r, &v, &st.err)) {
-              if (!handle_ival(v)) {
-                return;
-              }
-            } else if (!st.err.ok()) {
-              return;
-            }
-          }
-        } else {
-          for (uint32_t idx = 0; idx < m; ++idx) {
-            int64_t v = 0;
-            if (EvalDirectIntExpr(ie, proj_to_full, ws.cols, sel_ptr[idx], &v,
-                                  &st.err)) {
-              if (!handle_ival(v)) {
-                return;
-              }
-            } else if (!st.err.ok()) {
-              return;
-            }
-          }
-        }
-        st.counts[a] = cnt;
-        st.int_totals[a] = itot;
-        st.double_totals[a] = dtot;
-        if (use_compensated_double) {
-          st.double_comps[a] = dcomp;
-        }
-        st.updates += static_cast<size_t>(added);
       }
     }
   }));
@@ -4341,8 +4419,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
 
   const size_t nblocks = store.blocks.size();
   const size_t naggs = bindings.size();
-  size_t workers_used =
-      std::max<size_t>(1, std::min(worker_count, std::max<size_t>(1, nblocks)));
+  const size_t row_scaled_workers_b =
+      std::max<size_t>(1, (store.total_rows + 4095) / 4096);
+  size_t workers_used = std::max<size_t>(
+      1, std::min<size_t>({worker_count, std::max<size_t>(1, nblocks),
+                           row_scaled_workers_b}));
   if (nkeys == 2 && total_slots > 32768) {
     workers_used = std::max<size_t>(
         1, std::min<size_t>(workers_used, (size_t{4} * 262144) / total_slots));
@@ -4506,73 +4587,108 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     }
   }
 
+  const size_t bounded_morsel_blks =
+      std::clamp<size_t>(nblocks / std::max<size_t>(1, workers_used * 8), 1, 4);
+  alignas(64) std::atomic<size_t> next_bounded_blk{0};
+
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
     BoundedWorkerState& st = states[w];
     CompiledLSTableBlockFilter::Scratch ws;
-    filter.InitScratch(store.column_has_null.size(), &ws);
+    bool ws_init = false;
     std::vector<uint32_t> sel;
     std::vector<uint32_t> row_gidx;
-    const size_t blk_begin = (nblocks * w) / workers_used;
-    const size_t blk_end = (nblocks * (w + 1)) / workers_used;
 
-    for (size_t bi = blk_begin; bi < blk_end; ++bi) {
-      const auto& blk = store.blocks[bi];
-      st.scanned_rows += blk.row_count;
-      bool all_pass = false;
-      const uint32_t m =
-          filter.FilterBlock(blk, always_bind_cols, &ws, &all_pass, &sel);
-      if (m == 0) {
-        continue;
+    for (;;) {
+      const size_t blk_begin = next_bounded_blk.fetch_add(
+          bounded_morsel_blks, std::memory_order_relaxed);
+      if (blk_begin >= nblocks) {
+        break;
       }
-      if (use_compact_epoch) {
-        if (!st.epoch_active) {
-          DirectCompactEpochBuffer& eb = *st.epoch_buf;
-          if (eb.slots.size() < total_slots ||
-              eb.epoch == std::numeric_limits<uint32_t>::max()) {
-            eb.slots.assign(total_slots, DirectCompactEpochSlot{});
-            eb.epoch = 1;
-          } else {
-            ++eb.epoch;
-          }
-          st.epoch_active = true;
+      const size_t blk_end = std::min(nblocks, blk_begin + bounded_morsel_blks);
+      if (!ws_init) {
+        filter.InitScratch(store.column_has_null.size(), &ws);
+        ws_init = true;
+      }
+      for (size_t bi = blk_begin; bi < blk_end; ++bi) {
+        const auto& blk = store.blocks[bi];
+        st.scanned_rows += blk.row_count;
+        bool all_pass = false;
+        const uint32_t m =
+            filter.FilterBlock(blk, always_bind_cols, &ws, &all_pass, &sel);
+        if (m == 0) {
+          continue;
         }
-        st.matching_rows += m;
-        const uint32_t* sel_ptr = sel.data();
-        const DirectBlockCol& kcol0 = ws.cols[key_full0];
-        const DirectBlockCol& kcol1 = ws.cols[key_full1];
-        const int64_t* __restrict__ keys0 = kcol0.cells;
-        const int64_t* __restrict__ keys1 = kcol1.cells;
-        DirectCompactEpochSlot* __restrict__ eslots =
-            st.epoch_buf->slots.data();
-        const uint32_t ep = st.epoch_buf->epoch;
-        if (bindings[0].is_count_star) {
-          if (!kcol0.has_null && !kcol1.has_null) {
-            if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                const size_t gi =
-                    ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0)) *
-                      s1) +
-                     static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                         static_cast<uint64_t>(key_min1)));
-                DirectCompactEpochSlot& slot = eslots[gi];
-                if (slot.stamp != ep) {
-                  slot.stamp = ep;
-                  slot.count = 1;
-                } else {
-                  ++slot.count;
+        if (use_compact_epoch) {
+          if (!st.epoch_active) {
+            DirectCompactEpochBuffer& eb = *st.epoch_buf;
+            if (eb.slots.size() < total_slots ||
+                eb.epoch == std::numeric_limits<uint32_t>::max()) {
+              eb.slots.assign(total_slots, DirectCompactEpochSlot{});
+              eb.epoch = 1;
+            } else {
+              ++eb.epoch;
+            }
+            st.epoch_active = true;
+          }
+          st.matching_rows += m;
+          const uint32_t* sel_ptr = sel.data();
+          const DirectBlockCol& kcol0 = ws.cols[key_full0];
+          const DirectBlockCol& kcol1 = ws.cols[key_full1];
+          const int64_t* __restrict__ keys0 = kcol0.cells;
+          const int64_t* __restrict__ keys1 = kcol1.cells;
+          DirectCompactEpochSlot* __restrict__ eslots =
+              st.epoch_buf->slots.data();
+          const uint32_t ep = st.epoch_buf->epoch;
+          if (bindings[0].is_count_star) {
+            if (!kcol0.has_null && !kcol1.has_null) {
+              if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  const size_t gi =
+                      ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0)) *
+                        s1) +
+                       static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                           static_cast<uint64_t>(key_min1)));
+                  DirectCompactEpochSlot& slot = eslots[gi];
+                  if (slot.stamp != ep) {
+                    slot.stamp = ep;
+                    slot.count = 1;
+                  } else {
+                    ++slot.count;
+                  }
+                }
+              } else {
+                for (uint32_t idx = 0; idx < m; ++idx) {
+                  const uint32_t r = sel_ptr[idx];
+                  const size_t gi =
+                      ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0)) *
+                        s1) +
+                       static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                           static_cast<uint64_t>(key_min1)));
+                  DirectCompactEpochSlot& slot = eslots[gi];
+                  if (slot.stamp != ep) {
+                    slot.stamp = ep;
+                    slot.count = 1;
+                  } else {
+                    ++slot.count;
+                  }
                 }
               }
             } else {
               for (uint32_t idx = 0; idx < m; ++idx) {
-                const uint32_t r = sel_ptr[idx];
-                const size_t gi =
-                    ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0)) *
-                      s1) +
-                     static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                         static_cast<uint64_t>(key_min1)));
-                DirectCompactEpochSlot& slot = eslots[gi];
+                const uint32_t r = all_pass ? idx : sel_ptr[idx];
+                const size_t i0 =
+                    kcol0.IsNull(r)
+                        ? span0
+                        : static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                              static_cast<uint64_t>(key_min0));
+                const size_t i1 =
+                    kcol1.IsNull(r)
+                        ? span1
+                        : static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                              static_cast<uint64_t>(key_min1));
+                DirectCompactEpochSlot& slot = eslots[(i0 * s1) + i1];
                 if (slot.stamp != ep) {
                   slot.stamp = ep;
                   slot.count = 1;
@@ -4581,7 +4697,75 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                 }
               }
             }
+            st.updates += m;
+            continue;
+          }
+          const DirectBlockCol& vcol = ws.cols[*bindings[0].full_col];
+          const bool is_int_v = (bindings[0].col_type == ValueType::kInt64);
+          if (!kcol0.has_null && !kcol1.has_null && !vcol.has_null) {
+            if (is_int_v) {
+              const int64_t* __restrict__ vals = vcol.cells;
+              if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  const size_t gi =
+                      ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0)) *
+                        s1) +
+                       static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                           static_cast<uint64_t>(key_min1)));
+                  DirectCompactEpochSlot& slot = eslots[gi];
+                  if (slot.stamp != ep) {
+                    slot.stamp = ep;
+                    slot.count = 1;
+                    slot.sum = static_cast<double>(vals[r]);
+                  } else {
+                    ++slot.count;
+                    slot.sum += static_cast<double>(vals[r]);
+                  }
+                }
+              } else {
+                for (uint32_t idx = 0; idx < m; ++idx) {
+                  const uint32_t r = sel_ptr[idx];
+                  const size_t gi =
+                      ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0)) *
+                        s1) +
+                       static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                           static_cast<uint64_t>(key_min1)));
+                  DirectCompactEpochSlot& slot = eslots[gi];
+                  if (slot.stamp != ep) {
+                    slot.stamp = ep;
+                    slot.count = 1;
+                    slot.sum = static_cast<double>(vals[r]);
+                  } else {
+                    ++slot.count;
+                    slot.sum += static_cast<double>(vals[r]);
+                  }
+                }
+              }
+            } else {
+              for (uint32_t idx = 0; idx < m; ++idx) {
+                const uint32_t r = all_pass ? idx : sel_ptr[idx];
+                const size_t gi =
+                    ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                          static_cast<uint64_t>(key_min0)) *
+                      s1) +
+                     static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                         static_cast<uint64_t>(key_min1)));
+                DirectCompactEpochSlot& slot = eslots[gi];
+                if (slot.stamp != ep) {
+                  slot.stamp = ep;
+                  slot.count = 1;
+                  slot.sum = vcol.Double(r);
+                } else {
+                  ++slot.count;
+                  slot.sum += vcol.Double(r);
+                }
+              }
+            }
+            st.updates += m;
           } else {
+            size_t upd = 0;
             for (uint32_t idx = 0; idx < m; ++idx) {
               const uint32_t r = all_pass ? idx : sel_ptr[idx];
               const size_t i0 =
@@ -4597,471 +4781,322 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
               DirectCompactEpochSlot& slot = eslots[(i0 * s1) + i1];
               if (slot.stamp != ep) {
                 slot.stamp = ep;
-                slot.count = 1;
-              } else {
+                slot.count = 0;
+                slot.sum = 0.0;
+              }
+              if (!vcol.IsNull(r)) {
                 ++slot.count;
+                slot.sum += is_int_v ? static_cast<double>(vcol.Int(r))
+                                     : vcol.Double(r);
+                ++upd;
               }
             }
+            st.updates += upd;
           }
-          st.updates += m;
           continue;
         }
-        const DirectBlockCol& vcol = ws.cols[*bindings[0].full_col];
-        const bool is_int_v = (bindings[0].col_type == ValueType::kInt64);
-        if (!kcol0.has_null && !kcol1.has_null && !vcol.has_null) {
-          if (is_int_v) {
-            const int64_t* __restrict__ vals = vcol.cells;
+        st.EnsureAllocated(total_slots, bindings, use_compensated_double);
+        st.matching_rows += m;
+        const uint32_t* sel_ptr = sel.data();
+        uint8_t* __restrict__ pres = st.present.data();
+        row_gidx.resize(m);
+        uint32_t* __restrict__ gidx = row_gidx.data();
+        if (nkeys == 2) {
+          const DirectBlockCol& kcol0 = ws.cols[key_full0];
+          const DirectBlockCol& kcol1 = ws.cols[key_full1];
+          const int64_t* keys0 = kcol0.cells;
+          const int64_t* keys1 = kcol1.cells;
+          if (!kcol0.has_null && !kcol1.has_null) {
             if (all_pass) {
               for (uint32_t r = 0; r < m; ++r) {
-                const size_t gi =
-                    ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0)) *
-                      s1) +
-                     static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                         static_cast<uint64_t>(key_min1)));
-                DirectCompactEpochSlot& slot = eslots[gi];
-                if (slot.stamp != ep) {
-                  slot.stamp = ep;
-                  slot.count = 1;
-                  slot.sum = static_cast<double>(vals[r]);
-                } else {
-                  ++slot.count;
-                  slot.sum += static_cast<double>(vals[r]);
-                }
+                const auto gi =
+                    static_cast<uint32_t>(((static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0)) *
+                                           s1) +
+                                          (static_cast<uint64_t>(keys1[r]) -
+                                           static_cast<uint64_t>(key_min1)));
+                gidx[r] = gi;
+                pres[gi] = 1;
               }
             } else {
               for (uint32_t idx = 0; idx < m; ++idx) {
                 const uint32_t r = sel_ptr[idx];
-                const size_t gi =
-                    ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0)) *
-                      s1) +
-                     static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                         static_cast<uint64_t>(key_min1)));
-                DirectCompactEpochSlot& slot = eslots[gi];
-                if (slot.stamp != ep) {
-                  slot.stamp = ep;
-                  slot.count = 1;
-                  slot.sum = static_cast<double>(vals[r]);
-                } else {
-                  ++slot.count;
-                  slot.sum += static_cast<double>(vals[r]);
-                }
+                const auto gi =
+                    static_cast<uint32_t>(((static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0)) *
+                                           s1) +
+                                          (static_cast<uint64_t>(keys1[r]) -
+                                           static_cast<uint64_t>(key_min1)));
+                gidx[idx] = gi;
+                pres[gi] = 1;
               }
             }
           } else {
             for (uint32_t idx = 0; idx < m; ++idx) {
               const uint32_t r = all_pass ? idx : sel_ptr[idx];
-              const size_t gi =
-                  ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                        static_cast<uint64_t>(key_min0)) *
-                    s1) +
-                   static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                       static_cast<uint64_t>(key_min1)));
-              DirectCompactEpochSlot& slot = eslots[gi];
-              if (slot.stamp != ep) {
-                slot.stamp = ep;
-                slot.count = 1;
-                slot.sum = vcol.Double(r);
-              } else {
-                ++slot.count;
-                slot.sum += vcol.Double(r);
-              }
-            }
-          }
-          st.updates += m;
-        } else {
-          size_t upd = 0;
-          for (uint32_t idx = 0; idx < m; ++idx) {
-            const uint32_t r = all_pass ? idx : sel_ptr[idx];
-            const size_t i0 =
-                kcol0.IsNull(r)
-                    ? span0
-                    : static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0));
-            const size_t i1 =
-                kcol1.IsNull(r)
-                    ? span1
-                    : static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                          static_cast<uint64_t>(key_min1));
-            DirectCompactEpochSlot& slot = eslots[(i0 * s1) + i1];
-            if (slot.stamp != ep) {
-              slot.stamp = ep;
-              slot.count = 0;
-              slot.sum = 0.0;
-            }
-            if (!vcol.IsNull(r)) {
-              ++slot.count;
-              slot.sum +=
-                  is_int_v ? static_cast<double>(vcol.Int(r)) : vcol.Double(r);
-              ++upd;
-            }
-          }
-          st.updates += upd;
-        }
-        continue;
-      }
-      st.EnsureAllocated(total_slots, bindings, use_compensated_double);
-      st.matching_rows += m;
-      const uint32_t* sel_ptr = sel.data();
-      uint8_t* __restrict__ pres = st.present.data();
-      row_gidx.resize(m);
-      uint32_t* __restrict__ gidx = row_gidx.data();
-      if (nkeys == 2) {
-        const DirectBlockCol& kcol0 = ws.cols[key_full0];
-        const DirectBlockCol& kcol1 = ws.cols[key_full1];
-        const int64_t* keys0 = kcol0.cells;
-        const int64_t* keys1 = kcol1.cells;
-        if (!kcol0.has_null && !kcol1.has_null) {
-          if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              const auto gi =
-                  static_cast<uint32_t>(((static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0)) *
-                                         s1) +
-                                        (static_cast<uint64_t>(keys1[r]) -
-                                         static_cast<uint64_t>(key_min1)));
-              gidx[r] = gi;
-              pres[gi] = 1;
-            }
-          } else {
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              const uint32_t r = sel_ptr[idx];
-              const auto gi =
-                  static_cast<uint32_t>(((static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0)) *
-                                         s1) +
-                                        (static_cast<uint64_t>(keys1[r]) -
-                                         static_cast<uint64_t>(key_min1)));
+              const size_t i0 =
+                  kcol0.IsNull(r)
+                      ? span0
+                      : static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
+                                            static_cast<uint64_t>(key_min0));
+              const size_t i1 =
+                  kcol1.IsNull(r)
+                      ? span1
+                      : static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
+                                            static_cast<uint64_t>(key_min1));
+              const auto gi = static_cast<uint32_t>((i0 * s1) + i1);
               gidx[idx] = gi;
               pres[gi] = 1;
             }
           }
         } else {
-          for (uint32_t idx = 0; idx < m; ++idx) {
-            const uint32_t r = all_pass ? idx : sel_ptr[idx];
-            const size_t i0 =
-                kcol0.IsNull(r)
-                    ? span0
-                    : static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                          static_cast<uint64_t>(key_min0));
-            const size_t i1 =
-                kcol1.IsNull(r)
-                    ? span1
-                    : static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                          static_cast<uint64_t>(key_min1));
-            const auto gi = static_cast<uint32_t>((i0 * s1) + i1);
-            gidx[idx] = gi;
-            pres[gi] = 1;
-          }
-        }
-      } else {
-        const DirectBlockCol& kcol = ws.cols[key_full0];
-        const int64_t* keys = kcol.cells;
-        if (!kcol.has_null) {
-          if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              const auto gi =
-                  static_cast<uint32_t>(static_cast<uint64_t>(keys[r]) -
-                                        static_cast<uint64_t>(key_min0));
-              gidx[r] = gi;
-              pres[gi] = 1;
-            }
-          } else {
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              const uint32_t r = sel_ptr[idx];
-              const auto gi =
-                  static_cast<uint32_t>(static_cast<uint64_t>(keys[r]) -
-                                        static_cast<uint64_t>(key_min0));
-              gidx[idx] = gi;
-              pres[gi] = 1;
-            }
-          }
-        } else {
-          const auto null_gi = static_cast<uint32_t>(span0);
-          if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              const uint32_t gi =
-                  kcol.IsNull(r)
-                      ? null_gi
-                      : static_cast<uint32_t>(static_cast<uint64_t>(keys[r]) -
-                                              static_cast<uint64_t>(key_min0));
-              gidx[r] = gi;
-              pres[gi] = 1;
-            }
-          } else {
-            for (uint32_t idx = 0; idx < m; ++idx) {
-              const uint32_t r = sel_ptr[idx];
-              const uint32_t gi =
-                  kcol.IsNull(r)
-                      ? null_gi
-                      : static_cast<uint32_t>(static_cast<uint64_t>(keys[r]) -
-                                              static_cast<uint64_t>(key_min0));
-              gidx[idx] = gi;
-              pres[gi] = 1;
-            }
-          }
-        }
-      }
-
-      for (size_t a = 0; a < naggs; ++a) {
-        const DirectAggBinding& b = bindings[a];
-        int64_t* __restrict__ cnts = st.counts[a].data();
-        if (b.is_count_star) {
-          for (uint32_t i = 0; i < m; ++i) {
-            ++cnts[gidx[i]];
-          }
-          st.updates += m;
-          continue;
-        }
-        if (b.full_col.has_value()) {
-          const DirectBlockCol& col = ws.cols[*b.full_col];
-          if (b.kind == SlimAggKind::kCount) {
-            if (!col.has_null) {
-              for (uint32_t i = 0; i < m; ++i) {
-                ++cnts[gidx[i]];
-              }
-            } else if (all_pass) {
+          const DirectBlockCol& kcol = ws.cols[key_full0];
+          const int64_t* keys = kcol.cells;
+          if (!kcol.has_null) {
+            if (all_pass) {
               for (uint32_t r = 0; r < m; ++r) {
-                cnts[gidx[r]] += static_cast<int64_t>(!col.IsNull(r));
+                const auto gi =
+                    static_cast<uint32_t>(static_cast<uint64_t>(keys[r]) -
+                                          static_cast<uint64_t>(key_min0));
+                gidx[r] = gi;
+                pres[gi] = 1;
               }
             } else {
-              for (uint32_t i = 0; i < m; ++i) {
-                cnts[gidx[i]] += static_cast<int64_t>(!col.IsNull(sel_ptr[i]));
+              for (uint32_t idx = 0; idx < m; ++idx) {
+                const uint32_t r = sel_ptr[idx];
+                const auto gi =
+                    static_cast<uint32_t>(static_cast<uint64_t>(keys[r]) -
+                                          static_cast<uint64_t>(key_min0));
+                gidx[idx] = gi;
+                pres[gi] = 1;
               }
+            }
+          } else {
+            const auto null_gi = static_cast<uint32_t>(span0);
+            if (all_pass) {
+              for (uint32_t r = 0; r < m; ++r) {
+                const uint32_t gi = kcol.IsNull(r)
+                                        ? null_gi
+                                        : static_cast<uint32_t>(
+                                              static_cast<uint64_t>(keys[r]) -
+                                              static_cast<uint64_t>(key_min0));
+                gidx[r] = gi;
+                pres[gi] = 1;
+              }
+            } else {
+              for (uint32_t idx = 0; idx < m; ++idx) {
+                const uint32_t r = sel_ptr[idx];
+                const uint32_t gi = kcol.IsNull(r)
+                                        ? null_gi
+                                        : static_cast<uint32_t>(
+                                              static_cast<uint64_t>(keys[r]) -
+                                              static_cast<uint64_t>(key_min0));
+                gidx[idx] = gi;
+                pres[gi] = 1;
+              }
+            }
+          }
+        }
+
+        for (size_t a = 0; a < naggs; ++a) {
+          const DirectAggBinding& b = bindings[a];
+          int64_t* __restrict__ cnts = st.counts[a].data();
+          if (b.is_count_star) {
+            for (uint32_t i = 0; i < m; ++i) {
+              ++cnts[gidx[i]];
             }
             st.updates += m;
             continue;
           }
-          if (b.kind == SlimAggKind::kSumDouble ||
-              b.kind == SlimAggKind::kAvgDouble) {
-            double* __restrict__ dtot = st.double_totals[a].data();
-            double* __restrict__ dcomp = !st.double_comps[a].empty()
-                                             ? st.double_comps[a].data()
-                                             : nullptr;
-            uint8_t* flg = (b.kind == SlimAggKind::kSumDouble)
-                               ? st.flags[a].data()
-                               : nullptr;
-            size_t upd = 0;
-            const auto add_d = [&](uint32_t gi, double v) {
-              if (dcomp != nullptr) {
-                NeumaierAdd(dtot[gi], dcomp[gi], v);
-              } else {
-                dtot[gi] += v;
-              }
-              ++cnts[gi];
-              if (flg != nullptr && std::isinf(v)) {
-                flg[gi] |= 1;
-              }
-              ++upd;
-            };
-            if (b.col_type == ValueType::kDouble) {
-              if (!col.has_null) {
-                if (all_pass) {
-                  for (uint32_t r = 0; r < m; ++r) {
-                    add_d(gidx[r], col.Double(r));
-                  }
-                } else {
-                  for (uint32_t i = 0; i < m; ++i) {
-                    add_d(gidx[i], col.Double(sel_ptr[i]));
-                  }
-                }
-              } else if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  if (!col.IsNull(r)) {
-                    add_d(gidx[r], col.Double(r));
-                  }
-                }
-              } else {
-                for (uint32_t i = 0; i < m; ++i) {
-                  const uint32_t r = sel_ptr[i];
-                  if (!col.IsNull(r)) {
-                    add_d(gidx[i], col.Double(r));
-                  }
-                }
-              }
-            } else {
-              if (!col.has_null) {
-                if (all_pass) {
-                  for (uint32_t r = 0; r < m; ++r) {
-                    add_d(gidx[r], static_cast<double>(col.Int(r)));
-                  }
-                } else {
-                  for (uint32_t i = 0; i < m; ++i) {
-                    add_d(gidx[i], static_cast<double>(col.Int(sel_ptr[i])));
-                  }
-                }
-              } else if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  if (!col.IsNull(r)) {
-                    add_d(gidx[r], static_cast<double>(col.Int(r)));
-                  }
-                }
-              } else {
-                for (uint32_t i = 0; i < m; ++i) {
-                  const uint32_t r = sel_ptr[i];
-                  if (!col.IsNull(r)) {
-                    add_d(gidx[i], static_cast<double>(col.Int(r)));
-                  }
-                }
-              }
-            }
-            st.updates += upd;
-            continue;
-          }
-          if (b.kind == SlimAggKind::kSumInt64) {
-            int64_t* __restrict__ itot = st.int_totals[a].data();
-            size_t upd = 0;
-            const auto add_i = [&](uint32_t gi, int64_t v) -> bool {
-              int64_t next = 0;
-              if (__builtin_add_overflow(itot[gi], v, &next)) {
-                st.err = StatusError(StatusCode::kIsInfinity,
-                                     "integer overflow in SUM");
-                return false;
-              }
-              itot[gi] = next;
-              ++cnts[gi];
-              ++upd;
-              return true;
-            };
-            if (!col.has_null) {
-              if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  if (!add_i(gidx[r], col.Int(r))) {
-                    return;
-                  }
-                }
-              } else {
-                for (uint32_t i = 0; i < m; ++i) {
-                  if (!add_i(gidx[i], col.Int(sel_ptr[i]))) {
-                    return;
-                  }
-                }
-              }
-            } else if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                if (!col.IsNull(r) && !add_i(gidx[r], col.Int(r))) {
-                  return;
-                }
-              }
-            } else {
-              for (uint32_t i = 0; i < m; ++i) {
-                const uint32_t r = sel_ptr[i];
-                if (!col.IsNull(r) && !add_i(gidx[i], col.Int(r))) {
-                  return;
-                }
-              }
-            }
-            st.updates += upd;
-            continue;
-          }
-          if (b.kind == SlimAggKind::kMinInt64 ||
-              b.kind == SlimAggKind::kMaxInt64 ||
-              b.kind == SlimAggKind::kMinDate ||
-              b.kind == SlimAggKind::kMaxDate) {
-            const bool is_min = (b.kind == SlimAggKind::kMinInt64 ||
-                                 b.kind == SlimAggKind::kMinDate);
-            int64_t* __restrict__ itot = st.int_totals[a].data();
-            size_t upd = 0;
-            const auto upd_i = [&](uint32_t gi, int64_t v) {
-              if (cnts[gi] == 0 || (is_min ? v < itot[gi] : itot[gi] < v)) {
-                itot[gi] = v;
-              }
-              ++cnts[gi];
-              ++upd;
-            };
-            if (!col.has_null) {
-              if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  upd_i(gidx[r], col.Int(r));
-                }
-              } else {
-                for (uint32_t i = 0; i < m; ++i) {
-                  upd_i(gidx[i], col.Int(sel_ptr[i]));
-                }
-              }
-            } else if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                if (!col.IsNull(r)) {
-                  upd_i(gidx[r], col.Int(r));
-                }
-              }
-            } else {
-              for (uint32_t i = 0; i < m; ++i) {
-                const uint32_t r = sel_ptr[i];
-                if (!col.IsNull(r)) {
-                  upd_i(gidx[i], col.Int(r));
-                }
-              }
-            }
-            st.updates += upd;
-            continue;
-          }
-          const bool is_min = (b.kind == SlimAggKind::kMinDouble);
-          double* __restrict__ dtot = st.double_totals[a].data();
-          uint8_t* __restrict__ flg = st.flags[a].data();
-          size_t upd = 0;
-          const auto upd_d = [&](uint32_t gi, double v) {
-            if (std::isnan(v)) {
-              flg[gi] |= 1;
-            } else if (cnts[gi] == 0 ||
-                       (is_min ? v < dtot[gi] : dtot[gi] < v)) {
-              dtot[gi] = v;
-            }
-            ++cnts[gi];
-            ++upd;
-          };
-          if (!col.has_null) {
-            if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                upd_d(gidx[r], col.Double(r));
-              }
-            } else {
-              for (uint32_t i = 0; i < m; ++i) {
-                upd_d(gidx[i], col.Double(sel_ptr[i]));
-              }
-            }
-          } else if (all_pass) {
-            for (uint32_t r = 0; r < m; ++r) {
-              if (!col.IsNull(r)) {
-                upd_d(gidx[r], col.Double(r));
-              }
-            }
-          } else {
-            for (uint32_t i = 0; i < m; ++i) {
-              const uint32_t r = sel_ptr[i];
-              if (!col.IsNull(r)) {
-                upd_d(gidx[i], col.Double(r));
-              }
-            }
-          }
-          st.updates += upd;
-          continue;
-        }
-
-        if (b.double_expr != nullptr) {
-          const TypedDoubleExprInput& de = *b.double_expr;
-          double* dtot = st.double_totals[a].data();
-          double* dcomp =
-              !st.double_comps[a].empty() ? st.double_comps[a].data() : nullptr;
-          uint8_t* flg = st.flags[a].data();
-          size_t upd = 0;
-          const auto handle_d = [&](uint32_t gi, double v) {
+          if (b.full_col.has_value()) {
+            const DirectBlockCol& col = ws.cols[*b.full_col];
             if (b.kind == SlimAggKind::kCount) {
-              ++cnts[gi];
-            } else if (b.kind == SlimAggKind::kSumDouble ||
-                       b.kind == SlimAggKind::kAvgDouble) {
-              if (dcomp != nullptr) {
-                NeumaierAdd(dtot[gi], dcomp[gi], v);
+              if (!col.has_null) {
+                for (uint32_t i = 0; i < m; ++i) {
+                  ++cnts[gidx[i]];
+                }
+              } else if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  cnts[gidx[r]] += static_cast<int64_t>(!col.IsNull(r));
+                }
               } else {
-                dtot[gi] += v;
+                for (uint32_t i = 0; i < m; ++i) {
+                  cnts[gidx[i]] +=
+                      static_cast<int64_t>(!col.IsNull(sel_ptr[i]));
+                }
               }
-              if (b.kind == SlimAggKind::kSumDouble && std::isinf(v)) {
-                flg[gi] |= 1;
+              st.updates += m;
+              continue;
+            }
+            if (b.kind == SlimAggKind::kSumDouble ||
+                b.kind == SlimAggKind::kAvgDouble) {
+              double* __restrict__ dtot = st.double_totals[a].data();
+              double* __restrict__ dcomp = !st.double_comps[a].empty()
+                                               ? st.double_comps[a].data()
+                                               : nullptr;
+              uint8_t* flg = (b.kind == SlimAggKind::kSumDouble)
+                                 ? st.flags[a].data()
+                                 : nullptr;
+              size_t upd = 0;
+              const auto add_d = [&](uint32_t gi, double v) {
+                if (dcomp != nullptr) {
+                  NeumaierAdd(dtot[gi], dcomp[gi], v);
+                } else {
+                  dtot[gi] += v;
+                }
+                ++cnts[gi];
+                if (flg != nullptr && std::isinf(v)) {
+                  flg[gi] |= 1;
+                }
+                ++upd;
+              };
+              if (b.col_type == ValueType::kDouble) {
+                if (!col.has_null) {
+                  if (all_pass) {
+                    for (uint32_t r = 0; r < m; ++r) {
+                      add_d(gidx[r], col.Double(r));
+                    }
+                  } else {
+                    for (uint32_t i = 0; i < m; ++i) {
+                      add_d(gidx[i], col.Double(sel_ptr[i]));
+                    }
+                  }
+                } else if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    if (!col.IsNull(r)) {
+                      add_d(gidx[r], col.Double(r));
+                    }
+                  }
+                } else {
+                  for (uint32_t i = 0; i < m; ++i) {
+                    const uint32_t r = sel_ptr[i];
+                    if (!col.IsNull(r)) {
+                      add_d(gidx[i], col.Double(r));
+                    }
+                  }
+                }
+              } else {
+                if (!col.has_null) {
+                  if (all_pass) {
+                    for (uint32_t r = 0; r < m; ++r) {
+                      add_d(gidx[r], static_cast<double>(col.Int(r)));
+                    }
+                  } else {
+                    for (uint32_t i = 0; i < m; ++i) {
+                      add_d(gidx[i], static_cast<double>(col.Int(sel_ptr[i])));
+                    }
+                  }
+                } else if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    if (!col.IsNull(r)) {
+                      add_d(gidx[r], static_cast<double>(col.Int(r)));
+                    }
+                  }
+                } else {
+                  for (uint32_t i = 0; i < m; ++i) {
+                    const uint32_t r = sel_ptr[i];
+                    if (!col.IsNull(r)) {
+                      add_d(gidx[i], static_cast<double>(col.Int(r)));
+                    }
+                  }
+                }
               }
-              ++cnts[gi];
-            } else {
-              const bool is_min = (b.kind == SlimAggKind::kMinDouble);
+              st.updates += upd;
+              continue;
+            }
+            if (b.kind == SlimAggKind::kSumInt64) {
+              int64_t* __restrict__ itot = st.int_totals[a].data();
+              size_t upd = 0;
+              const auto add_i = [&](uint32_t gi, int64_t v) -> bool {
+                int64_t next = 0;
+                if (__builtin_add_overflow(itot[gi], v, &next)) {
+                  st.err = StatusError(StatusCode::kIsInfinity,
+                                       "integer overflow in SUM");
+                  return false;
+                }
+                itot[gi] = next;
+                ++cnts[gi];
+                ++upd;
+                return true;
+              };
+              if (!col.has_null) {
+                if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    if (!add_i(gidx[r], col.Int(r))) {
+                      return;
+                    }
+                  }
+                } else {
+                  for (uint32_t i = 0; i < m; ++i) {
+                    if (!add_i(gidx[i], col.Int(sel_ptr[i]))) {
+                      return;
+                    }
+                  }
+                }
+              } else if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  if (!col.IsNull(r) && !add_i(gidx[r], col.Int(r))) {
+                    return;
+                  }
+                }
+              } else {
+                for (uint32_t i = 0; i < m; ++i) {
+                  const uint32_t r = sel_ptr[i];
+                  if (!col.IsNull(r) && !add_i(gidx[i], col.Int(r))) {
+                    return;
+                  }
+                }
+              }
+              st.updates += upd;
+              continue;
+            }
+            if (b.kind == SlimAggKind::kMinInt64 ||
+                b.kind == SlimAggKind::kMaxInt64 ||
+                b.kind == SlimAggKind::kMinDate ||
+                b.kind == SlimAggKind::kMaxDate) {
+              const bool is_min = (b.kind == SlimAggKind::kMinInt64 ||
+                                   b.kind == SlimAggKind::kMinDate);
+              int64_t* __restrict__ itot = st.int_totals[a].data();
+              size_t upd = 0;
+              const auto upd_i = [&](uint32_t gi, int64_t v) {
+                if (cnts[gi] == 0 || (is_min ? v < itot[gi] : itot[gi] < v)) {
+                  itot[gi] = v;
+                }
+                ++cnts[gi];
+                ++upd;
+              };
+              if (!col.has_null) {
+                if (all_pass) {
+                  for (uint32_t r = 0; r < m; ++r) {
+                    upd_i(gidx[r], col.Int(r));
+                  }
+                } else {
+                  for (uint32_t i = 0; i < m; ++i) {
+                    upd_i(gidx[i], col.Int(sel_ptr[i]));
+                  }
+                }
+              } else if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  if (!col.IsNull(r)) {
+                    upd_i(gidx[r], col.Int(r));
+                  }
+                }
+              } else {
+                for (uint32_t i = 0; i < m; ++i) {
+                  const uint32_t r = sel_ptr[i];
+                  if (!col.IsNull(r)) {
+                    upd_i(gidx[i], col.Int(r));
+                  }
+                }
+              }
+              st.updates += upd;
+              continue;
+            }
+            const bool is_min = (b.kind == SlimAggKind::kMinDouble);
+            double* __restrict__ dtot = st.double_totals[a].data();
+            uint8_t* __restrict__ flg = st.flags[a].data();
+            size_t upd = 0;
+            const auto upd_d = [&](uint32_t gi, double v) {
               if (std::isnan(v)) {
                 flg[gi] |= 1;
               } else if (cnts[gi] == 0 ||
@@ -5069,62 +5104,124 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                 dtot[gi] = v;
               }
               ++cnts[gi];
+              ++upd;
+            };
+            if (!col.has_null) {
+              if (all_pass) {
+                for (uint32_t r = 0; r < m; ++r) {
+                  upd_d(gidx[r], col.Double(r));
+                }
+              } else {
+                for (uint32_t i = 0; i < m; ++i) {
+                  upd_d(gidx[i], col.Double(sel_ptr[i]));
+                }
+              }
+            } else if (all_pass) {
+              for (uint32_t r = 0; r < m; ++r) {
+                if (!col.IsNull(r)) {
+                  upd_d(gidx[r], col.Double(r));
+                }
+              }
+            } else {
+              for (uint32_t i = 0; i < m; ++i) {
+                const uint32_t r = sel_ptr[i];
+                if (!col.IsNull(r)) {
+                  upd_d(gidx[i], col.Double(r));
+                }
+              }
             }
-            ++upd;
-          };
+            st.updates += upd;
+            continue;
+          }
+
+          if (b.double_expr != nullptr) {
+            const TypedDoubleExprInput& de = *b.double_expr;
+            double* dtot = st.double_totals[a].data();
+            double* dcomp = !st.double_comps[a].empty()
+                                ? st.double_comps[a].data()
+                                : nullptr;
+            uint8_t* flg = st.flags[a].data();
+            size_t upd = 0;
+            const auto handle_d = [&](uint32_t gi, double v) {
+              if (b.kind == SlimAggKind::kCount) {
+                ++cnts[gi];
+              } else if (b.kind == SlimAggKind::kSumDouble ||
+                         b.kind == SlimAggKind::kAvgDouble) {
+                if (dcomp != nullptr) {
+                  NeumaierAdd(dtot[gi], dcomp[gi], v);
+                } else {
+                  dtot[gi] += v;
+                }
+                if (b.kind == SlimAggKind::kSumDouble && std::isinf(v)) {
+                  flg[gi] |= 1;
+                }
+                ++cnts[gi];
+              } else {
+                const bool is_min = (b.kind == SlimAggKind::kMinDouble);
+                if (std::isnan(v)) {
+                  flg[gi] |= 1;
+                } else if (cnts[gi] == 0 ||
+                           (is_min ? v < dtot[gi] : dtot[gi] < v)) {
+                  dtot[gi] = v;
+                }
+                ++cnts[gi];
+              }
+              ++upd;
+            };
+            for (uint32_t i = 0; i < m; ++i) {
+              const uint32_t r = all_pass ? i : sel_ptr[i];
+              double v = 0.0;
+              if (EvalDirectDoubleExpr(de, proj_to_full, ws.cols, r, &v)) {
+                handle_d(gidx[i], v);
+              }
+            }
+            st.updates += upd;
+            continue;
+          }
+
+          const TypedIntExprInput& ie = *b.int_expr;
+          int64_t* itot = st.int_totals[a].data();
+          double* dtot = st.double_totals[a].data();
+          double* dcomp =
+              !st.double_comps[a].empty() ? st.double_comps[a].data() : nullptr;
+          size_t upd = 0;
           for (uint32_t i = 0; i < m; ++i) {
             const uint32_t r = all_pass ? i : sel_ptr[i];
-            double v = 0.0;
-            if (EvalDirectDoubleExpr(de, proj_to_full, ws.cols, r, &v)) {
-              handle_d(gidx[i], v);
+            int64_t v = 0;
+            if (EvalDirectIntExpr(ie, proj_to_full, ws.cols, r, &v, &st.err)) {
+              const uint32_t gi = gidx[i];
+              if (b.kind == SlimAggKind::kCount) {
+                ++cnts[gi];
+              } else if (b.kind == SlimAggKind::kSumInt64) {
+                int64_t next = 0;
+                if (__builtin_add_overflow(itot[gi], v, &next)) {
+                  st.err = StatusError(StatusCode::kIsInfinity,
+                                       "integer overflow in SUM");
+                  return;
+                }
+                itot[gi] = next;
+                ++cnts[gi];
+              } else if (b.kind == SlimAggKind::kAvgDouble) {
+                if (dcomp != nullptr) {
+                  NeumaierAdd(dtot[gi], dcomp[gi], static_cast<double>(v));
+                } else {
+                  dtot[gi] += static_cast<double>(v);
+                }
+                ++cnts[gi];
+              } else {
+                const bool is_min = (b.kind == SlimAggKind::kMinInt64);
+                if (cnts[gi] == 0 || (is_min ? v < itot[gi] : itot[gi] < v)) {
+                  itot[gi] = v;
+                }
+                ++cnts[gi];
+              }
+              ++upd;
+            } else if (!st.err.ok()) {
+              return;
             }
           }
           st.updates += upd;
-          continue;
         }
-
-        const TypedIntExprInput& ie = *b.int_expr;
-        int64_t* itot = st.int_totals[a].data();
-        double* dtot = st.double_totals[a].data();
-        double* dcomp =
-            !st.double_comps[a].empty() ? st.double_comps[a].data() : nullptr;
-        size_t upd = 0;
-        for (uint32_t i = 0; i < m; ++i) {
-          const uint32_t r = all_pass ? i : sel_ptr[i];
-          int64_t v = 0;
-          if (EvalDirectIntExpr(ie, proj_to_full, ws.cols, r, &v, &st.err)) {
-            const uint32_t gi = gidx[i];
-            if (b.kind == SlimAggKind::kCount) {
-              ++cnts[gi];
-            } else if (b.kind == SlimAggKind::kSumInt64) {
-              int64_t next = 0;
-              if (__builtin_add_overflow(itot[gi], v, &next)) {
-                st.err = StatusError(StatusCode::kIsInfinity,
-                                     "integer overflow in SUM");
-                return;
-              }
-              itot[gi] = next;
-              ++cnts[gi];
-            } else if (b.kind == SlimAggKind::kAvgDouble) {
-              if (dcomp != nullptr) {
-                NeumaierAdd(dtot[gi], dcomp[gi], static_cast<double>(v));
-              } else {
-                dtot[gi] += static_cast<double>(v);
-              }
-              ++cnts[gi];
-            } else {
-              const bool is_min = (b.kind == SlimAggKind::kMinInt64);
-              if (cnts[gi] == 0 || (is_min ? v < itot[gi] : itot[gi] < v)) {
-                itot[gi] = v;
-              }
-              ++cnts[gi];
-            }
-            ++upd;
-          } else if (!st.err.ok()) {
-            return;
-          }
-        }
-        st.updates += upd;
       }
     }
   }));

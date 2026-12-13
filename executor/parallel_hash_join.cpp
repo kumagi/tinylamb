@@ -303,22 +303,52 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   QueryMemoryCharge left_drain_charge;
   QueryMemoryCharge right_drain_charge;
   DataChunk batch;
+  constexpr size_t kDrainChargeBatch = 65536;
+  size_t pending_left_bytes = 0;
   while (left_ && left_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
       Row row = batch.RowAt(i);
-      left_drain_charge.Add(EstimateRowBytes(row) + sizeof(RowPosition));
+      pending_left_bytes += EstimateRowBytes(row) + sizeof(RowPosition);
+      if (pending_left_bytes >= kDrainChargeBatch) {
+        if (!left_drain_charge.TryAdd(pending_left_bytes)) {
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "parallel hash join left input exceeds query memory budget");
+        }
+        pending_left_bytes = 0;
+      }
       left_tuples.emplace_back(std::move(row), batch.PositionAt(i));
     }
+  }
+  if (pending_left_bytes > 0 && !left_drain_charge.TryAdd(pending_left_bytes)) {
+    return StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "parallel hash join left input exceeds query memory budget");
   }
   if (left_ && left_->GetStatus() != Status::kSuccess) {
     return left_->GetStatus();
   }
+  size_t pending_right_bytes = 0;
   while (right_ && right_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
       Row row = batch.RowAt(i);
-      right_drain_charge.Add(EstimateRowBytes(row) + sizeof(RowPosition));
+      pending_right_bytes += EstimateRowBytes(row) + sizeof(RowPosition);
+      if (pending_right_bytes >= kDrainChargeBatch) {
+        if (!right_drain_charge.TryAdd(pending_right_bytes)) {
+          return StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "parallel hash join right input exceeds query memory budget");
+        }
+        pending_right_bytes = 0;
+      }
       right_tuples.emplace_back(std::move(row), batch.PositionAt(i));
     }
+  }
+  if (pending_right_bytes > 0 &&
+      !right_drain_charge.TryAdd(pending_right_bytes)) {
+    return StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "parallel hash join right input exceeds query memory budget");
   }
   if (right_ && right_->GetStatus() != Status::kSuccess) {
     return right_->GetStatus();
@@ -493,9 +523,21 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   if (kind_ == JoinKind::kNullAwareAnti && left_cols_.size() >= 2 &&
       !build_tuples.empty()) {
     null_aware_build_rows_.reserve(build_tuples.size());
+    size_t na_bytes = 0;
     for (auto& t : build_tuples) {
-      charge_.Add(EstimateRowBytesFast(t.first));
+      na_bytes += EstimateRowBytesFast(t.first);
+      if (na_bytes >= 65536) {
+        if (!charge_.TryAdd(na_bytes)) {
+          return StatusError(StatusCode::kMemoryLimitExceeded,
+                             "parallel hash join build exceeds memory budget");
+        }
+        na_bytes = 0;
+      }
       null_aware_build_rows_.push_back(std::move(t.first));
+    }
+    if (na_bytes > 0 && !charge_.TryAdd(na_bytes)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "parallel hash join build exceeds memory budget");
     }
   }
 
@@ -835,7 +877,10 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
     total_out += out.size();
   }
   const size_t rows_bytes = probe_bytes.load(std::memory_order_relaxed);
-  charge_.Add(rows_bytes);
+  if (rows_bytes > 0 && !charge_.TryAdd(rows_bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "parallel hash join probe exceeds query memory budget");
+  }
   output_.reserve(total_out);
   for (auto& out : thread_outputs) {
     for (auto& item : out) {

@@ -236,14 +236,81 @@ TEST(PlanningHeuristicsTest, BuildAndProbeUseTheSameSamplingTarget) {
       ColumnValueExp(ColumnName("many", "k")), BinaryOperation::kEquals,
       ColumnValueExp(ColumnName("one", "k")));
 
-  const char* legacy = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_ESTIMATE");
-  const std::string_view value = legacy != nullptr ? legacy : "";
-  const bool sampling_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER") != nullptr;
-  const bool legacy_target = !value.empty() && value != "0" && value != "false";
-  const size_t expected = sampling_disabled || legacy_target ? 1500U : 3000U;
-  EXPECT_EQ(EstimateJoinRows(alternating, single, {predicate}), expected);
-  EXPECT_EQ(EstimateJoinRows(single, alternating, {predicate}), expected);
+  EXPECT_EQ(EstimateJoinRows(alternating, single, {predicate}), 1500U);
+  EXPECT_EQ(EstimateJoinRows(single, alternating, {predicate}), 1500U);
+}
+
+TEST(PlanningHeuristicsTest,
+     CorrelatedHashSamplingEstimatesShuffledHighCardinalityJoin) {
+  constexpr int64_t kRows = 40000;
+  Relation left;
+  left.schema =
+      Schema("t1", {Column(ColumnName("t1", "k"), ValueType::kInt64)});
+  left.rows.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    left.rows.push_back(Row({Value(i)}));
+  }
+
+  Relation right;
+  right.schema =
+      Schema("t2", {Column(ColumnName("t2", "k"), ValueType::kInt64)});
+  right.rows.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    // Coprime permutation breaks positional/stride alignment.
+    right.rows.push_back(Row({Value((i * 10007 + 13) % kRows)}));
+  }
+
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t1", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("t2", "k")));
+  const std::vector<Expression> preds = {eq};
+
+  const size_t est = EstimateJoinRows(left, right, preds);
+  std::unordered_map<const Relation*, std::vector<JoinKeyFrequencyMaps>> cache;
+  const size_t cached_est = EstimateJoinRowsCached(left, right, preds, &cache);
+
+  EXPECT_GE(est, 25000U);
+  EXPECT_LE(est, 55000U);
+  EXPECT_EQ(cached_est, est);
+}
+
+TEST(PlanningHeuristicsTest,
+     CorrelatedHashSamplingDetectsDisjointHighCardinalityJoin) {
+  constexpr int64_t kRows = 40000;
+  Relation left;
+  left.schema =
+      Schema("t1", {Column(ColumnName("t1", "k"), ValueType::kInt64)});
+  left.rows.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    left.rows.push_back(Row({Value(i)}));
+  }
+
+  Relation right;
+  right.schema =
+      Schema("t2", {Column(ColumnName("t2", "k"), ValueType::kInt64)});
+  right.rows.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    right.rows.push_back(Row({Value(i + 100000)}));
+  }
+
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t1", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("t2", "k")));
+
+  const size_t est = EstimateJoinRows(left, right, {eq});
+
+  EXPECT_EQ(est, 0U);
+}
+
+TEST(PlanningHeuristicsTest, SaturatingJoinEstimateHelpersPreventOverflow) {
+  const size_t max_sz = std::numeric_limits<size_t>::max();
+
+  EXPECT_EQ(relational_detail::SaturatingAdd(max_sz, 1U), max_sz);
+  EXPECT_EQ(relational_detail::SaturatingAdd(max_sz - 5U, 10U), max_sz);
+  EXPECT_EQ(relational_detail::SaturatingMul(max_sz, 2U), max_sz);
+  EXPECT_EQ(relational_detail::SaturatingMul(0U, max_sz), 0U);
+  EXPECT_EQ(relational_detail::SaturatingMul(1000000000ULL, 1000000000000ULL),
+            max_sz);
 }
 
 TEST(PlanningHeuristicsTest,

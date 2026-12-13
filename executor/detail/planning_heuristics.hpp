@@ -172,14 +172,34 @@ std::string EncodeJoinKey(const Row& row, const std::vector<slot_t>& columns,
 size_t EstimateJoinRows(const Relation& left, const Relation& right,
                         const std::vector<Expression>& predicates);
 
+inline size_t SaturatingAdd(size_t a, size_t b) noexcept {
+  const size_t max_v = std::numeric_limits<size_t>::max();
+  return a > max_v - b ? max_v : a + b;
+}
+
+inline size_t SaturatingMul(size_t a, size_t b) noexcept {
+  if (a == 0 || b == 0) {
+    return 0;
+  }
+  const size_t max_v = std::numeric_limits<size_t>::max();
+  return a > max_v / b ? max_v : a * b;
+}
+
 struct JoinKeyFrequencyMaps {
   bool single_int{false};
   bool composite_int{false};
   bool hashed_key{false};
   bool hashed_fallback{false};
   bool sampling_failed{false};
+  bool correlated_hash{false};
   std::vector<slot_t> right_columns;
   size_t build_stride{1};
+  uint64_t hash_threshold{std::numeric_limits<uint64_t>::max()};
+  double hash_sample_rate{1.0};
+  size_t total_rows{0};
+  size_t sampled_rows{0};
+  size_t sampled_non_null_rows{0};
+  size_t distinct_keys_est{0};
   FlatIntKeyMap<size_t> single_int_frequencies;
   std::unordered_map<std::string, size_t> frequencies;
   std::unordered_map<CompositeIntKey, size_t, CompositeIntKeyHash>

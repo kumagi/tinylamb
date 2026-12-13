@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/exception_status.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
 #include "executor/aggregation.hpp"
 #include "executor/data_chunk.hpp"
@@ -1846,99 +1848,70 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
     }
   }
 
-  std::mutex input_mutex;
-  std::deque<std::condition_variable> turn_cvs(worker_count_);
-  const auto wake_all_workers = [&] {
-    for (auto& cv : turn_cvs) {
-      cv.notify_one();
-    }
-  };
-  // Turn-taking under input_mutex: worker w accumulates batches w, w+W, ... .
-  // The per-worker partial states are then a deterministic function of the
-  // child's batch sequence, so the worker-order Merge below is too — a
-  // DOUBLE sum can no longer depend on which worker won a mutex race.
-  // Each worker waits on its own condition variable so normal handoff wakes
-  // only the next worker (O(1) futex wake instead of O(W) thundering herd).
-  // Stop/exhaustion flags are written under input_mutex so a waiter blocked
-  // on the turn predicate can never miss the wakeup.
-  size_t turn = 0;
-  bool input_exhausted = false;
-  bool stopped = false;
-  std::mutex error_mutex;
+  // Pull waves of up to `worker_count_` chunks on the caller thread, then fold
+  // wave[w] into partials[w] via RunParallelTasks.  Batch i always lands in
+  // partials[i % worker_count_], keeping floating-point sums deterministic
+  // without condition-variable turn-taking (which would deadlock inside a
+  // serialized or pool-bounded RunParallelTasks team).
+  std::vector<DataChunk> wave;
+  std::vector<Status> worker_errors(worker_count_, Status::kSuccess);
   Status error = Status::kSuccess;
-  std::vector<std::jthread> workers;
-  workers.reserve(worker_count_);
-  const auto stop_under_lock = [&](Status failure) {
-    {
-      std::scoped_lock input_guard(input_mutex);
-      stopped = true;
-      wake_all_workers();
-    }
-    std::scoped_lock error_guard(error_mutex);
-    if (error == Status::kSuccess) {
-      error = std::move(failure);
-    }
-  };
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  for (size_t worker = 0; worker < worker_count_; ++worker) {
-    try {
-      workers.emplace_back([&, worker] {
-        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-        // EXC-SHIM bridge: a child may still surface errors by throwing
-        // (Phase 7 removes the last throwing executors); translate them into
-        // the Status channel so no exception escapes this executor.
-        try {
-          DataChunk chunk;
-          while (true) {
-            if (const Status st = Transaction::CheckThreadStatementTimeout();
-                st != Status::kSuccess) {
-              stop_under_lock(st);
-              return;
-            }
-            size_t rows = 0;
-            {
-              std::unique_lock input_guard(input_mutex);
-              turn_cvs[worker].wait(input_guard, [&] {
-                return stopped || input_exhausted || turn == worker;
-              });
-              if (stopped || input_exhausted) {
-                return;
-              }
-              rows = child_->NextBatch(&chunk);
-              if (rows == 0) {
-                input_exhausted = true;
-                wake_all_workers();
-                return;
-              }
-              turn = (turn + 1) % worker_count_;
-              turn_cvs[turn].notify_one();
-            }
-            if (Status st = Accumulate(&partials[worker], chunk);
-                st != Status::kSuccess) {
-              stop_under_lock(st);
-              return;
-            }
-          }
-        } catch (const std::exception& ex) {
-          stop_under_lock(StatusError(StatusCode::kRuntimeError, ex.what()));
-        } catch (...) {
-          // An exception escaping a jthread's lambda terminates the process;
-          // latch a non-std exception as a Status for the joining thread,
-          // mirroring the parallel join workers.
-          stop_under_lock(StatusError(StatusCode::kRuntimeError,
-                                      "parallel aggregation worker failed"));
-        }
-      });
-    } catch (const std::exception& ex) {
-      stop_under_lock(StatusError(StatusCode::kRuntimeError, ex.what()));
+  while (error == Status::kSuccess) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      error = st;
       break;
+    }
+    size_t wave_count = 0;
+    try {
+      for (size_t worker = 0; worker < worker_count_; ++worker) {
+        if (wave.size() <= worker) {
+          wave.emplace_back();
+        }
+        const size_t rows = child_->NextBatch(&wave[worker]);
+        if (rows == 0) {
+          break;
+        }
+        ++wave_count;
+      }
     } catch (...) {
-      stop_under_lock(StatusError(StatusCode::kRuntimeError,
-                                  "failed to start aggregation worker"));
+      error = StatusFromCurrentException("parallel aggregation worker failed");
+      break;
+    }
+    if (child_->GetStatus() != Status::kSuccess) {
+      error = child_->GetStatus();
+      break;
+    }
+    if (wave_count == 0) {
+      break;
+    }
+    const Status par_status = RunParallelTasks(wave_count, [&](size_t worker) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        worker_errors[worker] = st;
+        return;
+      }
+      if (Status st = Accumulate(&partials[worker], wave[worker]);
+          st != Status::kSuccess) {
+        worker_errors[worker] = st;
+      }
+    });
+    if (!par_status.ok()) {
+      error = par_status;
+      break;
+    }
+    for (size_t worker = 0; worker < wave_count; ++worker) {
+      if (worker_errors[worker] != Status::kSuccess) {
+        error = worker_errors[worker];
+        break;
+      }
+    }
+    if (wave_count < worker_count_) {
       break;
     }
   }
-  workers.clear();
   if (error == Status::kSuccess && child_->GetStatus() != Status::kSuccess) {
     error = child_->GetStatus();
   }

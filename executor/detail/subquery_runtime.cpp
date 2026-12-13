@@ -3618,115 +3618,83 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           std::atomic<size_t> next_chunk{0};
           const size_t chunk_rows = 8192;
           const size_t chunk_count = (build_rows + chunk_rows - 1) / chunk_rows;
-          std::mutex build_error_mu;
-          std::exception_ptr build_error_ex;
           const std::span<const Row> build_vector = source.InMemoryRows();
           const CompiledScanFilter& shared_filter = local_filter;
           const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
           std::atomic<bool> build_timed_out{false};
-          {
-            std::vector<std::jthread> threads;
-            threads.reserve(workers);
-            for (size_t w = 0; w < workers; ++w) {
-              try {
-                threads.emplace_back([&, w] {
-                  Transaction::ScopedThreadStatementDeadline deadline_guard(
-                      deadline_ns);
-                  BuildWorker& local = build_workers[w];
-                  try {
-                    while (!build_timed_out.load(std::memory_order_relaxed)) {
-                      if (const Status ts =
-                              Transaction::CheckThreadStatementTimeout();
-                          ts != Status::kSuccess) {
-                        build_errors[w] = ts;
-                        build_timed_out.store(true, std::memory_order_relaxed);
-                        break;
-                      }
-                      const size_t ci = next_chunk.fetch_add(1);
-                      if (ci >= chunk_count) {
-                        break;
-                      }
-                      const size_t begin = ci * chunk_rows;
-                      const size_t end =
-                          std::min({build_rows, build_vector.size(),
-                                    begin + chunk_rows});
-                      for (size_t ri = begin; ri < end; ++ri) {
-                        const Row& row = build_vector[ri];
-                        if (HasNullKey(row, created->local_columns)) {
-                          continue;
-                        }
-                        if (!column_compares_pass(row)) {
-                          continue;
-                        }
-                        const int verdict = MatchScanFilterWorker(
-                            row, source.schema, shared_filter, worker_programs);
-                        if (verdict == 2) {
-                          local.deferred.push_back(row);
-                        } else if (verdict == 1) {
-                          int64_t key = 0;
-                          if (integer_key) {
-                            key =
-                                IntegerJoinKey(row, created->local_columns[0]);
-                          } else if (!try_pack_two_int_key(row, &key)) {
-                            local.deferred.push_back(row);
-                            continue;
-                          }
-                          auto [group, inserted] =
-                              local.int_groups.TryEmplace(key);
-                          if (inserted) {
-                            group->accumulators.reserve(
-                                aggregate_expressions.size());
-                            for (size_t i = 0; i < aggregate_expressions.size();
-                                 ++i) {
-                              group->accumulators.emplace_back(
-                                  aggregate_expressions[i],
-                                  aggregate_shapes[i]);
-                            }
-                          }
-                          for (size_t i = 0; i < aggregate_expressions.size();
-                               ++i) {
-                            if (!worker_safe[i]) {
-                              continue;
-                            }
-                            if (IsCountStar(*aggregate_expressions[i])) {
-                              if (Status st =
-                                      group->accumulators[i].Add(Value(1));
-                                  st != Status::kSuccess) {
-                                build_errors[w] = st;
-                                return;
-                              }
-                              continue;
-                            }
-                            if (Status st = group->accumulators[i].Add(
-                                    row[*aggregate_child_columns[i]]);
-                                st != Status::kSuccess) {
-                              build_errors[w] = st;
-                              return;
-                            }
-                          }
-                        }
-                      }
-                    }
-                  } catch (...) {
-                    std::scoped_lock lock(build_error_mu);
-                    if (!build_error_ex) {
-                      build_error_ex = std::current_exception();
-                    }
-                  }
-                });
-              } catch (...) {
-                std::scoped_lock lock(build_error_mu);
-                if (!build_error_ex) {
-                  build_error_ex = std::current_exception();
-                }
+          const Status par_status = RunParallelTasks(workers, [&](size_t w) {
+            Transaction::ScopedThreadStatementDeadline deadline_guard(
+                deadline_ns);
+            BuildWorker& local = build_workers[w];
+            while (!build_timed_out.load(std::memory_order_relaxed)) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                build_errors[w] = ts;
+                build_timed_out.store(true, std::memory_order_relaxed);
                 break;
               }
+              const size_t ci = next_chunk.fetch_add(1);
+              if (ci >= chunk_count) {
+                break;
+              }
+              const size_t begin = ci * chunk_rows;
+              const size_t end = std::min(
+                  {build_rows, build_vector.size(), begin + chunk_rows});
+              for (size_t ri = begin; ri < end; ++ri) {
+                const Row& row = build_vector[ri];
+                if (HasNullKey(row, created->local_columns)) {
+                  continue;
+                }
+                if (!column_compares_pass(row)) {
+                  continue;
+                }
+                const int verdict = MatchScanFilterWorker(
+                    row, source.schema, shared_filter, worker_programs);
+                if (verdict == 2) {
+                  local.deferred.push_back(row);
+                } else if (verdict == 1) {
+                  int64_t key = 0;
+                  if (integer_key) {
+                    key = IntegerJoinKey(row, created->local_columns[0]);
+                  } else if (!try_pack_two_int_key(row, &key)) {
+                    local.deferred.push_back(row);
+                    continue;
+                  }
+                  auto [group, inserted] = local.int_groups.TryEmplace(key);
+                  if (inserted) {
+                    group->accumulators.reserve(aggregate_expressions.size());
+                    for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
+                      group->accumulators.emplace_back(aggregate_expressions[i],
+                                                       aggregate_shapes[i]);
+                    }
+                  }
+                  for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
+                    if (!worker_safe[i]) {
+                      continue;
+                    }
+                    if (IsCountStar(*aggregate_expressions[i])) {
+                      if (Status st = group->accumulators[i].Add(Value(1));
+                          st != Status::kSuccess) {
+                        build_errors[w] = st;
+                        return;
+                      }
+                      continue;
+                    }
+                    if (Status st = group->accumulators[i].Add(
+                            row[*aggregate_child_columns[i]]);
+                        st != Status::kSuccess) {
+                      build_errors[w] = st;
+                      return;
+                    }
+                  }
+                }
+              }
             }
-          }
+          });
           // A worker exception (e.g. std::bad_alloc while growing a group
           // map) must not cross the StatusOr boundary of TryEvaluate; this
           // builder's contract is "nullopt = take the generic path".
-          if (build_error_ex) {
+          if (!par_status.ok()) {
             return std::nullopt;
           }
           for (const Status& st : build_errors) {
@@ -3967,6 +3935,14 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
             return;
           }
           if (!Truthy(keep.Value())) {
+            if (exists_only) {
+              if (!created->build_charge.TryAdd(key.size() + 16)) {
+                group_error = Status::kMemoryLimitExceeded;
+                return;
+              }
+              created->cached_exists_results.emplace(key, false);
+              return;
+            }
             if (!rejected_group) {
               std::vector<Column> columns;
               columns.reserve(emit_names.size());
@@ -3976,6 +3952,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
               auto empty = std::make_shared<Relation>();
               empty->schema = Schema("", std::move(columns));
               rejected_group = std::move(empty);
+            }
+            if (!created->build_charge.TryAdd(key.size() + 64)) {
+              group_error = Status::kMemoryLimitExceeded;
+              return;
             }
             created->cached_results.emplace(key, rejected_group);
             return;
@@ -3995,6 +3975,14 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           }
           values.push_back(v.MoveValue());
         }
+        if (exists_only) {
+          if (!created->build_charge.TryAdd(key.size() + 16)) {
+            group_error = Status::kMemoryLimitExceeded;
+            return;
+          }
+          created->cached_exists_results.emplace(key, true);
+          return;
+        }
         // Build the schema from the local values directly: AddRow may spill
         // and empty `finished.rows`, so rows[0] is not safe to read back.
         std::vector<Column> columns;
@@ -4007,9 +3995,21 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         finished.schema = Schema("", std::move(columns));
         finished.AddRow(Row(std::move(values)));
         finished.FreezeSharedRows();
+        // `finished` already tracks its row bytes via Relation's own charge;
+        // charge only map-entry overhead to `build_charge` (no double-count).
+        const size_t entry_bytes = key.size() + 64;
+        if (!created->build_charge.TryAdd(entry_bytes)) {
+          group_error = Status::kMemoryLimitExceeded;
+          return;
+        }
         created->cached_results.emplace(
             key, std::make_shared<Relation>(std::move(finished)));
       };
+      // `source` rows have been fully folded into `int_groups` / `str_groups`
+      // (only `source.schema` is referenced during group emission); release
+      // `source`'s buffered rows and memory charge before materializing the
+      // compact preaggregated results under tight QueryMemoryBudget limits.
+      source.ResetContents();
       if (direct_extrema) {
         created->has_preagg_int_scalars = true;
         created->preagg_empty_has_row = true;
@@ -4222,6 +4222,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       // them into the multimap).
       const CompiledScanFilter local_filter =
           CompileScanFilter(local_predicates, source.schema);
+      size_t pending_charge_bytes = 0;
       const Status iteration = source.ForEachRow([&](const Row& row) {
         if (group_error != Status::kSuccess ||
             HasNullKey(row, created->local_columns)) {
@@ -4231,9 +4232,23 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                              ctes, &group_error)) {
           return;
         }
-        created->exists_keys.insert(
-            IntegerJoinKey(row, created->local_columns[0]));
+        if (created->exists_keys
+                .insert(IntegerJoinKey(row, created->local_columns[0]))
+                .second) {
+          pending_charge_bytes += 32;
+          if (pending_charge_bytes >= 16384) {
+            if (!created->build_charge.TryAdd(pending_charge_bytes)) {
+              group_error = Status::kMemoryLimitExceeded;
+              return;
+            }
+            pending_charge_bytes = 0;
+          }
+        }
       });
+      if (group_error == Status::kSuccess && pending_charge_bytes > 0 &&
+          !created->build_charge.TryAdd(pending_charge_bytes)) {
+        group_error = Status::kMemoryLimitExceeded;
+      }
       if (iteration != Status::kSuccess || group_error != Status::kSuccess) {
         if (group_error.GetCode() == StatusCode::kQueryCanceled &&
             scalar_error != nullptr) {
@@ -4357,6 +4372,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       const CompiledScanFilter local_filter =
           CompileScanFilter(local_predicates, source.schema);
       const slot_t key_col = created->local_columns[0];
+      size_t pending_charge_bytes = 0;
       const Status iteration = source.ForEachRow([&](const Row& row) {
         if (group_error != Status::kSuccess ||
             HasNullKey(row, created->local_columns)) {
@@ -4372,10 +4388,22 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         if (inserted) {
           hit->value = row[proj_slot];
           hit->many = false;
+          pending_charge_bytes += 64 + EstimateValueBytes(hit->value);
+          if (pending_charge_bytes >= 16384) {
+            if (!created->build_charge.TryAdd(pending_charge_bytes)) {
+              group_error = Status::kMemoryLimitExceeded;
+              return;
+            }
+            pending_charge_bytes = 0;
+          }
         } else {
           hit->many = true;
         }
       });
+      if (group_error == Status::kSuccess && pending_charge_bytes > 0 &&
+          !created->build_charge.TryAdd(pending_charge_bytes)) {
+        group_error = Status::kMemoryLimitExceeded;
+      }
       if (iteration != Status::kSuccess || group_error != Status::kSuccess) {
         return std::nullopt;
       }
@@ -4384,6 +4412,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       const std::vector<Expression>& bucket_build_predicates =
           generalized_residual_unnest ? build_predicates : local_predicates;
       size_t build_rows_seen = 0;
+      size_t pending_charge_bytes = 0;
       const Status iteration = source.ForEachRow([&](const Row& row) {
         if (group_error != Status::kSuccess) {
           return;
@@ -4416,8 +4445,20 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           }
         }
         const std::string key = EncodeJoinKey(row, created->local_columns);
+        pending_charge_bytes += key.size() + 64 + EstimateRowBytes(row);
+        if (pending_charge_bytes >= 16384) {
+          if (!created->build_charge.TryAdd(pending_charge_bytes)) {
+            group_error = Status::kMemoryLimitExceeded;
+            return;
+          }
+          pending_charge_bytes = 0;
+        }
         created->rows.emplace(key, row);
       });
+      if (group_error == Status::kSuccess && pending_charge_bytes > 0 &&
+          !created->build_charge.TryAdd(pending_charge_bytes)) {
+        group_error = Status::kMemoryLimitExceeded;
+      }
       // A failed spill read leaves a partial multimap; caching it would make
       // every later probe answer from the missing keys.
       if (iteration != Status::kSuccess || group_error != Status::kSuccess) {
@@ -4890,7 +4931,10 @@ probe_cached_index:
       // bit-equality key set's.
       return std::nullopt;
     }
-    index->parameter_int_keys_seen.insert(probe.value.int_value);
+    if (index->parameter_int_keys_seen.size() <
+        CorrelatedIndex::kMaxTrackedParamKeys) {
+      index->parameter_int_keys_seen.insert(probe.value.int_value);
+    }
     const bool found = index->exists_keys.contains(probe.value.int_value);
     if (exists_only && (exists_answer != nullptr)) {
       *exists_answer = found;
@@ -4932,7 +4976,27 @@ probe_cached_index:
       value = CanonicalDistinctValue(value);
     }
     cache_key = Row(std::move(cache_values)).EncodeMemcomparableFormat();
-    index->parameter_keys_seen.insert(*cache_key);
+    if (index->parameter_keys_seen.size() <
+        CorrelatedIndex::kMaxTrackedParamKeys) {
+      index->parameter_keys_seen.insert(*cache_key);
+    }
+    if (!index->cached_exists_results.empty()) {
+      if (const auto exists_it = index->cached_exists_results.find(*cache_key);
+          exists_it != index->cached_exists_results.end()) {
+        ++context.execution_runtime()->correlated_result_cache_hits;
+        const bool present = exists_it->second;
+        if (exists_only && exists_answer != nullptr) {
+          *exists_answer = present;
+          return Relation{};
+        }
+        Relation result(context.execution_runtime());
+        result.schema = index->schema;
+        if (present) {
+          result.AddRow(Row(std::vector<Value>(index->schema.ColumnCount())));
+        }
+        return result;
+      }
+    }
     if (const auto cached_result = index->cached_results.find(*cache_key);
         cached_result != index->cached_results.end()) {
       ++context.execution_runtime()->correlated_result_cache_hits;
@@ -4959,7 +5023,10 @@ probe_cached_index:
   } else {
     // NULL equality parameters do not participate in the result cache, but
     // they are still one distinct parameter tuple for profiling purposes.
-    index->parameter_keys_seen.insert("\xfftinylamb-null-parameter");
+    if (index->parameter_keys_seen.size() <
+        CorrelatedIndex::kMaxTrackedParamKeys) {
+      index->parameter_keys_seen.insert("\xfftinylamb-null-parameter");
+    }
   }
 
   if (index->exists_residual_fast_path) {
@@ -5025,15 +5092,11 @@ probe_cached_index:
       return result;
     };
     if (cache_key.has_value()) {
-      auto cached_relation =
-          std::make_shared<Relation>(context.execution_runtime());
-      cached_relation->schema = index->schema;
-      if (matched) {
-        cached_relation->AddRow(
-            Row(std::vector<Value>(index->schema.ColumnCount())));
-      }
-      cached_relation->FreezeSharedRows();
-      index->cached_results.emplace(*cache_key, std::move(cached_relation));
+      index->TryCacheExistsResult(*cache_key, matched);
+    }
+    if (exists_only && exists_answer != nullptr) {
+      *exists_answer = matched;
+      return Relation{};
     }
     return make_result(matched);
   }
@@ -5118,9 +5181,9 @@ probe_cached_index:
   result.FreezeSharedRows();
   auto result_ptr = std::make_shared<Relation>(std::move(result));
   // A nested FinishQuery may have inserted this key while we were computing;
-  // make the freshly computed result authoritative rather than silently
-  // discarding it and returning the older cache entry.
-  index->cached_results.insert_or_assign(*cache_key, result_ptr);
+  // make the freshly computed result authoritative when it fits within the
+  // bounded cache budget.
+  index->TryCacheResult(*cache_key, result_ptr);
   StatusOr<Relation> copied = MaterializeRelation(*result_ptr);
   if (!copied.HasValue()) {
     return std::nullopt;
