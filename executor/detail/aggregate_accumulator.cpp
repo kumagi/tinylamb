@@ -726,7 +726,10 @@ Status AggregateAccumulator::TryApplyCore(
     }
     case AggregationType::kApproxQuantiles:
       RETURN_IF_FAIL(TryRecordQuantileParam(trailing_values));
-      quantile_values_.push_back(value);
+      if (!approx_quantiles_) {
+        approx_quantiles_ = std::make_unique<ApproxQuantilesKll>();
+      }
+      approx_quantiles_->Add(value);
       break;
     case AggregationType::kHllInit:
     case AggregationType::kKllInitInt64:
@@ -741,9 +744,9 @@ Status AggregateAccumulator::TryApplyCore(
       break;
     case AggregationType::kApproxCountDistinct:
       if (!approx_distinct_) {
-        approx_distinct_ = std::make_unique<std::unordered_set<Value>>();
+        approx_distinct_ = std::make_unique<ApproxDistinctHll>();
       }
-      approx_distinct_->insert(value);
+      approx_distinct_->Add(value);
       break;
     case AggregationType::kApproxTopCount:
     case AggregationType::kApproxTopSum:
@@ -1379,66 +1382,337 @@ bool LooksLikeZonedTimestampText(std::string_view text) {
   });
 }
 
-// Element SQL type for APPROX_QUANTILES output arrays. Boolean inputs arrive
-// as the strings "true"/"false" (UNNEST of ARRAY<BOOL> materializes them that
-// way) and are reported with GoogleSQL BOOL naming.
-StatusOr<std::string> TryQuantilesElementTypeName(
-    const std::vector<Value>& values) {
-  bool any = false;
-  bool all_bool_text = true;
-  for (const Value& value : values) {
-    if (value.IsNull()) {
-      continue;
-    }
-    if (value.type != ValueType::kVarChar) {
-      all_bool_text = false;
-      break;
-    }
-    const std::string_view text = value.value.varchar_value;
-    if (text != "true" && text != "false") {
-      all_bool_text = false;
-      break;
-    }
-    any = true;
+}  // namespace
+
+namespace {
+
+uint64_t SplitMix64(uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31U);
+}
+
+uint64_t HashValueForHll(const Value& canonical) {
+  const uint64_t base = static_cast<uint64_t>(DistinctValueHash{}(canonical));
+  // Mix the type tag into a secondary salt so distinct types that happen to
+  // share a raw std::hash value land in independent HLL registers.
+  const uint64_t salted =
+      base ^ (static_cast<uint64_t>(canonical.type) * 0x9e3779b97f4a7c15ULL);
+  return SplitMix64(salted);
+}
+
+void UpdateHllRegisters(std::vector<uint8_t>& registers, uint64_t h) noexcept {
+  constexpr unsigned kShift = 64U - ApproxDistinctHll::kPrecision;
+  const size_t idx = static_cast<size_t>(h >> kShift);
+  const uint64_t rem = (h << ApproxDistinctHll::kPrecision) |
+                       (uint64_t{1} << (ApproxDistinctHll::kPrecision - 1U));
+  const auto rho = static_cast<uint8_t>(std::countl_zero(rem) + 1);
+  if (rho > registers[idx]) {
+    registers[idx] = rho;
   }
-  if (any && all_bool_text) {
-    return std::string("BOOL");
+}
+
+size_t KllLevelCapacity(size_t level, size_t height) noexcept {
+  if (height <= 1) {
+    return ApproxQuantilesKll::kBaseK * 2;
   }
-  // Legacy schemas can omit the distinction between STRING and TIMESTAMP.
-  // Keep the historical fallback for those untyped inputs.
-  for (const Value& value : values) {
-    if (value.type != ValueType::kVarChar) {
-      continue;
-    }
-    const std::string_view text = value.value.varchar_value;
-    if (text.size() >= 20 && text[4] == '-' && text[7] == '-' &&
-        text[10] == ' ' && text.find('+', 19) != std::string_view::npos) {
-      return std::string("TIMESTAMP");
-    }
+  const size_t dist_from_top = (height - 1) - level;
+  double cap = static_cast<double>(ApproxQuantilesKll::kBaseK);
+  for (size_t i = 0; i < dist_from_top; ++i) {
+    cap *= (2.0 / 3.0);
   }
-  for (const Value& value : values) {
-    if (value.IsNull()) {
-      continue;
-    }
-    switch (value.type) {
-      case ValueType::kInt64:
-        return std::string("INT64");
-      case ValueType::kDouble:
-        return std::string("DOUBLE");
-      case ValueType::kNumeric:
-        return std::string("NUMERIC");
-      case ValueType::kVarChar:
-        return std::string("STRING");
-      case ValueType::kDate:
-        return std::string("DATE");
-      default:
-        return std::string("STRING");
-    }
-  }
-  return std::string("INT64");
+  return std::max<size_t>(16, static_cast<size_t>(std::ceil(cap)));
 }
 
 }  // namespace
+
+void ApproxDistinctHll::Add(const Value& value) {
+  Value canonical = CanonicalDistinctValue(value);
+  if (!dense) {
+    if (sparse.contains(canonical)) {
+      return;
+    }
+    if (sparse.size() < kSparseCap) {
+      sparse.insert(std::move(canonical));
+      return;
+    }
+    registers.assign(kNumRegisters, 0);
+    for (const Value& existing : sparse) {
+      UpdateHllRegisters(registers, HashValueForHll(existing));
+    }
+    sparse.clear();
+    DistinctValueSet().swap(sparse);
+    dense = true;
+  }
+  UpdateHllRegisters(registers, HashValueForHll(canonical));
+}
+
+void ApproxDistinctHll::Merge(const ApproxDistinctHll& other) {
+  if (!other.dense) {
+    for (const Value& value : other.sparse) {
+      Add(value);
+    }
+    return;
+  }
+  if (!dense) {
+    registers.assign(kNumRegisters, 0);
+    for (const Value& existing : sparse) {
+      UpdateHllRegisters(registers, HashValueForHll(existing));
+    }
+    sparse.clear();
+    DistinctValueSet().swap(sparse);
+    dense = true;
+  }
+  for (size_t i = 0; i < kNumRegisters; ++i) {
+    if (other.registers[i] > registers[i]) {
+      registers[i] = other.registers[i];
+    }
+  }
+}
+
+int64_t ApproxDistinctHll::Estimate() const noexcept {
+  if (!dense) {
+    return static_cast<int64_t>(sparse.size());
+  }
+  constexpr double kM = static_cast<double>(kNumRegisters);
+  constexpr double kAlphaM = 0.7213 / (1.0 + 1.079 / kM);
+  double harmonic_denom = 0.0;
+  size_t zeros = 0;
+  for (const uint8_t reg : registers) {
+    if (reg == 0) {
+      ++zeros;
+      harmonic_denom += 1.0;
+    } else {
+      harmonic_denom += std::ldexp(1.0, -static_cast<int>(reg));
+    }
+  }
+  double est = (kAlphaM * kM * kM) / harmonic_denom;
+  if (est <= 2.5 * kM && zeros > 0) {
+    est = kM * std::log(kM / static_cast<double>(zeros));
+  }
+  return static_cast<int64_t>(std::llround(est));
+}
+
+size_t ApproxDistinctHll::RetainedBytes() const noexcept {
+  if (dense) {
+    return registers.capacity() * sizeof(uint8_t);
+  }
+  return sparse.size() * (sizeof(Value) + 32);
+}
+
+void ApproxQuantilesKll::Add(const Value& value) {
+  ++total_count;
+  if (!has_endpoints) {
+    min_val = value;
+    max_val = value;
+    has_endpoints = true;
+  } else {
+    if (CompareForOrderBy(value, min_val) < 0) {
+      min_val = value;
+    }
+    if (CompareForOrderBy(max_val, value) < 0) {
+      max_val = value;
+    }
+  }
+  if (!value.IsNull()) {
+    if (!saw_non_null) {
+      saw_non_null = true;
+      first_non_null_type = value.type;
+    }
+    if (value.type != ValueType::kVarChar) {
+      all_bool_text = false;
+    } else {
+      const std::string_view text = value.value.varchar_value;
+      if (text != "true" && text != "false") {
+        all_bool_text = false;
+      }
+      if (!saw_timestamp_text && text.size() >= 20 && text[4] == '-' &&
+          text[7] == '-' && text[10] == ' ' &&
+          text.find('+', 19) != std::string_view::npos) {
+        saw_timestamp_text = true;
+      }
+    }
+  }
+  if (levels.empty()) {
+    levels.emplace_back();
+    level_parity.push_back(0);
+  }
+  levels[0].push_back(value);
+  for (size_t h = 0; h < levels.size(); ++h) {
+    if (levels[h].size() < KllLevelCapacity(h, levels.size())) {
+      break;
+    }
+    CompactLevel(h);
+  }
+}
+
+void ApproxQuantilesKll::Merge(const ApproxQuantilesKll& other) {
+  if (other.total_count == 0) {
+    return;
+  }
+  total_count += other.total_count;
+  if (!has_endpoints) {
+    min_val = other.min_val;
+    max_val = other.max_val;
+    has_endpoints = true;
+  } else if (other.has_endpoints) {
+    if (CompareForOrderBy(other.min_val, min_val) < 0) {
+      min_val = other.min_val;
+    }
+    if (CompareForOrderBy(max_val, other.max_val) < 0) {
+      max_val = other.max_val;
+    }
+  }
+  if (other.saw_non_null) {
+    if (!saw_non_null) {
+      saw_non_null = true;
+      first_non_null_type = other.first_non_null_type;
+    }
+    all_bool_text = all_bool_text && other.all_bool_text;
+    saw_timestamp_text = saw_timestamp_text || other.saw_timestamp_text;
+  }
+  if (levels.size() < other.levels.size()) {
+    levels.resize(other.levels.size());
+    level_parity.resize(other.levels.size(), 0);
+  }
+  for (size_t h = 0; h < other.levels.size(); ++h) {
+    if (!other.levels[h].empty()) {
+      levels[h].insert(levels[h].end(), other.levels[h].begin(),
+                       other.levels[h].end());
+    }
+  }
+  for (size_t h = 0; h < levels.size(); ++h) {
+    while (levels[h].size() >= KllLevelCapacity(h, levels.size())) {
+      CompactLevel(h);
+    }
+  }
+}
+
+void ApproxQuantilesKll::CompactLevel(size_t level) {
+  std::vector<Value>& cur = levels[level];
+  std::sort(cur.begin(), cur.end(), [](const Value& a, const Value& b) {
+    return CompareForOrderBy(a, b) < 0;
+  });
+  if (level + 1 >= levels.size()) {
+    levels.emplace_back();
+    level_parity.push_back(0);
+  }
+  // Compact an even prefix so sum(levels[h].size() * 2^h) == total_count stays
+  // exact across all compactions.
+  const size_t compact_n = cur.size() & ~size_t{1};
+  const size_t offset = level_parity[level] & 1U;
+  level_parity[level] ^= 1U;
+  std::vector<Value>& next = levels[level + 1];
+  for (size_t i = offset; i < compact_n; i += 2) {
+    next.push_back(std::move(cur[i]));
+  }
+  if (compact_n < cur.size()) {
+    Value leftover = std::move(cur.back());
+    cur.clear();
+    cur.push_back(std::move(leftover));
+  } else {
+    cur.clear();
+  }
+}
+
+size_t ApproxQuantilesKll::RetainedItems() const noexcept {
+  size_t total = 0;
+  for (const auto& lvl : levels) {
+    total += lvl.size();
+  }
+  return total;
+}
+
+std::vector<Value> ApproxQuantilesKll::ExtractQuantiles(
+    int64_t num_quantiles) const {
+  if (total_count == 0 || num_quantiles <= 0) {
+    return {};
+  }
+  if (levels.size() == 1) {
+    // Exact fast path when no compaction occurred.
+    std::vector<Value> sorted = levels[0];
+    std::sort(sorted.begin(), sorted.end(), [](const Value& a, const Value& b) {
+      return CompareForOrderBy(a, b) < 0;
+    });
+    std::vector<Value> picked;
+    picked.reserve(static_cast<size_t>(num_quantiles) + 1);
+    const auto n = static_cast<int64_t>(sorted.size());
+    for (int64_t i = 0; i <= num_quantiles; ++i) {
+      const int64_t index = std::min<int64_t>((i * n) / num_quantiles, n - 1);
+      picked.push_back(sorted[static_cast<size_t>(index)]);
+    }
+    return picked;
+  }
+  struct WeightedValue {
+    const Value* val;
+    uint64_t weight;
+  };
+  std::vector<WeightedValue> items;
+  items.reserve(RetainedItems());
+  for (size_t h = 0; h < levels.size(); ++h) {
+    const uint64_t w = uint64_t{1} << std::min<size_t>(h, 62);
+    for (const Value& v : levels[h]) {
+      items.push_back(WeightedValue{.val = &v, .weight = w});
+    }
+  }
+  std::sort(items.begin(), items.end(),
+            [](const WeightedValue& a, const WeightedValue& b) {
+              return CompareForOrderBy(*a.val, *b.val) < 0;
+            });
+  std::vector<uint64_t> cum_weights;
+  cum_weights.reserve(items.size());
+  uint64_t acc = 0;
+  for (const WeightedValue& item : items) {
+    acc += item.weight;
+    cum_weights.push_back(acc);
+  }
+  std::vector<Value> picked;
+  picked.reserve(static_cast<size_t>(num_quantiles) + 1);
+  for (int64_t i = 0; i <= num_quantiles; ++i) {
+    if (i == 0) {
+      picked.push_back(min_val);
+      continue;
+    }
+    if (i == num_quantiles) {
+      picked.push_back(max_val);
+      continue;
+    }
+    const uint64_t target =
+        (static_cast<uint64_t>(i) * acc) / static_cast<uint64_t>(num_quantiles);
+    const auto it =
+        std::upper_bound(cum_weights.begin(), cum_weights.end(), target);
+    const size_t idx =
+        it == cum_weights.end()
+            ? items.size() - 1
+            : static_cast<size_t>(std::distance(cum_weights.begin(), it));
+    picked.push_back(*items[idx].val);
+  }
+  return picked;
+}
+
+std::string ApproxQuantilesKll::InferElementTypeName() const {
+  if (saw_non_null && all_bool_text) {
+    return "BOOL";
+  }
+  if (saw_timestamp_text) {
+    return "TIMESTAMP";
+  }
+  switch (first_non_null_type) {
+    case ValueType::kInt64:
+      return "INT64";
+    case ValueType::kDouble:
+      return "DOUBLE";
+    case ValueType::kNumeric:
+      return "NUMERIC";
+    case ValueType::kVarChar:
+      return "STRING";
+    case ValueType::kDate:
+      return "DATE";
+    default:
+      return "INT64";
+  }
+}
 
 Status AggregateAccumulator::SketchAdd(
     const Value& value, const std::vector<Value>& trailing_values) {
@@ -1638,7 +1912,9 @@ bool AggregateAccumulator::CanMerge() const {
           expression->GetType() == AggregationType::kSum ||
           expression->GetType() == AggregationType::kAvg ||
           expression->GetType() == AggregationType::kMin ||
-          expression->GetType() == AggregationType::kMax) &&
+          expression->GetType() == AggregationType::kMax ||
+          expression->GetType() == AggregationType::kApproxCountDistinct ||
+          expression->GetType() == AggregationType::kApproxQuantiles) &&
          // COUNT(DISTINCT) merges by set union below; MIN/MAX(DISTINCT) are
          // idempotent folds whose DISTINCT modifier is a no-op.
          (!expression->Distinct() ||
@@ -1648,6 +1924,34 @@ bool AggregateAccumulator::CanMerge() const {
 
 Status AggregateAccumulator::Merge(const AggregateAccumulator& other) {
   const AggregationType type = expression->GetType();
+  if (type == AggregationType::kApproxCountDistinct) {
+    if (other.approx_distinct_ != nullptr) {
+      if (!approx_distinct_) {
+        approx_distinct_ = std::make_unique<ApproxDistinctHll>();
+      }
+      approx_distinct_->Merge(*other.approx_distinct_);
+    }
+    return Status::kSuccess;
+  }
+  if (type == AggregationType::kApproxQuantiles) {
+    if (other.quantile_count_valid_) {
+      if (!quantile_count_valid_) {
+        quantile_count_ = other.quantile_count_;
+        quantile_count_valid_ = true;
+      } else if (quantile_count_ != other.quantile_count_) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "APPROX_QUANTILES requires a constant number of "
+                           "quantiles");
+      }
+    }
+    if (other.approx_quantiles_ != nullptr) {
+      if (!approx_quantiles_) {
+        approx_quantiles_ = std::make_unique<ApproxQuantilesKll>();
+      }
+      approx_quantiles_->Merge(*other.approx_quantiles_);
+    }
+    return Status::kSuccess;
+  }
   if (type == AggregationType::kCount) {
     if (expression->Distinct()) {
       // Set-union merge: COUNT(DISTINCT) partials overlap, so partial counts
@@ -2428,28 +2732,15 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kApproxQuantiles: {
       // No rows reached the aggregate (empty input): the result is a NULL
       // array rather than an error.
-      if (!quantile_count_valid_) {
+      if (!quantile_count_valid_ || !approx_quantiles_ ||
+          approx_quantiles_->Empty()) {
         return Value();
       }
       const int64_t number = quantile_count_;
-      if (quantile_values_.empty()) {
-        return Value();
-      }
-      std::sort(quantile_values_.begin(), quantile_values_.end(),
-                [](const Value& a, const Value& b) {
-                  return CompareForOrderBy(a, b) < 0;
-                });
-      std::vector<Value> picked;
-      const auto n = static_cast<int64_t>(quantile_values_.size());
-      for (int64_t i = 0; i <= number; ++i) {
-        const int64_t index = std::min<int64_t>((i * n) / number, n - 1);
-        picked.push_back(quantile_values_[static_cast<size_t>(index)]);
-      }
+      std::vector<Value> picked = approx_quantiles_->ExtractQuantiles(number);
       std::string element_type = resolved_element_type_;
       if (element_type.empty()) {
-        ASSIGN_OR_RETURN(std::string, inferred_type,
-                         (TryQuantilesElementTypeName(quantile_values_)));
-        element_type = std::move(inferred_type);
+        element_type = approx_quantiles_->InferElementTypeName();
       }
       if (element_type == "BOOL") {
         // Boolean inputs materialize as text; report canonical INT64
@@ -2604,8 +2895,8 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kKllInitDouble:
       return FinishSketch(/*extract_count=*/false);
     case AggregationType::kApproxCountDistinct:
-      return Value(static_cast<int64_t>(
-          approx_distinct_ ? approx_distinct_->size() : 0));
+      return Value(approx_distinct_ ? approx_distinct_->Estimate()
+                                    : int64_t{0});
     case AggregationType::kPercentileDisc: {
       // GoogleSQL semantics: NULL inputs are ignored, NaN sorts before every
       // other value (including -inf), and PERCENTILE_DISC accepts any

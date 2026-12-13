@@ -41,6 +41,42 @@ namespace tinylamb {
 
 namespace {
 
+struct BatchedRejectCounts {
+  static constexpr size_t kInline = 8;
+  std::array<uint64_t, kInline> inline_counts{};
+  std::vector<uint64_t> extra_counts;
+
+  void Add(size_t idx) {
+    if (idx < kInline) {
+      ++inline_counts[idx];
+    } else {
+      const size_t extra_idx = idx - kInline;
+      if (extra_counts.size() <= extra_idx) {
+        extra_counts.resize(extra_idx + 1, 0);
+      }
+      ++extra_counts[extra_idx];
+    }
+  }
+
+  template <typename Entries>
+  void Flush(const Entries& entries) {
+    const size_t n = std::min(entries.size(), kInline);
+    for (size_t i = 0; i < n; ++i) {
+      if (inline_counts[i] != 0) {
+        entries[i].group->RecordRejected(inline_counts[i]);
+        inline_counts[i] = 0;
+      }
+    }
+    for (size_t i = 0; i < extra_counts.size() && i + kInline < entries.size();
+         ++i) {
+      if (extra_counts[i] != 0) {
+        entries[i + kInline].group->RecordRejected(extra_counts[i]);
+        extra_counts[i] = 0;
+      }
+    }
+  }
+};
+
 bool CanDecodeTypedScan(const Schema& schema,
                         const std::optional<std::vector<slot_t>>& projection) {
   const auto supported = [](const Column& column) {
@@ -464,6 +500,23 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
     return destination->Size();
   }
   std::string tuple_buf;
+  BatchedRejectCounts varchar_rejected;
+  BatchedRejectCounts composite_rejected;
+  struct RejectFlushGuard {
+    BatchedRejectCounts& vc;
+    BatchedRejectCounts& cc;
+    const std::vector<VarcharRuntimeFilterEntry>& vf;
+    const std::vector<CompositeRuntimeFilterEntry>& cf;
+    ~RejectFlushGuard() {
+      if (!vf.empty()) {
+        vc.Flush(vf);
+      }
+      if (!cf.empty()) {
+        cc.Flush(cf);
+      }
+    }
+  } reject_flush_guard{varchar_rejected, composite_rejected,
+                       varchar_runtime_filters_, composite_runtime_filters_};
   while (iter_.IsValid() && emitted_ < max_rows_ &&
          destination->Size() < batch_limit) {
     const RowPosition position = iter_.Position();
@@ -475,11 +528,12 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     bool rejected = false;
     if (!iter_.EnforcesVarcharRuntimeFilters()) {
-      for (const VarcharRuntimeFilterEntry& vf : varchar_runtime_filters_) {
+      for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+        const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
         if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
             (row[vf.output_col].type == ValueType::kVarChar &&
              vf.group->RejectString(row[vf.output_col].value.varchar_value))) {
-          vf.group->RecordRejected();
+          varchar_rejected.Add(vi);
           rejected = true;
           break;
         }
@@ -487,7 +541,8 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     if (!rejected && !iter_.EnforcesCompositeRuntimeFilters() &&
         !composite_runtime_filters_.empty()) {
-      for (const CompositeRuntimeFilterEntry& cf : composite_runtime_filters_) {
+      for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+        const CompositeRuntimeFilterEntry& cf = composite_runtime_filters_[ci];
         tuple_buf.clear();
         bool any_null = false;
         bool type_ok = true;
@@ -509,7 +564,7 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
           }
         }
         if (any_null || (type_ok && cf.group->RejectString(tuple_buf))) {
-          cf.group->RecordRejected();
+          composite_rejected.Add(ci);
           rejected = true;
           break;
         }

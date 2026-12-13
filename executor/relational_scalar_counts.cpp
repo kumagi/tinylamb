@@ -408,8 +408,8 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
   }
 
   constexpr size_t kPartitions = 64;
-  const size_t workers = std::max<size_t>(
-      1, ParallelWorkerCount(std::thread::hardware_concurrency()));
+  const size_t workers =
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
 
   auto partition_side =
       [&](const ColumnarTable& tbl, const std::array<slot_t, 2>& cols,
@@ -1923,11 +1923,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
 
   // Parallel zero-materialization scan over `fact_store->blocks`!
   const size_t nblocks = fact_store->blocks.size();
-  const size_t nworkers = std::max<size_t>(
-      1, std::min<size_t>(
-             {nblocks,
-              QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-              size_t{16}}));
+  const size_t nworkers = ParallelWorkerCount(nblocks);
   std::vector<__int128_t> w_sum(nworkers, 0);
   std::vector<char> w_any(nworkers, 0);
   std::atomic<bool> w_err{false};
@@ -2241,11 +2237,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
 
   if (!always_reject && !store->blocks.empty()) {
     const size_t nblocks = store->blocks.size();
-    const size_t nworkers = std::max<size_t>(
-        1, std::min<size_t>(
-               {nblocks,
-                QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                size_t{16}}));
+    const size_t nworkers = ParallelWorkerCount(nblocks);
     std::vector<std::array<int64_t, 4>> w_cnt(nworkers);
     std::vector<std::array<__int128_t, 4>> w_sum(nworkers);
     std::vector<std::array<char, 4>> w_any(nworkers);

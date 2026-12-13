@@ -139,12 +139,20 @@ TEST(WorkTableIndexTest, CountersTrackInsertsAndDuplicates) {
       relational_detail::WorkTableIndexStats();
   const uint64_t inserts_before = counters.inserts.load();
   const uint64_t duplicates_before = counters.duplicates.load();
-  relational_detail::WorkTableIndex index(/*count_stats=*/true);
-  index.Insert(MakeRow({Value(int64_t{7})}));
-  index.Insert(MakeRow({Value(int64_t{7})}));
-  index.Insert(MakeRow({Value(int64_t{8})}));
-  EXPECT_EQ(counters.inserts.load() - inserts_before, 3U);
-  EXPECT_EQ(counters.duplicates.load() - duplicates_before, 1U);
+  {
+    relational_detail::WorkTableIndex index(/*count_stats=*/true);
+    index.Insert(MakeRow({Value(int64_t{7})}));
+    index.Insert(MakeRow({Value(int64_t{7})}));
+    index.Insert(MakeRow({Value(int64_t{8})}));
+    // Batched locally until FlushStats() or destruction.
+    EXPECT_EQ(counters.inserts.load(), inserts_before);
+    index.FlushStats();
+    EXPECT_EQ(counters.inserts.load() - inserts_before, 3U);
+    EXPECT_EQ(counters.duplicates.load() - duplicates_before, 1U);
+    index.Insert(MakeRow({Value(int64_t{8})}));
+  }
+  EXPECT_EQ(counters.inserts.load() - inserts_before, 4U);
+  EXPECT_EQ(counters.duplicates.load() - duplicates_before, 2U);
 }
 
 }  // namespace tinylamb

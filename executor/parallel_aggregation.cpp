@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -1846,11 +1847,18 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
   }
 
   std::mutex input_mutex;
-  std::condition_variable turn_cv;
+  std::deque<std::condition_variable> turn_cvs(worker_count_);
+  const auto wake_all_workers = [&] {
+    for (auto& cv : turn_cvs) {
+      cv.notify_one();
+    }
+  };
   // Turn-taking under input_mutex: worker w accumulates batches w, w+W, ... .
   // The per-worker partial states are then a deterministic function of the
   // child's batch sequence, so the worker-order Merge below is too — a
   // DOUBLE sum can no longer depend on which worker won a mutex race.
+  // Each worker waits on its own condition variable so normal handoff wakes
+  // only the next worker (O(1) futex wake instead of O(W) thundering herd).
   // Stop/exhaustion flags are written under input_mutex so a waiter blocked
   // on the turn predicate can never miss the wakeup.
   size_t turn = 0;
@@ -1864,7 +1872,7 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
     {
       std::scoped_lock input_guard(input_mutex);
       stopped = true;
-      turn_cv.notify_all();
+      wake_all_workers();
     }
     std::scoped_lock error_guard(error_mutex);
     if (error == Status::kSuccess) {
@@ -1890,7 +1898,7 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
             size_t rows = 0;
             {
               std::unique_lock input_guard(input_mutex);
-              turn_cv.wait(input_guard, [&] {
+              turn_cvs[worker].wait(input_guard, [&] {
                 return stopped || input_exhausted || turn == worker;
               });
               if (stopped || input_exhausted) {
@@ -1899,11 +1907,11 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
               rows = child_->NextBatch(&chunk);
               if (rows == 0) {
                 input_exhausted = true;
-                turn_cv.notify_all();
+                wake_all_workers();
                 return;
               }
               turn = (turn + 1) % worker_count_;
-              turn_cv.notify_all();
+              turn_cvs[turn].notify_one();
             }
             if (Status st = Accumulate(&partials[worker], chunk);
                 st != Status::kSuccess) {

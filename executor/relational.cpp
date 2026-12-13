@@ -3253,9 +3253,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           const size_t d_nchunks = drel.columnar->chunks.size();
           const size_t d_workers =
               drel.TotalRows() >= 32768
-                  ? std::min<size_t>(QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     std::max<size_t>(1, d_nchunks))
+                  ? ParallelWorkerCount(std::max<size_t>(1, d_nchunks))
                   : 1;
           std::vector<std::vector<int64_t>> worker_pks(d_workers);
           std::atomic<bool> scan_failed{false};

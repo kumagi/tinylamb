@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -836,7 +837,11 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
                   static_cast<platform::Int128>(global_min) + 1;
               if (span128 > 0 && span128 <= 1048576) {
                 const auto span = static_cast<size_t>(span128);
-                const size_t workers = std::min<size_t>(8, scan->WorkerCount());
+                const size_t workers = std::max<size_t>(
+                    1,
+                    std::min<size_t>(ParallelWorkerCount(scan->WorkerCount()),
+                                     QueryMemoryBudget::Global().Remaining() /
+                                         std::max<size_t>(1, span * 4)));
                 std::vector<std::vector<uint8_t>> worker_seen(
                     workers, std::vector<uint8_t>(span, 0));
                 ASSIGN_OR_RETURN(

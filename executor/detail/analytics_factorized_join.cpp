@@ -7264,16 +7264,19 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       }
 
       if (all_direct) {
-        constexpr size_t kShards = 8;
-        constexpr size_t kShardMask = kShards - 1;
+        const size_t merge_workers =
+            ParallelWorkerCount(std::numeric_limits<size_t>::max());
+        const size_t n_shards =
+            std::max<size_t>(8, std::bit_ceil(merge_workers));
+        const size_t shard_mask = n_shards - 1;
         struct EntryRef {
           int64_t packed;
           uint32_t w;
           uint32_t gi;
         };
-        std::array<std::vector<EntryRef>, kShards> shard_in;
-        for (size_t s = 0; s < kShards; ++s) {
-          shard_in[s].reserve((total_worker_entries / kShards) + 256);
+        std::vector<std::vector<EntryRef>> shard_in(n_shards);
+        for (size_t s = 0; s < n_shards; ++s) {
+          shard_in[s].reserve((total_worker_entries / n_shards) + 256);
         }
         for (size_t w = 0; w < locals.size(); ++w) {
           const auto& wl = locals[w];
@@ -7281,22 +7284,20 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             const int64_t pk = wl.int_group_keys[gi];
             uint64_t h = static_cast<uint64_t>(pk) * 0x9E3779B97F4A7C15ULL;
             h ^= h >> 33;
-            shard_in[h & kShardMask].push_back(
+            shard_in[h & shard_mask].push_back(
                 EntryRef{.packed = pk,
                          .w = static_cast<uint32_t>(w),
                          .gi = static_cast<uint32_t>(gi)});
           }
         }
 
-        std::array<std::vector<ColumnarChunk>, kShards> shard_chunks;
-        std::array<std::vector<ValueType>, kShards> shard_types;
-        std::array<size_t, kShards> shard_rows{};
+        std::vector<std::vector<ColumnarChunk>> shard_chunks(n_shards);
+        std::vector<std::vector<ValueType>> shard_types(n_shards);
+        std::vector<size_t> shard_rows(n_shards, 0);
         std::atomic<bool> shard_fail{false};
 
-        const size_t merge_workers =
-            std::min(kShards, ParallelWorkerCount(kShards));
         RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t worker_id) {
-          for (size_t s = worker_id; s < kShards; s += merge_workers) {
+          for (size_t s = worker_id; s < n_shards; s += merge_workers) {
             if (shard_fail.load(std::memory_order_relaxed)) return;
             const auto& refs = shard_in[s];
             if (refs.empty()) continue;
@@ -7436,7 +7437,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           std::vector<ValueType> final_types;
           bool types_ok = true;
           auto tbl = std::make_shared<ColumnarTable>();
-          for (size_t s = 0; s < kShards; ++s) {
+          for (size_t s = 0; s < n_shards; ++s) {
             if (shard_rows[s] == 0) {
               continue;
             }

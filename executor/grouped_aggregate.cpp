@@ -807,14 +807,21 @@ Status HashAggregateExecutor::BuildParallel() {
                                                            &aggregate_nodes_));
   }
   std::mutex input_mutex;
-  std::condition_variable turn_cv;
+  std::deque<std::condition_variable> turn_cvs(workers);
+  const auto wake_all_workers = [&] {
+    for (auto& cv : turn_cvs) {
+      cv.notify_one();
+    }
+  };
   // Turn-taking under input_mutex: worker w may pull a batch only on its
   // turn, so batch i is always accumulated by worker i % workers.  The
   // per-worker partial contents are then a deterministic function of the
   // child's batch sequence, and the worker-order merge below turns the
   // whole aggregation into one — a DOUBLE partial sum can no longer depend
   // on which worker happened to win a mutex race (rank boundaries read
-  // these bits).  Stop/error flags are written under input_mutex so a
+  // these bits).  Each worker waits on its own condition variable so normal
+  // handoff wakes only the next worker (O(1) futex wake instead of O(W)
+  // thundering herd).  Stop/error flags are written under input_mutex so a
   // waiter blocked on the turn predicate can never miss the wakeup.
   size_t turn = 0;
   bool input_exhausted = false;
@@ -831,7 +838,7 @@ Status HashAggregateExecutor::BuildParallel() {
     {
       std::scoped_lock input_guard(input_mutex);
       stopped = true;
-      turn_cv.notify_all();
+      wake_all_workers();
     }
     std::scoped_lock error_guard(error_mutex);
     if (error == Status::kSuccess) {
@@ -843,6 +850,7 @@ Status HashAggregateExecutor::BuildParallel() {
     try {
       threads.emplace_back([&, w] {
         Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+        size_t local_peak = 0;
         // EXC-SHIM bridge: a child may still surface errors by throwing
         // (Phase 7 removes the last throwing executors); translate them into
         // the Status channel so no exception escapes this executor.
@@ -852,38 +860,39 @@ Status HashAggregateExecutor::BuildParallel() {
             if (const Status st = Transaction::CheckThreadStatementTimeout();
                 st != Status::kSuccess) {
               stop_under_lock(st);
-              return;
+              break;
             }
             size_t rows = 0;
             {
               std::unique_lock input_guard(input_mutex);
-              turn_cv.wait(input_guard, [&] {
+              turn_cvs[w].wait(input_guard, [&] {
                 return stopped || input_exhausted || turn == w;
               });
               if (stopped || input_exhausted) {
-                return;
+                break;
               }
               rows = child_->NextBatch(&batch);
               if (rows == 0) {
                 input_exhausted = true;
-                turn_cv.notify_all();
-                return;
+                wake_all_workers();
+                break;
               }
               input_rows_ += rows;
               turn = (turn + 1) % workers;
-              turn_cv.notify_all();
+              turn_cvs[turn].notify_one();
             }
             const Status st = AccumulatePositional(locals[w].get(), batch);
             if (st != Status::kSuccess) {
               stop_under_lock(st);
-              return;
+              break;
             }
-            worker_peaks[w] = std::max(worker_peaks[w], locals[w]->size());
+            local_peak = std::max(local_peak, locals[w]->size());
           }
         } catch (...) {
           stop_under_lock(
               StatusFromCurrentException("grouped aggregation worker failed"));
         }
+        worker_peaks[w] = local_peak;
       });
     } catch (...) {
       stop_under_lock(

@@ -33,6 +33,22 @@ namespace tinylamb::relational_detail {
 // cache and worker shards concatenate in O(chunks) without row copies.
 inline constexpr size_t kColumnarChunkRows = 2048;
 
+// Reserves room for `extra` additional elements using geometric (2x) growth so
+// repeated append calls stay O(N) amortized instead of degrading to O(N^2)
+// reallocation-and-copy on every small batch.
+template <typename Vec>
+inline void ReserveGeometric(Vec& vec, size_t extra) {
+  const size_t cur = vec.size();
+  const size_t max_sz = vec.max_size();
+  const size_t needed = (extra > max_sz - cur) ? max_sz : (cur + extra);
+  if (needed <= vec.capacity()) {
+    return;
+  }
+  const size_t cur_cap = vec.capacity();
+  const size_t doubled = (cur_cap > max_sz / 2) ? max_sz : (cur_cap * 2);
+  vec.reserve(std::max(needed, doubled));
+}
+
 // Append-only slab arena owning computed/copied VARCHAR payloads inside a
 // chunk. Using deque slabs ensures existing string_views remain stable across
 // appends. A slab is raw storage: it is allocated uninitialized
@@ -1234,7 +1250,7 @@ struct ColumnarTable {
     }
     const size_t fallback_bytes = other.EstimatedBytes();
     total_rows += other.total_rows;
-    chunks.reserve(chunks.size() + other.chunks.size());
+    ReserveGeometric(chunks, other.chunks.size());
     for (ColumnarChunk& chunk : other.chunks) {
       if (chunk.rows > 0) {
         chunks.push_back(std::move(chunk));

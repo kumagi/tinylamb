@@ -107,11 +107,7 @@ Status SetOperationExecutor::MaterializeRows(
     total_rows += source.size();
   }
   const size_t workers =
-      total_rows < 16384
-          ? 1
-          : std::min<size_t>({8, total_rows / 4096,
-                              QueryParallelWorkerLimit(
-                                  std::thread::hardware_concurrency())});
+      total_rows < 16384 ? 1 : ParallelWorkerCount(total_rows / 4096);
   size_t width = 0;
   bool width_known = false;
   for (const auto& source : rows) {
@@ -764,7 +760,7 @@ Status SetOperationExecutor::UnionPartitions(
   }
   const size_t row_size =
       sizeof(Row) + 64 + (spill_width_.value_or(0) * sizeof(Value));
-  size_t workers = std::min<size_t>(ParallelWorkerCount(parts), 8);
+  size_t workers = ParallelWorkerCount(parts);
   const auto remaining = QueryMemoryBudget::Global().Remaining();
   while (workers > 1 && max_rows > remaining / workers / row_size) {
     workers /= 2;

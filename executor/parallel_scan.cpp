@@ -2,6 +2,7 @@
 #include "executor/parallel_scan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -34,6 +35,46 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb {
+
+namespace {
+
+struct BatchedRejectCounts {
+  static constexpr size_t kInline = 8;
+  std::array<uint64_t, kInline> inline_counts{};
+  std::vector<uint64_t> extra_counts;
+
+  void Add(size_t idx) {
+    if (idx < kInline) {
+      ++inline_counts[idx];
+    } else {
+      const size_t extra_idx = idx - kInline;
+      if (extra_counts.size() <= extra_idx) {
+        extra_counts.resize(extra_idx + 1, 0);
+      }
+      ++extra_counts[extra_idx];
+    }
+  }
+
+  template <typename Entries>
+  void Flush(const Entries& entries) {
+    const size_t n = std::min(entries.size(), kInline);
+    for (size_t i = 0; i < n; ++i) {
+      if (inline_counts[i] != 0) {
+        entries[i].group->RecordRejected(inline_counts[i]);
+        inline_counts[i] = 0;
+      }
+    }
+    for (size_t i = 0; i < extra_counts.size() && i + kInline < entries.size();
+         ++i) {
+      if (extra_counts[i] != 0) {
+        entries[i + kInline].group->RecordRejected(extra_counts[i]);
+        extra_counts[i] = 0;
+      }
+    }
+  }
+};
+
+}  // namespace
 
 void ParallelScan::SetRowFilter(
     std::vector<Expression> conjuncts,
@@ -1772,24 +1813,52 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
           }
 
           std::string rf_tuple_buf;
+          BatchedRejectCounts blk_int_rejected;
+          BatchedRejectCounts blk_varchar_rejected;
+          BatchedRejectCounts blk_composite_rejected;
+          struct BlockRejectFlushGuard {
+            BatchedRejectCounts& ic;
+            BatchedRejectCounts& vc;
+            BatchedRejectCounts& cc;
+            const std::vector<IntRuntimeFilterEntry>& rf;
+            const std::vector<VarcharRuntimeFilterEntry>& vf;
+            const std::vector<CompositeRuntimeFilterEntry>& cf;
+            ~BlockRejectFlushGuard() {
+              if (!rf.empty()) {
+                ic.Flush(rf);
+              }
+              if (!vf.empty()) {
+                vc.Flush(vf);
+              }
+              if (!cf.empty()) {
+                cc.Flush(cf);
+              }
+            }
+          } blk_reject_flush{
+              blk_int_rejected,         blk_varchar_rejected,
+              blk_composite_rejected,   runtime_filters_,
+              varchar_runtime_filters_, composite_runtime_filters_};
           for (uint32_t r = 0; r < blk->row_count; ++r) {
             if (HasRuntimeFilters()) {
               bool rf_rejected = false;
-              for (const IntRuntimeFilterEntry& rf : runtime_filters_) {
+              for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+                const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
                 if (rf.table_col >= blk->columns.size()) {
                   continue;
                 }
                 const LSTableColumnBlock& rcol = blk->columns[rf.table_col];
                 if (rcol.IsNull(r) ||
                     (!rcol.is_unsigned && rf.group->Reject(rcol.IntAt(r)))) {
-                  rf.group->RecordRejected();
+                  blk_int_rejected.Add(ri);
                   rf_rejected = true;
                   break;
                 }
               }
               if (!rf_rejected) {
-                for (const VarcharRuntimeFilterEntry& vf :
-                     varchar_runtime_filters_) {
+                for (size_t vi = 0; vi < varchar_runtime_filters_.size();
+                     ++vi) {
+                  const VarcharRuntimeFilterEntry& vf =
+                      varchar_runtime_filters_[vi];
                   if (vf.table_col >= blk->columns.size()) {
                     continue;
                   }
@@ -1797,15 +1866,17 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                   if (vcol.IsNull(r) ||
                       (vcol.type == ValueType::kVarChar &&
                        vf.group->RejectString(vcol.VarcharAt(r)))) {
-                    vf.group->RecordRejected();
+                    blk_varchar_rejected.Add(vi);
                     rf_rejected = true;
                     break;
                   }
                 }
               }
               if (!rf_rejected && !composite_runtime_filters_.empty()) {
-                for (const CompositeRuntimeFilterEntry& cf :
-                     composite_runtime_filters_) {
+                for (size_t ci = 0; ci < composite_runtime_filters_.size();
+                     ++ci) {
+                  const CompositeRuntimeFilterEntry& cf =
+                      composite_runtime_filters_[ci];
                   rf_tuple_buf.clear();
                   bool any_null = false;
                   bool type_ok = true;
@@ -1830,7 +1901,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                   }
                   if (any_null ||
                       (type_ok && cf.group->RejectString(rf_tuple_buf))) {
-                    cf.group->RecordRejected();
+                    blk_composite_rejected.Add(ci);
                     rf_rejected = true;
                     break;
                   }
@@ -2057,6 +2128,23 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
         chunk.Initialize(table_->GetSchema(), batch_size);
       }
       std::string iter_tuple_buf;
+      BatchedRejectCounts iter_varchar_rejected;
+      BatchedRejectCounts iter_composite_rejected;
+      struct IterRejectFlushGuard {
+        BatchedRejectCounts& vc;
+        BatchedRejectCounts& cc;
+        const std::vector<VarcharRuntimeFilterEntry>& vf;
+        const std::vector<CompositeRuntimeFilterEntry>& cf;
+        ~IterRejectFlushGuard() {
+          if (!vf.empty()) {
+            vc.Flush(vf);
+          }
+          if (!cf.empty()) {
+            cc.Flush(cf);
+          }
+        }
+      } iter_reject_flush{iter_varchar_rejected, iter_composite_rejected,
+                          varchar_runtime_filters_, composite_runtime_filters_};
       while (iterator.IsValid()) {
         if (cancelled_.load(std::memory_order_relaxed)) {
           iterator.DropPageLatch();
@@ -2068,13 +2156,14 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
           const Row& row = *iterator;
           bool rf_rejected = false;
           if (!iterator.EnforcesVarcharRuntimeFilters()) {
-            for (const VarcharRuntimeFilterEntry& vf :
-                 varchar_runtime_filters_) {
+            for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+              const VarcharRuntimeFilterEntry& vf =
+                  varchar_runtime_filters_[vi];
               if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
                   (row[vf.output_col].type == ValueType::kVarChar &&
                    vf.group->RejectString(
                        row[vf.output_col].value.varchar_value))) {
-                vf.group->RecordRejected();
+                iter_varchar_rejected.Add(vi);
                 rf_rejected = true;
                 break;
               }
@@ -2082,8 +2171,9 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
           }
           if (!rf_rejected && !iterator.EnforcesCompositeRuntimeFilters() &&
               !composite_runtime_filters_.empty()) {
-            for (const CompositeRuntimeFilterEntry& cf :
-                 composite_runtime_filters_) {
+            for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+              const CompositeRuntimeFilterEntry& cf =
+                  composite_runtime_filters_[ci];
               iter_tuple_buf.clear();
               bool any_null = false;
               bool type_ok = true;
@@ -2106,7 +2196,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
               }
               if (any_null ||
                   (type_ok && cf.group->RejectString(iter_tuple_buf))) {
-                cf.group->RecordRejected();
+                iter_composite_rejected.Add(ci);
                 rf_rejected = true;
                 break;
               }
@@ -2231,11 +2321,19 @@ bool ParallelScan::Enqueue(size_t morsel_index, DataChunk chunk,
   // static morsel ownership this is what makes progress unconditional: the
   // owner of the waited-for morsel is the only worker that works on morsels
   // <= next_out_morsel_ before it, so it can never be the one blocked.
-  space_cv_.wait(lock, [&] {
+  const auto can_enqueue = [&] {
     return cancelled_.load(std::memory_order_relaxed) ||
            inflight_chunks_ < max_ready_chunks_ ||
            morsel_index <= next_out_morsel_;
-  });
+  };
+  if (!can_enqueue()) {
+    ++space_waiters_;
+    struct WaiterGuard {
+      size_t& count;
+      ~WaiterGuard() { --count; }
+    } waiter_guard{space_waiters_};
+    space_cv_.wait(lock, can_enqueue);
+  }
   if (cancelled_.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -2332,17 +2430,23 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
       // all, not one: a single wakeup can be consumed by a producer of a
       // later morsel whose predicate stays false, sending it straight back
       // to sleep while the admissible producer keeps waiting.
-      space_cv_.notify_all();
+      if (space_waiters_ > 0) {
+        space_cv_.notify_all();
+      }
       continue;
     }
     InflightChunk entry = std::move(queue.front());
     queue.pop_front();
     --inflight_chunks_;
+    const bool wake_producers = space_waiters_ > 0;
     lock.unlock();
     // Same reasoning as above: whichever parked producer is admissible (the
     // freed slot or the admission hatch) must actually observe the state
-    // change, and one random wakeup cannot guarantee that.
-    space_cv_.notify_all();
+    // change, and one random wakeup cannot guarantee that. Only notify when at
+    // least one producer is actually parked on space_cv_.
+    if (wake_producers) {
+      space_cv_.notify_all();
+    }
 
     DataChunk chunk;
     if (entry.needs_recheck && row_filter_ != nullptr) {

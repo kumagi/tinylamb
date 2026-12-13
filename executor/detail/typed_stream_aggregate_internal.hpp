@@ -1490,7 +1490,7 @@ inline void AppendBatchToArena(const TypedCellBatch& batch, size_t first_row,
                      batch.varchar_bytes[varchar_slot].begin() + batch_prefix,
                      batch.varchar_bytes[varchar_slot].begin() +
                          batch_ends[first_row + run_rows - 1]);
-    run.ends.reserve(run.ends.size() + run_rows);
+    ReserveGeometric(run.ends, run_rows);
     for (size_t r = 0; r < run_rows; ++r) {
       run.AppendEnd(run_bytes, batch_ends[first_row + r] - batch_prefix);
     }

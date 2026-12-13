@@ -409,7 +409,10 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
   std::vector<std::vector<QualOrder>> w_orders(o_workers);
   std::vector<std::vector<std::string>> w_prio_dict(o_workers);
   std::atomic<bool> o_decode_failed{false};
+  std::atomic<bool> o_timed_out{false};
+  const int64_t o_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   auto scan_o = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(o_deadline_ns);
     auto& out = w_orders[w];
     if (o_use_tlcs) {
       const std::array<slot_t, 3> o_cols{*o_key_slot, *date_slot, prio_slot};
@@ -418,7 +421,12 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
       std::unordered_map<std::string, uint32_t> prio_to_id;
       auto& dict = w_prio_dict[w];
       for (size_t b = w; b < o_blocks; b += o_workers) {
-        if (o_decode_failed.load(std::memory_order_relaxed)) {
+        if (o_decode_failed.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         int64_t dt_min = 0;
@@ -469,6 +477,13 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
       return;
     }
     for (size_t b = w; b < o_blocks; b += o_workers) {
+      if (o_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        o_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = o_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -497,6 +512,9 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
   if (RunParallelTasks(o_workers, scan_o) != Status::kSuccess ||
       o_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   size_t tot_o = 0;
   int64_t ok_min = std::numeric_limits<int64_t>::max();
@@ -619,7 +637,10 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
   const size_t l_workers = std::max<size_t>(1, ParallelWorkerCount(l_blocks));
   std::vector<std::vector<int64_t>> w_retired(l_workers);
   std::atomic<bool> l_decode_failed{false};
+  std::atomic<bool> l_timed_out{false};
+  const int64_t l_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   auto scan_l = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(l_deadline_ns);
     auto& retired = w_retired[w];
     if (l_use_tlcs) {
       const std::array<slot_t, 1> s1_cols{*l_key_slot};
@@ -630,7 +651,12 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
       std::vector<uint32_t> hit_rows;
       std::vector<int64_t> hit_keys;
       for (size_t b = w; b < l_blocks; b += l_workers) {
-        if (l_decode_failed.load(std::memory_order_relaxed)) {
+        if (l_decode_failed.load(std::memory_order_relaxed) ||
+            l_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          l_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         int64_t b_min = 0;
@@ -726,6 +752,13 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
       return;
     }
     for (size_t b = w; b < l_blocks; b += l_workers) {
+      if (l_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        l_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = l_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -778,6 +811,9 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
   if (RunParallelTasks(l_workers, scan_l) != Status::kSuccess ||
       l_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (l_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (!use_bitset) {
     for (const auto& v : w_retired) {
@@ -1185,11 +1221,19 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
     a.store(0, std::memory_order_relaxed);
   }
   std::atomic<bool> dup_c{false};
+  std::atomic<bool> c_timed_out{false};
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   const size_t cb = c_store->blocks.size();
   const size_t cw = std::max<size_t>(1, ParallelWorkerCount(cb));
   auto scan_c = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
     for (size_t b = w; b < cb; b += cw) {
-      if (dup_c.load(std::memory_order_relaxed)) {
+      if (dup_c.load(std::memory_order_relaxed) ||
+          c_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        c_timed_out.store(true, std::memory_order_relaxed);
         return;
       }
       const LSTablePageBlock& blk = c_store->blocks[b];
@@ -1209,6 +1253,9 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
   if (RunParallelTasks(cw, scan_c) != Status::kSuccess ||
       dup_c.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (c_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
 
   // Step 2: Parallel scan of orders counting qualifying non-excluded orders per
@@ -1243,8 +1290,17 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
   };
   const size_t ob = o_store->blocks.size();
   const size_t ow = std::max<size_t>(1, ParallelWorkerCount(ob));
+  std::atomic<bool> o_timed_out{false};
   auto scan_o = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
     for (size_t b = w; b < ob; b += ow) {
+      if (o_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        o_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = o_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -1284,6 +1340,9 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
   };
   if (RunParallelTasks(ow, scan_o) != Status::kSuccess) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
 
   // Step 3: Build bucket histogram (preserving c_count == 0 customers).
@@ -2088,13 +2147,21 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
   // the domain, then replay the same clean snapshot into the charged index.
   std::vector<OrderKeyDomain> ranges(ow);
   std::atomic<bool> o_decode_failed{false};
+  std::atomic<bool> o_timed_out{false};
+  const int64_t o_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   auto scan_o = [&](size_t w, auto&& emit) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(o_deadline_ns);
     if (o_use_tlcs) {
       const std::array<slot_t, 2> o_cols{*o_pk_slot, *o_stat_slot};
       std::vector<uint8_t> io_scratch;
       TlcsFile::DecodedBlock blk;
       for (size_t b = w; b < ob; b += ow) {
-        if (o_decode_failed.load(std::memory_order_relaxed)) {
+        if (o_decode_failed.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         if (!o_tlcs
@@ -2127,6 +2194,13 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       return;
     }
     for (size_t b = w; b < ob; b += ow) {
+      if (o_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        o_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = o_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -2154,6 +2228,9 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
                        }) != Status::kSuccess ||
       o_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   OrderKeyDomain domain;
   for (const auto& range : ranges) {
@@ -2240,12 +2317,16 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
                 o_decode_failed.store(true, std::memory_order_relaxed);
               }
             });
-            if (cursor != offsets[w + 1]) {
+            if (cursor != offsets[w + 1] &&
+                !o_timed_out.load(std::memory_order_relaxed)) {
               o_decode_failed.store(true, std::memory_order_relaxed);
             }
           }) != Status::kSuccess ||
       o_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (!use_bitset) {
     std::ranges::sort(sparse);
@@ -2461,6 +2542,7 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       return true;
     };
 
+    Transaction::ScopedThreadStatementDeadline deadline_guard(o_deadline_ns);
     if (f_use_tlcs) {
       const std::array<slot_t, 4> f_cols{f_k_slot, f_v_slot, f_lo_slot,
                                          f_hi_slot};
@@ -2472,7 +2554,12 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       };
       for (size_t b = b_begin; b < b_end; ++b) {
         if (any_non_mono.load(std::memory_order_relaxed) ||
-            scan_failed.load(std::memory_order_relaxed)) {
+            scan_failed.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         if (!f_tlcs
@@ -2500,7 +2587,12 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       };
       for (size_t b = b_begin; b < b_end; ++b) {
         if (any_non_mono.load(std::memory_order_relaxed) ||
-            scan_failed.load(std::memory_order_relaxed)) {
+            scan_failed.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         const LSTablePageBlock& blk = f_store->blocks[b];
@@ -2533,6 +2625,9 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
   };
   if (RunParallelTasks(fw, scan_f) != Status::kSuccess || scan_failed.load()) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   bool sorted = !any_non_mono.load();
   int64_t prev_w_last = std::numeric_limits<int64_t>::min();
@@ -2576,6 +2671,9 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
     if (RunParallelTasks(fw, scan_f) != Status::kSuccess ||
         scan_failed.load()) {
       return std::optional<Relation>{};
+    }
+    if (o_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
     for (const auto& item : unordered) {
       if (!item.Qualifies()) {

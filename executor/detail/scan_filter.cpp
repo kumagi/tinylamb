@@ -1160,11 +1160,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                 };
                 if (values->IsDenseMode() && store->total_rows >= 32768 &&
                     store->blocks.size() >= 2) {
-                  const auto nworkers = std::min<size_t>(
-                      {store->blocks.size(),
-                       QueryParallelWorkerLimit(
-                           std::thread::hardware_concurrency()),
-                       size_t{16}});
+                  const auto nworkers =
+                      ParallelWorkerCount(store->blocks.size());
                   if (nworkers >= 2) {
                     const bool flat_ready =
                         std::ranges::all_of(needed, [&](slot_t col) {
@@ -1450,11 +1447,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               if (morsel_status != Status::kSuccess) {
                 overflow = true;
               } else if (morsels.size() >= 4) {
-                worker_count =
-                    std::min<size_t>({morsels.size(),
-                                      QueryParallelWorkerLimit(
-                                          std::thread::hardware_concurrency()),
-                                      size_t{16}});
+                worker_count = ParallelWorkerCount(morsels.size());
               }
             }
             if (worker_count >= 2) {
@@ -2888,11 +2881,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       }
 
       const size_t nblocks = fact_store.blocks.size();
-      const size_t nworkers = std::max<size_t>(
-          1, std::min<size_t>(
-                 {nblocks,
-                  QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                  size_t{16}}));
+      const size_t nworkers = ParallelWorkerCount(nblocks);
       std::vector<std::vector<int64_t>> worker_keys(nworkers);
       std::vector<char> worker_saw_null(nworkers, 0);
       std::atomic<bool> worker_err{false};
@@ -3169,7 +3158,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               .has_domain = has_domain,
               .domain_type = domain_type,
               .domain_unsigned = domain_unsigned,
-          };
+      };
     }
   }
   const Relation* members = nullptr;

@@ -2664,11 +2664,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
   bool saw_partition_key = false;
   if (prove_integer_partition || need_order_scan) {
     const size_t prove_workers =
-        rows.size() >= 16384
-            ? std::min<size_t>({8, rows.size() / 4096,
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())})
-            : 1;
+        rows.size() >= 16384 ? ParallelWorkerCount(rows.size() / 4096) : 1;
     if (prove_workers > 1) {
       struct ProveState {
         bool int_part{false};
@@ -2888,9 +2884,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
   const auto partition_started = std::chrono::steady_clock::now();
   const size_t part_workers =
       rows.size() >= 16384 && (integer_partition || direct_partition)
-          ? std::min<size_t>(
-                {8, rows.size() / 4096,
-                 QueryParallelWorkerLimit(std::thread::hardware_concurrency())})
+          ? ParallelWorkerCount(rows.size() / 4096)
           : 1;
   std::vector<uint32_t> dense_partition;
   if (use_dense_partition && part_workers <= 1) {
@@ -3180,11 +3174,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
       numeric_nulls.resize(rows.size());
       constexpr uint64_t sign = uint64_t{1} << 63;
       const size_t encode_workers =
-          rows.size() >= 16384
-              ? std::min<size_t>({8, rows.size() / 4096,
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())})
-              : 1;
+          rows.size() >= 16384 ? ParallelWorkerCount(rows.size() / 4096) : 1;
       auto encode_range = [&](size_t begin, size_t end, bool* has_null_out) {
         bool local_null = false;
         if (integer_order) {
@@ -3248,11 +3238,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
     const bool ascending = window.order_by[0].ascending;
     const bool nulls_first = window.order_by[0].nulls_first.value_or(ascending);
     const size_t workers =
-        rows.size() < 16384
-            ? 1
-            : std::min<size_t>({8, layout.partitions.size(),
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())});
+        rows.size() < 16384 ? 1 : ParallelWorkerCount(layout.partitions.size());
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       std::vector<NumericSortItem> items;
       std::vector<NumericNullSortItem> null_items;
@@ -3517,19 +3503,31 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
     };
     const size_t general_workers =
         rows.size() >= 16384 && layout.partitions.size() > 1
-            ? std::min<size_t>({8, layout.partitions.size(),
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())})
+            ? ParallelWorkerCount(layout.partitions.size())
             : 1;
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
     if (general_workers > 1) {
+      std::atomic<bool> timed_out{false};
       RETURN_IF_FAIL(RunParallelTasks(general_workers, [&](size_t worker) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         for (size_t p = worker; p < layout.partitions.size();
              p += general_workers) {
+          if (timed_out.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            timed_out.store(true, std::memory_order_relaxed);
+            return;
+          }
           finish_general_pure(layout.partitions[p]);
         }
       }));
+      if (timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
     } else {
       for (WindowPartitionLayout& partition : layout.partitions) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
         finish_general_pure(partition);
       }
     }
@@ -3542,6 +3540,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
                                CollationOfExpression(term.expression));
   }
   for (WindowPartitionLayout& partition : layout.partitions) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     std::span<size_t> ordered = layout.MutableOrdered(partition);
     const bool build_order_values =
         need_order_values || (need_peer_end && !window.order_by.empty()) ||
@@ -5282,9 +5281,7 @@ Status ComputeOneWindowImpl(TransactionContext& context,
   const bool prefix_eligible =
       IsPrefixWindowEligible(window, schema, &prefix_slot);
   if (prefix_eligible && n >= 16384 && layout->partitions.size() > 1) {
-    const auto workers = std::min<size_t>(
-        {8, layout->partitions.size(),
-         QueryParallelWorkerLimit(std::thread::hardware_concurrency())});
+    const auto workers = ParallelWorkerCount(layout->partitions.size());
     if (workers > 1) {
       // Each partition owns disjoint output positions. This helper only reads
       // column values; contextual expressions stay on the serial evaluator.
@@ -5293,8 +5290,18 @@ Status ComputeOneWindowImpl(TransactionContext& context,
       std::vector<Status> errors(workers, Status::kSuccess);
       std::vector<size_t> error_partitions(workers, SIZE_MAX);
       std::atomic<bool> unhandled{false};
+      std::atomic<bool> timed_out{false};
+      const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         for (size_t p = worker; p < layout->partitions.size(); p += workers) {
+          if (timed_out.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            timed_out.store(true, std::memory_order_relaxed);
+            return;
+          }
           const auto& partition = layout->partitions[p];
           const auto result = TryComputeColumnPrefix(
               window, rows, prefix_slot, layout->Ordered(partition),
@@ -5309,6 +5316,9 @@ Status ComputeOneWindowImpl(TransactionContext& context,
           }
         }
       }));
+      if (timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (!unhandled.load(std::memory_order_relaxed)) {
         const auto first = std::ranges::min_element(error_partitions);
         return *first == SIZE_MAX ? Status::kSuccess
@@ -5320,6 +5330,7 @@ Status ComputeOneWindowImpl(TransactionContext& context,
     }
   }
   for (const WindowPartitionLayout& partition : layout->partitions) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     std::span<const size_t> ordered = layout->Ordered(partition);
     const WindowOrderValues& order_values = partition.order_values;
     const std::vector<size_t>& peer_end = partition.peer_end;
@@ -6047,9 +6058,9 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
         st.dbl_acc = cur;
         st.best_nan = cur_nan;
       } else if (!st.best_nan &&
-                 (cur_nan || (task.kind == CoEvalKind::kMinDouble
-                                  ? (cur < st.dbl_acc)
-                                  : (cur > st.dbl_acc)))) {
+                 (cur_nan ||
+                  (task.kind == CoEvalKind::kMinDouble ? (cur < st.dbl_acc)
+                                                       : (cur > st.dbl_acc)))) {
         st.dbl_acc = cur;
         st.best_nan = cur_nan;
       }
@@ -6069,9 +6080,8 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
       return st.count == 0 ? Value() : Value(st.int_acc);
     case CoEvalKind::kAvgInt64:
     case CoEvalKind::kAvgDouble:
-      return st.count == 0
-                 ? Value()
-                 : Value(st.dbl_acc / static_cast<double>(st.count));
+      return st.count == 0 ? Value()
+                           : Value(st.dbl_acc / static_cast<double>(st.count));
     case CoEvalKind::kSumDouble:
       return st.count == 0 ? Value() : Value(st.dbl_acc);
     case CoEvalKind::kMinInt64:
@@ -6117,8 +6127,7 @@ Status ComputeWindowColumns(
     for (const WindowFunctionCallExpression* window : windows) {
       Requirement& req = requirements[cache_key(*window)];
       bool need_peer_end = true;
-      req.order_values |=
-          WindowLayoutNeedsOrderValues(*window, &need_peer_end);
+      req.order_values |= WindowLayoutNeedsOrderValues(*window, &need_peer_end);
       req.peer_end |= need_peer_end;
     }
     WindowRuntime runtime{.context = context,
@@ -6197,7 +6206,8 @@ Status ComputeWindowColumns(
       continue;
     }
     if (IsFoldableWholePartitionAgg(*w)) {
-      const auto pit = part_key_to_ordered_group.find(WindowPartitionOnlyKey(*w));
+      const auto pit =
+          part_key_to_ordered_group.find(WindowPartitionOnlyKey(*w));
       if (pit != part_key_to_ordered_group.end()) {
         CoEvalGroup& grp = groups[pit->second];
         grp.member_indices.push_back(i);
@@ -6229,11 +6239,10 @@ Status ComputeWindowColumns(
   // 3. Build one layout per co-evaluation group and run a single fused
   //    partition-parallel pass over all co-evaluable tasks in that group.
   for (const CoEvalGroup& grp : groups) {
-    ASSIGN_OR_RETURN(
-        WindowOrderLayout, layout,
-        (BuildWindowOrderLayout(*grp.representative, rows, runtime,
-                                std::nullopt, grp.need_order_values,
-                                grp.need_peer_end)));
+    ASSIGN_OR_RETURN(WindowOrderLayout, layout,
+                     (BuildWindowOrderLayout(
+                         *grp.representative, rows, runtime, std::nullopt,
+                         grp.need_order_values, grp.need_peer_end)));
 
     std::vector<CoEvalTask> tasks;
     std::vector<size_t> fallback_indices;
@@ -6268,12 +6277,9 @@ Status ComputeWindowColumns(
         flag.store(false, std::memory_order_relaxed);
       }
 
-      const size_t workers =
-          (n >= 16384 && layout.partitions.size() > 1)
-              ? std::min<size_t>({8, layout.partitions.size(),
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())})
-              : 1;
+      const size_t workers = (n >= 16384 && layout.partitions.size() > 1)
+                                 ? ParallelWorkerCount(layout.partitions.size())
+                                 : 1;
 
       auto eval_partition = [&](size_t p, std::vector<CoEvalState>& states) {
         const auto& partition = layout.partitions[p];
@@ -6367,16 +6373,32 @@ Status ComputeWindowColumns(
         }
       };
 
+      const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
       if (workers > 1) {
+        std::atomic<bool> timed_out{false};
         RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              deadline_ns);
           std::vector<CoEvalState> states(num_tasks);
           for (size_t p = worker; p < layout.partitions.size(); p += workers) {
+            if (timed_out.load(std::memory_order_relaxed)) {
+              return;
+            }
+            if (Transaction::CheckThreadStatementTimeout() !=
+                Status::kSuccess) {
+              timed_out.store(true, std::memory_order_relaxed);
+              return;
+            }
             eval_partition(p, states);
           }
         }));
+        if (timed_out.load(std::memory_order_relaxed)) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
       } else {
         std::vector<CoEvalState> states(num_tasks);
         for (size_t p = 0; p < layout.partitions.size(); ++p) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
           eval_partition(p, states);
         }
       }
@@ -6954,11 +6976,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   std::vector<WindowColTypeSummary> final_types(win_count);
   bool fused_direct_done = false;
   const size_t append_workers =
-      rows.size() < 16384
-          ? 1
-          : std::min<size_t>({8, rows.size() / 8192,
-                              QueryParallelWorkerLimit(
-                                  std::thread::hardware_concurrency())});
+      rows.size() < 16384 ? 1 : ParallelWorkerCount(rows.size() / 8192);
 
   if (!rank_bound && !input_had_spill && !rows.empty() && win_count > 0) {
     const std::string first_layout_key = WindowLayoutKey(*win_nodes[0]);
@@ -6996,9 +7014,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
       const size_t fused_workers =
           rows.size() < 16384 || built_layout.partitions.size() <= 1
               ? 1
-              : std::min<size_t>({8, built_layout.partitions.size(),
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())});
+              : ParallelWorkerCount(built_layout.partitions.size());
       std::vector<std::vector<Status>> errors(
           win_count, std::vector<Status>(fused_workers, Status::kSuccess));
       std::vector<std::vector<size_t>> error_partitions(
@@ -7006,10 +7022,22 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
       std::vector<std::vector<WindowColTypeSummary>> worker_types(
           fused_workers, std::vector<WindowColTypeSummary>(win_count));
       std::atomic<bool> any_unhandled{false};
+      std::atomic<bool> fused_timed_out{false};
+      const int64_t fused_deadline_ns =
+          Transaction::ThreadStatementDeadlineNs();
       RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(
+            fused_deadline_ns);
         auto& local_types = worker_types[worker];
         for (size_t p = worker; p < built_layout.partitions.size();
              p += fused_workers) {
+          if (fused_timed_out.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            fused_timed_out.store(true, std::memory_order_relaxed);
+            return;
+          }
           const auto& partition = built_layout.partitions[p];
           std::span<const size_t> ordered = built_layout.Ordered(partition);
           for (size_t w = 0; w < win_count; ++w) {
@@ -7039,6 +7067,9 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
           }
         }
       }));
+      if (fused_timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (any_unhandled.load(std::memory_order_relaxed)) {
         RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
           const size_t begin = rows.size() * worker / append_workers;

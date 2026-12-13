@@ -1,4 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
@@ -3522,7 +3523,7 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
   }
 
   const size_t max_workers =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
   bool parallel_sum_int_safe = true;
   for (size_t a = 0; a < plan.slim_kinds.size(); ++a) {
     const SlimAggKind kind = plan.slim_kinds[a];
@@ -3931,10 +3932,10 @@ Status CollectCheckedSumRangeStats(
       chunk_prefix, static_cast<uint32_t>(begin), &ci_hint);
   size_t rem = end - begin;
   size_t cur_r = begin;
+  range.ids.reserve(rem);
   while (rem > 0) {
     const ColumnarChunk& ch = columnar.chunks[ci];
     const size_t take = std::min(rem, ch.rows - lr_start);
-    range.ids.reserve(range.ids.size() + take);
     for (size_t i = 0; i < take; ++i) {
       const auto r = static_cast<uint32_t>(cur_r + i);
       bool inserted = false;
@@ -4243,7 +4244,7 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
   };
 
   const size_t max_workers =
-      ParallelWorkerCount(std::thread::hardware_concurrency());
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
   std::shared_ptr<QueryMemoryCharge> parallel_charge;
   if (plan.slim && total_rows >= 32768 && max_workers > 1 &&
       total_rows <= SIZE_MAX / 16) {
@@ -5242,7 +5243,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
       };
       if (total_rows > 0) {
         const size_t max_w =
-            QueryParallelWorkerLimit(std::thread::hardware_concurrency());
+            ParallelWorkerCount(std::numeric_limits<size_t>::max());
         const size_t workers =
             total_rows >= 8192 && max_w > 1
                 ? std::min<size_t>(max_w, (total_rows + 4095) / 4096)
@@ -5910,7 +5911,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
               << " sets=" << count << "\n";
   };
   const size_t agg_workers =
-      ParallelWorkerCount(std::thread::hardware_concurrency());
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
   std::vector<TypedWorkerGroups> groups(count);
   bool borrow_keys = false;
   if (total_rows > 0) {
@@ -5994,8 +5995,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
   // Each grouping set receives rows in their original order. Build the
   // finest IDs once, then let independent workers fold coarser sets. This
   // avoids sharing accumulator state or reassociating integer/floating sums.
-  const size_t set_workers = std::min<size_t>(
-      count - 1, QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
+  const size_t set_workers = ParallelWorkerCount(count - 1);
   const auto shareable_argument = [](const TypedAggregateInput& argument) {
     if (argument.conditional || argument.int_expr) {
       return false;

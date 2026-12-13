@@ -2464,6 +2464,13 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
   if (context.execution_runtime() == nullptr) {
     return std::nullopt;
   }
+  if (const Status ts = Transaction::CheckThreadStatementTimeout();
+      ts != Status::kSuccess) {
+    if (scalar_error != nullptr) {
+      *scalar_error = ts;
+    }
+    return std::nullopt;
+  }
 
   RelationPtr source_cte;
   if (statement.Sources().size() == 1 && statement.WithQueries().empty()) {
@@ -3586,9 +3593,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         // bytecode); rows they cannot decide are deferred to the serial
         // pass below.
         const auto build_rows = source.TotalRows();
-        const auto workers = std::min<size_t>(
-            {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-             16UL, std::max<size_t>(1, build_rows / 4096)});
+        const auto workers =
+            ParallelWorkerCount(std::max<size_t>(1, build_rows / 4096));
         const WorkerScanFilterPrograms worker_programs =
             workers > 1 ? CompileWorkerFilter(local_filter, source.schema)
                         : WorkerScanFilterPrograms{};
@@ -3616,15 +3622,26 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           std::exception_ptr build_error_ex;
           const std::span<const Row> build_vector = source.InMemoryRows();
           const CompiledScanFilter& shared_filter = local_filter;
+          const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+          std::atomic<bool> build_timed_out{false};
           {
             std::vector<std::jthread> threads;
             threads.reserve(workers);
             for (size_t w = 0; w < workers; ++w) {
               try {
                 threads.emplace_back([&, w] {
+                  Transaction::ScopedThreadStatementDeadline deadline_guard(
+                      deadline_ns);
                   BuildWorker& local = build_workers[w];
                   try {
-                    while (true) {
+                    while (!build_timed_out.load(std::memory_order_relaxed)) {
+                      if (const Status ts =
+                              Transaction::CheckThreadStatementTimeout();
+                          ts != Status::kSuccess) {
+                        build_errors[w] = ts;
+                        build_timed_out.store(true, std::memory_order_relaxed);
+                        break;
+                      }
                       const size_t ci = next_chunk.fetch_add(1);
                       if (ci >= chunk_count) {
                         break;
@@ -3714,6 +3731,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           }
           for (const Status& st : build_errors) {
             if (st != Status::kSuccess) {
+              if (st.GetCode() == StatusCode::kQueryCanceled &&
+                  scalar_error != nullptr) {
+                *scalar_error = st;
+              }
               return std::nullopt;
             }
           }
@@ -4214,6 +4235,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
             IntegerJoinKey(row, created->local_columns[0]));
       });
       if (iteration != Status::kSuccess || group_error != Status::kSuccess) {
+        if (group_error.GetCode() == StatusCode::kQueryCanceled &&
+            scalar_error != nullptr) {
+          *scalar_error = group_error;
+        }
         return std::nullopt;  // Fall back to the generic (diagnostic) path.
       }
       created->exists_key_set = true;
@@ -4358,7 +4383,18 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     } else {
       const std::vector<Expression>& bucket_build_predicates =
           generalized_residual_unnest ? build_predicates : local_predicates;
+      size_t build_rows_seen = 0;
       const Status iteration = source.ForEachRow([&](const Row& row) {
+        if (group_error != Status::kSuccess) {
+          return;
+        }
+        if ((build_rows_seen++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            group_error = ts;
+            return;
+          }
+        }
         if (HasNullKey(row, created->local_columns)) {
           return;
         }
@@ -4385,6 +4421,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       // A failed spill read leaves a partial multimap; caching it would make
       // every later probe answer from the missing keys.
       if (iteration != Status::kSuccess || group_error != Status::kSuccess) {
+        if (group_error.GetCode() == StatusCode::kQueryCanceled &&
+            scalar_error != nullptr) {
+          *scalar_error = group_error;
+        }
         return std::nullopt;  // Fall back to the generic (diagnostic) path.
       }
     }
@@ -5870,17 +5910,34 @@ Status MaterializeCacheRowsParallel(const std::string& cache_key,
   BaseRelationArena& a = *arena->second;
   // Workers below read the arena concurrently; fill its lazy caches first.
   a.PrepareVarcharOrdinals();
-  const size_t workers = std::clamp<size_t>(
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 1, 16);
+  const size_t workers =
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
   // RunParallelTasks is the Status boundary for worker bodies: allocation
   // failures while boxing VARCHAR cells surface as a failed Status after the
   // join instead of terminating the process or unwinding across threads.
   cached->rows.resize(a.rows);
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::atomic<bool> timed_out{false};
   Status status = RunParallelTasks(workers, [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
     const size_t begin = a.rows * w / workers;
     const size_t end = a.rows * (w + 1) / workers;
-    MaterializeArenaRange(a, cached->schema, begin, end, &cached->rows);
+    for (size_t pos = begin; pos < end; pos += 4096) {
+      if (timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
+      MaterializeArenaRange(a, cached->schema, pos, std::min(end, pos + 4096),
+                            &cached->rows);
+    }
   });
+  if (timed_out.load(std::memory_order_relaxed)) {
+    cached->rows.clear();
+    return Transaction::CheckThreadStatementTimeout();
+  }
   if (status != Status::kSuccess) {
     cached->rows.clear();
     return status;

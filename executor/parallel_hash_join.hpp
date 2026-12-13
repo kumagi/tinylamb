@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/parallel_work.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
@@ -129,11 +131,12 @@ class SharedBuildParallelHashJoin : public ExecutorBase,
   SharedBuildParallelHashJoin(SharedBuildParallelHashJoin&&) = delete;
   SharedBuildParallelHashJoin& operator=(SharedBuildParallelHashJoin&&) =
       delete;
-  SharedBuildParallelHashJoin(
-      Executor left, std::vector<slot_t> left_cols, Executor right,
-      std::vector<slot_t> right_cols,
-      size_t worker_count = std::thread::hardware_concurrency(),
-      JoinKind kind = JoinKind::kInner, size_t right_width = 0);
+  SharedBuildParallelHashJoin(Executor left, std::vector<slot_t> left_cols,
+                              Executor right, std::vector<slot_t> right_cols,
+                              size_t worker_count = ParallelWorkerCount(
+                                  std::numeric_limits<size_t>::max()),
+                              JoinKind kind = JoinKind::kInner,
+                              size_t right_width = 0);
 
   ~SharedBuildParallelHashJoin() override = default;
 

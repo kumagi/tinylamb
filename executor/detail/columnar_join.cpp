@@ -1682,15 +1682,13 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   static const bool probe_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE") !=
       nullptr;
-  const size_t max_w =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
+  const size_t max_w = ParallelWorkerCount(std::numeric_limits<size_t>::max());
 
   static constexpr size_t kColumnarBuildShards = 64;
   const size_t build_workers =
       (!probe_disabled && max_w > 1 && mode != KeyMode::kEmptyNull &&
        ((mode == KeyMode::kEncoded && n_build >= 4096) || n_build >= 16384))
-          ? std::min<size_t>(
-                {kParallelProbeMaxWorkers, max_w, (n_build + 2047) / 2048})
+          ? std::min<size_t>({max_w, (n_build + 2047) / 2048})
           : 1;
   const bool sharded = build_workers > 1;
 
@@ -2570,7 +2568,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
 
   const size_t workers =
       (!probe_disabled && max_w > 1 && n_probe >= 8192 && tasks.size() > 1)
-          ? std::min<size_t>({kParallelProbeMaxWorkers, max_w, tasks.size()})
+          ? std::min<size_t>(max_w, tasks.size())
           : 1;
 
   std::vector<uint8_t> shared_build_matched(want_build_nulls ? n_build : 0, 0);
@@ -3530,8 +3528,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     };
 
     const size_t u_workers = (!probe_disabled && max_w > 1 && n_build >= 16384)
-                                 ? std::min<size_t>({kParallelProbeMaxWorkers,
-                                                     max_w, n_build / 4096})
+                                 ? std::min<size_t>(max_w, n_build / 4096)
                                  : 1;
     if (u_workers > 1) {
       std::vector<std::vector<ColumnarChunk>> u_chunks(u_workers);

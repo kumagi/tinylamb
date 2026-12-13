@@ -21,6 +21,7 @@
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
 #include "common/fulltext_analyzer.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
@@ -1368,17 +1369,13 @@ bool TryFilterArenaCache(
           ? CompileWorkerFilter(*filter, *filter_view)
           : WorkerScanFilterPrograms{};
   constexpr size_t kMinParallelFilterRows = 32768;
-  constexpr size_t kMaxParallelFilterWorkers = 16;
   static const bool parallel_filter_disabled =
       ::tinylamb::platform::GetEnv(
           "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER") != nullptr;
   const size_t workers =
       (!parallel_filter_disabled && arena.rows >= kMinParallelFilterRows &&
        (!has_non_simple || programs.complete))
-          ? std::min(
-                {kMaxParallelFilterWorkers,
-                 QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                 arena.rows / 8192})
+          ? ParallelWorkerCount(arena.rows / 8192)
           : 1;
 
   auto row_passes_arena_precheck = [&](size_t r, size_t* key_rej,

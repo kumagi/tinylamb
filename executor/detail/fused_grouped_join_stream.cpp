@@ -165,7 +165,12 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
                      context.GetStats(statement.Sources()[i].table));
     estimates[i] = stats->Rows();
   }
-  if (is_left_join && estimates[0] > 500000) {
+  const size_t max_left_join_build_rows =
+      Relation::HasAmpleMemoryBudget()
+          ? std::max<size_t>(500000ULL,
+                             QueryMemoryBudget::Global().Remaining() / 256ULL)
+          : 500000ULL;
+  if (is_left_join && estimates[0] > max_left_join_build_rows) {
     return decline();
   }
   const size_t probe =
@@ -995,9 +1000,7 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     uint64_t count{0}, pairs{0};
   };
   const size_t width = arguments.size();
-  size_t workers = ParallelWorkerCount(std::max<size_t>(
-      1,
-      std::min<size_t>(morsels.size(), std::thread::hardware_concurrency())));
+  size_t workers = ParallelWorkerCount(std::max<size_t>(1, morsels.size()));
   bool direct_emit = true;
   std::vector<int32_t> direct_agg_slot(fusion->select_items.size(), -1);
   for (size_t s = 0; s < fusion->select_items.size(); ++s) {

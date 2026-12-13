@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/parallel_work.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/hash_join_mode.hpp"
 #include "executor/join_kind.hpp"
@@ -101,11 +103,13 @@ class HashJoin : public ExecutorBase, public PipelineBreaker {
  public:
   HashJoin(Executor left, std::vector<slot_t> left_cols, Executor right,
            std::vector<slot_t> right_cols,
-           size_t worker_count = std::thread::hardware_concurrency(),
+           size_t worker_count =
+               ParallelWorkerCount(std::numeric_limits<size_t>::max()),
            size_t hybrid_partitions = 0);
   HashJoin(Executor left, std::vector<slot_t> left_cols, Executor right,
            std::vector<slot_t> right_cols, HashJoinMode mode,
-           size_t worker_count = std::thread::hardware_concurrency(),
+           size_t worker_count =
+               ParallelWorkerCount(std::numeric_limits<size_t>::max()),
            size_t hybrid_partitions = 0);
   // Semi/anti variants (decorrelated IN / EXISTS / NOT EXISTS). The probe
   // side is always the left child: matching emits that row once (semi) or
@@ -116,7 +120,8 @@ class HashJoin : public ExecutorBase, public PipelineBreaker {
   // HybridPartitionCount(build_estimate) through to MaterializeHybrid (1824).
   HashJoin(Executor left, std::vector<slot_t> left_cols, Executor right,
            std::vector<slot_t> right_cols, HashJoinMode mode, JoinKind kind,
-           size_t worker_count = std::thread::hardware_concurrency(),
+           size_t worker_count =
+               ParallelWorkerCount(std::numeric_limits<size_t>::max()),
            size_t right_width = 0, size_t left_width = 0,
            size_t hybrid_partitions = 0);
   HashJoin(const HashJoin&) = delete;

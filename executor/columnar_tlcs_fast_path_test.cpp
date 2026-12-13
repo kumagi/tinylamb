@@ -7298,5 +7298,104 @@ TEST(ColumnarTlcsFastPathTest,
   db->DeleteAll();
 }
 
+TEST(ColumnarTlcsFastPathTest,
+     StageScheduleLeavesNumericLenOnlyEmptyAndUsesStreamCache) {
+  const Schema schema(
+      "t_x20", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+                Column("s", ValueType::kVarChar)});
+  relational_detail::ColumnarPredicateSet numeric_preds;
+  relational_detail::TypedFilterCompare pred;
+  pred.left = 0;
+  pred.op = BinaryOperation::kGreaterThanEquals;
+  pred.constant_payload = true;
+  pred.int_constant = 10;
+  numeric_preds.compares.push_back(std::move(pred));
+  numeric_preds.col_referenced = {1, 0, 0};
+  numeric_preds.col_needs_varchar_bytes = {0, 0, 0};
+  const Expression sum_v = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp("v"), false);
+  const std::vector<relational_detail::ColGroupKeySpec> num_keys = {
+      MakeKeySpec(relational_detail::ColKeyKind::kColInt64, 0, "k")};
+  const std::vector<relational_detail::ColAggSpec> num_aggs = {
+      MakeAggSpec(&sum_v->AsAggregateExpression(),
+                  relational_detail::ColAggKind::kSumDouble, 1)};
+
+  const relational_detail::ColumnarStageSchedule num_sched =
+      relational_detail::BuildColumnarStageSchedule(schema, numeric_preds,
+                                                    num_keys, num_aggs);
+
+  EXPECT_TRUE(num_sched.stage1b_len_only.empty());
+  EXPECT_TRUE(num_sched.stage2_len_only.empty());
+
+  const Expression sum_len = std::make_shared<AggregateExpression>(
+      AggregationType::kSum,
+      FunctionCallExp("octet_length", {ColumnValueExp("s")}), false);
+  const std::vector<relational_detail::ColAggSpec> len_aggs = {
+      MakeAggSpec(&sum_v->AsAggregateExpression(),
+                  relational_detail::ColAggKind::kSumDouble, 1),
+      MakeAggSpec(&sum_len->AsAggregateExpression(),
+                  relational_detail::ColAggKind::kSumByteLen, 2)};
+
+  const relational_detail::ColumnarStageSchedule len_sched =
+      relational_detail::BuildColumnarStageSchedule(schema, numeric_preds,
+                                                    num_keys, len_aggs);
+
+  EXPECT_TRUE(len_sched.stage1b_len_only.empty());
+  ASSERT_EQ(len_sched.stage2_len_only.size(), len_sched.stage2_cols.size());
+  for (size_t i = 0; i < len_sched.stage2_cols.size(); ++i) {
+    if (len_sched.stage2_cols[i] == 2) {
+      EXPECT_EQ(len_sched.stage2_len_only[i], 1U);
+    } else {
+      EXPECT_EQ(len_sched.stage2_len_only[i], 0U);
+    }
+  }
+
+  const std::string prefix = "tlcs_x20_cache_" + RandomString();
+  auto db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 20000;
+  double expected_sum = 0.0;
+  int64_t expected_cnt = 0;
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(ctx, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(ctx, "t_x20").MoveValue();
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t k = i % 50;
+      const double v = static_cast<double>((i % 100) + 1) * 0.25;
+      if (k >= 10) {
+        expected_sum += v;
+        ++expected_cnt;
+      }
+      ASSERT_TRUE(
+          table.Insert(ctx.txn_, Row({Value(k), Value(v), Value("row")}))
+              .HasValue());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(ctx, "t_x20"), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t query_used_before = budget.QueryUsed();
+  auto ctx = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto cold =
+      RunSql(&engine, &ctx, "SELECT COUNT(*), SUM(v) FROM t_x20 WHERE k >= 10");
+  const auto warm =
+      RunSql(&engine, &ctx, "SELECT COUNT(*), SUM(v) FROM t_x20 WHERE k >= 10");
+
+  ASSERT_EQ(cold.size(), 1U);
+  ASSERT_EQ(warm.size(), 1U);
+  EXPECT_EQ(cold[0][0].AsInt64(), expected_cnt);
+  EXPECT_EQ(warm[0][0].AsInt64(), expected_cnt);
+  EXPECT_NEAR(cold[0][1].value.double_value, expected_sum, 1e-6);
+  EXPECT_NEAR(warm[0][1].value.double_value, expected_sum, 1e-6);
+  EXPECT_EQ(budget.QueryUsed(), query_used_before);
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

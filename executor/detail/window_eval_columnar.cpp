@@ -177,12 +177,9 @@ struct FlatNumericColumn {
     }
 
     std::atomic<bool> saw_null{false};
-    const size_t workers =
-        (table.chunks.size() < 4 || n < 16384)
-            ? 1
-            : std::min<size_t>({8, table.chunks.size(),
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())});
+    const size_t workers = (table.chunks.size() < 4 || n < 16384)
+                               ? 1
+                               : ParallelWorkerCount(table.chunks.size());
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       bool local_null = false;
       for (size_t ci = worker; ci < table.chunks.size(); ci += workers) {
@@ -896,12 +893,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
   std::atomic<size_t> overflow_win{win_count};
   if (!has_part) {
     std::vector<FlatBucketItem> items(n);
-    const size_t fill_workers =
-        n < 16384
-            ? 1
-            : std::min<size_t>({8, n / 8192,
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())});
+    const size_t fill_workers = n < 16384 ? 1 : ParallelWorkerCount(n / 8192);
     RETURN_IF_FAIL(RunParallelTasks(fill_workers, [&](size_t worker) {
       const size_t begin = n * worker / fill_workers;
       const size_t end = n * (worker + 1) / fill_workers;
@@ -914,9 +906,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
     }));
     if (has_order) {
       if (n >= 65536) {
-        const auto sort_workers = std::min<size_t>(
-            {8, n / 16384,
-             QueryParallelWorkerLimit(std::thread::hardware_concurrency())});
+        const auto sort_workers = ParallelWorkerCount(n / 16384);
         RETURN_IF_FAIL(RunParallelTasks(sort_workers, [&](size_t worker) {
           const auto begin =
               static_cast<std::ptrdiff_t>(n * worker / sort_workers);
@@ -979,9 +969,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
       }
     }
     if (can_dense_part_agg) {
-      const auto workers = std::min<size_t>(
-          {8, n / 4096,
-           QueryParallelWorkerLimit(std::thread::hardware_concurrency())});
+      const auto workers = ParallelWorkerCount(n / 4096);
       const int64_t* pvals = part_col.vals;
       std::vector<int64_t> w_min(workers, std::numeric_limits<int64_t>::max());
       std::vector<int64_t> w_max(workers, std::numeric_limits<int64_t>::min());
@@ -1278,11 +1266,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
     };
     const auto run_partitioned_buckets = [&]<size_t kBuckets>() -> Status {
       const size_t scatter_workers =
-          n < 8192
-              ? 1
-              : std::min<size_t>({8, n / 4096,
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())});
+          n < 8192 ? 1 : ParallelWorkerCount(n / 4096);
       std::vector<std::array<std::vector<FlatBucketItem>, kBuckets>>
           worker_buckets(scatter_workers);
       const size_t approx =
@@ -1356,16 +1340,23 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
       }));
 
       std::atomic<size_t> next_bucket{0};
-      const size_t eval_workers = std::min<size_t>(
-          kBuckets,
-          QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
+      const size_t eval_workers = ParallelWorkerCount(kBuckets);
       std::vector<std::vector<uint8_t>> worker_null(
           eval_workers, std::vector<uint8_t>(win_count, 0));
+      std::atomic<bool> eval_timed_out{false};
+      const int64_t eval_deadline_ns = Transaction::ThreadStatementDeadlineNs();
       RETURN_IF_FAIL(RunParallelTasks(eval_workers, [&](size_t worker) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(
+            eval_deadline_ns);
         auto& slot_null = worker_null[worker];
         size_t local_ovf = win_count;
         std::vector<FlatBucketItem> bucket_items;
-        while (overflow_win.load(std::memory_order_relaxed) == win_count) {
+        while (overflow_win.load(std::memory_order_relaxed) == win_count &&
+               !eval_timed_out.load(std::memory_order_relaxed)) {
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            eval_timed_out.store(true, std::memory_order_relaxed);
+            break;
+          }
           const size_t b = next_bucket.fetch_add(1, std::memory_order_relaxed);
           if (b >= kBuckets) {
             break;
@@ -1432,6 +1423,9 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
           }
         }
       }));
+      if (eval_timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const size_t ovf = overflow_win.load(std::memory_order_relaxed);
       if (ovf < win_count) {
         return StatusError(StatusCode::kIsInfinity,
@@ -1635,12 +1629,9 @@ struct FlatStringColumn {
     }
 
     std::atomic<bool> saw_null{false};
-    const size_t workers =
-        (table.chunks.size() < 4 || n < 16384)
-            ? 1
-            : std::min<size_t>({8, table.chunks.size(),
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())});
+    const size_t workers = (table.chunks.size() < 4 || n < 16384)
+                               ? 1
+                               : ParallelWorkerCount(table.chunks.size());
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       bool local_null = false;
       for (size_t ci = worker; ci < table.chunks.size(); ci += workers) {
@@ -2209,10 +2200,7 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
     });
   };
 
-  const size_t hw_limit =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
-  const size_t workers =
-      n < 4096 ? 1 : std::min<size_t>({8, (n + 2047) / 2048, hw_limit});
+  const size_t workers = n < 4096 ? 1 : ParallelWorkerCount((n + 2047) / 2048);
 
   std::atomic<bool> int_overflowed{false};
 
@@ -2866,19 +2854,32 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
     const size_t shard_workers = std::min<size_t>(workers, num_shards);
     std::vector<std::vector<uint8_t>> worker_any_null(
         shard_workers, std::vector<uint8_t>(win_count, 0));
+    const int64_t shard_deadline_ns = Transaction::ThreadStatementDeadlineNs();
     if (shard_workers <= 1) {
       for (size_t s = 0; s < num_shards; ++s) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
         process_shard(s, worker_any_null.data());
       }
     } else {
+      std::atomic<bool> shard_timed_out{false};
       RETURN_IF_FAIL(RunParallelTasks(shard_workers, [&](size_t wid) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(
+            shard_deadline_ns);
         for (size_t s = wid; s < num_shards; s += shard_workers) {
-          if (int_overflowed.load(std::memory_order_relaxed)) {
+          if (int_overflowed.load(std::memory_order_relaxed) ||
+              shard_timed_out.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            shard_timed_out.store(true, std::memory_order_relaxed);
             return;
           }
           process_shard(s, &worker_any_null[wid]);
         }
       }));
+      if (shard_timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
     }
     if (int_overflowed.load(std::memory_order_relaxed)) {
       return std::nullopt;
@@ -3045,10 +3046,8 @@ StatusOr<Relation> RunGeneralColumnarWindows(
   const size_t mat_workers =
       (n < 16384 && table.chunks.size() < 4)
           ? 1
-          : std::min<size_t>(
-                {8, table.chunks.size() > 1 ? table.chunks.size() : (n / 4096),
-                 QueryParallelWorkerLimit(
-                     std::thread::hardware_concurrency())});
+          : ParallelWorkerCount(table.chunks.size() > 1 ? table.chunks.size()
+                                                        : (n / 4096));
   if (table.chunks.size() == 1 && mat_workers > 1) {
     const ColumnarChunk& ch = table.chunks[0];
     RETURN_IF_FAIL(RunParallelTasks(mat_workers, [&](size_t worker) {
@@ -3138,9 +3137,7 @@ StatusOr<Relation> RunGeneralColumnarWindows(
       const size_t fused_workers =
           n < 16384 || built_layout.partitions.size() <= 1
               ? 1
-              : std::min<size_t>({8, built_layout.partitions.size(),
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())});
+              : ParallelWorkerCount(built_layout.partitions.size());
       std::vector<std::vector<Status>> errors(
           win_count, std::vector<Status>(fused_workers, Status::kSuccess));
       std::vector<std::vector<size_t>> error_partitions(
@@ -3148,10 +3145,22 @@ StatusOr<Relation> RunGeneralColumnarWindows(
       std::vector<std::vector<WindowColTypeSummary>> worker_types(
           fused_workers, std::vector<WindowColTypeSummary>(win_count));
       std::atomic<bool> any_unhandled{false};
+      std::atomic<bool> fused_timed_out{false};
+      const int64_t fused_deadline_ns =
+          Transaction::ThreadStatementDeadlineNs();
       RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(
+            fused_deadline_ns);
         auto& local_types = worker_types[worker];
         for (size_t p = worker; p < built_layout.partitions.size();
              p += fused_workers) {
+          if (fused_timed_out.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            fused_timed_out.store(true, std::memory_order_relaxed);
+            return;
+          }
           const auto& partition = built_layout.partitions[p];
           std::span<const size_t> ordered = built_layout.Ordered(partition);
           for (size_t w = 0; w < win_count; ++w) {
@@ -3174,6 +3183,9 @@ StatusOr<Relation> RunGeneralColumnarWindows(
           }
         }
       }));
+      if (fused_timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (any_unhandled.load(std::memory_order_relaxed)) {
         for (size_t w = 0; w < win_count; ++w) {
           computed[w].clear();

@@ -26,6 +26,7 @@
 
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -58,6 +59,18 @@
 namespace tinylamb::relational_detail {
 
 namespace {
+
+inline void NeumaierAdd(double& sum, double& comp, double value) noexcept {
+  const double next = sum + value;
+  if (std::isfinite(next)) {
+    if (std::fabs(sum) >= std::fabs(value)) {
+      comp += (sum - next) + value;
+    } else {
+      comp += (value - next) + sum;
+    }
+  }
+  sum = next;
+}
 
 uint64_t ParsePaxJitMinRowsEnv(uint64_t fallback = 4096) {
   const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS");
@@ -3234,7 +3247,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
       }
       if (ok) {
         const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
-            ParallelWorkerCount(std::thread::hardware_concurrency())));
+            ParallelWorkerCount(std::numeric_limits<size_t>::max())));
 
         // Prefer zero-copy direct execution on `.tlcs` mmap `pax_native_bytes`
         // or in-memory `pax_native` blocks without rebuilding a `PaxChunk`.
@@ -3322,15 +3335,24 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             jit_res_opt =
                 PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
                     grid, int_preds, dbl_preds, str_preds, agg_spec, threads);
+            if (jit_res_opt && !jit_res_opt->status.ok()) {
+              return jit_res_opt->status;
+            }
           }
         }
         if (!jit_res_opt) {
           if (auto pax = store.TryGetCachedFullPaxChunk()) {
             jit_res_opt = PaxCompressedJit::FusedDoubleFilterAggregate(
                 *pax, int_preds, dbl_preds, str_preds, agg_spec, threads);
+            if (jit_res_opt && !jit_res_opt->status.ok()) {
+              return jit_res_opt->status;
+            }
           }
         }
         if (jit_res_opt) {
+          if (!jit_res_opt->status.ok()) {
+            return jit_res_opt->status;
+          }
           const auto& jit_res = *jit_res_opt;
           std::vector<Value> agg_vals(1);
           if (sk == SlimAggKind::kCount) {
@@ -3400,10 +3422,12 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
   const size_t naggs = bindings.size();
   const size_t workers_used =
       std::max<size_t>(1, std::min(worker_count, std::max<size_t>(1, nblocks)));
+  const bool use_compensated_double = workers_used > 1;
   struct alignas(64) ScalarWorkerState {
     std::vector<int64_t> counts;
     std::vector<int64_t> int_totals;
     std::vector<double> double_totals;
+    std::vector<double> double_comps;
     std::vector<uint8_t> flags;
     std::vector<std::unique_ptr<FlatIntKeyMap<uint8_t>>> distinct_maps;
     size_t scanned_rows{0};
@@ -3416,6 +3440,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
     st.counts.assign(naggs, 0);
     st.int_totals.assign(naggs, 0);
     st.double_totals.assign(naggs, 0.0);
+    if (use_compensated_double) {
+      st.double_comps.assign(naggs, 0.0);
+    }
     st.flags.assign(naggs, 0);
     st.distinct_maps.resize(naggs);
   }
@@ -3489,20 +3516,28 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
           if (b.kind == SlimAggKind::kSumDouble ||
               b.kind == SlimAggKind::kAvgDouble) {
             double sum = 0.0;
+            double comp = 0.0;
             int64_t cnt = 0;
             uint8_t saw_inf = 0;
+            const auto add_sample = [&](double v) {
+              if (use_compensated_double) {
+                NeumaierAdd(sum, comp, v);
+              } else {
+                sum += v;
+              }
+            };
             if (b.col_type == ValueType::kDouble) {
               if (!col.has_null) {
                 if (all_pass) {
                   for (uint32_t r = 0; r < m; ++r) {
                     const double v = col.Double(r);
-                    sum += v;
+                    add_sample(v);
                     saw_inf |= static_cast<uint8_t>(std::isinf(v));
                   }
                 } else {
                   for (uint32_t idx = 0; idx < m; ++idx) {
                     const double v = col.Double(sel_ptr[idx]);
-                    sum += v;
+                    add_sample(v);
                     saw_inf |= static_cast<uint8_t>(std::isinf(v));
                   }
                 }
@@ -3512,7 +3547,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
                   for (uint32_t r = 0; r < m; ++r) {
                     if (!col.IsNull(r)) {
                       const double v = col.Double(r);
-                      sum += v;
+                      add_sample(v);
                       saw_inf |= static_cast<uint8_t>(std::isinf(v));
                       ++cnt;
                     }
@@ -3522,7 +3557,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
                     const uint32_t r = sel_ptr[idx];
                     if (!col.IsNull(r)) {
                       const double v = col.Double(r);
-                      sum += v;
+                      add_sample(v);
                       saw_inf |= static_cast<uint8_t>(std::isinf(v));
                       ++cnt;
                     }
@@ -3533,11 +3568,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
               if (!col.has_null) {
                 if (all_pass) {
                   for (uint32_t r = 0; r < m; ++r) {
-                    sum += static_cast<double>(col.Int(r));
+                    add_sample(static_cast<double>(col.Int(r)));
                   }
                 } else {
                   for (uint32_t idx = 0; idx < m; ++idx) {
-                    sum += static_cast<double>(col.Int(sel_ptr[idx]));
+                    add_sample(static_cast<double>(col.Int(sel_ptr[idx])));
                   }
                 }
                 cnt = static_cast<int64_t>(m);
@@ -3545,7 +3580,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
                 if (all_pass) {
                   for (uint32_t r = 0; r < m; ++r) {
                     if (!col.IsNull(r)) {
-                      sum += static_cast<double>(col.Int(r));
+                      add_sample(static_cast<double>(col.Int(r)));
                       ++cnt;
                     }
                   }
@@ -3553,14 +3588,21 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
                   for (uint32_t idx = 0; idx < m; ++idx) {
                     const uint32_t r = sel_ptr[idx];
                     if (!col.IsNull(r)) {
-                      sum += static_cast<double>(col.Int(r));
+                      add_sample(static_cast<double>(col.Int(r)));
                       ++cnt;
                     }
                   }
                 }
               }
             }
-            st.double_totals[a] += sum;
+            if (use_compensated_double) {
+              NeumaierAdd(st.double_totals[a], st.double_comps[a], sum);
+              if (std::isfinite(st.double_totals[a])) {
+                NeumaierAdd(st.double_totals[a], st.double_comps[a], comp);
+              }
+            } else {
+              st.double_totals[a] += sum;
+            }
             st.counts[a] += cnt;
             if (b.kind == SlimAggKind::kSumDouble) {
               st.flags[a] |= saw_inf;
@@ -3786,6 +3828,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
         if (b.double_expr != nullptr) {
           const TypedDoubleExprInput& de = *b.double_expr;
           double sum_or_best = st.double_totals[a];
+          double sum_comp = use_compensated_double ? st.double_comps[a] : 0.0;
           int64_t cnt = st.counts[a];
           uint8_t flags = st.flags[a];
           int64_t added = 0;
@@ -3799,7 +3842,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
                 for (uint32_t i = 0; i < m; ++i) {
                   const uint32_t row = selected ? sel_ptr[i] : i;
                   const double value = evaluate(row);
-                  sum_or_best += value;
+                  if (use_compensated_double) {
+                    NeumaierAdd(sum_or_best, sum_comp, value);
+                  } else {
+                    sum_or_best += value;
+                  }
                   if constexpr (track_infinity) infinite |= std::isinf(value);
                 }
                 if (infinite) flags |= 1;
@@ -3855,6 +3902,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             }
             if (folded) {
               st.double_totals[a] = sum_or_best;
+              if (use_compensated_double) {
+                st.double_comps[a] = sum_comp;
+              }
               st.counts[a] = cnt + m;
               st.flags[a] = flags;
               st.updates += m;
@@ -3869,7 +3919,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             }
             if (b.kind == SlimAggKind::kSumDouble ||
                 b.kind == SlimAggKind::kAvgDouble) {
-              sum_or_best += v;
+              if (use_compensated_double) {
+                NeumaierAdd(sum_or_best, sum_comp, v);
+              } else {
+                sum_or_best += v;
+              }
               if (b.kind == SlimAggKind::kSumDouble && std::isinf(v)) {
                 flags |= 1;
               }
@@ -3902,6 +3956,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             }
           }
           st.double_totals[a] = sum_or_best;
+          if (use_compensated_double) {
+            st.double_comps[a] = sum_comp;
+          }
           st.counts[a] = cnt;
           st.flags[a] = flags;
           st.updates += static_cast<size_t>(added);
@@ -3912,6 +3969,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
         int64_t cnt = st.counts[a];
         int64_t itot = st.int_totals[a];
         double dtot = st.double_totals[a];
+        double dcomp = use_compensated_double ? st.double_comps[a] : 0.0;
         int64_t added = 0;
         const auto handle_ival = [&](int64_t v) -> bool {
           if (b.kind == SlimAggKind::kCount) {
@@ -3926,7 +3984,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             itot = next;
             ++cnt;
           } else if (b.kind == SlimAggKind::kAvgDouble) {
-            dtot += static_cast<double>(v);
+            if (use_compensated_double) {
+              NeumaierAdd(dtot, dcomp, static_cast<double>(v));
+            } else {
+              dtot += static_cast<double>(v);
+            }
             ++cnt;
           } else {
             const bool is_min = (b.kind == SlimAggKind::kMinInt64);
@@ -3965,6 +4027,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
         st.counts[a] = cnt;
         st.int_totals[a] = itot;
         st.double_totals[a] = dtot;
+        if (use_compensated_double) {
+          st.double_comps[a] = dcomp;
+        }
         st.updates += static_cast<size_t>(added);
       }
     }
@@ -4038,6 +4103,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
         total_cnt += wc;
       }
     } else {
+      double total_comp = 0.0;
       for (size_t w = 0; w < workers_used; ++w) {
         const int64_t wc = states[w].counts[a];
         if (wc == 0) {
@@ -4053,10 +4119,23 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
           total_int = next;
         } else if (kind == SlimAggKind::kSumDouble ||
                    kind == SlimAggKind::kAvgDouble) {
-          total_dbl += states[w].double_totals[a];
+          if (use_compensated_double) {
+            NeumaierAdd(total_dbl, total_comp, states[w].double_totals[a]);
+            if (std::isfinite(total_dbl)) {
+              NeumaierAdd(total_dbl, total_comp, states[w].double_comps[a]);
+            }
+          } else {
+            total_dbl += states[w].double_totals[a];
+          }
           total_flags |= states[w].flags[a];
         }
         total_cnt += wc;
+      }
+      if (use_compensated_double &&
+          (kind == SlimAggKind::kSumDouble ||
+           kind == SlimAggKind::kAvgDouble) &&
+          std::isfinite(total_dbl)) {
+        total_dbl += total_comp;
       }
     }
     Status finish_err = Status::kSuccess;
@@ -4293,16 +4372,50 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     std::vector<DirectCompactEpochSlot> slots;
     uint32_t epoch{0};
   };
-  static std::mutex direct_epoch_pool_mu;
-  static std::array<std::unique_ptr<DirectCompactEpochBuffer>, 16>
-      direct_epoch_pool;
-  static size_t direct_epoch_count = 0;
+  constexpr size_t kMaxDirectEpochCached = 64;
+  constexpr size_t kMaxDirectEpochPoolBytes = size_t{64} << 20;
+  struct DirectEpochBufferPool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<DirectCompactEpochBuffer>> buffers;
+    ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
+    ScopedReclaimHook reclaim_hook;
 
+    static size_t BufferBytes(const DirectCompactEpochBuffer& buf) noexcept {
+      return buf.slots.capacity() * sizeof(DirectCompactEpochSlot);
+    }
+
+    DirectEpochBufferPool()
+        : reclaim_hook(ReclaimStage::kColumnar,
+                       [this](size_t target_bytes) -> size_t {
+                         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+                         if (!lk.owns_lock() || buffers.empty()) {
+                           return 0;
+                         }
+                         size_t freed = 0;
+                         while (!buffers.empty() &&
+                                (target_bytes == 0 || freed < target_bytes)) {
+                           const size_t b = BufferBytes(*buffers.back());
+                           buffers.pop_back();
+                           if (b > 0) {
+                             charge.Release(std::min(b, charge.Bytes()));
+                             freed += b;
+                           }
+                         }
+                         if (buffers.empty()) {
+                           charge.ReleaseAll();
+                         }
+                         return freed;
+                       }) {}
+  };
+  static auto* const direct_epoch_pool = new DirectEpochBufferPool();
+
+  const bool use_compensated_double = workers_used > 1;
   struct alignas(64) BoundedWorkerState {
     std::vector<uint8_t> present;
     std::array<std::vector<int64_t>, 4> counts;
     std::array<std::vector<int64_t>, 4> int_totals;
     std::array<std::vector<double>, 4> double_totals;
+    std::array<std::vector<double>, 4> double_comps;
     std::array<std::vector<uint8_t>, 4> flags;
     std::unique_ptr<DirectCompactEpochBuffer> epoch_buf;
     bool epoch_active{false};
@@ -4311,7 +4424,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     size_t updates{0};
     Status err{Status::kSuccess};
 
-    void EnsureAllocated(size_t s, const std::vector<DirectAggBinding>& bs) {
+    void EnsureAllocated(size_t s, const std::vector<DirectAggBinding>& bs,
+                         bool compensated_double = false) {
       if (!present.empty()) {
         return;
       }
@@ -4327,6 +4441,10 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         if (k == SlimAggKind::kSumDouble || k == SlimAggKind::kAvgDouble ||
             k == SlimAggKind::kMinDouble || k == SlimAggKind::kMaxDouble) {
           double_totals[a].assign(s, 0.0);
+        }
+        if (compensated_double &&
+            (k == SlimAggKind::kSumDouble || k == SlimAggKind::kAvgDouble)) {
+          double_comps[a].assign(s, 0.0);
         }
         if (k == SlimAggKind::kSumDouble || k == SlimAggKind::kMinDouble ||
             k == SlimAggKind::kMaxDouble) {
@@ -4350,20 +4468,38 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
       if (states_ptr == nullptr) {
         return;
       }
-      std::scoped_lock lock(direct_epoch_pool_mu);
+      std::scoped_lock lock(direct_epoch_pool->mu);
       for (auto& st : *states_ptr) {
-        if (st.epoch_buf && direct_epoch_count < direct_epoch_pool.size()) {
-          direct_epoch_pool[direct_epoch_count++] = std::move(st.epoch_buf);
+        if (!st.epoch_buf ||
+            direct_epoch_pool->buffers.size() >= kMaxDirectEpochCached) {
+          continue;
+        }
+        const size_t b = DirectEpochBufferPool::BufferBytes(*st.epoch_buf);
+        if (direct_epoch_pool->charge.Bytes() + b > kMaxDirectEpochPoolBytes) {
+          continue;
+        }
+        if (b == 0 || direct_epoch_pool->charge.TryAdd(b)) {
+          direct_epoch_pool->buffers.push_back(std::move(st.epoch_buf));
         }
       }
     }
   } direct_epoch_guard{use_compact_epoch ? &states : nullptr};
   if (use_compact_epoch) {
-    std::scoped_lock lock(direct_epoch_pool_mu);
+    std::scoped_lock lock(direct_epoch_pool->mu);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (direct_epoch_count != 0) {
-        states[w].epoch_buf =
-            std::move(direct_epoch_pool[--direct_epoch_count]);
+      if (!direct_epoch_pool->buffers.empty()) {
+        std::unique_ptr<DirectCompactEpochBuffer> buf =
+            std::move(direct_epoch_pool->buffers.back());
+        direct_epoch_pool->buffers.pop_back();
+        const size_t b = DirectEpochBufferPool::BufferBytes(*buf);
+        if (b > 0) {
+          direct_epoch_pool->charge.Release(
+              std::min(b, direct_epoch_pool->charge.Bytes()));
+        }
+        if (direct_epoch_pool->buffers.empty()) {
+          direct_epoch_pool->charge.ReleaseAll();
+        }
+        states[w].epoch_buf = std::move(buf);
       } else {
         states[w].epoch_buf = std::make_unique<DirectCompactEpochBuffer>();
       }
@@ -4565,7 +4701,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         }
         continue;
       }
-      st.EnsureAllocated(total_slots, bindings);
+      st.EnsureAllocated(total_slots, bindings, use_compensated_double);
       st.matching_rows += m;
       const uint32_t* sel_ptr = sel.data();
       uint8_t* __restrict__ pres = st.present.data();
@@ -4700,12 +4836,19 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           if (b.kind == SlimAggKind::kSumDouble ||
               b.kind == SlimAggKind::kAvgDouble) {
             double* __restrict__ dtot = st.double_totals[a].data();
+            double* __restrict__ dcomp = !st.double_comps[a].empty()
+                                             ? st.double_comps[a].data()
+                                             : nullptr;
             uint8_t* flg = (b.kind == SlimAggKind::kSumDouble)
                                ? st.flags[a].data()
                                : nullptr;
             size_t upd = 0;
             const auto add_d = [&](uint32_t gi, double v) {
-              dtot[gi] += v;
+              if (dcomp != nullptr) {
+                NeumaierAdd(dtot[gi], dcomp[gi], v);
+              } else {
+                dtot[gi] += v;
+              }
               ++cnts[gi];
               if (flg != nullptr && std::isinf(v)) {
                 flg[gi] |= 1;
@@ -4899,6 +5042,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         if (b.double_expr != nullptr) {
           const TypedDoubleExprInput& de = *b.double_expr;
           double* dtot = st.double_totals[a].data();
+          double* dcomp =
+              !st.double_comps[a].empty() ? st.double_comps[a].data() : nullptr;
           uint8_t* flg = st.flags[a].data();
           size_t upd = 0;
           const auto handle_d = [&](uint32_t gi, double v) {
@@ -4906,7 +5051,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
               ++cnts[gi];
             } else if (b.kind == SlimAggKind::kSumDouble ||
                        b.kind == SlimAggKind::kAvgDouble) {
-              dtot[gi] += v;
+              if (dcomp != nullptr) {
+                NeumaierAdd(dtot[gi], dcomp[gi], v);
+              } else {
+                dtot[gi] += v;
+              }
               if (b.kind == SlimAggKind::kSumDouble && std::isinf(v)) {
                 flg[gi] |= 1;
               }
@@ -4937,6 +5086,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         const TypedIntExprInput& ie = *b.int_expr;
         int64_t* itot = st.int_totals[a].data();
         double* dtot = st.double_totals[a].data();
+        double* dcomp =
+            !st.double_comps[a].empty() ? st.double_comps[a].data() : nullptr;
         size_t upd = 0;
         for (uint32_t i = 0; i < m; ++i) {
           const uint32_t r = all_pass ? i : sel_ptr[i];
@@ -4955,7 +5106,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
               itot[gi] = next;
               ++cnts[gi];
             } else if (b.kind == SlimAggKind::kAvgDouble) {
-              dtot[gi] += static_cast<double>(v);
+              if (dcomp != nullptr) {
+                NeumaierAdd(dtot[gi], dcomp[gi], static_cast<double>(v));
+              } else {
+                dtot[gi] += static_cast<double>(v);
+              }
               ++cnts[gi];
             } else {
               const bool is_min = (b.kind == SlimAggKind::kMinInt64);
@@ -5078,14 +5233,22 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           bool any = false;
           int64_t total_cnt = 0;
           double total_dbl = 0.0;
+          double total_comp = 0.0;
           for (const size_t w : active_workers) {
             const DirectCompactEpochBuffer& eb = *states[w].epoch_buf;
             const DirectCompactEpochSlot& slot = eb.slots[idx];
             if (slot.stamp == eb.epoch) {
               any = true;
               total_cnt += static_cast<int64_t>(slot.count);
-              total_dbl += slot.sum;
+              if (use_compensated_double) {
+                NeumaierAdd(total_dbl, total_comp, slot.sum);
+              } else {
+                total_dbl += slot.sum;
+              }
             }
+          }
+          if (use_compensated_double && std::isfinite(total_dbl)) {
+            total_dbl += total_comp;
           }
           if (!any) {
             continue;
@@ -5153,6 +5316,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                 total_cnt += wc;
               }
             } else {
+              double total_comp = 0.0;
               for (const size_t w : active_workers) {
                 const int64_t wc = states[w].counts[a][idx];
                 if (wc == 0) {
@@ -5169,12 +5333,28 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                   total_int = next;
                 } else if (kind == SlimAggKind::kSumDouble ||
                            kind == SlimAggKind::kAvgDouble) {
-                  total_dbl += states[w].double_totals[a][idx];
+                  if (use_compensated_double) {
+                    NeumaierAdd(total_dbl, total_comp,
+                                states[w].double_totals[a][idx]);
+                    if (std::isfinite(total_dbl) &&
+                        !states[w].double_comps[a].empty()) {
+                      NeumaierAdd(total_dbl, total_comp,
+                                  states[w].double_comps[a][idx]);
+                    }
+                  } else {
+                    total_dbl += states[w].double_totals[a][idx];
+                  }
                   if (!states[w].flags[a].empty()) {
                     total_flags |= states[w].flags[a][idx];
                   }
                 }
                 total_cnt += wc;
+              }
+              if (use_compensated_double &&
+                  (kind == SlimAggKind::kSumDouble ||
+                   kind == SlimAggKind::kAvgDouble) &&
+                  std::isfinite(total_dbl)) {
+                total_dbl += total_comp;
               }
             }
             if (count_tail_order && a == count_tail_agg_idx) {
@@ -5577,10 +5757,13 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
   }
 
   const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
-      ParallelWorkerCount(std::thread::hardware_concurrency())));
+      ParallelWorkerCount(std::numeric_limits<size_t>::max())));
   const auto jit_res = PaxCompressedJit::FusedTpchQ1Double(
       *pax, *pax_sd, sd_le, *pax_rf, *pax_ls, *pax_qty, *pax_ext, *pax_disc,
       *pax_tax, threads);
+  if (!jit_res.status.ok()) {
+    return jit_res.status;
+  }
   if (jit_res.stats.rgs_fallback > 0) {
     return std::optional<Relation>{};
   }

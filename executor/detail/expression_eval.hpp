@@ -129,6 +129,52 @@ inline StatusOr<double> CheckedDoubleSumAdd(double lhs, double rhs) {
   return result;
 }
 
+// Bounded-memory HyperLogLog++ sketch for APPROX_COUNT_DISTINCT (AGG-05).
+// Uses an exact sparse set up to `kSparseCap` canonical distinct values and
+// promotes seamlessly to a fixed 16 KiB (p=14, 16384 registers) HLL++ table.
+struct ApproxDistinctHll {
+  static constexpr uint8_t kPrecision = 14;
+  static constexpr size_t kNumRegisters = size_t{1} << kPrecision;
+  static constexpr size_t kSparseCap = 256;
+
+  void Add(const Value& value);
+  void Merge(const ApproxDistinctHll& other);
+  [[nodiscard]] int64_t Estimate() const noexcept;
+  [[nodiscard]] size_t RetainedBytes() const noexcept;
+
+  bool dense{false};
+  DistinctValueSet sparse;
+  std::vector<uint8_t> registers;
+};
+
+// Bounded-memory generic KLL compactor sketch for APPROX_QUANTILES (AGG-05).
+// Retains exact endpoints (`min_val`, `max_val`) and stays exact up to
+// `2 * kBaseK` inputs before compacting with deterministic alternating parity.
+struct ApproxQuantilesKll {
+  static constexpr size_t kBaseK = 512;
+
+  void Add(const Value& value);
+  void Merge(const ApproxQuantilesKll& other);
+  [[nodiscard]] bool Empty() const noexcept { return total_count == 0; }
+  [[nodiscard]] size_t RetainedItems() const noexcept;
+  [[nodiscard]] std::vector<Value> ExtractQuantiles(
+      int64_t num_quantiles) const;
+  [[nodiscard]] std::string InferElementTypeName() const;
+
+  void CompactLevel(size_t level);
+
+  uint64_t total_count{0};
+  Value min_val;
+  Value max_val;
+  bool has_endpoints{false};
+  bool saw_non_null{false};
+  bool all_bool_text{true};
+  bool saw_timestamp_text{false};
+  ValueType first_non_null_type{ValueType::kNull};
+  std::vector<std::vector<Value>> levels;
+  std::vector<uint8_t> level_parity;
+};
+
 // The layout mirrors the per-stat switch structure for readability.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 struct AggregateAccumulator {
@@ -198,6 +244,14 @@ struct AggregateAccumulator {
   // Finalization may replay buffered input and sort group-local storage.
   StatusOr<Value> TryFinish();
   [[nodiscard]] bool IsDone() const;
+
+  // Observability helpers for bounded-memory APPROX_* sketch tests (AGG-05).
+  [[nodiscard]] size_t ApproxDistinctRetainedBytesForTest() const noexcept {
+    return approx_distinct_ ? approx_distinct_->RetainedBytes() : 0;
+  }
+  [[nodiscard]] size_t ApproxQuantilesRetainedItemsForTest() const noexcept {
+    return approx_quantiles_ ? approx_quantiles_->RetainedItems() : 0;
+  }
 
   const AggregateExpression* expression;
   // Cached expression->GetType(): the per-row Add path consulted the virtual
@@ -289,9 +343,9 @@ struct AggregateAccumulator {
     platform::ExtendedFloat sxy = 0;  // Σxy
   };
   StatState stat_;
-  bool saw_any_ = false;                // ANY_VALUE captured its value
-  bool saw_null_param_ = false;         // KLL INIT: NULL precision seen
-  std::vector<Value> quantile_values_;  // APPROX_QUANTILES inputs
+  bool saw_any_ = false;         // ANY_VALUE captured its value
+  bool saw_null_param_ = false;  // KLL INIT: NULL precision seen
+  std::unique_ptr<ApproxQuantilesKll> approx_quantiles_;
   int64_t quantile_count_ = 0;
   bool quantile_count_valid_ = false;
   int64_t top_count_limit_ = 0;
@@ -325,8 +379,8 @@ struct AggregateAccumulator {
   std::vector<Value> percentile_originals_;
   double percentile_p_ = 0;
   bool percentile_p_valid_ = false;
-  // APPROX_COUNT_DISTINCT distinct-value tracking (exact within engine).
-  std::unique_ptr<std::unordered_set<Value>> approx_distinct_;
+  // Bounded-memory HyperLogLog++ sketch for APPROX_COUNT_DISTINCT (AGG-05).
+  std::unique_ptr<ApproxDistinctHll> approx_distinct_;
 
   Status TryApplyCore(const Value& value,
                       const std::vector<Value>& trailing_values = {},

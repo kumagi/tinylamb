@@ -1197,7 +1197,7 @@ void ColumnarColumn::AppendSliceFrom(const ColumnarColumn& src,
       if (!UpgradeNullTo(src.type, src.is_unsigned, src.is_interval,
                          prev_rows)) {
         DemoteToFallback(prev_rows);
-        fallback.reserve(fallback.size() + count);
+        ReserveGeometric(fallback, count);
         for (size_t i = 0; i < count; ++i) {
           const size_t r = sel != nullptr ? sel[i] : i;
           Value v = src.ValueAt(r);
@@ -1300,7 +1300,7 @@ void ColumnarColumn::AppendSliceFrom(const ColumnarColumn& src,
     }
     if (!UpgradeNullTo(src.type, src.is_unsigned, src.is_interval, prev_rows)) {
       DemoteToFallback(prev_rows);
-      fallback.reserve(fallback.size() + count);
+      ReserveGeometric(fallback, count);
       for (size_t i = 0; i < count; ++i) {
         const size_t r = sel != nullptr ? sel[i] : i;
         Value v = src.ValueAt(r);
@@ -1929,12 +1929,9 @@ StatusOr<std::optional<std::shared_ptr<ColumnarTable>>> TryProjectColumnarTable(
       }
     }
   }
-  const size_t max_workers =
-      input.total_rows >= 4096
-          ? std::min<size_t>(
-                QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                input.total_rows / 2048)
-          : 1;
+  const size_t max_workers = input.total_rows >= 4096
+                                 ? ParallelWorkerCount(input.total_rows / 2048)
+                                 : 1;
   bool slice_single_flat_chunk =
       (nchunks == 1 && max_workers > 1 && input.chunks[0].rows >= 16384);
   if (slice_single_flat_chunk) {
@@ -2621,9 +2618,8 @@ Status MaterializeColumnarTableToRows(const ColumnarTable& table,
   }
   const size_t workers =
       table.total_rows >= 8192
-          ? std::min<size_t>(
-                {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                 table.chunks.size(), table.total_rows / 4096})
+          ? ParallelWorkerCount(
+                std::min<size_t>(table.chunks.size(), table.total_rows / 4096))
           : 1;
   auto materialize_chunk = [&](size_t ci) {
     const ColumnarChunk& chunk = table.chunks[ci];
@@ -2715,9 +2711,7 @@ StatusOr<std::shared_ptr<ColumnarTable>> BuildColumnarTableFromRows(
 
   const size_t workers =
       total >= 8192
-          ? std::min<size_t>(
-                {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                 num_chunks, total / 4096})
+          ? ParallelWorkerCount(std::min<size_t>(num_chunks, total / 4096))
           : 1;
   if (workers <= 1) {
     for (size_t ci = 0; ci < num_chunks; ++ci) {

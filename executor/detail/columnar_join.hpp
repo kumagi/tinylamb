@@ -6,7 +6,7 @@
 
 namespace tinylamb::relational_detail {
 
-inline constexpr size_t kParallelProbeMaxWorkers = 16;
+inline constexpr size_t kParallelProbeMaxWorkers = 256;
 
 bool ColumnWithConstantBias(const Expression& expression, ColumnName* column,
                             int64_t* bias);

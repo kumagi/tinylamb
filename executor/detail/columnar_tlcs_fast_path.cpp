@@ -918,8 +918,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
     std::optional<FsstLikePattern> fsst_like;
   };
   auto eval_branch_sv = [](const void* ctx, std::string_view sv) -> bool {
-    const auto* cmps =
-        static_cast<const std::vector<TypedFilterCompare>*>(ctx);
+    const auto* cmps = static_cast<const std::vector<TypedFilterCompare>*>(ctx);
     return std::ranges::all_of(*cmps, [&](const TypedFilterCompare& cmp) {
       return MatchTypedStringCompare(sv, cmp);
     });
@@ -1040,9 +1039,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
   }
 
   const auto started = std::chrono::steady_clock::now();
-  const size_t workers = std::min<size_t>(
-      std::max<size_t>(1, ParallelWorkerCount(block_count)),
-      std::max<size_t>(1, static_cast<size_t>(block_count)));
+  const size_t workers =
+      std::min<size_t>(std::max<size_t>(1, ParallelWorkerCount(block_count)),
+                       std::max<size_t>(1, static_cast<size_t>(block_count)));
   std::vector<uint64_t> w_cnt(workers, 0);
   std::vector<uint64_t> w_vcnt(workers, 0);
   std::vector<__int128_t> w_sum(workers, 0);
@@ -1169,10 +1168,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
           br_mask_bufs[bi].resize(n);
           uint8_t* mp = br_mask_bufs[bi].data();
           for (uint32_t r = 0; r < n; ++r) {
-            mp[r] = (!dc.IsNull(r) && eval_branch_sv(pb.compares,
-                                                     dc.VarcharAt(r)))
-                        ? 1U
-                        : 0U;
+            mp[r] =
+                (!dc.IsNull(r) && eval_branch_sv(pb.compares, dc.VarcharAt(r)))
+                    ? 1U
+                    : 0U;
           }
           auto& dst = spec.branches[spec.num_branches++];
           dst.match_kind =
@@ -1262,20 +1261,20 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
                   ValEncoding::kConstI64;
               val_prepared = true;
             } else if (vcol.for_width == 1 && vcol.raw_bytes.size() >= n) {
-              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
-                  ValEncoding::kForU8;
+              spec.val_encoding =
+                  PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8;
               spec.val_ptr = vcol.raw_bytes.data();
               val_prepared = true;
             } else if (vcol.for_width == 2 &&
                        vcol.raw_bytes.size() >= static_cast<size_t>(n) * 2) {
-              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
-                  ValEncoding::kForU16;
+              spec.val_encoding =
+                  PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU16;
               spec.val_ptr = vcol.raw_bytes.data();
               val_prepared = true;
             } else if (vcol.for_width == 4 &&
                        vcol.raw_bytes.size() >= static_cast<size_t>(n) * 4) {
-              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
-                  ValEncoding::kForU32;
+              spec.val_encoding =
+                  PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU32;
               spec.val_ptr = vcol.raw_bytes.data();
               val_prepared = true;
             } else if (vcol.for_width == 8 && vcol.for_base == 0 &&
@@ -1296,8 +1295,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
               return;
             }
             const auto& vdc = val_dec_blk.Column(0);
-            spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
-                ValEncoding::kFlatI64;
+            spec.val_encoding =
+                PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64;
             spec.val_ptr =
                 reinterpret_cast<const uint8_t*>(vdc.int_cells.data());
             spec.val_nulls = vdc.has_null ? vdc.nulls.data() : nullptr;
@@ -1417,10 +1416,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
   }
   output.schema = Schema("", std::move(columns));
   if (runtime != nullptr) {
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - started)
-            .count();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
     runtime->scan_rows += tlcs.TotalRows();
     runtime->dictionary_aggregations += 1;
     runtime->dictionary_aggregate_rows += tlcs.TotalRows();
@@ -1647,10 +1645,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         int64_t distinct_cnt = 0;
         if (any_non_null && !non_null_blocks.empty()) {
           const auto n_words = static_cast<size_t>((span + 63ULL) >> 6U);
-          const size_t n_workers = std::max<size_t>(
-              1, std::min<size_t>({QueryParallelWorkerLimit(
-                                       std::thread::hardware_concurrency()),
-                                   non_null_blocks.size(), size_t{16}}));
+          const size_t n_workers = ParallelWorkerCount(non_null_blocks.size());
           std::vector<std::vector<uint64_t>> worker_bits(n_workers);
           std::vector<Status> worker_st(n_workers, Status::kSuccess);
           std::atomic<size_t> next_idx{0};
@@ -1870,10 +1865,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             bitset_charge.TryAdd(static_cast<size_t>(total_bytes))) {
           std::vector<uint64_t> shared_bits(
               static_cast<size_t>(k_span) * n_words, 0ULL);
-          const size_t n_workers = std::max<size_t>(
-              1, std::min<size_t>({QueryParallelWorkerLimit(
-                                       std::thread::hardware_concurrency()),
-                                   active_blocks.size(), size_t{16}}));
+          const size_t n_workers = ParallelWorkerCount(active_blocks.size());
           std::vector<std::vector<uint8_t>> worker_seen(
               n_workers, std::vector<uint8_t>(static_cast<size_t>(k_span), 0U));
           std::vector<Status> worker_st(n_workers, Status::kSuccess);
@@ -2215,10 +2207,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           if (total_bytes == 0 ||
               bitset_charge.TryAdd(static_cast<size_t>(total_bytes))) {
             std::vector<uint64_t> shared_bits(nd * n_words, 0ULL);
-            const size_t n_workers = std::max<size_t>(
-                1, std::min<size_t>({QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     active_blocks.size(), size_t{16}}));
+            const size_t n_workers = ParallelWorkerCount(active_blocks.size());
             std::vector<std::array<uint8_t, 256>> worker_seen(n_workers);
             for (auto& ws : worker_seen) {
               ws.fill(0U);
@@ -2553,10 +2542,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         if (stats_ok && !tasks.empty() &&
             TryInclusiveSpan(k_min, k_max, 4096ULL, &k_span)) {
           const auto ks = static_cast<size_t>(k_span);
-          const size_t n_workers = std::max<size_t>(
-              1, std::min<size_t>({QueryParallelWorkerLimit(
-                                       std::thread::hardware_concurrency()),
-                                   tasks.size(), size_t{16}}));
+          const size_t n_workers = ParallelWorkerCount(tasks.size());
           struct WorkerDenseAgg {
             std::vector<uint8_t> seen;
             std::array<std::vector<double>, 4> sums;
@@ -3504,13 +3490,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         const ColumnarStageSchedule msched = BuildColumnarStageSchedule(
             table_schema, preds, key_specs, plan_agg_specs);
         const size_t mworkers =
-            any_int_sum_risk
-                ? size_t{1}
-                : std::max<size_t>(
-                      1, std::min<size_t>(
-                             {QueryParallelWorkerLimit(
-                                  std::thread::hardware_concurrency()),
-                              mblocks.size(), size_t{16}}));
+            any_int_sum_risk ? size_t{1} : ParallelWorkerCount(mblocks.size());
         // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
         //   (count_distinct_gt_one_iff_min_lt_max,
         //    count_distinct_eq_one_iff_min_eq_max)
@@ -4347,13 +4327,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         }
       }
     }
-    const size_t workers =
-        has_unbounded_checked_int_sum
-            ? size_t{1}
-            : std::max<size_t>(
-                  1, std::min<size_t>({QueryParallelWorkerLimit(
-                                           std::thread::hardware_concurrency()),
-                                       candidate_blocks.size(), size_t{16}}));
+    const size_t workers = has_unbounded_checked_int_sum
+                               ? size_t{1}
+                               : ParallelWorkerCount(candidate_blocks.size());
 
     const bool can_fold_const_blocks_scalar =
         is_group_all && preds.Empty() && !plan_any_distinct &&
@@ -6905,9 +6881,15 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               for (size_t c = 0; c < table_schema.ColumnCount(); ++c) {
                 if (memo_late_seen[c] != 0U && in_memo_key[c] == 0U) {
                   p2_memo_late_cols.push_back(static_cast<slot_t>(c));
-                  p2_memo_late_len_only.push_back(memo_late_bytes[c] != 0U ? 0
-                                                                           : 1);
+                  const bool is_varchar =
+                      table_schema.GetColumn(c).Type() == ValueType::kVarChar;
+                  p2_memo_late_len_only.push_back(
+                      (is_varchar && memo_late_bytes[c] == 0U) ? 1 : 0);
                 }
+              }
+              if (std::ranges::none_of(p2_memo_late_len_only,
+                                       [](uint8_t v) { return v != 0U; })) {
+                p2_memo_late_len_only.clear();
               }
             }
             const size_t ncols = table_schema.ColumnCount();
@@ -6951,21 +6933,40 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               }
             }
             ColumnarStageSchedule p2_sched = p2_key_sched;
-            for (size_t i = 0; i < p2_sched.stage1b_cols.size(); ++i) {
+            for (size_t i = 0; i < p2_sched.stage1b_cols.size() &&
+                               i < p2_sched.stage1b_len_only.size();
+                 ++i) {
               if (extra_bytes[p2_sched.stage1b_cols[i]] != 0U) {
                 p2_sched.stage1b_len_only[i] = 0;
               }
             }
-            for (size_t i = 0; i < p2_sched.stage2_cols.size(); ++i) {
+            for (size_t i = 0; i < p2_sched.stage2_cols.size() &&
+                               i < p2_sched.stage2_len_only.size();
+                 ++i) {
               if (extra_bytes[p2_sched.stage2_cols[i]] != 0U) {
                 p2_sched.stage2_len_only[i] = 0;
               }
             }
+            if (std::ranges::none_of(p2_sched.stage1b_len_only,
+                                     [](uint8_t v) { return v != 0U; })) {
+              p2_sched.stage1b_len_only.clear();
+            }
+            if (std::ranges::none_of(p2_sched.stage2_len_only,
+                                     [](uint8_t v) { return v != 0U; })) {
+              p2_sched.stage2_len_only.clear();
+            }
             for (size_t c = 0; c < ncols; ++c) {
               if (extra_seen[c] != 0U && in_key_sched[c] == 0U) {
                 p2_extra_cols.push_back(static_cast<slot_t>(c));
-                p2_extra_len_only.push_back(extra_bytes[c] != 0U ? 0 : 1);
+                const bool is_varchar =
+                    table_schema.GetColumn(c).Type() == ValueType::kVarChar;
+                p2_extra_len_only.push_back(
+                    (is_varchar && extra_bytes[c] == 0U) ? 1 : 0);
               }
+            }
+            if (std::ranges::none_of(p2_extra_len_only,
+                                     [](uint8_t v) { return v != 0U; })) {
+              p2_extra_len_only.clear();
             }
 
             // Separate integer `COUNT(DISTINCT)` late aggs for sharded
@@ -7038,11 +7039,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               }
             }
 
-            const size_t p2_workers = std::max<size_t>(
-                1, std::min<size_t>({QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     std::max<size_t>(1, p2_blocks.size()),
-                                     size_t{16}}));
+            const size_t p2_workers =
+                ParallelWorkerCount(std::max<size_t>(1, p2_blocks.size()));
             static constexpr size_t kDistShards = 64;
             struct WinDistPair {
               uint16_t win_id{0};

@@ -774,6 +774,9 @@ ColumnarStageSchedule BuildColumnarStageSchedule(
     }
   }
   const bool has_stage1_filters = !sched.stage1a_cols.empty() || !preds.Empty();
+  const auto is_varchar_col = [&](size_t c) {
+    return table_schema.GetColumn(c).Type() == ValueType::kVarChar;
+  };
   if (!has_stage1_filters) {
     for (size_t c = 0; c < ncols; ++c) {
       if (is_cond_col[c] != 0U) {
@@ -782,7 +785,8 @@ ColumnarStageSchedule BuildColumnarStageSchedule(
       if (in_stage1b[c] != 0U || payload_needed[c] != 0U) {
         sched.stage1b_cols.push_back(static_cast<slot_t>(c));
         const bool need_b = s1b_bytes[c] != 0U || payload_bytes[c] != 0U;
-        sched.stage1b_len_only.push_back(need_b ? 0 : 1);
+        sched.stage1b_len_only.push_back((is_varchar_col(c) && !need_b) ? 1
+                                                                        : 0);
       }
     }
   } else {
@@ -792,8 +796,9 @@ ColumnarStageSchedule BuildColumnarStageSchedule(
           sched.stage1c_cols.push_back(static_cast<slot_t>(c));
         } else {
           sched.stage1b_cols.push_back(static_cast<slot_t>(c));
-          sched.stage1b_len_only.push_back(
-              (s1b_bytes[c] != 0U || payload_bytes[c] != 0U) ? 0 : 1);
+          const bool need_b = s1b_bytes[c] != 0U || payload_bytes[c] != 0U;
+          sched.stage1b_len_only.push_back((is_varchar_col(c) && !need_b) ? 1
+                                                                          : 0);
         }
       }
     }
@@ -801,9 +806,21 @@ ColumnarStageSchedule BuildColumnarStageSchedule(
       if (in_stage1a[c] == 0U && in_stage1b[c] == 0U && is_cond_col[c] == 0U &&
           payload_needed[c] != 0U) {
         sched.stage2_cols.push_back(static_cast<slot_t>(c));
-        sched.stage2_len_only.push_back(payload_bytes[c] != 0U ? 0 : 1);
+        sched.stage2_len_only.push_back(
+            (is_varchar_col(c) && payload_bytes[c] == 0U) ? 1 : 0);
       }
     }
+  }
+  // Keep len_only spans empty when no VARCHAR column requests length-only
+  // decode so TlcsFile::DecodeBlockColumnsWithOptions stays eligible for the
+  // decoded-stream cache (X-20).
+  if (std::ranges::none_of(sched.stage1b_len_only,
+                           [](uint8_t v) { return v != 0U; })) {
+    sched.stage1b_len_only.clear();
+  }
+  if (std::ranges::none_of(sched.stage2_len_only,
+                           [](uint8_t v) { return v != 0U; })) {
+    sched.stage2_len_only.clear();
   }
   for (const slot_t c : sched.stage1a_cols) {
     if (c < payload_needed.size() && payload_needed[c] != 0U) {

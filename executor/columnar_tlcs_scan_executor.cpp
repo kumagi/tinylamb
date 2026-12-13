@@ -620,10 +620,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
                    : std::numeric_limits<size_t>::max())
             : std::numeric_limits<size_t>::max();
 
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(
-               {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                candidate_blocks_.size(), size_t{16}}));
+    const size_t workers = ParallelWorkerCount(candidate_blocks_.size());
     const size_t window_size = spec_.has_limit
                                    ? std::max<size_t>(32, workers * 8)
                                    : std::max<size_t>(512, workers * 64);
@@ -1129,8 +1126,15 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
     for (size_t c = 0; c < ncols; ++c) {
       if (in_stage1b[c] != 0U) {
         stage1b_cols.push_back(static_cast<slot_t>(c));
-        stage1b_len_only.push_back(stage1b_needs_bytes[c] != 0U ? 0 : 1);
+        const bool is_varchar =
+            spec_.table_schema.GetColumn(c).Type() == ValueType::kVarChar;
+        stage1b_len_only.push_back(
+            (is_varchar && stage1b_needs_bytes[c] == 0U) ? 1 : 0);
       }
+    }
+    if (std::ranges::none_of(stage1b_len_only,
+                             [](uint8_t v) { return v != 0U; })) {
+      stage1b_len_only.clear();
     }
     std::vector<slot_t> sort_only_stage1b_cols;
     {
@@ -1146,10 +1150,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
       }
     }
 
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(
-               {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                candidate_blocks_.size(), size_t{16}}));
+    const size_t workers = ParallelWorkerCount(candidate_blocks_.size());
     std::vector<std::vector<TopKWinner>> worker_heaps(workers);
     std::vector<Status> worker_status(workers, Status::kSuccess);
     std::atomic<size_t> next_idx{0};
@@ -1365,14 +1366,14 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
           }
           if (!stage1a_cols.empty()) {
             Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
-                bidx, stage1a_cols, spec_.table_schema, &blk1a, true, &io1a,
-                {});
+                bidx, stage1a_cols, spec_.table_schema, &blk1a, true, &io1a, {},
+                false, {}, /*allow_zero_copy_cache=*/true);
             if (st != Status::kSuccess) {
               worker_status[tid] = std::move(st);
               return;
             }
             for (size_t i = 0; i < stage1a_cols.size(); ++i) {
-              col_ptrs[stage1a_cols[i]] = &blk1a.columns[i];
+              col_ptrs[stage1a_cols[i]] = &blk1a.Column(i);
             }
             if (!relational_detail::TryJitContainsRows(
                     spec_.preds, col_ptrs, blk1a.row_count, has_cand_rows,
@@ -1417,13 +1418,13 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
           if (!stage1b_cols.empty()) {
             Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
                 bidx, stage1b_cols, spec_.table_schema, &blk1b, true, &io1b,
-                stage1b_len_only);
+                stage1b_len_only, false, {}, /*allow_zero_copy_cache=*/true);
             if (st != Status::kSuccess) {
               worker_status[tid] = std::move(st);
               return;
             }
             for (size_t i = 0; i < stage1b_cols.size(); ++i) {
-              col_ptrs[stage1b_cols[i]] = &blk1b.columns[i];
+              col_ptrs[stage1b_cols[i]] = &blk1b.Column(i);
             }
           }
         }

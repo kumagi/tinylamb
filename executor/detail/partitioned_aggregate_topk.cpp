@@ -268,15 +268,27 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
     }
   }
   ColumnarStageSchedule scan_sched = seed_sched;
-  for (size_t i = 0; i < scan_sched.stage1b_cols.size(); ++i) {
+  for (size_t i = 0; i < scan_sched.stage1b_cols.size() &&
+                     i < scan_sched.stage1b_len_only.size();
+       ++i) {
     if (extra_bytes[scan_sched.stage1b_cols[i]] != 0U) {
       scan_sched.stage1b_len_only[i] = 0;
     }
   }
-  for (size_t i = 0; i < scan_sched.stage2_cols.size(); ++i) {
+  for (size_t i = 0; i < scan_sched.stage2_cols.size() &&
+                     i < scan_sched.stage2_len_only.size();
+       ++i) {
     if (extra_bytes[scan_sched.stage2_cols[i]] != 0U) {
       scan_sched.stage2_len_only[i] = 0;
     }
+  }
+  if (std::ranges::none_of(scan_sched.stage1b_len_only,
+                           [](uint8_t v) { return v != 0U; })) {
+    scan_sched.stage1b_len_only.clear();
+  }
+  if (std::ranges::none_of(scan_sched.stage2_len_only,
+                           [](uint8_t v) { return v != 0U; })) {
+    scan_sched.stage2_len_only.clear();
   }
   std::vector<slot_t> extra_cols;
   std::vector<uint8_t> extra_len_only;
@@ -285,14 +297,17 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
   for (size_t c = 0; c < ncols; ++c) {
     if (extra_need[c] != 0U && in_seed[c] == 0U) {
       extra_cols.push_back(static_cast<slot_t>(c));
-      extra_len_only.push_back(extra_bytes[c] != 0U ? 0 : 1);
+      const bool is_varchar =
+          req.table_schema.GetColumn(c).Type() == ValueType::kVarChar;
+      extra_len_only.push_back((is_varchar && extra_bytes[c] == 0U) ? 1 : 0);
     }
   }
+  if (std::ranges::none_of(extra_len_only, [](uint8_t v) { return v != 0U; })) {
+    extra_len_only.clear();
+  }
 
-  const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(
-             {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-              std::max<size_t>(1, fiber_blocks.size()), size_t{16}}));
+  const size_t workers =
+      ParallelWorkerCount(std::max<size_t>(1, fiber_blocks.size()));
   std::vector<QueryMemoryCharge> w_charges(workers);
   std::vector<std::unique_ptr<WorkerGroupTable>> w_tables;
   w_tables.reserve(workers);
@@ -358,13 +373,13 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
       if (!extra_cols.empty()) {
         Status est = req.tlcs->DecodeBlockColumnsWithOptions(
             bidx, extra_cols, req.table_schema, &blk_extra, true, &io_extra,
-            extra_len_only);
+            extra_len_only, false, {}, /*allow_zero_copy_cache=*/true);
         if (est != Status::kSuccess) {
           w_status[tid] = std::move(est);
           return;
         }
         for (size_t i = 0; i < extra_cols.size(); ++i) {
-          col_ptrs[extra_cols[i]] = &blk_extra.columns[i];
+          col_ptrs[extra_cols[i]] = &blk_extra.Column(i);
         }
       }
 
@@ -596,10 +611,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
   const size_t bucket_mask = num_buckets - 1;
   static constexpr size_t kHeavyBuckets = 2048;
 
-  const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(
-             {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-              req.candidate_blocks.size(), size_t{16}}));
+  const size_t workers = ParallelWorkerCount(req.candidate_blocks.size());
 
   QueryMemoryCharge sketch_charge;
   const size_t reserve_bytes = (workers * num_buckets * sizeof(uint32_t)) +
@@ -907,10 +919,11 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
                                        km.phys_specs[1].full_col};
           status = req.tlcs->DecodeBlockColumnsWithOptions(
               block, key_columns, req.table_schema, &scratch.blk1b, true,
-              &scratch.io1b, {}, read_projected_streams_directly);
+              &scratch.io1b, {}, read_projected_streams_directly, {},
+              /*allow_zero_copy_cache=*/true);
           if (status.ok()) {
             for (size_t col = 0; col < key_columns.size(); ++col) {
-              columns[key_columns[col]] = &scratch.blk1b.columns[col];
+              columns[key_columns[col]] = &scratch.blk1b.Column(col);
             }
             status = visit(std::span<const uint16_t>(saved));
           }
@@ -920,11 +933,12 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
           status = req.tlcs->DecodeBlockColumnsWithOptions(
               block, scan_sched.stage1b_cols, req.table_schema, &scratch.blk1b,
               true, &scratch.io1b, scan_sched.stage1b_len_only,
-              read_projected_streams_directly);
+              read_projected_streams_directly, {},
+              /*allow_zero_copy_cache=*/true);
           if (status.ok()) {
             for (size_t col = 0; col < scan_sched.stage1b_cols.size(); ++col) {
               columns[scan_sched.stage1b_cols[col]] =
-                  &scratch.blk1b.columns[col];
+                  &scratch.blk1b.Column(col);
             }
             const uint32_t count = scratch.blk1b.row_count;
             scanned += count;

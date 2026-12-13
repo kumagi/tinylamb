@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
@@ -159,10 +160,8 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       const std::span<const Row> lrows = left.InMemoryRows();
       const std::span<const Row> rrows = right.InMemoryRows();
       const size_t nleft = lrows.size();
-      const auto nw = std::min<size_t>(
-          {size_t{8},
-           QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-           std::max<size_t>(size_t{1}, nleft / 32)});
+      const auto nw =
+          ParallelWorkerCount(std::max<size_t>(size_t{1}, nleft / 32));
       if (nw > 1) {
         struct NljWorker {
           std::vector<Row> rows;
@@ -417,9 +416,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
         probe_side.InMemoryRows().size() >= kParallelProbeMinLeftRows;
     const size_t probe_workers =
         can_parallelize
-            ? std::min<size_t>(
-                  kParallelProbeMaxWorkers,
-                  QueryParallelWorkerLimit(std::thread::hardware_concurrency()))
+            ? ParallelWorkerCount(std::numeric_limits<size_t>::max())
             : 1;
     const bool integer_key = !has_null_safe_key &&
                              SingleIntegerJoinKey(left.schema, left_columns) &&
@@ -536,9 +533,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       const size_t borrowed_workers =
           can_parallelize
               ? probe_workers
-              : std::min<size_t>(kParallelProbeMaxWorkers,
-                                 QueryParallelWorkerLimit(
-                                     std::thread::hardware_concurrency()));
+              : ParallelWorkerCount(std::numeric_limits<size_t>::max());
       RETURN_IF_FAIL(
           (ExecuteFlatBucketJoin<BorrowedJoinKey, BorrowedJoinKeyHash>(
               build_side, probe_side, probe_columns, false, stream_is_left,
