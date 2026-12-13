@@ -895,6 +895,26 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
   auto out_tbl = std::make_shared<ColumnarTable>();
 
   if (r_tbl->total_rows > 0 && s_tbl->total_rows > 0 && t_tbl->total_rows > 0) {
+    auto next_pow2 = [](size_t v) noexcept {
+      size_t p = 64;
+      while (p < v && p < (std::numeric_limits<size_t>::max() >> 1U)) {
+        p <<= 1U;
+      }
+      return p;
+    };
+    const size_t s_cap = next_pow2((s_tbl->total_rows * 2) + 16);
+    const size_t t_cap = next_pow2((t_tbl->total_rows * 2) + 16);
+    const size_t est_index_bytes =
+        (s_cap * 48) + (s_tbl->total_rows * 32) + (t_cap * 48) +
+        (t_tbl->total_rows * 32) +
+        ((r_tbl->total_rows + s_tbl->total_rows + t_tbl->total_rows) *
+         sizeof(RowRef)) +
+        (r_tbl->total_rows * 32);
+    QueryMemoryCharge split_charge;
+    if (!split_charge.TryAdd(est_index_bytes)) {
+      return std::optional<Relation>{std::nullopt};
+    }
+
     // Build flat CSR indexes on S and T.
     IntKeyCsrIndex s_by_b;
     PairKeyCsrIndex s_by_bc;
@@ -913,6 +933,9 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     const size_t r_ncols = relations[r_idx].schema.ColumnCount();
     const size_t s_ncols = relations[s_idx].schema.ColumnCount();
     const size_t total_ncols = combined_schema.ColumnCount();
+    const size_t out_row_bytes = std::max<size_t>(16, total_ncols * 16);
+    QueryMemoryCharge output_charge;
+    bool budget_exceeded = false;
 
     std::vector<uint32_t> batch_r;
     std::vector<uint32_t> batch_s;
@@ -922,7 +945,17 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     batch_t.reserve(kSplitJoinBatchSize);
 
     auto flush_batch = [&]() {
-      if (batch_r.empty()) {
+      if (budget_exceeded || batch_r.empty()) {
+        batch_r.clear();
+        batch_s.clear();
+        batch_t.clear();
+        return;
+      }
+      if (!output_charge.TryAdd(batch_r.size() * out_row_bytes)) {
+        budget_exceeded = true;
+        batch_r.clear();
+        batch_s.clear();
+        batch_t.clear();
         return;
       }
       ColumnarChunk ch;
@@ -969,7 +1002,7 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
     };
 
     auto emit_triple = [&](uint32_t rr, uint32_t sr, uint32_t tr) {
-      if (!passes_extra(rr, sr, tr)) {
+      if (budget_exceeded || !passes_extra(rr, sr, tr)) {
         return;
       }
       batch_r.push_back(rr);
@@ -1218,6 +1251,9 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
       }
     }
     flush_batch();
+    if (budget_exceeded) {
+      return std::optional<Relation>{std::nullopt};
+    }
   }
 
   g_last_split_join_stats = local_stats;
@@ -1468,6 +1504,25 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
   auto out_tbl = std::make_shared<ColumnarTable>();
 
   if (r_tbl->total_rows > 0 && s_tbl->total_rows > 0 && t_tbl->total_rows > 0) {
+    auto next_pow2 = [](size_t v) noexcept {
+      size_t p = 64;
+      while (p < v && p < (std::numeric_limits<size_t>::max() >> 1U)) {
+        p <<= 1U;
+      }
+      return p;
+    };
+    const size_t r_cap = next_pow2((r_tbl->total_rows * 2) + 16);
+    const size_t t_cap = next_pow2((t_tbl->total_rows * 2) + 16);
+    const size_t est_chain_bytes =
+        (r_cap * 16) + (r_tbl->total_rows * 8) + (t_cap * 16) +
+        (t_tbl->total_rows * 8) + (s_tbl->total_rows * 40) +
+        ((r_tbl->total_rows + s_tbl->total_rows + t_tbl->total_rows) *
+         sizeof(RowRef));
+    QueryMemoryCharge split_charge;
+    if (!split_charge.TryAdd(est_chain_bytes)) {
+      return std::optional<Relation>{std::nullopt};
+    }
+
     SingleKeyCsrIndex r_by_a;
     SingleKeyCsrIndex t_by_b;
     r_by_a.Build(*r_tbl, col_ra);
@@ -1519,6 +1574,9 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
       const size_t r_ncols = relations[r_idx].schema.ColumnCount();
       const size_t s_ncols = relations[s_idx].schema.ColumnCount();
       const size_t total_ncols = combined_schema.ColumnCount();
+      const size_t out_row_bytes = std::max<size_t>(16, total_ncols * 16);
+      QueryMemoryCharge output_charge;
+      bool budget_exceeded = false;
 
       std::vector<uint32_t> batch_r;
       std::vector<uint32_t> batch_s;
@@ -1528,7 +1586,17 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
       batch_t.reserve(kSplitJoinBatchSize);
 
       auto flush_batch = [&]() {
-        if (batch_r.empty()) {
+        if (budget_exceeded || batch_r.empty()) {
+          batch_r.clear();
+          batch_s.clear();
+          batch_t.clear();
+          return;
+        }
+        if (!output_charge.TryAdd(batch_r.size() * out_row_bytes)) {
+          budget_exceeded = true;
+          batch_r.clear();
+          batch_s.clear();
+          batch_t.clear();
           return;
         }
         ColumnarChunk ch;
@@ -1576,7 +1644,7 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
       };
 
       auto emit_triple = [&](uint32_t rr, uint32_t sr, uint32_t tr) {
-        if (!passes_extra(rr, sr, tr)) {
+        if (budget_exceeded || !passes_extra(rr, sr, tr)) {
           return;
         }
         batch_r.push_back(rr);
@@ -1615,6 +1683,9 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
         }
       }
       flush_batch();
+      if (budget_exceeded) {
+        return std::optional<Relation>{std::nullopt};
+      }
     }
   }
 

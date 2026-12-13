@@ -1112,14 +1112,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
     active_workers.fetch_sub(1, std::memory_order_acq_rel);
   };
 
-  {
-    std::vector<std::jthread> helpers;
-    helpers.reserve(team_size - 1);
-    for (size_t w = 1; w < team_size; ++w) {
-      helpers.emplace_back(run_worker);
-    }
-    run_worker();
-  }
+  RETURN_IF_FAIL(RunParallelTasks(team_size, [&](size_t) { run_worker(); }));
 
   for (size_t b = 0; b < count; ++b) {
     if (!statuses[b].ok()) {

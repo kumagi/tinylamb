@@ -963,9 +963,94 @@ bool LegacyPlannerEnabled() {
   return !value.empty() && value != "0" && value != "false";
 }
 
-size_t JoinEstimateSampleTarget() {
-  return LegacyJoinEstimateEnabled() ? size_t{2'000'000} : size_t{2'048};
+size_t JoinEstimateExactLimit(bool spilled) {
+  if (LegacyJoinEstimateEnabled()) {
+    return size_t{2'000'000};
+  }
+  return spilled ? size_t{2'048} : size_t{4'096};
 }
+
+constexpr size_t kCorrelatedHashScanCap = size_t{524'288};
+constexpr size_t kCorrelatedHashMapTarget = size_t{4'096};
+constexpr size_t kLargeStrideSampleTarget = size_t{32'768};
+constexpr size_t kSpillSampleTarget = size_t{2'048};
+
+size_t MakeOddStride(size_t total, size_t target) noexcept {
+  if (target == 0 || total <= target) {
+    return 1;
+  }
+  size_t stride = (total + target - 1) / target;
+  if (stride > 1 && (stride & 1U) == 0) {
+    ++stride;
+  }
+  return stride;
+}
+
+size_t SaturatingRoundToSize(double value, size_t max_val) noexcept {
+  if (!(value > 0.0) || max_val == 0) {
+    return 0;
+  }
+  const double max_d = static_cast<double>(max_val);
+  if (value >= max_d) {
+    return max_val;
+  }
+  const size_t rounded = static_cast<size_t>(value + 0.5);
+  return std::min(rounded, max_val);
+}
+
+inline uint64_t EstimateIntKeyHash64(int64_t key) noexcept {
+  return MixEstimateHash64(static_cast<uint64_t>(key));
+}
+
+inline uint64_t EstimateCompositeKeyHash64(
+    const CompositeIntKey& key) noexcept {
+  uint64_t h = MixEstimateHash64(static_cast<uint64_t>(key.count));
+  for (uint8_t i = 0; i < key.count; ++i) {
+    h = MixEstimateHash64(
+        h ^ MixEstimateHash64(static_cast<uint64_t>(key.parts[i])));
+  }
+  return h;
+}
+
+inline uint64_t EstimateStringKeyHash64(std::string_view key) noexcept {
+  return MixEstimateHash64(platform::StableHashBytes(key));
+}
+
+// Fixed-size 128-byte HyperLogLog sketch for zero-allocation NDV estimation
+// during join cardinality planning.
+struct EstimateHll128 {
+  std::array<uint8_t, 128> regs{};
+
+  void Add(uint64_t h) noexcept {
+    const size_t idx = h & 127U;
+    const uint8_t rho = static_cast<uint8_t>(
+        std::countl_zero((h << 7U) | (uint64_t{1} << 6U)) + 1);
+    if (rho > regs[idx]) {
+      regs[idx] = rho;
+    }
+  }
+
+  [[nodiscard]] double Estimate(size_t observed_rows) const noexcept {
+    if (observed_rows == 0) {
+      return 0.0;
+    }
+    double inv_sum = 0.0;
+    size_t zeros = 0;
+    for (uint8_t r : regs) {
+      inv_sum += std::ldexp(1.0, -static_cast<int>(r));
+      if (r == 0) {
+        ++zeros;
+      }
+    }
+    constexpr double kM = 128.0;
+    constexpr double kAlpha = 0.7213 / (1.0 + 1.079 / kM);
+    double est = kAlpha * kM * kM / inv_sum;
+    if (est <= 2.5 * kM && zeros > 0) {
+      est = kM * std::log(kM / static_cast<double>(zeros));
+    }
+    return std::clamp(est, 1.0, static_cast<double>(observed_rows));
+  }
+};
 
 void BuildJoinKeyFrequencyMaps(const Relation& right,
                                const std::vector<slot_t>& right_columns,
@@ -978,35 +1063,82 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
   maps->composite_int = composite_int && !maps->hashed_key;
   maps->right_columns = right_columns;
   maps->sampling_failed = false;
+  maps->correlated_hash = false;
+  maps->build_stride = 1;
+  maps->hash_threshold = std::numeric_limits<uint64_t>::max();
+  maps->hash_sample_rate = 1.0;
+  maps->total_rows = right.TotalRows();
+  maps->sampled_rows = 0;
+  maps->sampled_non_null_rows = 0;
+  maps->distinct_keys_est = 0;
   maps->single_int_frequencies = FlatIntKeyMap<size_t>{};
   maps->frequencies.clear();
   maps->int_frequencies.clear();
-  const size_t sample_target = JoinEstimateSampleTarget();
+
   const bool build_sampling_disabled = LegacyPlannerEnabled();
-  const size_t total = right.TotalRows();
-  maps->build_stride = build_sampling_disabled || total <= sample_target
-                           ? 1
-                           : (total + sample_target - 1) / sample_target;
-  const size_t sample_rows =
-      maps->build_stride == 1
-          ? total
-          : (total + maps->build_stride - 1) / maps->build_stride;
-  if (maps->single_int || maps->hashed_key) {
-    maps->single_int_frequencies.Reserve(sample_rows);
-  } else if (maps->composite_int) {
-    maps->int_frequencies.reserve(sample_rows);
-  } else {
-    maps->frequencies.reserve(sample_rows);
+  const bool spilled = right.HasSpill();
+  const size_t total = maps->total_rows;
+  const size_t exact_limit = JoinEstimateExactLimit(spilled);
+  size_t reserve_entries = total;
+
+  if (!build_sampling_disabled && total > exact_limit) {
+    if (!spilled && total <= kCorrelatedHashScanCap) {
+      // Coordinated hash-space sampling: retain a deterministic key-hash slice
+      // across the full relation so the probe side can filter with the exact
+      // same threshold and avoid independent birthday-paradox collision loss.
+      const double target_rate =
+          std::clamp(static_cast<double>(kCorrelatedHashMapTarget) /
+                         static_cast<double>(total),
+                     1.0 / 256.0, 1.0);
+      constexpr double kMaxU64D =
+          static_cast<double>(std::numeric_limits<uint64_t>::max());
+      maps->correlated_hash = true;
+      maps->hash_threshold = static_cast<uint64_t>(target_rate * kMaxU64D);
+      maps->hash_sample_rate =
+          static_cast<double>(maps->hash_threshold) / kMaxU64D;
+      maps->build_stride = 1;
+      reserve_entries =
+          kCorrelatedHashMapTarget + (kCorrelatedHashMapTarget / 4);
+    } else if (!spilled) {
+      maps->build_stride = MakeOddStride(total, kLargeStrideSampleTarget);
+      reserve_entries = (total + maps->build_stride - 1) / maps->build_stride;
+    } else {
+      maps->build_stride =
+          (total + kSpillSampleTarget - 1) / kSpillSampleTarget;
+      reserve_entries = (total + maps->build_stride - 1) / maps->build_stride;
+    }
   }
+
+  if (maps->single_int || maps->hashed_key) {
+    maps->single_int_frequencies.Reserve(reserve_entries);
+  } else if (maps->composite_int) {
+    maps->int_frequencies.reserve(reserve_entries);
+  } else {
+    maps->frequencies.reserve(reserve_entries);
+  }
+
+  EstimateHll128 hll;
   bool hash_failed = false;
+  const bool use_hash_filter = maps->correlated_hash;
+  const uint64_t hash_threshold = maps->hash_threshold;
+
   const auto add_row = [&](const Row& row) {
+    ++maps->sampled_rows;
     if (HasNullKey(row, right_columns)) {
       return;
     }
+    ++maps->sampled_non_null_rows;
     if (maps->single_int) {
+      const int64_t key = IntegerJoinKey(row, right_columns[0]);
+      if (use_hash_filter) {
+        const uint64_t h = EstimateIntKeyHash64(key);
+        hll.Add(h);
+        if (h > hash_threshold) {
+          return;
+        }
+      }
       bool inserted = false;
-      size_t* slot = maps->single_int_frequencies.TryEmplace(
-          IntegerJoinKey(row, right_columns[0]), &inserted);
+      size_t* slot = maps->single_int_frequencies.TryEmplace(key, &inserted);
       *slot = inserted ? 1 : *slot + 1;
     } else if (maps->hashed_key) {
       const std::optional<int64_t> hk =
@@ -1015,30 +1147,66 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
         hash_failed = true;
         return;
       }
+      if (use_hash_filter) {
+        const uint64_t h = EstimateIntKeyHash64(*hk);
+        hll.Add(h);
+        if (h > hash_threshold) {
+          return;
+        }
+      }
       bool inserted = false;
       size_t* slot = maps->single_int_frequencies.TryEmplace(*hk, &inserted);
       *slot = inserted ? 1 : *slot + 1;
     } else if (maps->composite_int) {
-      ++maps->int_frequencies[EncodeCompositeIntKey(row, right_columns)];
+      const CompositeIntKey ck = EncodeCompositeIntKey(row, right_columns);
+      if (use_hash_filter) {
+        const uint64_t h = EstimateCompositeKeyHash64(ck);
+        hll.Add(h);
+        if (h > hash_threshold) {
+          return;
+        }
+      }
+      ++maps->int_frequencies[ck];
     } else {
-      ++maps->frequencies[EncodeJoinKeyInternal(row, right_columns, false,
-                                                false, nullptr)];
+      std::string encoded =
+          EncodeJoinKeyInternal(row, right_columns, false, false, nullptr);
+      if (use_hash_filter) {
+        const uint64_t h = EstimateStringKeyHash64(encoded);
+        hll.Add(h);
+        if (h > hash_threshold) {
+          return;
+        }
+      }
+      ++maps->frequencies[std::move(encoded)];
     }
   };
+
   if (right.HasColumnarOnly()) {
     Value scratch;
     std::string key_buf;
     ForEachStridedColumnarPos(
         *right.columnar, maps->build_stride,
         [&](const ColumnarChunk& chunk, size_t r) {
-          if (hash_failed ||
-              ColumnarHasNullOrNaN(chunk, right_columns, r, &scratch)) {
+          if (hash_failed) {
             return;
           }
+          ++maps->sampled_rows;
+          if (ColumnarHasNullOrNaN(chunk, right_columns, r, &scratch)) {
+            return;
+          }
+          ++maps->sampled_non_null_rows;
           if (maps->single_int) {
+            const int64_t key = chunk.columns[right_columns[0]].IntAt(r);
+            if (use_hash_filter) {
+              const uint64_t h = EstimateIntKeyHash64(key);
+              hll.Add(h);
+              if (h > hash_threshold) {
+                return;
+              }
+            }
             bool inserted = false;
-            size_t* slot = maps->single_int_frequencies.TryEmplace(
-                chunk.columns[right_columns[0]].IntAt(r), &inserted);
+            size_t* slot =
+                maps->single_int_frequencies.TryEmplace(key, &inserted);
             *slot = inserted ? 1 : *slot + 1;
           } else if (maps->hashed_key) {
             const std::optional<int64_t> hk =
@@ -1047,25 +1215,47 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
               hash_failed = true;
               return;
             }
+            if (use_hash_filter) {
+              const uint64_t h = EstimateIntKeyHash64(*hk);
+              hll.Add(h);
+              if (h > hash_threshold) {
+                return;
+              }
+            }
             bool inserted = false;
             size_t* slot =
                 maps->single_int_frequencies.TryEmplace(*hk, &inserted);
             *slot = inserted ? 1 : *slot + 1;
           } else if (maps->composite_int) {
-            ++maps->int_frequencies[ColumnarEncodeCompositeIntKey(
-                chunk, right_columns, r, nullptr)];
+            const CompositeIntKey ck =
+                ColumnarEncodeCompositeIntKey(chunk, right_columns, r, nullptr);
+            if (use_hash_filter) {
+              const uint64_t h = EstimateCompositeKeyHash64(ck);
+              hll.Add(h);
+              if (h > hash_threshold) {
+                return;
+              }
+            }
+            ++maps->int_frequencies[ck];
           } else {
             ColumnarEncodeJoinKeyInternal(chunk, right_columns, r, false,
                                           nullptr, &scratch, &key_buf);
+            if (use_hash_filter) {
+              const uint64_t h = EstimateStringKeyHash64(key_buf);
+              hll.Add(h);
+              if (h > hash_threshold) {
+                return;
+              }
+            }
             ++maps->frequencies[key_buf];
           }
         });
-  } else if (right.HasSpill()) {
+  } else if (spilled) {
     // The spill stream is sequential with no row index, so strided
     // positions still cost a full decode per estimate. Sample a bounded
-    // prefix of ~sample_rows rows instead; build_stride scaling is kept.
+    // prefix of ~reserve_entries rows instead; build_stride scaling is kept.
     const Status sample_status =
-        right.ForEachRowBounded(sample_rows, [&](const Row& row) {
+        right.ForEachRowBounded(reserve_entries, [&](const Row& row) {
           if (!hash_failed) {
             add_row(row);
           }
@@ -1094,6 +1284,64 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
     BuildJoinKeyFrequencyMaps(right, right_columns, single_int, composite_int,
                               false, maps);
     maps->hashed_fallback = true;
+    return;
+  }
+
+  size_t distinct_in_map = 0;
+  size_t singletons = 0;
+  if (maps->single_int || maps->hashed_key) {
+    distinct_in_map = maps->single_int_frequencies.Size();
+    if (!maps->correlated_hash && maps->build_stride > 1) {
+      maps->single_int_frequencies.ForEach([&](int64_t, const size_t& cnt) {
+        if (cnt == 1) {
+          ++singletons;
+        }
+      });
+    }
+  } else if (maps->composite_int) {
+    distinct_in_map = maps->int_frequencies.size();
+    if (!maps->correlated_hash && maps->build_stride > 1) {
+      for (const auto& [_, cnt] : maps->int_frequencies) {
+        if (cnt == 1) {
+          ++singletons;
+        }
+      }
+    }
+  } else {
+    distinct_in_map = maps->frequencies.size();
+    if (!maps->correlated_hash && maps->build_stride > 1) {
+      for (const auto& [_, cnt] : maps->frequencies) {
+        if (cnt == 1) {
+          ++singletons;
+        }
+      }
+    }
+  }
+
+  if (maps->correlated_hash) {
+    maps->distinct_keys_est = SaturatingRoundToSize(
+        hll.Estimate(maps->sampled_non_null_rows), maps->sampled_non_null_rows);
+  } else if (maps->build_stride == 1) {
+    maps->distinct_keys_est = distinct_in_map;
+  } else if (maps->sampled_non_null_rows > 0) {
+    const double build_scale =
+        static_cast<double>(total) /
+        static_cast<double>(std::max<size_t>(1, maps->sampled_rows));
+    const double total_non_null_est =
+        static_cast<double>(maps->sampled_non_null_rows) * build_scale;
+    const double singleton_ratio =
+        static_cast<double>(singletons) /
+        static_cast<double>(maps->sampled_non_null_rows);
+    // Good-Turing / Haas-Stokes linear NDV extrapolation: unique domains
+    // (singleton_ratio ~= 1) scale linearly with stride while small repeated
+    // domains (singleton_ratio ~= 0) stay near distinct_in_map.
+    const double ndv_est =
+        static_cast<double>(distinct_in_map) *
+        (1.0 + std::max(0.0, build_scale - 1.0) * singleton_ratio);
+    maps->distinct_keys_est = std::max(
+        distinct_in_map,
+        SaturatingRoundToSize(
+            ndv_est, SaturatingRoundToSize(total_non_null_est, total)));
   }
 }
 
@@ -1103,64 +1351,142 @@ size_t ProbeJoinEstimate(const Relation& left,
   if (maps.sampling_failed) {
     return std::numeric_limits<size_t>::max();
   }
-  size_t estimate = 0;
-  // Planning-only cardinality estimation on multi-million-row probe sides
-  // costs seconds per join level (TPC-H Q9 sweeps a 6M-row lineitem once per
-  // candidate).  Above a threshold, probe a deterministic stride sample and
-  // scale the matched-key sum back up; near-tie estimates may flip ranking,
-  // which is acceptable for a heuristic planner.
-  const size_t sample_target = JoinEstimateSampleTarget();
-  const bool probe_sampling_disabled = LegacyPlannerEnabled();
   const size_t left_rows = left.TotalRows();
-  const size_t stride = probe_sampling_disabled || left_rows <= sample_target
-                            ? 1
-                            : (left_rows + sample_target - 1) / sample_target;
+  if (left_rows == 0 || maps.total_rows == 0 ||
+      maps.sampled_non_null_rows == 0) {
+    return 0;
+  }
+  const size_t max_join_rows = SaturatingMul(left_rows, maps.total_rows);
+  const bool probe_sampling_disabled = LegacyPlannerEnabled();
+  const bool left_spilled = left.HasSpill();
+  const size_t exact_limit = JoinEstimateExactLimit(left_spilled);
+
+  size_t probe_stride = 1;
+  if (!probe_sampling_disabled) {
+    if (maps.correlated_hash) {
+      if (!left_spilled && left_rows <= kCorrelatedHashScanCap) {
+        probe_stride = 1;
+      } else if (!left_spilled) {
+        probe_stride = MakeOddStride(left_rows, kLargeStrideSampleTarget);
+      } else if (left_rows > kSpillSampleTarget) {
+        probe_stride =
+            (left_rows + kSpillSampleTarget - 1) / kSpillSampleTarget;
+      }
+    } else if (left_rows > exact_limit) {
+      if (!left_spilled) {
+        probe_stride = MakeOddStride(left_rows, kLargeStrideSampleTarget);
+      } else {
+        probe_stride =
+            (left_rows + kSpillSampleTarget - 1) / kSpillSampleTarget;
+      }
+    }
+  }
+
+  const bool use_hash_filter = maps.correlated_hash;
+  const uint64_t hash_threshold = maps.hash_threshold;
+  const bool track_left_hll = maps.correlated_hash ||
+                              (maps.build_stride > 1 && probe_stride > 1) ||
+                              (maps.build_stride > 1 && probe_stride == 1);
+
+  EstimateHll128 left_hll;
+  size_t raw_matches = 0;
+  size_t matched_probe_rows = 0;
+  size_t probe_sampled_rows = 0;
+  size_t probe_non_null_rows = 0;
+
+  const auto record_hit = [&](size_t count) {
+    raw_matches = SaturatingAdd(raw_matches, count);
+    ++matched_probe_rows;
+  };
+
   const auto probe_row = [&](const Row& row) {
+    ++probe_sampled_rows;
     if (HasNullKey(row, left_columns)) {
       return;
     }
+    ++probe_non_null_rows;
     if (maps.single_int) {
-      if (const size_t* found = maps.single_int_frequencies.Find(
-              IntegerJoinKey(row, left_columns[0]));
+      const int64_t key = IntegerJoinKey(row, left_columns[0]);
+      if (track_left_hll) {
+        const uint64_t h = EstimateIntKeyHash64(key);
+        left_hll.Add(h);
+        if (use_hash_filter && h > hash_threshold) {
+          return;
+        }
+      }
+      if (const size_t* found = maps.single_int_frequencies.Find(key);
           found != nullptr) {
-        estimate += *found * maps.build_stride;
+        record_hit(*found);
       }
     } else if (maps.hashed_key) {
       const std::optional<int64_t> hk = HashEstimateKeyTuple(row, left_columns);
       if (!hk.has_value()) {
         return;
       }
+      if (track_left_hll) {
+        const uint64_t h = EstimateIntKeyHash64(*hk);
+        left_hll.Add(h);
+        if (use_hash_filter && h > hash_threshold) {
+          return;
+        }
+      }
       if (const size_t* found = maps.single_int_frequencies.Find(*hk);
           found != nullptr) {
-        estimate += *found * maps.build_stride;
+        record_hit(*found);
       }
     } else if (maps.composite_int) {
-      const auto found =
-          maps.int_frequencies.find(EncodeCompositeIntKey(row, left_columns));
+      const CompositeIntKey ck = EncodeCompositeIntKey(row, left_columns);
+      if (track_left_hll) {
+        const uint64_t h = EstimateCompositeKeyHash64(ck);
+        left_hll.Add(h);
+        if (use_hash_filter && h > hash_threshold) {
+          return;
+        }
+      }
+      const auto found = maps.int_frequencies.find(ck);
       if (found != maps.int_frequencies.end()) {
-        estimate += found->second * maps.build_stride;
+        record_hit(found->second);
       }
     } else {
-      const auto found = maps.frequencies.find(
-          EncodeJoinKeyInternal(row, left_columns, false, false, nullptr));
+      const std::string encoded =
+          EncodeJoinKeyInternal(row, left_columns, false, false, nullptr);
+      if (track_left_hll) {
+        const uint64_t h = EstimateStringKeyHash64(encoded);
+        left_hll.Add(h);
+        if (use_hash_filter && h > hash_threshold) {
+          return;
+        }
+      }
+      const auto found = maps.frequencies.find(encoded);
       if (found != maps.frequencies.end()) {
-        estimate += found->second * maps.build_stride;
+        record_hit(found->second);
       }
     }
   };
+
   if (left.HasColumnarOnly()) {
     Value scratch;
     std::string key_buf;
     ForEachStridedColumnarPos(
-        *left.columnar, stride, [&](const ColumnarChunk& chunk, size_t r) {
+        *left.columnar, probe_stride,
+        [&](const ColumnarChunk& chunk, size_t r) {
+          ++probe_sampled_rows;
           if (ColumnarHasNullOrNaN(chunk, left_columns, r, &scratch)) {
             return;
           }
+          ++probe_non_null_rows;
           if (maps.single_int) {
-            if (const size_t* found = maps.single_int_frequencies.Find(
-                    chunk.columns[left_columns[0]].IntAt(r));
+            const int64_t key = chunk.columns[left_columns[0]].IntAt(r);
+            if (track_left_hll) {
+              const uint64_t h = EstimateIntKeyHash64(key);
+              left_hll.Add(h);
+              if (use_hash_filter && h > hash_threshold) {
+                return;
+              }
+            }
+            if (const size_t* found = maps.single_int_frequencies.Find(key);
                 found != nullptr) {
-              estimate += *found * maps.build_stride;
+              record_hit(*found);
             }
           } else if (maps.hashed_key) {
             const std::optional<int64_t> hk =
@@ -1168,46 +1494,162 @@ size_t ProbeJoinEstimate(const Relation& left,
             if (!hk.has_value()) {
               return;
             }
+            if (track_left_hll) {
+              const uint64_t h = EstimateIntKeyHash64(*hk);
+              left_hll.Add(h);
+              if (use_hash_filter && h > hash_threshold) {
+                return;
+              }
+            }
             if (const size_t* found = maps.single_int_frequencies.Find(*hk);
                 found != nullptr) {
-              estimate += *found * maps.build_stride;
+              record_hit(*found);
             }
           } else if (maps.composite_int) {
-            const auto found = maps.int_frequencies.find(
-                ColumnarEncodeCompositeIntKey(chunk, left_columns, r, nullptr));
+            const CompositeIntKey ck =
+                ColumnarEncodeCompositeIntKey(chunk, left_columns, r, nullptr);
+            if (track_left_hll) {
+              const uint64_t h = EstimateCompositeKeyHash64(ck);
+              left_hll.Add(h);
+              if (use_hash_filter && h > hash_threshold) {
+                return;
+              }
+            }
+            const auto found = maps.int_frequencies.find(ck);
             if (found != maps.int_frequencies.end()) {
-              estimate += found->second * maps.build_stride;
+              record_hit(found->second);
             }
           } else {
             ColumnarEncodeJoinKeyInternal(chunk, left_columns, r, false,
                                           nullptr, &scratch, &key_buf);
+            if (track_left_hll) {
+              const uint64_t h = EstimateStringKeyHash64(key_buf);
+              left_hll.Add(h);
+              if (use_hash_filter && h > hash_threshold) {
+                return;
+              }
+            }
             const auto found = maps.frequencies.find(key_buf);
             if (found != maps.frequencies.end()) {
-              estimate += found->second * maps.build_stride;
+              record_hit(found->second);
             }
           }
         });
-  } else if (left.HasSpill()) {
-    // Same sequential-format bound as the build side: cap the probe stream
-    // at ~ceil(left_rows/stride) prefix rows and keep the *stride scaling.
+  } else if (left_spilled) {
     const size_t probe_sample =
-        std::min(left_rows, (left_rows + stride - 1) / stride);
+        std::min(left_rows, (left_rows + probe_stride - 1) / probe_stride);
     const Status sample_status =
         left.ForEachRowBounded(probe_sample, probe_row);
     if (sample_status != Status::kSuccess) {
       return std::numeric_limits<size_t>::max();
     }
-  } else if (stride == 1) {
+  } else if (probe_stride == 1) {
     for (const Row& row : left.InMemoryRows()) {
       probe_row(row);
     }
   } else {
     const std::span<const Row> resident_rows = left.InMemoryRows();
-    for (size_t i = 0; i < resident_rows.size(); i += stride) {
+    for (size_t i = 0; i < resident_rows.size(); i += probe_stride) {
       probe_row(resident_rows[i]);
     }
   }
-  return stride > 1 ? estimate * stride : estimate;
+
+  if (probe_non_null_rows == 0) {
+    return 0;
+  }
+
+  // Exact build and exact probe: return exact count directly.
+  if (!maps.correlated_hash && maps.build_stride == 1 && probe_stride == 1) {
+    return std::min(raw_matches, max_join_rows);
+  }
+
+  const double build_scale =
+      maps.correlated_hash
+          ? (1.0 / std::max(maps.hash_sample_rate, 1e-9))
+          : (maps.build_stride == 1 ? 1.0
+                                    : static_cast<double>(maps.total_rows) /
+                                          static_cast<double>(std::max<size_t>(
+                                              1, maps.sampled_rows)));
+  const double probe_scale =
+      probe_stride == 1
+          ? 1.0
+          : static_cast<double>(left_rows) /
+                static_cast<double>(std::max<size_t>(1, probe_sampled_rows));
+  const double total_scale = build_scale * probe_scale;
+
+  // Exact build side with strided probe side has zero birthday-paradox loss:
+  // every sampled probe row is tested against the complete build dictionary.
+  if (!maps.correlated_hash && maps.build_stride == 1) {
+    return SaturatingRoundToSize(static_cast<double>(raw_matches) * probe_scale,
+                                 max_join_rows);
+  }
+
+  const double right_non_null_est =
+      maps.correlated_hash
+          ? static_cast<double>(maps.sampled_non_null_rows)
+          : static_cast<double>(maps.sampled_non_null_rows) * build_scale;
+  const double left_non_null_est =
+      static_cast<double>(probe_non_null_rows) * probe_scale;
+  const double left_ndv_sample = left_hll.Estimate(probe_non_null_rows);
+  double left_ndv_est = left_ndv_sample;
+  if (probe_stride > 1) {
+    const double unique_ratio = std::clamp(
+        (left_ndv_sample /
+             std::max(1.0, static_cast<double>(probe_non_null_rows)) -
+         0.5) *
+            2.0,
+        0.0, 1.0);
+    left_ndv_est =
+        std::min(left_non_null_est,
+                 left_ndv_sample *
+                     (1.0 + std::max(0.0, probe_scale - 1.0) * unique_ratio));
+  }
+  const double max_ndv = std::max(
+      {1.0, static_cast<double>(maps.distinct_keys_est), left_ndv_est});
+  const double containment_est =
+      (left_non_null_est * right_non_null_est) / max_ndv;
+
+  if (maps.correlated_hash) {
+    // Under coordinated hash sampling, expected sampled probe matches scale
+    // linearly with hash_sample_rate / probe_scale (not quadratically).
+    const double expected_hits =
+        (maps.hash_sample_rate / std::max(1.0, probe_scale)) *
+        std::min(left_non_null_est, right_non_null_est);
+    if (raw_matches == 0) {
+      if (expected_hits < 16.0) {
+        return std::max<size_t>(
+            1, SaturatingRoundToSize(containment_est, max_join_rows));
+      }
+      return 0;
+    }
+    if (matched_probe_rows <= 2 && expected_hits < 4.0) {
+      return std::max<size_t>(
+          1, SaturatingRoundToSize(containment_est, max_join_rows));
+    }
+    return std::max<size_t>(
+        1, SaturatingRoundToSize(static_cast<double>(raw_matches) * total_scale,
+                                 max_join_rows));
+  }
+
+  // Independent strided sampling (huge >512K tables or spilled inputs):
+  // distinguish genuinely empty joins from birthday-paradox misses (lambda <
+  // 10) and prevent single lucky collisions from overshooting by orders of
+  // magnitude.
+  const double lambda = containment_est / std::max(1.0, total_scale);
+  if (raw_matches == 0) {
+    if (lambda < 10.0) {
+      return std::max<size_t>(
+          1, SaturatingRoundToSize(containment_est, max_join_rows));
+    }
+    return 0;
+  }
+  if (matched_probe_rows <= 2 && lambda < 4.0) {
+    return std::max<size_t>(
+        1, SaturatingRoundToSize(containment_est, max_join_rows));
+  }
+  return std::max<size_t>(
+      1, SaturatingRoundToSize(static_cast<double>(raw_matches) * total_scale,
+                               max_join_rows));
 }
 
 // Deterministic key order for estimation: the estimate is a sum over key
@@ -1734,11 +2176,11 @@ StatusOr<Relation> HybridHashJoin(
         break;
       }
       const size_t row_bytes = EstimateRowBytes(row) + 64;
-      if (!left_rows.empty() && l_charge.Bytes() + row_bytes > part_budget) {
+      if ((!left_rows.empty() && l_charge.Bytes() + row_bytes > part_budget) ||
+          !l_charge.TryAdd(row_bytes)) {
         loaded_all = false;
         break;
       }
-      l_charge.Add(row_bytes);
       left_rows.push_back(std::move(row));
     }
     if (!loaded_all) {
@@ -1895,12 +2337,12 @@ StatusOr<Relation> HybridHashJoin(
           break;
         }
         const size_t row_bytes = EstimateRowBytes(row) + 64;
-        if (!right_rows.empty() &&
-            part_charge.Bytes() + row_bytes > part_budget) {
+        if ((!right_rows.empty() &&
+             part_charge.Bytes() + row_bytes > part_budget) ||
+            !part_charge.TryAdd(row_bytes)) {
           loaded_all = false;
           break;
         }
-        part_charge.Add(row_bytes);
         right_rows.push_back(std::move(row));
       }
     }

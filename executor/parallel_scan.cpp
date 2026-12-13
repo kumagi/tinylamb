@@ -465,20 +465,16 @@ StatusOr<bool> ParallelScan::TryFoldTypedMorsels(
       fail(StatusError(StatusCode::kRuntimeError, "typed scan worker failed"));
     }
   };
-  std::vector<std::jthread> workers;
-  try {
-    // A few thousand fixed-width rows cost less than starting helper threads.
-    // The SQL worker already supplies parallelism across concurrent queries.
-    const size_t fold_workers = morsels_.size() <= 4 ? 1 : worker_count_;
-    workers.reserve(fold_workers - 1);
-    for (size_t i = 1; i < fold_workers; ++i) {
-      workers.emplace_back(run);
-    }
+  // A few thousand fixed-width rows cost less than starting helper threads.
+  // The SQL worker already supplies parallelism across concurrent queries.
+  const size_t fold_workers = morsels_.size() <= 4 ? 1 : worker_count_;
+  if (fold_workers <= 1) {
     run();
-  } catch (const std::exception& exception) {
-    fail(StatusError(StatusCode::kRuntimeError, exception.what()));
+  } else if (const Status par_status =
+                 RunParallelTasks(fold_workers, [&](size_t) { run(); });
+             !par_status.ok()) {
+    fail(par_status);
   }
-  workers.clear();
   if (failed.load(std::memory_order_acquire)) {
     FailWith(error);
     return error;

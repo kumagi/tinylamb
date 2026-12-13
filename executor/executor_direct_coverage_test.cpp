@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2681,6 +2683,165 @@ TEST(ExecutorDirectCoverageTest, QuotientParallelMergeZoneMapFKSpillCoverage) {
       ASSERT_SUCCESS(ctx.PreCommit());
     }
     ForeignKeyCounts::SetBudgetBytesForTest(0);
+  }
+}
+
+TEST(ExecutorDirectCoverageTest,
+     ForeignKeyLookupUsesParentIndexAndSpilledCountsRespectTimeout) {
+  auto db_or = Database::Create("fk-phase2-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  struct Cleanup {
+    Database* d;
+    ~Cleanup() {
+      ForeignKeyCounts::SetBudgetBytesForTest(0);
+      if (d != nullptr) {
+        d->DeleteAll();
+      }
+    }
+  } cleanup{.d = db.get()};
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    Schema parent_sc(
+        "fk_parent_idx",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("pad", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, parent, db->CreateTable(ctx, parent_sc));
+    ASSERT_SUCCESS(parent.CreateIndex(
+        ctx.txn_,
+        IndexSchema("pk_vuniq", {0}, {}, IndexMode::kVersionedUnique)));
+    const Value pad(std::string(64, 'p'));
+    for (int64_t i = 0; i < 600; ++i) {
+      ASSERT_SUCCESS(parent.Insert(ctx.txn_, Row({Value(i), pad})).GetStatus());
+    }
+    Schema child_sc(
+        "fk_child_idx",
+        {Column("cid", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("pid", ValueType::kInt64), Column("val", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, child, db->CreateTable(ctx, child_sc));
+    ASSERT_SUCCESS(
+        child
+            .Insert(ctx.txn_,
+                    Row({Value(int64_t{1}), Value(int64_t{10}), Value("init")}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, parent, db->GetTable(ctx, "fk_parent_idx"));
+    ASSIGN_OR_ASSERT_FAIL(Table, child, db->GetTable(ctx, "fk_child_idx"));
+
+    ASSIGN_OR_ASSERT_FAIL(ForeignKeyCounts, lookup,
+                          BuildForeignKeyLookup(parent, ctx.txn_, 0,
+                                                /*allow_index_lookup=*/true));
+    EXPECT_TRUE(lookup.IndexBacked());
+    EXPECT_EQ(lookup.IndexProbeCountForTest(), 0U);
+
+    ASSIGN_OR_ASSERT_FAIL(bool, hit1, lookup.Contains(Value(int64_t{42})));
+    ASSIGN_OR_ASSERT_FAIL(bool, hit2, lookup.Contains(Value(int64_t{42})));
+    ASSIGN_OR_ASSERT_FAIL(bool, miss1, lookup.Contains(Value(int64_t{99999})));
+
+    EXPECT_TRUE(hit1);
+    EXPECT_TRUE(hit2);
+    EXPECT_FALSE(miss1);
+    EXPECT_EQ(lookup.IndexProbeCountForTest(), 2U);
+
+    std::vector<Row> valid_rows = {
+        Row({Value(int64_t{2}), Value(int64_t{500}), Value("ok")})};
+    Insert ins_ok(
+        ctx.txn_, &child, std::make_shared<ConstantExecutor>(valid_rows),
+        InsertExecutionMode::kDefault, false, {}, -1,
+        {ForeignKeyCheck{
+            .child_offset = 1, .parent = &parent, .parent_offset = 0}});
+    (void)DrainExecutor(&ins_ok);
+    EXPECT_EQ(ins_ok.GetStatus(), Status::kSuccess);
+
+    std::vector<Row> bad_rows = {
+        Row({Value(int64_t{3}), Value(int64_t{99999}), Value("bad")})};
+    Insert ins_bad(
+        ctx.txn_, &child, std::make_shared<ConstantExecutor>(bad_rows),
+        InsertExecutionMode::kDefault, false, {}, -1,
+        {ForeignKeyCheck{
+            .child_offset = 1, .parent = &parent, .parent_offset = 0}});
+    (void)DrainExecutor(&ins_bad);
+    EXPECT_EQ(ins_bad.GetStatus().GetCode(), StatusCode::kConflicts);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  {
+    ForeignKeyCounts::SetBudgetBytesForTest(256);
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, parent, db->GetTable(ctx, "fk_parent_idx"));
+    ctx.txn_.SetStatementTimeout(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    auto timed_or = BuildForeignKeyCounts(parent, ctx.txn_, 0);
+
+    EXPECT_FALSE(timed_or.HasValue());
+    EXPECT_EQ(timed_or.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ForeignKeyCounts::SetBudgetBytesForTest(0);
+  }
+}
+
+TEST(ExecutorDirectCoverageTest,
+     BulkInsertProjectedPkScanAndParallelPrepEnforcesDuplicates) {
+  auto db_or = Database::Create("bulk-insert-phase2-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  struct Cleanup {
+    Database* d;
+    ~Cleanup() {
+      if (d != nullptr) {
+        d->DeleteAll();
+      }
+    }
+  } cleanup{.d = db.get()};
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    Schema wide_sc(
+        "wide_t",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("p1", ValueType::kVarChar), Column("p2", ValueType::kVarChar),
+         Column("p3", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, wide_sc));
+    std::vector<Row> initial_batch;
+    initial_batch.reserve(1200);
+    const Value wide_val(std::string(128, 'w'));
+    for (int64_t i = 0; i < 1200; ++i) {
+      initial_batch.push_back(
+          Row({Value(i), wide_val, wide_val, Value(i * 3)}));
+    }
+
+    Insert bulk_ins(ctx.txn_, &tbl,
+                    std::make_shared<ConstantExecutor>(initial_batch));
+    const std::vector<Row> summary = DrainExecutor(&bulk_ins);
+
+    ASSERT_EQ(bulk_ins.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(summary.size(), 1U);
+    EXPECT_EQ(summary[0][1], Value(int64_t{1200}));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "wide_t"));
+    std::vector<Row> dup_batch;
+    dup_batch.reserve(600);
+    for (int64_t i = 1200; i < 1800; ++i) {
+      const int64_t key = (i == 1500) ? 42 : i;
+      dup_batch.push_back(Row({Value(key), Value("a"), Value("b"), Value(i)}));
+    }
+
+    Insert dup_ins(ctx.txn_, &tbl,
+                   std::make_shared<ConstantExecutor>(dup_batch));
+    (void)DrainExecutor(&dup_ins);
+
+    EXPECT_EQ(dup_ins.GetStatus().GetCode(), StatusCode::kDuplicates);
+    ASSERT_SUCCESS(ctx.Abort());
   }
 }
 

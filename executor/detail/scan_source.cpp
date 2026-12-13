@@ -1424,88 +1424,74 @@ bool TryFilterArenaCache(
     std::vector<std::vector<DeferredRow>> deferred(workers);
     std::atomic<size_t> key_rejected{0};
     std::atomic<size_t> key_null_rejected{0};
-    std::mutex error_mu;
-    Status error_ex{Status::kSuccess};
     const size_t chunk_rows = (arena.rows + workers - 1) / workers;
-    {
-      std::vector<std::jthread> threads;
-      threads.reserve(workers);
-      for (size_t w = 0; w < workers; ++w) {
-        try {
-          threads.emplace_back([&, w] {
-            try {
-              auto& local = shards[w];
-              size_t local_key_rej = 0;
-              size_t local_key_null_rej = 0;
-              size_t accepted_rows = 0;
-              // Each worker owns one contiguous range; merging the ranges in
-              // worker order then reproduces the serial scan's row order.
-              const size_t begin = w * chunk_rows;
-              const size_t end = std::min(arena.rows, begin + chunk_rows);
-              // Reuse one scratch row across rejected rows: when
-              // MatchScanFilterWorker returns 0, `row` is not moved out so
-              // MaterializeSingleArenaRow reuses its values vector allocation.
-              // Accepted/deferred rows move `row` into the destination and
-              // reset it.
-              Row row;
-              for (size_t r = begin; r < end; ++r) {
-                bool all_simple_decided = true;
-                if (!row_passes_arena_precheck(r, &local_key_rej,
-                                               &local_key_null_rej,
-                                               &all_simple_decided)) {
-                  continue;
-                }
-                MaterializeSingleArenaRow(arena, cached_schema, r, &row);
-                if (!has_non_simple && all_simple_decided) {
-                  ++accepted_rows;
-                  local.AddRow(std::move(row));
-                  row = Row();
-                  continue;
-                }
-                if (filter != nullptr && filter_view != nullptr &&
-                    programs.complete) {
-                  switch (MatchScanFilterWorker(row, *filter_view, *filter,
-                                                programs)) {
-                    case 0:
-                      break;
-                    case 1:
-                      ++accepted_rows;
-                      local.AddRow(std::move(row));
-                      row = Row();
-                      break;
-                    default:
-                      deferred[w].push_back({accepted_rows, std::move(row)});
-                      row = Row();
-                      break;
-                  }
-                } else {
-                  deferred[w].push_back({accepted_rows, std::move(row)});
-                  row = Row();
-                }
-              }
-              key_rejected.fetch_add(local_key_rej, std::memory_order_relaxed);
-              key_null_rejected.fetch_add(local_key_null_rej,
-                                          std::memory_order_relaxed);
-            } catch (...) {
-              // This and the worker-creation catch below take error_mu in
-              // disjoint, sequential scopes (no nested acquisition and no
-              // second mutex), so the lock order cannot be inverted here.
-              std::scoped_lock lock(error_mu);
-              if (error_ex == Status::kSuccess) {
-                error_ex =
-                    StatusFromCurrentException("parallel filter worker failed");
-              }
-            }
-          });
-        } catch (...) {
-          std::scoped_lock lock(error_mu);
-          if (error_ex == Status::kSuccess) {
-            error_ex =
-                StatusFromCurrentException("parallel filter worker failed");
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    std::atomic<bool> timed_out{false};
+    const Status error_ex = RunParallelTasks(workers, [&](size_t w) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+      auto& local = shards[w];
+      size_t local_key_rej = 0;
+      size_t local_key_null_rej = 0;
+      size_t accepted_rows = 0;
+      // Each worker owns one contiguous range; merging the ranges in worker
+      // order then reproduces the serial scan's row order.
+      const size_t begin = w * chunk_rows;
+      const size_t end = std::min(arena.rows, begin + chunk_rows);
+      // Reuse one scratch row across rejected rows: when
+      // MatchScanFilterWorker returns 0, `row` is not moved out so
+      // MaterializeSingleArenaRow reuses its values vector allocation.
+      // Accepted/deferred rows move `row` into the destination and reset it.
+      Row row;
+      for (size_t r = begin; r < end; ++r) {
+        if (((r - begin) & 4095U) == 0) {
+          if (timed_out.load(std::memory_order_relaxed)) {
+            return;
           }
-          break;
+          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            timed_out.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        bool all_simple_decided = true;
+        if (!row_passes_arena_precheck(r, &local_key_rej, &local_key_null_rej,
+                                       &all_simple_decided)) {
+          continue;
+        }
+        MaterializeSingleArenaRow(arena, cached_schema, r, &row);
+        if (!has_non_simple && all_simple_decided) {
+          ++accepted_rows;
+          local.AddRow(std::move(row));
+          row = Row();
+          continue;
+        }
+        if (filter != nullptr && filter_view != nullptr && programs.complete) {
+          switch (MatchScanFilterWorker(row, *filter_view, *filter, programs)) {
+            case 0:
+              break;
+            case 1:
+              ++accepted_rows;
+              local.AddRow(std::move(row));
+              row = Row();
+              break;
+            default:
+              deferred[w].push_back({accepted_rows, std::move(row)});
+              row = Row();
+              break;
+          }
+        } else {
+          deferred[w].push_back({accepted_rows, std::move(row)});
+          row = Row();
         }
       }
+      key_rejected.fetch_add(local_key_rej, std::memory_order_relaxed);
+      key_null_rejected.fetch_add(local_key_null_rej,
+                                  std::memory_order_relaxed);
+    });
+    if (timed_out.load(std::memory_order_relaxed)) {
+      if (error != nullptr && error->ok()) {
+        *error = Transaction::CheckThreadStatementTimeout();
+      }
+      return true;
     }
     if (error_ex != Status::kSuccess) {
       if (error != nullptr && error->ok()) {

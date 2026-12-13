@@ -1493,24 +1493,32 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     const size_t rows = dictionary.DictionaryCodeCount();
     const bool has_num = !numeric_inputs.empty();
     const bool has_enc_filters = !encoded_filters.empty();
-    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-      const size_t begin = (rows * worker) / workers;
-      const size_t end = (rows * (worker + 1)) / workers;
-      for (size_t row = begin; row < end; ++row) {
-        if (has_enc_filters &&
-            !std::ranges::all_of(encoded_filters, [&](const auto& filter) {
-              return filter.Matches(row);
-            })) {
-          continue;
+    constexpr size_t kAtomicMorselRows = 4096;
+    alignas(64) std::atomic<size_t> next_atomic_row{0};
+    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t) {
+      for (;;) {
+        const size_t begin = next_atomic_row.fetch_add(
+            kAtomicMorselRows, std::memory_order_relaxed);
+        if (begin >= rows) {
+          break;
         }
-        const size_t code =
-            std::min<size_t>(ReadDictionaryCode(dictionary, row), null_code);
-        if (allowed[code] != 0) {
-          std::atomic_ref<uint64_t>(merged.slots[code].count)
-              .fetch_add(1, std::memory_order_relaxed);
-          if (has_num) {
-            std::atomic_ref<int64_t>(merged.sums[code])
-                .fetch_add(numeric_inputs[0][row], std::memory_order_relaxed);
+        const size_t end = std::min(rows, begin + kAtomicMorselRows);
+        for (size_t row = begin; row < end; ++row) {
+          if (has_enc_filters &&
+              !std::ranges::all_of(encoded_filters, [&](const auto& filter) {
+                return filter.Matches(row);
+              })) {
+            continue;
+          }
+          const size_t code =
+              std::min<size_t>(ReadDictionaryCode(dictionary, row), null_code);
+          if (allowed[code] != 0) {
+            std::atomic_ref<uint64_t>(merged.slots[code].count)
+                .fetch_add(1, std::memory_order_relaxed);
+            if (has_num) {
+              std::atomic_ref<int64_t>(merged.sums[code])
+                  .fetch_add(numeric_inputs[0][row], std::memory_order_relaxed);
+            }
           }
         }
       }
@@ -1528,22 +1536,20 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     }));
   } else {
     local.resize(workers);
+    alignas(64) std::atomic<size_t> next_encoded_row{0};
+    alignas(64) std::atomic<size_t> next_dict_blk{0};
+    constexpr size_t kDictRowMorsel = 4096;
+    const size_t dict_blk_morsel = std::clamp<size_t>(
+        store.blocks.size() / std::max<size_t>(1, workers * 8), 1, 4);
     const auto execute_worker = [&]<bool Sparse>(size_t worker) {
       auto& state = local[worker];
       // Paged accumulators only materialize the 4 KiB pages this worker
       // actually touches, instead of zero-filling the whole domain per worker.
       state.slots.Init(domain);
 
-      state.distinct.resize(bitmap_words, 0);
       if constexpr (Sparse) {
-        const size_t begin =
-            all_encoded ? store.total_rows * worker / workers
-                        : row_base[store.blocks.size() * worker / workers];
-        const size_t end =
-            all_encoded
-                ? store.total_rows * (worker + 1) / workers
-                : row_base[store.blocks.size() * (worker + 1) / workers];
-        state.distinct_pairs.reserve(std::min(end - begin, pair_capacity));
+        state.distinct_pairs.reserve(std::min<size_t>(
+            std::max<size_t>(4096, store.total_rows / workers), pair_capacity));
       }
       state.sums.Init(numeric_inputs.size() * domain);
       if (summarized) {
@@ -1589,6 +1595,9 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
                 state.distinct_pairs.push_back(pair);
               }
             } else {
+              if (state.distinct.empty()) {
+                state.distinct.resize(bitmap_words, 0);
+              }
               state.distinct[(group * words_per_group) + (code / 64)] |=
                   uint64_t{1} << (code % 64);
             }
@@ -1602,21 +1611,30 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         // Evaluate predicates by code and traverse contiguous compressed
         // columns without chasing the metadata of every row-storage page.
         const size_t rows = dictionary.DictionaryCodeCount();
-        for (size_t row = rows * worker / workers;
-             row < rows * (worker + 1) / workers; ++row) {
-          if (!std::ranges::all_of(encoded_filters, [&](const auto& filter) {
-                return filter.Matches(row);
-              })) {
-            continue;
+        for (;;) {
+          const size_t r_begin = next_encoded_row.fetch_add(
+              kDictRowMorsel, std::memory_order_relaxed);
+          if (r_begin >= rows) {
+            break;
           }
-          const size_t code =
-              std::min<size_t>(ReadDictionaryCode(dictionary, row), null_code);
-          if (allowed[code] != 0) {
-            GroupSlot& slot = state.slots.At(code);
-            if (slot.count++ == 0) {
-              slot.first = row;
+          const size_t r_end = std::min(rows, r_begin + kDictRowMorsel);
+          for (size_t row = r_begin; row < r_end; ++row) {
+            if (!std::ranges::all_of(encoded_filters, [&](const auto& filter) {
+                  return filter.Matches(row);
+                })) {
+              continue;
             }
-            observe_arguments(code, row);
+            const size_t code = std::min<size_t>(
+                ReadDictionaryCode(dictionary, row), null_code);
+            if (allowed[code] != 0) {
+              GroupSlot& slot = state.slots.At(code);
+              if (slot.count++ == 0) {
+                slot.first = row;
+              } else {
+                slot.first = std::min(slot.first, row);
+              }
+              observe_arguments(code, row);
+            }
           }
         }
         if constexpr (Sparse) {
@@ -1631,60 +1649,70 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
       }
       std::vector<const TypedFilterCompare*> remaining;
       remaining.reserve(filters.size());
-      for (size_t b = store.blocks.size() * worker / workers;
-           b < store.blocks.size() * (worker + 1) / workers; ++b) {
-        const auto& block = store.blocks[b];
-        const auto& key = block.columns[key_column];
-        remaining.clear();
-        for (const auto& filter : filters) {
-          const auto& column = block.columns[filter.left];
-          // Integer zone maps prove an entire block passes. For <> the two
-          // endpoints alone do not exclude a matching value in the interior.
-          bool all_pass = false;
-          if (!filter.string_payload && !filter.is_double && !column.has_null &&
-              column.has_min_max) {
-            all_pass =
-                filter.op == BinaryOperation::kNotEquals
-                    ? (filter.int_constant < column.min_int ||
-                       filter.int_constant > column.max_int)
-                    : (matches(column.min_int, filter.int_constant,
-                               filter.op) &&
-                       matches(column.max_int, filter.int_constant, filter.op));
-          }
-          if (!all_pass) {
-            remaining.push_back(&filter);
-          }
+      const size_t nblocks = store.blocks.size();
+      for (;;) {
+        const size_t b_begin =
+            next_dict_blk.fetch_add(dict_blk_morsel, std::memory_order_relaxed);
+        if (b_begin >= nblocks) {
+          break;
         }
-        for (size_t r = 0; r < block.row_count; ++r) {
-          const size_t code =
-              key.IsNull(r) ? null_code : key.DictionaryCodeAt(r);
-          if (allowed[code] == 0) {
-            continue;
+        const size_t b_end = std::min(nblocks, b_begin + dict_blk_morsel);
+        for (size_t b = b_begin; b < b_end; ++b) {
+          const auto& block = store.blocks[b];
+          const auto& key = block.columns[key_column];
+          remaining.clear();
+          for (const auto& filter : filters) {
+            const auto& column = block.columns[filter.left];
+            // Integer zone maps prove an entire block passes. For <> the two
+            // endpoints alone do not exclude a matching value in the interior.
+            bool all_pass = false;
+            if (!filter.string_payload && !filter.is_double &&
+                !column.has_null && column.has_min_max) {
+              all_pass = filter.op == BinaryOperation::kNotEquals
+                             ? (filter.int_constant < column.min_int ||
+                                filter.int_constant > column.max_int)
+                             : (matches(column.min_int, filter.int_constant,
+                                        filter.op) &&
+                                matches(column.max_int, filter.int_constant,
+                                        filter.op));
+            }
+            if (!all_pass) {
+              remaining.push_back(&filter);
+            }
           }
-          bool pass = true;
-          for (const auto* filter : remaining) {
-            const auto& column = block.columns[filter->left];
-            if (column.IsNull(r)) {
-              pass = false;
-            } else if (filter->string_payload) {
-              pass = MatchTypedStringCompare(column.VarcharAt(r), *filter);
-            } else if (filter->is_double) {
-              pass = matches(std::bit_cast<double>(column.int_cells[r]),
-                             filter->double_constant, filter->op);
-            } else {
-              pass = matches(column.int_cells[r], filter->int_constant,
-                             filter->op);
+          for (size_t r = 0; r < block.row_count; ++r) {
+            const size_t code =
+                key.IsNull(r) ? null_code : key.DictionaryCodeAt(r);
+            if (allowed[code] == 0) {
+              continue;
             }
-            if (!pass) {
-              break;
+            bool pass = true;
+            for (const auto* filter : remaining) {
+              const auto& column = block.columns[filter->left];
+              if (column.IsNull(r)) {
+                pass = false;
+              } else if (filter->string_payload) {
+                pass = MatchTypedStringCompare(column.VarcharAt(r), *filter);
+              } else if (filter->is_double) {
+                pass = matches(std::bit_cast<double>(column.int_cells[r]),
+                               filter->double_constant, filter->op);
+              } else {
+                pass = matches(column.int_cells[r], filter->int_constant,
+                               filter->op);
+              }
+              if (!pass) {
+                break;
+              }
             }
-          }
-          if (pass) {
-            GroupSlot& slot = state.slots.At(code);
-            if (slot.count++ == 0) {
-              slot.first = row_base[b] + r;
+            if (pass) {
+              GroupSlot& slot = state.slots.At(code);
+              if (slot.count++ == 0) {
+                slot.first = row_base[b] + r;
+              } else {
+                slot.first = std::min(slot.first, row_base[b] + r);
+              }
+              observe_arguments(code, row_base[b] + r);
             }
-            observe_arguments(code, row_base[b] + r);
           }
         }
       }
@@ -1766,8 +1794,10 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
             }
           }
         }
-        for (size_t word = word_begin; word < word_end; ++word) {
-          merged.distinct[word] |= source.distinct[word];
+        if (!source.distinct.empty()) {
+          for (size_t word = word_begin; word < word_end; ++word) {
+            merged.distinct[word] |= source.distinct[word];
+          }
         }
       }
     }));
@@ -2370,10 +2400,9 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
       if (__builtin_mul_overflow(entries,
                                  (sizeof(Value) * 2) + sizeof(uint32_t) + 96,
                                  &transform_bytes) ||
-          !QueryMemoryBudget::Global().CanReserve(transform_bytes)) {
+          !transform_charge.TryAdd(transform_bytes)) {
         return std::optional<Relation>{};
       }
-      transform_charge.Add(transform_bytes);
       key.remap.resize(entries, 0);
       bool extracted = false;
       if (extracts != nullptr && (*extracts)[keys.size()]) {
@@ -2417,13 +2446,12 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
           ASSIGN_OR_RETURN(Value, value, (*transforms)[keys.size()](code));
           Value canonical = CanonicalDistinctValue(value);
           const size_t value_bytes = EstimateValueBytes(canonical) * 2;
-          if (!QueryMemoryBudget::Global().CanReserve(value_bytes)) {
-            return std::optional<Relation>{};
-          }
           const auto [entry, inserted] =
               ids.try_emplace(canonical, static_cast<uint32_t>(ids.size()));
           if (inserted) {
-            transform_charge.Add(value_bytes);
+            if (!transform_charge.TryAdd(value_bytes)) {
+              return std::optional<Relation>{};
+            }
             key.values.push_back(std::move(canonical));
           }
           key.remap[code] = entry->second;
@@ -2448,10 +2476,9 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
             return std::optional<Relation>{};
           }
           const size_t extra_bytes = EstimateValueBytes(input.otherwise);
-          if (!QueryMemoryBudget::Global().CanReserve(extra_bytes)) {
+          if (!transform_charge.TryAdd(extra_bytes)) {
             return std::optional<Relation>{};
           }
-          transform_charge.Add(extra_bytes);
           key.extra = input.otherwise;
           key.otherwise_code = static_cast<uint32_t>(domain + 1);
           max_code = domain + 1;

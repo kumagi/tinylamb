@@ -6004,12 +6004,16 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
 
   const size_t workers_used = ParallelWorkerCount(req.candidate_blocks.size());
 
-  struct WorkerSt {
+  struct alignas(64) WorkerSt {
     PaxCompressedJit::TemplateTwoKeyAggState st;
     uint64_t scanned{0};
   };
   std::vector<WorkerSt> workers(workers_used);
   std::atomic<bool> failed{false};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  const size_t total_cands = req.candidate_blocks.size();
+  const size_t morsel_blks = std::clamp<size_t>(
+      total_cands / std::max<size_t>(1, workers_used * 8), 1, 4);
 
   auto to_col_ref = [](const TlcsFile::MmapPaxNativeColumn& mc)
       -> PaxCompressedJit::CompressedColRef {
@@ -6037,64 +6041,68 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
   };
 
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
-    const size_t b_begin = (req.candidate_blocks.size() * w) / workers_used;
-    const size_t b_end = (req.candidate_blocks.size() * (w + 1)) / workers_used;
-    if (b_begin >= b_end) return;
-
     WorkerSt& ws = workers[w];
     TlcsFile::MmapReadContext rctx;
     std::array<TlcsFile::MmapPaxNativeColumn, 4> mcols;
     std::array<std::vector<uint8_t>, 4> ds, ns;
 
-    for (size_t bi = b_begin; bi < b_end; ++bi) {
-      if (failed.load(std::memory_order_relaxed)) return;
-      const uint32_t bidx = req.candidate_blocks[bi];
-      const TlcsColumnEncoding expected_k0_enc =
-          k0_is_pax_native ? TlcsColumnEncoding::kPaxNativeVarChar
-                           : TlcsColumnEncoding::kNarrowDict;
-      if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, dict_col, mcols.data(),
-                                               ds.data(), ns.data(), &rctx) ||
-          mcols[0].encoding != expected_k0_enc ||
-          !req.tlcs->TryGetMmapPaxNativeColumn(bidx, tpl_col, &mcols[1], &ds[1],
-                                               &ns[1], &rctx) ||
-          mcols[1].encoding != TlcsColumnEncoding::kPaxNativeVarChar ||
-          !req.tlcs->TryGetMmapPaxNativeColumn(bidx, as.full_col, &mcols[2],
-                                               &ds[2], &ns[2], &rctx)) {
-        failed.store(true, std::memory_order_relaxed);
-        return;
+    while (!failed.load(std::memory_order_relaxed)) {
+      const size_t b_begin =
+          next_blk.fetch_add(morsel_blks, std::memory_order_relaxed);
+      if (b_begin >= total_cands) {
+        break;
       }
-      if (has_filter) {
-        if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, filter_col, &mcols[3],
-                                                 &ds[3], &ns[3], &rctx)) {
+      const size_t b_end = std::min(total_cands, b_begin + morsel_blks);
+      for (size_t bi = b_begin; bi < b_end; ++bi) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        const uint32_t bidx = req.candidate_blocks[bi];
+        const TlcsColumnEncoding expected_k0_enc =
+            k0_is_pax_native ? TlcsColumnEncoding::kPaxNativeVarChar
+                             : TlcsColumnEncoding::kNarrowDict;
+        if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, dict_col, mcols.data(),
+                                                 ds.data(), ns.data(), &rctx) ||
+            mcols[0].encoding != expected_k0_enc ||
+            !req.tlcs->TryGetMmapPaxNativeColumn(bidx, tpl_col, &mcols[1],
+                                                 &ds[1], &ns[1], &rctx) ||
+            mcols[1].encoding != TlcsColumnEncoding::kPaxNativeVarChar ||
+            !req.tlcs->TryGetMmapPaxNativeColumn(bidx, as.full_col, &mcols[2],
+                                                 &ds[2], &ns[2], &rctx)) {
           failed.store(true, std::memory_order_relaxed);
           return;
         }
-      }
-      ws.scanned += mcols[0].row_count;
+        if (has_filter) {
+          if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, filter_col, &mcols[3],
+                                                   &ds[3], &ns[3], &rctx)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        ws.scanned += mcols[0].row_count;
 
-      PaxCompressedJit::TemplateTwoKeyAggSpec spec;
-      spec.k0_bytes = mcols[0].raw_bytes;
-      spec.k0_nulls = mcols[0].nulls_bytes;
-      spec.k0_const_code = mcols[0].const_code;
-      spec.k0_is_const = mcols[0].is_const_code;
-      spec.k0_is_pax_native = k0_is_pax_native;
-      spec.k0_has_null = mcols[0].has_null;
-      spec.k0_dict_size = dict0_sz;
-      spec.k1_bytes = mcols[1].raw_bytes;
-      spec.k1_nulls = mcols[1].nulls_bytes;
-      spec.k1_has_null = mcols[1].has_null;
-      spec.has_filter = has_filter;
-      spec.filter_lo = filter_lo;
-      spec.filter_hi = filter_hi;
-      if (has_filter) {
-        spec.filter_col = to_col_ref(mcols[3]);
-      }
-      spec.agg_col = to_col_ref(mcols[2]);
+        PaxCompressedJit::TemplateTwoKeyAggSpec spec;
+        spec.k0_bytes = mcols[0].raw_bytes;
+        spec.k0_nulls = mcols[0].nulls_bytes;
+        spec.k0_const_code = mcols[0].const_code;
+        spec.k0_is_const = mcols[0].is_const_code;
+        spec.k0_is_pax_native = k0_is_pax_native;
+        spec.k0_has_null = mcols[0].has_null;
+        spec.k0_dict_size = dict0_sz;
+        spec.k1_bytes = mcols[1].raw_bytes;
+        spec.k1_nulls = mcols[1].nulls_bytes;
+        spec.k1_has_null = mcols[1].has_null;
+        spec.has_filter = has_filter;
+        spec.filter_lo = filter_lo;
+        spec.filter_hi = filter_hi;
+        if (has_filter) {
+          spec.filter_col = to_col_ref(mcols[3]);
+        }
+        spec.agg_col = to_col_ref(mcols[2]);
 
-      if (!PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
-              mcols[0].row_count, spec, &ws.st)) {
-        failed.store(true, std::memory_order_relaxed);
-        return;
+        if (!PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
+                mcols[0].row_count, spec, &ws.st)) {
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
       }
     }
   }));
@@ -6377,12 +6385,16 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
 
   const size_t workers_used = ParallelWorkerCount(req.candidate_blocks.size());
 
-  struct WorkerSt {
+  struct alignas(64) WorkerSt {
     PaxCompressedJit::TemplateSingleKeyAggState st;
     uint64_t scanned{0};
   };
   std::vector<WorkerSt> workers(workers_used);
   std::atomic<bool> failed{false};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  const size_t total_cands = req.candidate_blocks.size();
+  const size_t morsel_blks = std::clamp<size_t>(
+      total_cands / std::max<size_t>(1, workers_used * 8), 1, 4);
 
   auto to_col_ref = [](const TlcsFile::MmapPaxNativeColumn& mc)
       -> PaxCompressedJit::CompressedColRef {
@@ -6414,58 +6426,62 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
        PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kCountStar);
 
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
-    const size_t b_begin = (req.candidate_blocks.size() * w) / workers_used;
-    const size_t b_end = (req.candidate_blocks.size() * (w + 1)) / workers_used;
-    if (b_begin >= b_end) return;
-
     WorkerSt& ws = workers[w];
     TlcsFile::MmapReadContext rctx;
     std::array<TlcsFile::MmapPaxNativeColumn, 3> mcols;
     std::array<std::vector<uint8_t>, 3> ds, ns;
 
-    for (size_t bi = b_begin; bi < b_end; ++bi) {
-      if (failed.load(std::memory_order_relaxed)) return;
-      const uint32_t bidx = req.candidate_blocks[bi];
-      if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, key_col, mcols.data(),
-                                               ds.data(), ns.data(), &rctx) ||
-          mcols[0].encoding != TlcsColumnEncoding::kPaxNativeVarChar) {
-        failed.store(true, std::memory_order_relaxed);
-        return;
+    while (!failed.load(std::memory_order_relaxed)) {
+      const size_t b_begin =
+          next_blk.fetch_add(morsel_blks, std::memory_order_relaxed);
+      if (b_begin >= total_cands) {
+        break;
       }
-      if (need_agg_col) {
-        if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, as.full_col, &mcols[1],
-                                                 &ds[1], &ns[1], &rctx)) {
+      const size_t b_end = std::min(total_cands, b_begin + morsel_blks);
+      for (size_t bi = b_begin; bi < b_end; ++bi) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        const uint32_t bidx = req.candidate_blocks[bi];
+        if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, key_col, mcols.data(),
+                                                 ds.data(), ns.data(), &rctx) ||
+            mcols[0].encoding != TlcsColumnEncoding::kPaxNativeVarChar) {
           failed.store(true, std::memory_order_relaxed);
           return;
         }
-      }
-      if (has_filter) {
-        if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, filter_col, &mcols[2],
-                                                 &ds[2], &ns[2], &rctx)) {
-          failed.store(true, std::memory_order_relaxed);
-          return;
+        if (need_agg_col) {
+          if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, as.full_col, &mcols[1],
+                                                   &ds[1], &ns[1], &rctx)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
         }
-      }
-      ws.scanned += mcols[0].row_count;
+        if (has_filter) {
+          if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, filter_col, &mcols[2],
+                                                   &ds[2], &ns[2], &rctx)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        ws.scanned += mcols[0].row_count;
 
-      PaxCompressedJit::TemplateSingleKeyAggSpec spec;
-      spec.k0_bytes = mcols[0].raw_bytes;
-      spec.k0_nulls = mcols[0].nulls_bytes;
-      spec.k0_has_null = mcols[0].has_null;
-      spec.has_filter = has_filter;
-      spec.filter_lo = filter_lo;
-      spec.filter_hi = filter_hi;
-      if (has_filter) {
-        spec.filter_col = to_col_ref(mcols[2]);
-      }
-      spec.agg_kind = agg_kind;
-      if (need_agg_col) {
-        spec.agg_col = to_col_ref(mcols[1]);
-      }
-      if (!PaxCompressedJit::FusedTemplateSingleKeyAggBlock(mcols[0].row_count,
-                                                            spec, &ws.st)) {
-        failed.store(true, std::memory_order_relaxed);
-        return;
+        PaxCompressedJit::TemplateSingleKeyAggSpec spec;
+        spec.k0_bytes = mcols[0].raw_bytes;
+        spec.k0_nulls = mcols[0].nulls_bytes;
+        spec.k0_has_null = mcols[0].has_null;
+        spec.has_filter = has_filter;
+        spec.filter_lo = filter_lo;
+        spec.filter_hi = filter_hi;
+        if (has_filter) {
+          spec.filter_col = to_col_ref(mcols[2]);
+        }
+        spec.agg_kind = agg_kind;
+        if (need_agg_col) {
+          spec.agg_col = to_col_ref(mcols[1]);
+        }
+        if (!PaxCompressedJit::FusedTemplateSingleKeyAggBlock(
+                mcols[0].row_count, spec, &ws.st)) {
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
       }
     }
   }));

@@ -334,6 +334,67 @@ struct CorrelatedIndex {
   std::vector<ColumnName> outer_columns;
   std::vector<ColumnName> cache_outer_columns;
   std::unordered_map<std::string, RelationPtr> cached_results;
+  // Compact boolean cache for correlated EXISTS subqueries so each probed key
+  // does not retain a heap-allocated Relation + SharedRowBuffer.
+  std::unordered_map<std::string, bool> cached_exists_results;
+  QueryMemoryCharge build_charge;
+  QueryMemoryCharge cache_charge;
+  size_t cached_results_bytes{0};
+  static constexpr size_t kMaxCachedResultsEntries = 8192;
+  static constexpr size_t kMaxTrackedParamKeys = 16384;
+
+  static size_t MaxCachedResultsBytes() noexcept {
+    const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+    if (budget.Unlimited()) {
+      return size_t{32} << 20;
+    }
+    // Cap memo caches at 1/4 of the query budget (with a 16 KiB floor when the
+    // budget allows) while still enforcing actual headroom via cache_charge.
+    const size_t floor_cap = std::min<size_t>(budget.Limit(), size_t{16} << 10);
+    return std::min<size_t>(size_t{32} << 20,
+                            std::max<size_t>(budget.Limit() / 4, floor_cap));
+  }
+
+  bool TryCacheResult(const std::string& key, RelationPtr rel) {
+    if (cached_results.contains(key)) {
+      cached_results.insert_or_assign(key, std::move(rel));
+      return true;
+    }
+    if (cached_results.size() >= kMaxCachedResultsEntries) {
+      return false;
+    }
+    // `rel` already charges QueryMemoryBudget for its buffered rows; only
+    // charge the map-entry overhead here so we do not double-count.
+    const size_t est = key.size() + 64;
+    const size_t cap = MaxCachedResultsBytes();
+    if (est > cap || cached_results_bytes + est > cap ||
+        !cache_charge.TryAdd(est)) {
+      return false;
+    }
+    cached_results_bytes += est;
+    cached_results.insert_or_assign(key, std::move(rel));
+    return true;
+  }
+
+  bool TryCacheExistsResult(const std::string& key, bool matched) {
+    if (cached_exists_results.contains(key)) {
+      cached_exists_results[key] = matched;
+      return true;
+    }
+    if (cached_exists_results.size() >= kMaxCachedResultsEntries) {
+      return false;
+    }
+    const size_t est = key.size() + 64;
+    const size_t cap = MaxCachedResultsBytes();
+    if (est > cap || cached_results_bytes + est > cap ||
+        !cache_charge.TryAdd(est)) {
+      return false;
+    }
+    cached_results_bytes += est;
+    cached_exists_results.emplace(key, matched);
+    return true;
+  }
+
   // Every parameter tuple observed by the Apply operator, including the
   // NULL tuple which is intentionally not inserted into cached_results.
   // Keeping this separate from cached_results lets EXPLAIN ANALYZE report the
@@ -733,7 +794,10 @@ struct ExecutionRuntime {
   std::unordered_map<const void*, Value> uncorrelated_scalar_by_node;
   // Results for correlated subqueries which cannot use the specialized
   // single-table equality index.
+  static constexpr size_t kMaxCorrelatedApplyEntries = 4096;
   std::unordered_map<std::string, RelationPtr> correlated_apply_results;
+  size_t correlated_apply_bytes{0};
+  QueryMemoryCharge correlated_apply_charge;
   std::unordered_set<const SelectStatement*> noncacheable_queries;
   // StatementContainsVolatileFunctionCached memo, tagged with the statement's
   // RuntimeId() so a recycled address or in-place mutation never reuses a

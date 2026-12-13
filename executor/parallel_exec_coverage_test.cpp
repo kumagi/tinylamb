@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
@@ -225,17 +226,17 @@ TEST_F(ParallelTableScanTest, PushedProjectionPreservesNullsAndDeferredRows) {
     return BinaryExpressionExp(left, BinaryOperation::kSubtract, right);
   };
   const relational_detail::PushedScanProjection projection{
-      .expressions =
-          {id, ConstantValueExp(Value("constant")),
-           FunctionCallExp("substr", {padding, ConstantValueExp(Value(1)),
-                                      ConstantValueExp(Value(3))}),
-           BinaryExpressionExp(label, BinaryOperation::kEquals,
-                               ConstantValueExp(Value("a海b"))),
-           BinaryExpressionExp(score, BinaryOperation::kMultiply,
-                               ConstantValueExp(Value(2.0))),
-           coalesce(label, padding), coalesce(category, key),
-           subtract(id, coalesce(category, ConstantValueExp(Value(-1)))),
-           subtract(score, coalesce(score, ConstantValueExp(Value(0.25))))},
+      .expressions = {
+          id, ConstantValueExp(Value("constant")),
+          FunctionCallExp("substr", {padding, ConstantValueExp(Value(1)),
+                                     ConstantValueExp(Value(3))}),
+          BinaryExpressionExp(label, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("a海b"))),
+          BinaryExpressionExp(score, BinaryOperation::kMultiply,
+                              ConstantValueExp(Value(2.0))),
+          coalesce(label, padding), coalesce(category, key),
+          subtract(id, coalesce(category, ConstantValueExp(Value(-1)))),
+          subtract(score, coalesce(score, ConstantValueExp(Value(0.25))))},
       .output_schema =
           Schema("projected", {Column("id", ValueType::kInt64),
                                Column("literal", ValueType::kVarChar),
@@ -748,18 +749,16 @@ TEST_F(ParallelWideColumnScanTest,
   };
   const std::array cases{
       FilterCase{
-          .predicates = {go},
-          .prebuilt = false,
-          .matches = [](int64_t id) { return id % 17 != 0 && id % 512 < 256; }},
-      FilterCase{.predicates = {prefix},
-                 .prebuilt = false,
-                 .matches =
-                     [](int64_t id) {
-                       const int64_t code = id % 512;
-                       return id % 17 != 0 &&
-                              (code == 1 || (code >= 10 && code <= 19) ||
-                               (code >= 100 && code <= 199) || code >= 256);
-                     }},
+          .predicates = {go}, .prebuilt = false, .matches = [](int64_t id) {
+            return id % 17 != 0 && id % 512 < 256;
+          }},
+      FilterCase{
+          .predicates = {prefix}, .prebuilt = false, .matches = [](int64_t id) {
+            const int64_t code = id % 512;
+            return id % 17 != 0 &&
+                   (code == 1 || (code >= 10 && code <= 19) ||
+                    (code >= 100 && code <= 199) || code >= 256);
+          }},
       FilterCase{
           .predicates = {binary(tag_null, Op::kOr, not_stop)},
           .prebuilt = false,
@@ -1483,6 +1482,66 @@ TEST(ParallelExecCoverageTest, NonStdChildExceptionBecomesStatus) {
   Row out;
   EXPECT_FALSE(executor.Next(&out, nullptr));
   EXPECT_EQ(executor.GetStatus().GetCode(), StatusCode::kRuntimeError);
+}
+
+TEST(ParallelExecCoverageTest,
+     NestedRunParallelTasksAggregationDoesNotDeadlock) {
+  const Schema schema("nums", {Column("k", ValueType::kInt64),
+                               Column("v", ValueType::kDouble)});
+  std::array<Row, 2> results;
+  std::array<Status, 2> statuses{Status::kSuccess, Status::kSuccess};
+
+  RunParallelTasks(2, [&](size_t w) {
+    ParallelAggregationExecutor executor(
+        std::make_shared<NumberSource>(1000 + static_cast<int64_t>(w * 100)),
+        schema, Aggregates(), 4);
+    Row out;
+    if (executor.Next(&out, nullptr)) {
+      results[w] = std::move(out);
+    }
+    statuses[w] = executor.GetStatus();
+  });
+
+  EXPECT_EQ(statuses[0], Status::kSuccess);
+  EXPECT_EQ(statuses[1], Status::kSuccess);
+  ASSERT_EQ(results[0].values_.size(), 4U);
+  ASSERT_EQ(results[1].values_.size(), 4U);
+  EXPECT_EQ(results[0].values_[0], Value(int64_t{1000}));
+  EXPECT_EQ(results[1].values_[0], Value(int64_t{1100}));
+}
+
+TEST_F(ParallelTableScanTest, SkewedTrailingFilterDynamicMorselFoldExact) {
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(reader, "records"));
+  const auto predicate = BinaryExpressionExp(
+      ColumnValueExp("id"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{4500})));
+  auto compiled = relational_detail::CompileScanFilter({predicate}, schema_);
+  auto programs = relational_detail::CompileWorkerFilter(compiled, schema_);
+  ParallelScan scan(reader.txn_, table, 4);
+  scan.SetRowFilter({predicate}, std::move(compiled), std::move(programs));
+  std::vector<std::vector<int64_t>> matched(4);
+
+  auto folded = scan.TryFoldLSTableBlocks(
+      4, [&](size_t worker, const LSTablePageBlock& block,
+             const uint32_t* selected, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+          const size_t row = selected == nullptr ? i : selected[i];
+          matched[worker].push_back(block.columns[0].IntAt(row));
+        }
+        return Status::kSuccess;
+      });
+
+  ASSERT_TRUE(folded.HasValue()) << folded.GetStatus();
+  ASSERT_TRUE(folded.Value());
+  std::vector<int64_t> all;
+  for (const auto& shard : matched) {
+    all.insert(all.end(), shard.begin(), shard.end());
+  }
+  std::ranges::sort(all);
+  ASSERT_EQ(all.size(), 500U);
+  EXPECT_EQ(all.front(), 4500);
+  EXPECT_EQ(all.back(), 4999);
 }
 
 }  // namespace

@@ -1171,11 +1171,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                                  !store->column_has_null[col];
                         });
                     std::vector<char> worker_saw_null(nworkers, 0);
-                    {
-                      std::vector<std::jthread> threads;
-                      threads.reserve(nworkers);
-                      for (size_t w = 0; w < nworkers; ++w) {
-                        threads.emplace_back([&, w] {
+                    const Status par_status =
+                        RunParallelTasks(nworkers, [&](size_t w) {
                           if (flat_ready) {
                             const auto* keys =
                                 store->IntegerColumn(col_idx).data();
@@ -1362,18 +1359,26 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                             }
                           }
                         });
+                    if (!par_status.ok()) {
+                      values = std::make_shared<FlatIntSet>();
+                      if (!values->TryReserveDense(
+                              store->column_min_int[col_idx],
+                              store->column_max_int[col_idx])) {
+                        values->Reserve(std::max<size_t>(reserve_members,
+                                                         store->total_rows));
                       }
+                    } else {
+                      values->FinalizeDenseBounds();
+                      for (const char flag : worker_saw_null) {
+                        contains_null = contains_null || (flag != 0);
+                      }
+                      if (!values->Empty()) {
+                        has_domain = true;
+                        domain_type = column_type;
+                        domain_unsigned = col_unsigned;
+                      }
+                      direct_filled = true;
                     }
-                    values->FinalizeDenseBounds();
-                    for (const char flag : worker_saw_null) {
-                      contains_null = contains_null || (flag != 0);
-                    }
-                    if (!values->Empty()) {
-                      has_domain = true;
-                      domain_type = column_type;
-                      domain_unsigned = col_unsigned;
-                    }
-                    direct_filled = true;
                   }
                 }
                 if (!direct_filled) {
@@ -1454,11 +1459,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               std::vector<std::vector<int64_t>> cells(worker_count);
               std::vector<char> saw_null(worker_count, 0);
               std::vector<Status> scan_status(worker_count, Status::kSuccess);
-              {
-                std::vector<std::jthread> threads;
-                threads.reserve(worker_count);
-                for (size_t w = 0; w < worker_count; ++w) {
-                  threads.emplace_back([&, w] {
+              const Status par_status =
+                  RunParallelTasks(worker_count, [&](size_t w) {
                     size_t mi = w;
                     while (mi < morsels.size()) {
                       Iterator iterator = table.Value()->BeginMorselScan(
@@ -1482,9 +1484,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                       mi += worker_count;
                     }
                   });
-                }
-              }
-              if (std::ranges::any_of(scan_status, [](const Status& status) {
+              if (!par_status.ok() ||
+                  std::ranges::any_of(scan_status, [](const Status& status) {
                     return status != Status::kSuccess;
                   })) {
                 overflow = true;
@@ -3100,12 +3101,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
 
       if (nworkers == 1) {
         run_worker(0);
-      } else {
-        std::vector<std::jthread> threads;
-        threads.reserve(nworkers);
-        for (size_t w = 0; w < nworkers; ++w) {
-          threads.emplace_back([&, w] { run_worker(w); });
-        }
+      } else if (!RunParallelTasks(nworkers, run_worker).ok()) {
+        worker_err.store(true, std::memory_order_relaxed);
       }
       if (worker_err.load(std::memory_order_relaxed)) {
         return false;

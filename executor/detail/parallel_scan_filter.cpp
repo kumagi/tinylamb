@@ -2196,89 +2196,85 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
   std::vector<std::vector<DeferredRow>> deferred(workers);
   std::atomic<size_t> key_rejected{0};
   std::atomic<size_t> key_null_rejected{0};
-  std::mutex error_mu;
-  Status error_ex{Status::kSuccess};
   const size_t chunk_rows = (src_rows.size() + workers - 1) / workers;
-  {
-    std::vector<std::jthread> threads;
-    threads.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-      try {
-        threads.emplace_back([&, w] {
-          try {
-            auto& local = shards[w];
-            // Each worker owns one contiguous range. Merge ranges in source
-            // order, including rows that need contextual evaluation.
-            size_t accepted_rows = 0;
-            const size_t begin = w * chunk_rows;
-            const size_t end = std::min(src_rows.size(), begin + chunk_rows);
-            for (size_t i = begin; i < end; ++i) {
-              const Row& row = src_rows[i];
-              if (runtime_filter != nullptr && runtime_filter->enabled()) {
-                const auto rejects = [&](const ScanRuntimeFilter& filter_key) {
-                  if (!filter_key.enabled() ||
-                      filter_key.column >= row.Count()) {
-                    return false;
-                  }
-                  const Value& key = row[filter_key.column];
-                  if (!key.IsNull() &&
-                      (key.type != filter_key.type ||
-                       !filter_key.Reject(key.value.int_value))) {
-                    return false;
-                  }
-                  ++key_rejected;
-                  if (key.IsNull()) {
-                    ++key_null_rejected;
-                  }
-                  return true;
-                };
-                if (rejects(*runtime_filter) ||
-                    std::ranges::any_of(runtime_filter->extra, rejects)) {
-                  continue;
-                }
-              }
-              switch (
-                  MatchScanFilterWorker(row, match_schema, filter, programs)) {
-                case 0:
-                  break;
-                case 1:
-                  ++accepted_rows;
-                  if (can_move) {
-                    local.AddRow(std::move(movable_source->rows[i]));
-                  } else {
-                    local.AddRow(row);
-                  }
-                  break;
-                default:
-                  if (can_move) {
-                    deferred[w].push_back(
-                        {accepted_rows, std::move(movable_source->rows[i])});
-                  } else {
-                    deferred[w].push_back({accepted_rows, row});
-                  }
-                  break;
-              }
-            }
-          } catch (...) {
-            std::scoped_lock lock(error_mu);
-            if (error_ex == Status::kSuccess) {
-              error_ex =
-                  StatusFromCurrentException("parallel filter worker failed");
-            }
-          }
-        });
-      } catch (...) {
-        // Thread *creation* failed, not the worker body. Record it, or the
-        // merge below drains empty shards and reports a clean result that is
-        // silently missing every row the missing worker would have produced.
-        std::scoped_lock lock(error_mu);
-        if (error_ex == Status::kSuccess) {
-          error_ex =
-              StatusFromCurrentException("parallel filter worker failed");
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::atomic<bool> timed_out{false};
+  const Status error_ex = RunParallelTasks(workers, [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    auto& local = shards[w];
+    size_t local_key_rej = 0;
+    size_t local_key_null_rej = 0;
+    // Each worker owns one contiguous range. Merge ranges in source order,
+    // including rows that need contextual evaluation.
+    size_t accepted_rows = 0;
+    const size_t begin = w * chunk_rows;
+    const size_t end = std::min(src_rows.size(), begin + chunk_rows);
+    for (size_t i = begin; i < end; ++i) {
+      if (((i - begin) & 4095U) == 0) {
+        if (timed_out.load(std::memory_order_relaxed)) {
+          return;
         }
-        break;
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          timed_out.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+      const Row& row = src_rows[i];
+      if (runtime_filter != nullptr && runtime_filter->enabled()) {
+        const auto rejects = [&](const ScanRuntimeFilter& filter_key) {
+          if (!filter_key.enabled() || filter_key.column >= row.Count()) {
+            return false;
+          }
+          const Value& key = row[filter_key.column];
+          if (!key.IsNull() && (key.type != filter_key.type ||
+                                !filter_key.Reject(key.value.int_value))) {
+            return false;
+          }
+          ++local_key_rej;
+          if (key.IsNull()) {
+            ++local_key_null_rej;
+          }
+          return true;
+        };
+        if (rejects(*runtime_filter) ||
+            std::ranges::any_of(runtime_filter->extra, rejects)) {
+          continue;
+        }
+      }
+      switch (MatchScanFilterWorker(row, match_schema, filter, programs)) {
+        case 0:
+          break;
+        case 1:
+          ++accepted_rows;
+          if (can_move) {
+            local.AddRow(std::move(movable_source->rows[i]));
+          } else {
+            local.AddRow(row);
+          }
+          break;
+        default:
+          if (can_move) {
+            deferred[w].push_back(
+                {accepted_rows, std::move(movable_source->rows[i])});
+          } else {
+            deferred[w].push_back({accepted_rows, row});
+          }
+          break;
       }
     }
+    if (local_key_rej != 0) {
+      key_rejected.fetch_add(local_key_rej, std::memory_order_relaxed);
+    }
+    if (local_key_null_rej != 0) {
+      key_null_rejected.fetch_add(local_key_null_rej,
+                                  std::memory_order_relaxed);
+    }
+  });
+  if (timed_out.load(std::memory_order_relaxed)) {
+    if (error != nullptr && error->ok()) {
+      *error = Transaction::CheckThreadStatementTimeout();
+    }
+    return true;
   }
   if (error_ex != Status::kSuccess) {
     if (error != nullptr && error->ok()) {

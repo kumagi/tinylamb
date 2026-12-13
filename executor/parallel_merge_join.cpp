@@ -15,6 +15,7 @@
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
 #include "common/join_kind.hpp"
+#include "common/parallel_work.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
@@ -410,37 +411,13 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
       return;
     }
   } else {
-    Status worker_failure{Status::kSuccess};
-    std::mutex failure_mutex;
-    std::vector<std::jthread> workers;
-    workers.reserve(partitions_.size());
-    for (size_t p = 0; p < partitions_.size(); ++p) {
-      try {
-        workers.emplace_back([&, p]() {
-          try {
-            worker_func(p);
-          } catch (...) {
-            // An exception escaping a raw std::thread terminates the process;
-            // latch the first failure as a Status for the joining thread.
-            std::scoped_lock guard(failure_mutex);
-            if (worker_failure == Status::kSuccess) {
-              worker_failure =
-                  StatusFromCurrentException("parallel merge worker failed");
-            }
-          }
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    const Status worker_failure =
+        RunParallelTasks(partitions_.size(), [&](size_t p) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              deadline_ns);
+          worker_func(p);
         });
-      } catch (...) {
-        std::scoped_lock guard(failure_mutex);
-        if (worker_failure == Status::kSuccess) {
-          worker_failure =
-              StatusFromCurrentException("parallel merge worker failed");
-        }
-        break;
-      }
-    }
-    for (auto& w : workers) {
-      w.join();
-    }
     if (worker_failure != Status::kSuccess) {
       // Never let an exception cross the executor boundary: latch it as a
       // sticky Status so consumers observe a failed materialization.
