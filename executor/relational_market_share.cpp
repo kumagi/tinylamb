@@ -1347,11 +1347,23 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
           a.store(0, std::memory_order_relaxed);
         }
         std::atomic<size_t> matched{0};
+        std::atomic<bool> c_timed_out{false};
+        const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
         const size_t nb = st->blocks.size();
         const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
         auto scan_c = [&](size_t w) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              deadline_ns);
           size_t lcnt = 0;
           for (size_t b = w; b < nb; b += nw) {
+            if (c_timed_out.load(std::memory_order_relaxed)) {
+              return;
+            }
+            if (Transaction::CheckThreadStatementTimeout() !=
+                Status::kSuccess) {
+              c_timed_out.store(true, std::memory_order_relaxed);
+              return;
+            }
             const LSTablePageBlock& blk = st->blocks[b];
             const auto& c_pk = blk.columns[cust_pk_slot];
             const auto& c_nk = blk.columns[cust_n1_slot];
@@ -1373,6 +1385,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
           matched.fetch_add(lcnt, std::memory_order_relaxed);
         };
         if (RunParallelTasks(nw, scan_c) == Status::kSuccess) {
+          if (c_timed_out.load(std::memory_order_relaxed)) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           if (matched.load(std::memory_order_relaxed) == 0) {
             return std::optional<Relation>(make_empty_result());
           }
@@ -1494,9 +1509,22 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
                 is_str ? std::string_view(lit.value.varchar_value)
                        : std::string_view{};
             const int64_t want_i = is_str ? 0 : lit.value.int_value;
+            std::atomic<bool> p_timed_out{false};
+            const int64_t deadline_ns =
+                Transaction::ThreadStatementDeadlineNs();
             auto scan_p = [&](size_t w) {
+              Transaction::ScopedThreadStatementDeadline deadline_guard(
+                  deadline_ns);
               size_t lcnt = 0;
               for (size_t b = w; b < nb; b += nw) {
+                if (p_timed_out.load(std::memory_order_relaxed)) {
+                  return;
+                }
+                if (Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+                  p_timed_out.store(true, std::memory_order_relaxed);
+                  return;
+                }
                 const LSTablePageBlock& blk = st->blocks[b];
                 const uint32_t nr = blk.row_count;
                 if (nr == 0) {
@@ -1552,6 +1580,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
               matched.fetch_add(lcnt, std::memory_order_relaxed);
             };
             if (RunParallelTasks(nw, scan_p) == Status::kSuccess) {
+              if (p_timed_out.load(std::memory_order_relaxed)) {
+                RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              }
               if (matched.load(std::memory_order_relaxed) == 0) {
                 return std::optional<Relation>(make_empty_result());
               }
@@ -1688,7 +1719,10 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   const size_t l_ord_pos = l_s2_pos(fact_ord_slot);
   const size_t l_prc_pos = l_s2_pos(fact_price_slot);
   const size_t l_dsc_pos = l_s2_pos(fact_disc_slot);
+  std::atomic<bool> l_timed_out{false};
+  const int64_t l_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   auto scan_l = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(l_deadline_ns);
     auto& out_vec = worker_lines[w];
     std::vector<uint8_t> io_scratch;
     TlcsFile::DecodedBlock blk_s1;
@@ -1696,7 +1730,12 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     std::vector<uint32_t> hit_rows;
     std::vector<uint32_t> hit_pm;
     for (size_t b = w; b < l_blocks; b += l_workers) {
-      if (l_decode_failed.load(std::memory_order_relaxed)) {
+      if (l_decode_failed.load(std::memory_order_relaxed) ||
+          l_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        l_timed_out.store(true, std::memory_order_relaxed);
         return;
       }
       if (l_use_tlcs) {
@@ -1837,6 +1876,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       l_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
+  if (l_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
 
   size_t total_lc = 0;
   for (const auto& v : worker_lines) {
@@ -1904,12 +1946,20 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   const size_t o_workers = std::max<size_t>(1, ParallelWorkerCount(o_blocks));
   std::vector<std::map<int64_t, ShareTotals>> worker_years(o_workers);
   std::atomic<bool> o_decode_failed{false};
+  std::atomic<bool> o_timed_out{false};
+  const int64_t o_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   auto scan_o = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(o_deadline_ns);
     auto& ym = worker_years[w];
     std::vector<uint8_t> io_scratch;
     TlcsFile::DecodedBlock decoded;
     for (size_t b = w; b < o_blocks; b += o_workers) {
-      if (o_decode_failed.load(std::memory_order_relaxed)) {
+      if (o_decode_failed.load(std::memory_order_relaxed) ||
+          o_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        o_timed_out.store(true, std::memory_order_relaxed);
         return;
       }
       if (o_use_tlcs) {
@@ -2023,6 +2073,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   if (RunParallelTasks(o_workers, scan_o) != Status::kSuccess ||
       o_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
 
   std::map<int64_t, ShareTotals> merged_years;

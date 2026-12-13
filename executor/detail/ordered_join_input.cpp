@@ -2030,10 +2030,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
         const bool build_all_zm = !building_all_bounds.empty();
         const size_t work_items =
             build_all_zm ? page_dir->page_ids.size() : morsels.size();
-        size_t page_workers = std::min<size_t>(
-            work_items,
-            QueryParallelWorkerLimit(std::min<size_t>(16, work_items)));
-        page_workers = std::max<size_t>(1, page_workers);
+        size_t page_workers = ParallelWorkerCount(work_items);
         std::atomic<size_t> next_morsel{0};
         std::vector<std::vector<ColumnarChunk>> worker_chunks(page_workers);
         std::vector<Status> page_errors(page_workers, Status::kSuccess);

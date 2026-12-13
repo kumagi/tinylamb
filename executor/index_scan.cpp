@@ -20,6 +20,8 @@
 
 #include "index_scan.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <iterator>
@@ -51,6 +53,42 @@
 
 namespace tinylamb {
 namespace {
+
+struct BatchedRejectCounts {
+  static constexpr size_t kInline = 8;
+  std::array<uint64_t, kInline> inline_counts{};
+  std::vector<uint64_t> extra_counts;
+
+  void Add(size_t idx) {
+    if (idx < kInline) {
+      ++inline_counts[idx];
+    } else {
+      const size_t extra_idx = idx - kInline;
+      if (extra_counts.size() <= extra_idx) {
+        extra_counts.resize(extra_idx + 1, 0);
+      }
+      ++extra_counts[extra_idx];
+    }
+  }
+
+  template <typename Entries>
+  void Flush(const Entries& entries) {
+    const size_t n = std::min(entries.size(), kInline);
+    for (size_t i = 0; i < n; ++i) {
+      if (inline_counts[i] != 0) {
+        entries[i].group->RecordRejected(inline_counts[i]);
+        inline_counts[i] = 0;
+      }
+    }
+    for (size_t i = 0; i < extra_counts.size() && i + kInline < entries.size();
+         ++i) {
+      if (extra_counts[i] != 0) {
+        entries[i + kInline].group->RecordRejected(extra_counts[i]);
+        extra_counts[i] = 0;
+      }
+    }
+  }
+};
 
 // IndexScan prefetch: how many entries the look-ahead cursor runs ahead of
 // the main iterator.  One prefetch per main step keeps the lead constant, so
@@ -461,6 +499,30 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
   }
   Row dst;
   std::string tuple_buf;
+  BatchedRejectCounts int_rejected;
+  BatchedRejectCounts varchar_rejected;
+  BatchedRejectCounts composite_rejected;
+  struct RejectFlushGuard {
+    BatchedRejectCounts& ic;
+    BatchedRejectCounts& vc;
+    BatchedRejectCounts& cc;
+    const std::vector<IntRuntimeFilterEntry>& rf;
+    const std::vector<VarcharRuntimeFilterEntry>& vf;
+    const std::vector<CompositeRuntimeFilterEntry>& cf;
+    ~RejectFlushGuard() {
+      if (!rf.empty()) {
+        ic.Flush(rf);
+      }
+      if (!vf.empty()) {
+        vc.Flush(vf);
+      }
+      if (!cf.empty()) {
+        cc.Flush(cf);
+      }
+    }
+  } reject_flush_guard{
+      int_rejected,     varchar_rejected,         composite_rejected,
+      runtime_filters_, varchar_runtime_filters_, composite_runtime_filters_};
   while (destination->Size() < max_rows) {
     while (!iter_->IsValid()) {
       // A range iterator that stopped early latched the reason (page-pool /
@@ -536,32 +598,35 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     if (!runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
         !composite_runtime_filters_.empty()) {
       bool rf_rejected = false;
-      for (const IntRuntimeFilterEntry& rf : runtime_filters_) {
+      for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+        const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
         if (rf.output_col >= dst.Count() || dst[rf.output_col].IsNull() ||
             rf.group->RejectsAll() ||
             (dst[rf.output_col].type == rf.type &&
              !dst[rf.output_col].IsUnsigned() &&
              rf.group->Reject(dst[rf.output_col].value.int_value))) {
-          rf.group->RecordRejected();
+          int_rejected.Add(ri);
           rf_rejected = true;
           break;
         }
       }
       if (!rf_rejected) {
-        for (const VarcharRuntimeFilterEntry& vf : varchar_runtime_filters_) {
+        for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+          const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
           if (vf.output_col >= dst.Count() || dst[vf.output_col].IsNull() ||
               (dst[vf.output_col].type == ValueType::kVarChar &&
                vf.group->RejectString(
                    dst[vf.output_col].value.varchar_value))) {
-            vf.group->RecordRejected();
+            varchar_rejected.Add(vi);
             rf_rejected = true;
             break;
           }
         }
       }
       if (!rf_rejected && !composite_runtime_filters_.empty()) {
-        for (const CompositeRuntimeFilterEntry& cf :
-             composite_runtime_filters_) {
+        for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+          const CompositeRuntimeFilterEntry& cf =
+              composite_runtime_filters_[ci];
           tuple_buf.clear();
           bool any_null = false;
           bool type_ok = true;
@@ -583,7 +648,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
             }
           }
           if (any_null || (type_ok && cf.group->RejectString(tuple_buf))) {
-            cf.group->RecordRejected();
+            composite_rejected.Add(ci);
             rf_rejected = true;
             break;
           }

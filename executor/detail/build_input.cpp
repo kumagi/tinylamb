@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -2802,12 +2803,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           }
         }
         const size_t nchunks = chunks.size();
-        const size_t nworkers = std::max<size_t>(
-            size_t{1},
-            std::min<size_t>(
-                {size_t{16},
-                 QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                 nchunks}));
+        const size_t nworkers = ParallelWorkerCount(nchunks);
         for (const DeferredLSTablePkLookup& lkp : dp.pk_lookups) {
           struct DeferredBlkMeta {
             int64_t min_k{0};
@@ -4104,13 +4100,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                         std::const_pointer_cast<ColumnarTable>(tgt.columnar);
                     auto& chunks = mutable_tbl->chunks;
                     const size_t nchunks = chunks.size();
-                    const size_t nworkers = std::max<size_t>(
-                        size_t{1},
-                        std::min<size_t>(
-                            {size_t{16},
-                             QueryParallelWorkerLimit(
-                                 std::thread::hardware_concurrency()),
-                             nchunks}));
+                    const size_t nworkers = ParallelWorkerCount(nchunks);
                     auto run_col_absorb = [&](size_t w) {
                       const auto nb_cnt =
                           static_cast<uint32_t>(blk_meta.size());
@@ -4391,13 +4381,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                     if (tgt.HasSharedRowsOnly()) {
                       RETURN_IF_FAIL(tgt.EnsureRowsMaterialized());
                     }
-                    const size_t nworkers = std::max<size_t>(
-                        size_t{1},
-                        std::min<size_t>(
-                            {size_t{16},
-                             QueryParallelWorkerLimit(
-                                 std::thread::hardware_concurrency()),
-                             (tgt.rows.size() / 16384) + 1}));
+                    const size_t nworkers =
+                        ParallelWorkerCount((tgt.rows.size() / 16384) + 1);
                     // Own small dimension strings once. Borrowed page views
                     // otherwise allocate a fresh payload every time a fact row
                     // is moved while later joins grow its Value vector.
@@ -5933,11 +5918,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       std::vector<Row>().swap(rows);
       return;
     }
-    const size_t nw = std::max<size_t>(
-        size_t{1}, std::min<size_t>({size_t{16},
-                                     QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     n / 16384}));
+    const size_t nw = ParallelWorkerCount(std::max<size_t>(1, n / 16384));
     if (nw > 1) {
       auto clear_chunk = [&](size_t w) {
         const size_t lo = (n * w) / nw;
@@ -6908,12 +6889,8 @@ run_zero_payload_first:
                   static_cast<uint64_t>(min_k));
               dense_val_ptrs[off] = &r[*d_payload_col];
             }
-            const size_t nworkers = std::max<size_t>(
-                size_t{1},
-                std::min<size_t>({size_t{16},
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency()),
-                                  tgt.rows.size() / 16384}));
+            const size_t nworkers = ParallelWorkerCount(
+                std::max<size_t>(1, tgt.rows.size() / 16384));
             if (nworkers <= 1) {
               size_t out_idx = 0;
               for (size_t ri = 0; ri < tgt.rows.size(); ++ri) {
@@ -7062,12 +7039,8 @@ run_zero_payload_first:
               }
             }
             const bool p_unsigned = payload_col.IsUnsigned();
-            const size_t nworkers = std::max<size_t>(
-                size_t{1},
-                std::min<size_t>({size_t{16},
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency()),
-                                  tgt.rows.size() / 16384}));
+            const size_t nworkers = ParallelWorkerCount(
+                std::max<size_t>(1, tgt.rows.size() / 16384));
             const size_t d_rows = dim_rows.size();
             bool d_monotonic =
                 d_rows >= 64 && span > 1048576ULL && span > d_rows * 8;
@@ -7229,24 +7202,65 @@ run_zero_payload_first:
                 tgt.rows.resize(out_idx);
               }
             } else {
-              static std::mutex dense_payload_mu;
-              static std::vector<uint64_t> shared_dense_payload;
-              static uint32_t shared_epoch = 0;
-              std::unique_lock<std::mutex> payload_lock(dense_payload_mu,
+              struct DensePayloadPool {
+                std::mutex mu;
+                std::vector<uint64_t> payload;
+                uint32_t epoch{0};
+                ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
+                ScopedReclaimHook reclaim_hook;
+
+                DensePayloadPool()
+                    : reclaim_hook(ReclaimStage::kColumnar,
+                                   [this](size_t) -> size_t {
+                                     std::unique_lock<std::mutex> lk(
+                                         mu, std::try_to_lock);
+                                     if (!lk.owns_lock() || payload.empty()) {
+                                       return 0;
+                                     }
+                                     const size_t freed = charge.Bytes();
+                                     std::vector<uint64_t>().swap(payload);
+                                     epoch = 0;
+                                     charge.ReleaseAll();
+                                     return freed;
+                                   }) {}
+              };
+              static auto* const dense_payload_pool = new DensePayloadPool();
+              std::unique_lock<std::mutex> payload_lock(dense_payload_pool->mu,
                                                         std::try_to_lock);
               if (!payload_lock.owns_lock()) {
                 continue;
               }
-              if (shared_dense_payload.size() < static_cast<size_t>(span)) {
-                shared_dense_payload.resize(static_cast<size_t>(span), 0ULL);
+              const size_t needed_elems = static_cast<size_t>(span);
+              if (dense_payload_pool->payload.size() < needed_elems) {
+                const size_t needed_bytes = needed_elems * sizeof(uint64_t);
+                const size_t prev_charged = dense_payload_pool->charge.Bytes();
+                if (needed_bytes > prev_charged &&
+                    !dense_payload_pool->charge.TryAddWithReclaim(
+                        needed_bytes - prev_charged)) {
+                  continue;
+                }
+                try {
+                  std::vector<uint64_t> fresh(needed_elems, 0ULL);
+                  dense_payload_pool->payload = std::move(fresh);
+                  dense_payload_pool->epoch = 0;
+                } catch (...) {
+                  const size_t cur_charged = dense_payload_pool->charge.Bytes();
+                  if (cur_charged > prev_charged) {
+                    dense_payload_pool->charge.Release(cur_charged -
+                                                       prev_charged);
+                  }
+                  throw;
+                }
               }
-              ++shared_epoch;
-              if (shared_epoch == 0) {
+              std::vector<uint64_t>& shared_dense_payload =
+                  dense_payload_pool->payload;
+              ++dense_payload_pool->epoch;
+              if (dense_payload_pool->epoch == 0) {
                 std::ranges::fill(shared_dense_payload, 0ULL);
-                shared_epoch = 1;
+                dense_payload_pool->epoch = 1;
               }
-              const uint64_t epoch_tag = static_cast<uint64_t>(shared_epoch)
-                                         << 32;
+              const uint64_t epoch_tag =
+                  static_cast<uint64_t>(dense_payload_pool->epoch) << 32;
               {
                 std::vector<std::jthread> threads;
                 threads.reserve(nworkers);
@@ -8783,11 +8797,8 @@ run_zero_payload_first:
           ranges.emplace_back(rel.rows.data(), rel.rows.size());
         }
       }
-      const size_t nw = std::max<size_t>(
-          size_t{1}, std::min<size_t>({size_t{16},
-                                       QueryParallelWorkerLimit(
-                                           std::thread::hardware_concurrency()),
-                                       total_dead_rows / 16384}));
+      const size_t nw =
+          ParallelWorkerCount(std::max<size_t>(1, total_dead_rows / 16384));
       if (nw > 1) {
         std::vector<std::jthread> threads;
         threads.reserve(nw - 1);

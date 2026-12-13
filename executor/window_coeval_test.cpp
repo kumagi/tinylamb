@@ -292,5 +292,33 @@ TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
   EXPECT_LT(coeval_ms, legacy_ms);
 }
 
+TEST_F(WindowCoEvalTest, ExpiredStatementDeadlineCancelsWindowEvaluation) {
+  const Schema schema(
+      "to", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    rows.emplace_back(Row({Value(i % 4), Value(i), Value(i * 2)}));
+  }
+  auto w_sum = MakeWindow("SUM", "v", true, true);
+  auto w_rn = MakeWindow("ROW_NUMBER", "", true, false);
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {w_sum.get(),
+                                                                 w_rn.get()};
+
+  const Transaction::ScopedThreadStatementDeadline expired(-1);
+  ASSERT_EQ(Transaction::CheckThreadStatementTimeout(),
+            StatusCode::kQueryCanceled);
+  std::vector<std::vector<Value>> coeval_out;
+  std::vector<std::vector<Value>> legacy_out;
+  const Status coeval_status = relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true);
+  const Status legacy_status = relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false);
+
+  EXPECT_EQ(coeval_status, StatusCode::kQueryCanceled);
+  EXPECT_EQ(legacy_status, StatusCode::kQueryCanceled);
+}
+
 }  // namespace
 }  // namespace tinylamb

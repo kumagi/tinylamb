@@ -3782,8 +3782,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                      !bulk_raw_count && total_left < 96000)
                         ? 1
                         : ParallelWorkerCount((total_left / 16384) + 1)));
-  const size_t workers =
-      deferred_key_monotonic ? std::min<size_t>(raw_workers, 16) : raw_workers;
+  const size_t workers = raw_workers;
   std::vector<FusedWorkerLocal> locals(workers);
   for (FusedWorkerLocal& l : locals) {
     l.raw_arena.has_stat = has_stat_raw_agg;
@@ -3905,6 +3904,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   bool build_int_keys_unique = true;
   bool packed_2x32_int_key = false;
   std::vector<UniqueIntSlot> unique_int_table;
+  std::shared_ptr<QueryMemoryCharge> unique_int_table_charge;
   size_t unique_int_mask = 0;
   bool use_unique_int_table = false;
 
@@ -4110,8 +4110,14 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       // build keys once when range discovery and direct-index construction
       // will make multiple passes over the same column.
       std::vector<std::pair<int64_t, int64_t>> key_bounds;
+      const size_t max_key_cache_rows =
+          Relation::HasAmpleMemoryBudget()
+              ? std::max<size_t>(4194304ULL,
+                                 QueryMemoryBudget::Global().Remaining() /
+                                     (sizeof(BuildKey) * 8ULL))
+              : 4194304ULL;
       if (deferred_left_probe != nullptr && right_col_only &&
-          b_count >= 262144 && b_count <= 4194304) {
+          b_count >= 262144 && b_count <= max_key_cache_rows) {
         key_cache_charge = TryReserveQueryMemory(b_count * sizeof(BuildKey));
         if (key_cache_charge) {
           const auto& chunks = right_arg.columnar->chunks;
@@ -4267,35 +4273,44 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           }
         }
         const size_t max_unique_int_rows =
-            Relation::HasAmpleMemoryBudget() ? 4194304ULL : 524288ULL;
+            Relation::HasAmpleMemoryBudget()
+                ? std::max<size_t>(4194304ULL,
+                                   QueryMemoryBudget::Global().Remaining() /
+                                       (sizeof(UniqueIntSlot) * 8ULL))
+                : 524288ULL;
         if (!right_ptr->HasSpill() && b_count <= max_unique_int_rows) {
           size_t cap = 16;
           while (cap < b_count * 2) {
             cap <<= 1;
           }
-          unique_int_table.assign(cap, UniqueIntSlot{});
-          unique_int_mask = cap - 1;
-          bool unique = true;
-          visit_build_int_keys([&](uint32_t r_idx, int64_t bkey) {
-            size_t slot = HashUniqueIntKey(bkey) & unique_int_mask;
-            while (unique_int_table[slot].r_idx !=
-                   std::numeric_limits<uint32_t>::max()) {
-              if (unique_int_table[slot].key == bkey) {
-                unique = false;
-                return false;
+          auto table_charge =
+              TryReserveQueryMemory(cap * sizeof(UniqueIntSlot));
+          if (table_charge) {
+            unique_int_table.assign(cap, UniqueIntSlot{});
+            unique_int_mask = cap - 1;
+            bool unique = true;
+            visit_build_int_keys([&](uint32_t r_idx, int64_t bkey) {
+              size_t slot = HashUniqueIntKey(bkey) & unique_int_mask;
+              while (unique_int_table[slot].r_idx !=
+                     std::numeric_limits<uint32_t>::max()) {
+                if (unique_int_table[slot].key == bkey) {
+                  unique = false;
+                  return false;
+                }
+                slot = (slot + 1) & unique_int_mask;
               }
-              slot = (slot + 1) & unique_int_mask;
+              unique_int_table[slot].key = bkey;
+              unique_int_table[slot].r_idx = r_idx;
+              return true;
+            });
+            if (unique) {
+              unique_int_table_charge = std::move(table_charge);
+              use_unique_int_table = true;
+              build_int_keys_unique = true;
+              return;
             }
-            unique_int_table[slot].key = bkey;
-            unique_int_table[slot].r_idx = r_idx;
-            return true;
-          });
-          if (unique) {
-            use_unique_int_table = true;
-            build_int_keys_unique = true;
-            return;
+            unique_int_table.clear();
           }
-          unique_int_table.clear();
         }
       }
       int_buckets.emplace();
@@ -4328,36 +4343,45 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       if (can_pack) {
         packed_2x32_int_key = true;
         const size_t max_unique_packed_rows =
-            Relation::HasAmpleMemoryBudget() ? 4194304ULL : 524288ULL;
+            Relation::HasAmpleMemoryBudget()
+                ? std::max<size_t>(4194304ULL,
+                                   QueryMemoryBudget::Global().Remaining() /
+                                       (sizeof(UniqueIntSlot) * 8ULL))
+                : 524288ULL;
         if (!left.HasSpill() && !right_ptr->HasSpill() && b_count > 0 &&
             b_count <= max_unique_packed_rows) {
           size_t cap = 16;
           while (cap < b_count * 2) {
             cap <<= 1;
           }
-          unique_int_table.assign(cap, UniqueIntSlot{});
-          unique_int_mask = cap - 1;
-          bool unique = true;
-          visit_right_packed_2x32_keys([&](uint32_t r_idx, int64_t bkey) {
-            size_t slot = HashUniqueIntKey(bkey) & unique_int_mask;
-            while (unique_int_table[slot].r_idx !=
-                   std::numeric_limits<uint32_t>::max()) {
-              if (unique_int_table[slot].key == bkey) {
-                unique = false;
-                return false;
+          auto table_charge =
+              TryReserveQueryMemory(cap * sizeof(UniqueIntSlot));
+          if (table_charge) {
+            unique_int_table.assign(cap, UniqueIntSlot{});
+            unique_int_mask = cap - 1;
+            bool unique = true;
+            visit_right_packed_2x32_keys([&](uint32_t r_idx, int64_t bkey) {
+              size_t slot = HashUniqueIntKey(bkey) & unique_int_mask;
+              while (unique_int_table[slot].r_idx !=
+                     std::numeric_limits<uint32_t>::max()) {
+                if (unique_int_table[slot].key == bkey) {
+                  unique = false;
+                  return false;
+                }
+                slot = (slot + 1) & unique_int_mask;
               }
-              slot = (slot + 1) & unique_int_mask;
+              unique_int_table[slot].key = bkey;
+              unique_int_table[slot].r_idx = r_idx;
+              return true;
+            });
+            if (unique) {
+              unique_int_table_charge = std::move(table_charge);
+              use_unique_int_table = true;
+              build_int_keys_unique = true;
+              return;
             }
-            unique_int_table[slot].key = bkey;
-            unique_int_table[slot].r_idx = r_idx;
-            return true;
-          });
-          if (unique) {
-            use_unique_int_table = true;
-            build_int_keys_unique = true;
-            return;
+            unique_int_table.clear();
           }
-          unique_int_table.clear();
         }
         int_buckets.emplace();
         int_buckets->reserve(b_count);
@@ -4366,8 +4390,14 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           return true;
         });
       } else {
+        const size_t max_composite_rows =
+            Relation::HasAmpleMemoryBudget()
+                ? std::max<size_t>(4ULL * 1024 * 1024,
+                                   QueryMemoryBudget::Global().Remaining() /
+                                       (sizeof(CompositeIntKey) * 8ULL))
+                : 4ULL * 1024 * 1024;
         if (right_col_only && left.HasColumnarOnly() && b_count > 0 &&
-            b_count <= 4ULL * 1024 * 1024) {
+            b_count <= max_composite_rows) {
           composite_keys_charge =
               TryReserveQueryMemory(b_count * sizeof(CompositeIntKey));
           if (composite_keys_charge) {
@@ -7561,127 +7591,120 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
-  const size_t probe_workers =
-      use_shared_direct_gid ? std::min<size_t>(workers, 16) : workers;
+  const size_t probe_workers = workers;
   FusedGroupProbe probe_task{
       .layout = layout,
       .raw_aggregates = raw_aggregates,
-      .source =
-          {
-              .left = left,
-              .fusion = fusion,
-              .deferred_left_probe = deferred_left_probe,
-              .right_ptr = right_ptr,
-              .left_width = left_width,
-              .residual_programs = residual_programs,
-              .key_shapes = key_shapes,
-              .left_columns = left_columns,
-              .left_key_offsets = left_key_offsets,
-              .total_left = total_left,
-              .aggregate_shapes = aggregate_shapes,
-              .read_right_cell = read_right_cell,
-              .def_base_types = def_base_types,
-              .def_overwritten_by_pk = def_overwritten_by_pk,
-              .prepared_pk_lookups = prepared_pk_lookups,
-              .def_pk_groups = def_pk_groups,
-              .def_col_to_pk_lookup = def_col_to_pk_lookup,
-              .workers = probe_workers,
-              .probe_chunk_rows = probe_chunk_rows,
-              .chunk_count = chunk_count,
-              .col_morsels = col_morsels,
-              .int_group_slot = int_group_slot,
-              .join_type = join_type,
-              .singleton_right_relation = singleton_right_relation,
-              .all_direct_group_keys = all_direct_group_keys,
-              .integer_key = integer_key,
-              .composite_int_key = composite_int_key,
-              .int_group_key = int_group_key,
-              .int_group_type = int_group_type,
-              .anti_unmatched_only = anti_unmatched_only,
-              .bulk_raw_count = bulk_raw_count,
-              .compact_raw_left_key = compact_raw_left_key,
-              .compact_counts = compact_counts,
-              .compact_log_allowed = compact_log_allowed,
-              .dense_split_counts = !dense_counts.empty(),
-          },
-      .keys =
-          {
-              .int_buckets = int_buckets,
-              .composite_buckets = composite_buckets,
-              .dense_composite_keys = dense_composite_keys,
-              .dense_composite_rows = dense_composite_rows,
-              .dense_composite_min = dense_composite_min,
-              .key_buckets = key_buckets,
-              .bulk_counts = bulk_counts,
-              .dense_bulk_counts = dense_bulk_counts,
-              .dense_bulk_min = dense_bulk_min,
-              .key_cache = key_cache,
-              .key_cache_charge = key_cache_charge,
-              .dense_int_idxs = dense_int_idxs,
-              .ranked_int_bits = ranked_int_bits,
-              .ranked_int_prefix = ranked_int_prefix,
-              .ranked_int_rows = ranked_int_rows,
-              .ranked_int_span = ranked_int_span,
-              .dense_int_min = dense_int_min,
-              .unique_int_table = unique_int_table,
-              .unique_int_mask = unique_int_mask,
-              .fanout_key_bounds = fanout_key_bounds,
-              .right_row_gid = right_row_gid,
-              .use_dense_composite = use_dense_composite,
-              .use_dense_bulk = use_dense_bulk,
-              .use_dense_int_rows = use_dense_int_rows,
-              .packed_2x32_int_key = packed_2x32_int_key,
-              .use_unique_int_table = use_unique_int_table,
-              .identity_right_gid = identity_right_gid,
-              .use_preassigned_build_groups = use_preassigned_build_groups,
-          },
-      .direct =
-          {
-              .agg_count = agg_count,
-              .direct_gid_workers = direct_gid_workers,
-              .ordered_sum_charge = ordered_sum_charge,
-              .use_direct_gid_agg = use_direct_gid_agg,
-              .use_partitioned_count_distinct = use_partitioned_count_distinct,
-              .single_double_sum = single_double_sum,
-              .use_shared_direct_gid = use_shared_direct_gid,
-              .scalar_fact_charge = scalar_fact_charge,
-          },
-      .deferred =
-          {
-              .left_numeric = left_numeric,
-              .compiled_double_arith = compiled_double_arith,
-              .disjoint_bucket5_slots = disjoint_bucket5_slots,
-              .dense_pk_group_indices = dense_pk_group_indices,
-              .radix_primary = radix_primary,
-              .worker_radix_buckets = worker_radix_buckets,
-              .flat_run_index = flat_run_index,
-              .flat_run_bounds = flat_run_bounds,
-              .disjoint_bucket5_col0 = disjoint_bucket5_col0,
-              .disjoint_bucket5_col1 = disjoint_bucket5_col1,
-              .left_cell_agg_ready = left_cell_agg_ready,
-              .uses_double_arith_cell_op = uses_double_arith_cell_op,
-              .left_numeric_probe = left_numeric_probe,
-              .disjoint_bucket5_ready = disjoint_bucket5_ready,
-              .def_compact_split_probe = def_compact_split_probe,
-              .def_group_cell_probe = def_group_cell_probe,
-              .use_dense_split_direct_gid = use_dense_split_direct_gid,
-              .use_dense_left_int_direct_gid = use_dense_left_int_direct_gid,
-              .dense_left_int_col = dense_left_int_col,
-              .dense_left_int_min = dense_left_int_min,
-              .dense_left_int_span = dense_left_int_span,
-              .use_packed_double_cells = use_packed_double_cells,
-              .use_radix_agg = use_radix_agg,
-              .radix_tuple_is_int = radix_tuple_is_int,
-              .disjoint_direct_groups = disjoint_direct_groups,
-          },
-      .callbacks =
-          {
-              .record_compact_split = std::ref(record_compact_split),
-              .process_pair = std::ref(process_pair),
-              .unmatched_left = std::ref(unmatched_left),
-              .accumulate_preassigned_pair =
-                  std::ref(accumulate_preassigned_pair),
-          },
+      .source = {
+          .left = left,
+          .fusion = fusion,
+          .deferred_left_probe = deferred_left_probe,
+          .right_ptr = right_ptr,
+          .left_width = left_width,
+          .residual_programs = residual_programs,
+          .key_shapes = key_shapes,
+          .left_columns = left_columns,
+          .left_key_offsets = left_key_offsets,
+          .total_left = total_left,
+          .aggregate_shapes = aggregate_shapes,
+          .read_right_cell = read_right_cell,
+          .def_base_types = def_base_types,
+          .def_overwritten_by_pk = def_overwritten_by_pk,
+          .prepared_pk_lookups = prepared_pk_lookups,
+          .def_pk_groups = def_pk_groups,
+          .def_col_to_pk_lookup = def_col_to_pk_lookup,
+          .workers = probe_workers,
+          .probe_chunk_rows = probe_chunk_rows,
+          .chunk_count = chunk_count,
+          .col_morsels = col_morsels,
+          .int_group_slot = int_group_slot,
+          .join_type = join_type,
+          .singleton_right_relation = singleton_right_relation,
+          .all_direct_group_keys = all_direct_group_keys,
+          .integer_key = integer_key,
+          .composite_int_key = composite_int_key,
+          .int_group_key = int_group_key,
+          .int_group_type = int_group_type,
+          .anti_unmatched_only = anti_unmatched_only,
+          .bulk_raw_count = bulk_raw_count,
+          .compact_raw_left_key = compact_raw_left_key,
+          .compact_counts = compact_counts,
+          .compact_log_allowed = compact_log_allowed,
+          .dense_split_counts = !dense_counts.empty(),
+      },
+      .keys = {
+          .int_buckets = int_buckets,
+          .composite_buckets = composite_buckets,
+          .dense_composite_keys = dense_composite_keys,
+          .dense_composite_rows = dense_composite_rows,
+          .dense_composite_min = dense_composite_min,
+          .key_buckets = key_buckets,
+          .bulk_counts = bulk_counts,
+          .dense_bulk_counts = dense_bulk_counts,
+          .dense_bulk_min = dense_bulk_min,
+          .key_cache = key_cache,
+          .key_cache_charge = key_cache_charge,
+          .dense_int_idxs = dense_int_idxs,
+          .ranked_int_bits = ranked_int_bits,
+          .ranked_int_prefix = ranked_int_prefix,
+          .ranked_int_rows = ranked_int_rows,
+          .ranked_int_span = ranked_int_span,
+          .dense_int_min = dense_int_min,
+          .unique_int_table = unique_int_table,
+          .unique_int_mask = unique_int_mask,
+          .fanout_key_bounds = fanout_key_bounds,
+          .right_row_gid = right_row_gid,
+          .use_dense_composite = use_dense_composite,
+          .use_dense_bulk = use_dense_bulk,
+          .use_dense_int_rows = use_dense_int_rows,
+          .packed_2x32_int_key = packed_2x32_int_key,
+          .use_unique_int_table = use_unique_int_table,
+          .identity_right_gid = identity_right_gid,
+          .use_preassigned_build_groups = use_preassigned_build_groups,
+      },
+      .direct = {
+          .agg_count = agg_count,
+          .direct_gid_workers = direct_gid_workers,
+          .ordered_sum_charge = ordered_sum_charge,
+          .use_direct_gid_agg = use_direct_gid_agg,
+          .use_partitioned_count_distinct = use_partitioned_count_distinct,
+          .single_double_sum = single_double_sum,
+          .use_shared_direct_gid = use_shared_direct_gid,
+          .scalar_fact_charge = scalar_fact_charge,
+      },
+      .deferred = {
+          .left_numeric = left_numeric,
+          .compiled_double_arith = compiled_double_arith,
+          .disjoint_bucket5_slots = disjoint_bucket5_slots,
+          .dense_pk_group_indices = dense_pk_group_indices,
+          .radix_primary = radix_primary,
+          .worker_radix_buckets = worker_radix_buckets,
+          .flat_run_index = flat_run_index,
+          .flat_run_bounds = flat_run_bounds,
+          .disjoint_bucket5_col0 = disjoint_bucket5_col0,
+          .disjoint_bucket5_col1 = disjoint_bucket5_col1,
+          .left_cell_agg_ready = left_cell_agg_ready,
+          .uses_double_arith_cell_op = uses_double_arith_cell_op,
+          .left_numeric_probe = left_numeric_probe,
+          .disjoint_bucket5_ready = disjoint_bucket5_ready,
+          .def_compact_split_probe = def_compact_split_probe,
+          .def_group_cell_probe = def_group_cell_probe,
+          .use_dense_split_direct_gid = use_dense_split_direct_gid,
+          .use_dense_left_int_direct_gid = use_dense_left_int_direct_gid,
+          .dense_left_int_col = dense_left_int_col,
+          .dense_left_int_min = dense_left_int_min,
+          .dense_left_int_span = dense_left_int_span,
+          .use_packed_double_cells = use_packed_double_cells,
+          .use_radix_agg = use_radix_agg,
+          .radix_tuple_is_int = radix_tuple_is_int,
+          .disjoint_direct_groups = disjoint_direct_groups,
+      },
+      .callbacks = {
+          .record_compact_split = std::ref(record_compact_split),
+          .process_pair = std::ref(process_pair),
+          .unmatched_left = std::ref(unmatched_left),
+          .accumulate_preassigned_pair = std::ref(accumulate_preassigned_pair),
+      },
   };
 
   const bool track_group_phases =

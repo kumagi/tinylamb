@@ -943,11 +943,21 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     a.store(0, std::memory_order_relaxed);
   }
   std::atomic<size_t> c_matched{0};
+  std::atomic<bool> c_timed_out{false};
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   const size_t cb = c_store->blocks.size();
   const size_t cw = std::max<size_t>(1, ParallelWorkerCount(cb));
   auto scan_c = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
     size_t lcnt = 0;
     for (size_t b = w; b < cb; b += cw) {
+      if (c_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        c_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = c_store->blocks[b];
       const auto& c_pk = blk.columns[c_pk_slot];
       const auto& c_fl = blk.columns[c_flt_slot];
@@ -991,6 +1001,9 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
   };
   if (RunParallelTasks(cw, scan_c) != Status::kSuccess) {
     return std::optional<Relation>{};
+  }
+  if (c_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (c_matched.load(std::memory_order_relaxed) == 0) {
     return std::optional<Relation>(make_empty());
@@ -1043,10 +1056,19 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
                             : static_cast<size_t>(o_tlcs->BlockCount());
   const size_t ow = std::max<size_t>(1, ParallelWorkerCount(ob));
   std::vector<std::vector<QualOrd>> w_ords(ow);
+  std::atomic<bool> o_timed_out{false};
   if (o_store) {
     auto scan_o = [&](size_t w) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
       auto& out = w_ords[w];
       for (size_t b = w; b < ob; b += ow) {
+        if (o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
+          return;
+        }
         const LSTablePageBlock& blk = o_store->blocks[b];
         const uint32_t nr = blk.row_count;
         if (nr == 0) {
@@ -1089,6 +1111,9 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     if (RunParallelTasks(ow, scan_o) != Status::kSuccess) {
       return std::optional<Relation>{};
     }
+    if (o_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
   } else {
     const auto find_opos = [&](slot_t s) -> size_t {
       return static_cast<size_t>(
@@ -1101,11 +1126,17 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     const Schema& o_schema = orders->GetSchema();
     std::atomic<bool> o_decode_failed{false};
     auto scan_o_tlcs = [&](size_t w) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
       auto& out = w_ords[w];
       TlcsFile::DecodedBlock decoded;
       std::vector<uint8_t> io_scratch;
       for (size_t b = w; b < ob; b += ow) {
-        if (o_decode_failed.load(std::memory_order_relaxed)) {
+        if (o_decode_failed.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         const auto bi = static_cast<uint32_t>(b);
@@ -1165,6 +1196,9 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     if (RunParallelTasks(ow, scan_o_tlcs) != Status::kSuccess ||
         o_decode_failed.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
+    }
+    if (o_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
   }
   size_t tot_o = 0;
@@ -1453,8 +1487,14 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
       std::vector<uint32_t> hit_rows;
       std::vector<int64_t> hit_oks;
       std::vector<const OrdInfo*> hit_ois;
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
       for (size_t b = b_begin; b < b_end; ++b) {
-        if (any_non_mono.load(std::memory_order_relaxed)) {
+        if (any_non_mono.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         int64_t sd_min = 0;
@@ -1546,8 +1586,14 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
         }
       }
     } else {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
       for (size_t b = b_begin; b < b_end; ++b) {
-        if (any_non_mono.load(std::memory_order_relaxed)) {
+        if (any_non_mono.load(std::memory_order_relaxed) ||
+            o_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          o_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         const LSTablePageBlock& blk = l_store->blocks[b];
@@ -1607,6 +1653,9 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
   };
   if (RunParallelTasks(lw, scan_l_runs) != Status::kSuccess) {
     return std::optional<Relation>{};
+  }
+  if (o_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (any_non_mono.load(std::memory_order_relaxed)) {
     // Non-contiguous l_orderkey: fall back cleanly to canonical executor.

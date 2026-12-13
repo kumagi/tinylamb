@@ -1589,11 +1589,7 @@ StatusOr<Relation> Project(TransactionContext& context,
               size_t seen_rows{0};
             };
             const size_t nchunks = chunks.size();
-            const size_t mw = std::max<size_t>(
-                1, std::min<size_t>({size_t{16},
-                                     QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     nchunks}));
+            const size_t mw = ParallelWorkerCount(nchunks);
             std::vector<MonoWorker> mworkers(mw);
             std::atomic<bool> abort_mono{false};
 
@@ -2093,9 +2089,17 @@ StatusOr<Relation> Project(TransactionContext& context,
     const size_t start_updates = runtime ? runtime->aggregate_updates : 0;
     GroupKeyMap offsets;
     size_t reserved = 0;
+    size_t bounded_rows_seen = 0;
     bool retry = false;
     RETURN_IF_FAIL(
         input.ForEachRowBounded(input.TotalRows(), [&](const Row& row) {
+          if ((bounded_rows_seen++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              agg_error = ts;
+              return false;
+            }
+          }
           if (groups.size() == reserved) {
             const size_t chunk = std::min<size_t>(1024, max_groups - reserved);
             auto charge =
@@ -2148,6 +2152,13 @@ StatusOr<Relation> Project(TransactionContext& context,
       Status iterated = input.ForEachRow([&](const Row& row) {
         if (agg_error != Status::kSuccess) {
           return;
+        }
+        if ((partitioned_input_rows & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            agg_error = ts;
+            return;
+          }
         }
         ++partitioned_input_rows;
         const size_t bucket =
@@ -2284,10 +2295,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
       if (parallel_grouping) {
         const size_t total_rows = input.TotalRows();
-        const auto workers = std::min<size_t>(
-            {size_t{16},
-             QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-             (total_rows / 8192) + 1});
+        const auto workers = ParallelWorkerCount((total_rows / 8192) + 1);
         if (workers <= 1) {
           parallel_grouping = false;
         } else {
@@ -2352,11 +2360,14 @@ StatusOr<Relation> Project(TransactionContext& context,
           // Classification shared by every per-group accumulator construction
           // in the workers below; identical for all groups of one aggregate.
           const auto& parallel_shapes = group_shapes;
+          const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
           {
             std::vector<std::jthread> threads;
             threads.reserve(workers);
             for (size_t w = 0; w < workers; ++w) {
               threads.emplace_back([&, w] {
+                Transaction::ScopedThreadStatementDeadline deadline_guard(
+                    deadline_ns);
                 WorkerLocal& local = locals[w];
                 try {
                   // Positional, context-free accumulation only: TryEvaluate is
@@ -2365,6 +2376,14 @@ StatusOr<Relation> Project(TransactionContext& context,
                   std::vector<Value> key_values;
                   key_values.reserve(parallel_key_offsets.size());
                   auto process_row = [&](const Row& row) -> bool {
+                    if ((local.input_rows & 4095U) == 0) {
+                      if (const Status ts =
+                              Transaction::CheckThreadStatementTimeout();
+                          ts != Status::kSuccess) {
+                        local.error = ts;
+                        return false;
+                      }
+                    }
                     size_t group_index = 0;
                     if (single_int_key && !row[single_int_slot].IsNull() &&
                         row[single_int_slot].type == single_int_type &&

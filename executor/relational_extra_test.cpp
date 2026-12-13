@@ -14,6 +14,7 @@
 #include "common/test_util.hpp"
 #include "executor/batch_nested_loop_join.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/grouped_numeric_hash.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -22,6 +23,8 @@
 #include "executor/parallel_merge_join.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
 #include "page/row_position.hpp"
@@ -287,6 +290,70 @@ TEST(GroupedNumericHashExtraTest, RejectedBeginDisablesMatchesAndPush) {
   hash.Matches(probe, keys, [&](auto) { ++hits; });
   EXPECT_EQ(hits, 0U);
   EXPECT_NE(sink.push(0, 0, probe), Status::kSuccess);
+}
+
+TEST(AggregateAccumulatorExtraTest,
+     ApproxCountDistinctAndQuantilesStayBounded) {
+  const AggregateExpression distinct_expr(AggregationType::kApproxCountDistinct,
+                                          ColumnValueExp("v"), false);
+  const AggregateExpression quantiles_expr(AggregationType::kApproxQuantiles,
+                                           ColumnValueExp("v"), false);
+
+  relational_detail::AggregateAccumulator small_distinct(&distinct_expr);
+  for (int64_t i = 0; i < 50; ++i) {
+    ASSERT_EQ(small_distinct.Add(Value(i)), Status::kSuccess);
+    ASSERT_EQ(small_distinct.Add(Value(i)), Status::kSuccess);
+  }
+  ASSERT_EQ(small_distinct.Add(Value()), Status::kSuccess);
+  const StatusOr<Value> small_res = small_distinct.TryFinish();
+
+  ASSERT_TRUE(small_res.HasValue());
+  EXPECT_EQ(small_res.Value(), Value(int64_t{50}));
+
+  relational_detail::AggregateAccumulator large_distinct_a(&distinct_expr);
+  relational_detail::AggregateAccumulator large_distinct_b(&distinct_expr);
+  relational_detail::AggregateAccumulator large_quantiles_a(&quantiles_expr);
+  relational_detail::AggregateAccumulator large_quantiles_b(&quantiles_expr);
+  constexpr int64_t kHalf = 25000;
+  for (int64_t i = 0; i < kHalf; ++i) {
+    ASSERT_EQ(large_distinct_a.Add(Value(i)), Status::kSuccess);
+    ASSERT_EQ(large_distinct_b.Add(Value(i + kHalf)), Status::kSuccess);
+    relational_detail::AggregateInput qa;
+    qa.value = Value(i);
+    qa.trailing_values = {Value(int64_t{10})};
+    ASSERT_EQ(large_quantiles_a.Add(std::move(qa)), Status::kSuccess);
+    relational_detail::AggregateInput qb;
+    qb.value = Value(i + kHalf);
+    qb.trailing_values = {Value(int64_t{10})};
+    ASSERT_EQ(large_quantiles_b.Add(std::move(qb)), Status::kSuccess);
+  }
+  ASSERT_EQ(large_distinct_a.Merge(large_distinct_b), Status::kSuccess);
+  ASSERT_EQ(large_quantiles_a.Merge(large_quantiles_b), Status::kSuccess);
+  const size_t hll_bytes =
+      large_distinct_a.ApproxDistinctRetainedBytesForTest();
+  const size_t kll_items =
+      large_quantiles_a.ApproxQuantilesRetainedItemsForTest();
+  const StatusOr<Value> distinct_res = large_distinct_a.TryFinish();
+  const StatusOr<Value> quantiles_res = large_quantiles_a.TryFinish();
+
+  EXPECT_GT(hll_bytes, 0U);
+  EXPECT_LE(hll_bytes, size_t{32768});
+  ASSERT_TRUE(distinct_res.HasValue());
+  EXPECT_NEAR(static_cast<double>(distinct_res.Value().AsInt64()), 50000.0,
+              2500.0);
+
+  EXPECT_GT(kll_items, 0U);
+  EXPECT_LE(kll_items, size_t{4096});
+  ASSERT_TRUE(quantiles_res.HasValue());
+  ASSERT_TRUE(quantiles_res.Value().IsArray());
+  const std::vector<Value>& qs = quantiles_res.Value().ArrayElements();
+  ASSERT_EQ(qs.size(), 11U);
+  EXPECT_EQ(qs.front(), Value(int64_t{0}));
+  EXPECT_EQ(qs.back(), Value(int64_t{49999}));
+  for (size_t i = 1; i < qs.size(); ++i) {
+    EXPECT_LE(qs[i - 1].AsInt64(), qs[i].AsInt64());
+  }
+  EXPECT_NEAR(static_cast<double>(qs[5].AsInt64()), 25000.0, 1500.0);
 }
 
 }  // namespace

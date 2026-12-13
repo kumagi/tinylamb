@@ -25,10 +25,11 @@ struct WorkTableRowHash {
 };
 
 // Observability: tests read deltas to prove the recursive loop consults the
-// index (a linear scan would leave both counters still).
+// index (a linear scan would leave both counters still). Each counter occupies
+// its own cache line to prevent false sharing across concurrent queries.
 struct WorkTableIndexCounters {
-  std::atomic<uint64_t> inserts{0};
-  std::atomic<uint64_t> duplicates{0};
+  alignas(64) std::atomic<uint64_t> inserts{0};
+  alignas(64) std::atomic<uint64_t> duplicates{0};
 };
 WorkTableIndexCounters& WorkTableIndexStats();
 
@@ -47,14 +48,22 @@ WorkTableIndexCounters& WorkTableIndexStats();
 // is "which rows are new", and that is this structure.
 class WorkTableIndex {
  public:
-  // `count_stats` publishes every Insert to `WorkTableIndexStats()`.  The
+  // `count_stats` accumulates insert/duplicate counts locally and publishes
+  // them to `WorkTableIndexStats()` on FlushStats() / destruction (avoiding
+  // per-row global atomic contention across concurrent queries).  The
   // recursive loop turns it on so tests can prove the loop consults the index;
   // a top-level DISTINCT (same class, hot path) leaves it off.
   explicit WorkTableIndex(bool count_stats = false)
       : count_stats_(count_stats) {}
+  WorkTableIndex(const WorkTableIndex&) = delete;
+  WorkTableIndex& operator=(const WorkTableIndex&) = delete;
+  WorkTableIndex(WorkTableIndex&& other) noexcept;
+  WorkTableIndex& operator=(WorkTableIndex&& other) noexcept;
+  ~WorkTableIndex() noexcept;
 
   // Records `row`; returns true when the index did not already hold it.
   bool Insert(const Row& row);
+  void FlushStats() noexcept;
   [[nodiscard]] bool Contains(const Row& row) const;
   [[nodiscard]] size_t size() const { return rows_.size(); }
 
@@ -69,6 +78,8 @@ class WorkTableIndex {
 
  private:
   bool count_stats_{false};
+  uint64_t local_inserts_{0};
+  uint64_t local_duplicates_{0};
   std::unordered_set<Row, WorkTableRowHash, WorkTableRowEqual> rows_;
 };
 

@@ -233,7 +233,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
             publish_lstable_marker, fold_cache_key, scan_begin));
     if (columnar_tlcs_result) {
       phase("columnar-tlcs-agg",
-            QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+            ParallelWorkerCount(std::numeric_limits<size_t>::max()),
             columnar_tlcs_result->rows.size());
       return std::move(*columnar_tlcs_result);
     }
@@ -348,7 +348,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
               fold_cache_key, scan_begin));
       if (columnar_tlcs_result) {
         phase("columnar-tlcs-agg",
-              QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+              ParallelWorkerCount(std::numeric_limits<size_t>::max()),
               columnar_tlcs_result->rows.size());
         return std::move(*columnar_tlcs_result);
       }
@@ -425,7 +425,10 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
         }
         const int64_t lo = direct_lstable_store->column_min_int[fc];
         const int64_t hi = direct_lstable_store->column_max_int[fc];
-        if (lo > hi) {
+        if (lo > hi || lo >= 0 || hi <= 0) {
+          // Empty or monotonic same-sign columns have monotonic partial sums:
+          // no intermediate overflow can ever cancel later, so parallel
+          // checked folding matches serial row-order overflow semantics.
           continue;
         }
         const auto abs_u64 = [](int64_t v) -> uint64_t {
@@ -440,12 +443,19 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       }
       return true;
     };
+    const bool strict_serial_double = []() {
+      const char* env =
+          ::tinylamb::platform::GetEnv("TINYLAMB_STRICT_SERIAL_DOUBLE_AGG");
+      return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+             std::string_view(env) != "false";
+    }();
     if (plan.slim &&
-        (std::ranges::any_of(plan.slim_kinds,
-                             [](SlimAggKind k) {
-                               return k == SlimAggKind::kSumDouble ||
-                                      k == SlimAggKind::kAvgDouble;
-                             }) ||
+        ((strict_serial_double &&
+          std::ranges::any_of(plan.slim_kinds,
+                              [](SlimAggKind k) {
+                                return k == SlimAggKind::kSumDouble ||
+                                       k == SlimAggKind::kAvgDouble;
+                              })) ||
          (std::ranges::any_of(
               plan.slim_kinds,
               [](SlimAggKind k) { return k == SlimAggKind::kSumInt64; }) &&
@@ -500,7 +510,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
             fold_cache_key, scan_begin));
     if (columnar_tlcs_result) {
       phase("columnar-tlcs-agg",
-            QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+            ParallelWorkerCount(std::numeric_limits<size_t>::max()),
             columnar_tlcs_result->rows.size());
       return std::move(*columnar_tlcs_result);
     }
@@ -1399,10 +1409,9 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       use_direct_lstable
           ? std::max<size_t>(1, direct_lstable_store->blocks.size())
           : morsels.size();
-  auto worker_count = std::min<size_t>(
-      {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-       cached_relation != nullptr ? size_t{16} : effective_morsels,
-       size_t{16}});
+  auto worker_count = ParallelWorkerCount(
+      cached_relation != nullptr ? std::numeric_limits<size_t>::max()
+                                 : effective_morsels);
   if (worker_count < 2) {
     worker_count = 1;
   }

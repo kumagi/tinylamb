@@ -96,9 +96,11 @@ Relation::Relation(Relation&& other) noexcept
       uniform_cell_types(other.uniform_cell_types),
       runtime_(other.runtime_),
       spill_error_(std::move(other.spill_error_)),
-      pending_charge_(other.pending_charge_) {
+      pending_charge_(other.pending_charge_),
+      local_spills_(other.local_spills_) {
   other.charged_bytes_ = 0;
   other.pending_charge_ = 0;
+  other.local_spills_ = 0;
   other.hash_joins = 0;
   other.hybrid_hash_joins = 0;
   other.in_memory_hash_joins = 0;
@@ -125,8 +127,10 @@ Relation& Relation::operator=(Relation&& other) noexcept {
     using_columns = std::move(other.using_columns);
     charged_bytes_ = other.charged_bytes_;
     pending_charge_ = other.pending_charge_;
+    local_spills_ = other.local_spills_;
     other.charged_bytes_ = 0;
     other.pending_charge_ = 0;
+    other.local_spills_ = 0;
     hash_joins = other.hash_joins;
     hybrid_hash_joins = other.hybrid_hash_joins;
     in_memory_hash_joins = other.in_memory_hash_joins;
@@ -164,12 +168,17 @@ void Relation::FreezeSharedRows() {
   columnar.reset();
   FlushPendingCharge();
   const size_t bytes = charged_bytes_;
-  std::vector<Row> moved_rows = std::move(rows);
+  // Allocate the SharedRowBuffer before clearing charged_bytes_ so a bad_alloc
+  // leaves rows and charged_bytes_ intact for ~Relation() to release. Allocate
+  // as non-const SharedRowBuffer (exposed as shared_ptr<const SharedRowBuffer>)
+  // so sole-owner detach in EnsureRowsMaterializedChecked() can legally move
+  // rows out in O(1) without copying or double-charging.
+  auto created = std::make_shared<SharedRowBuffer>(std::vector<Row>{}, bytes);
+  created->rows = std::move(rows);
   rows.clear();
   charged_bytes_ = 0;
   pending_charge_ = 0;
-  shared_rows =
-      std::make_shared<const SharedRowBuffer>(std::move(moved_rows), bytes);
+  shared_rows = std::move(created);
 }
 
 void Relation::SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
@@ -212,6 +221,16 @@ Status Relation::EnsureRowsMaterializedChecked() {
   if (HasSharedRowsOnly()) {
     auto buf = std::move(shared_rows);
     const bool was_uniform = uniform_cell_types;
+    if (buf.use_count() == 1) {
+      // Sole owner: transfer rows and their QueryMemoryBudget reservation back
+      // in O(1) without deep-copying or double-charging the budget.
+      auto* mutable_buf = const_cast<SharedRowBuffer*>(buf.get());
+      rows = std::move(mutable_buf->rows);
+      charged_bytes_ += std::exchange(mutable_buf->reserved_bytes, 0);
+      peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
+      uniform_cell_types = was_uniform;
+      return spill_error_;
+    }
     rows.reserve(buf->rows.size());
     for (const Row& row : buf->rows) {
       AddRow(row);
@@ -430,6 +449,7 @@ void Relation::EnsureSpill() {
     }
     return;
   }
+  ++local_spills_;
   NoteRelationSpill(runtime_);
   spill = std::make_shared<SpillFile>();
   for (const Row& row : rows) {
@@ -1001,11 +1021,7 @@ StatusOr<Relation> MaterializeRelation(const Relation& source) {
              !source.rows.empty()) {
     const size_t workers = ParallelWorkerCount(source.rows.size() / 4096);
     if (workers > 1) {
-      std::vector<ExecutionRuntime> runtimes(workers);
       std::vector<Relation> shards(workers);
-      for (size_t w = 0; w < workers; ++w) {
-        shards[w].set_runtime(&runtimes[w]);
-      }
       copied = RunParallelTasks(workers, [&](size_t w) {
         const size_t begin = source.rows.size() * w / workers;
         const size_t end = source.rows.size() * (w + 1) / workers;
@@ -1018,9 +1034,9 @@ StatusOr<Relation> MaterializeRelation(const Relation& source) {
         }
       });
       if (copied == Status::kSuccess) {
-        for (size_t w = 0; w < workers; ++w) {
-          if (out.runtime() != nullptr) {
-            out.runtime()->relation_spills += runtimes[w].relation_spills;
+        if (out.runtime() != nullptr) {
+          for (size_t w = 0; w < workers; ++w) {
+            out.runtime()->relation_spills += shards[w].LocalSpills();
           }
         }
         const Status merged = Relation::MergeShardsInto(shards, &out);

@@ -568,9 +568,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         probe_side.InMemoryRows().size() >= kParallelProbeMinLeftRows;
     const size_t probe_workers =
         can_parallelize
-            ? std::min<size_t>(
-                  kParallelProbeMaxWorkers,
-                  QueryParallelWorkerLimit(std::thread::hardware_concurrency()))
+            ? ParallelWorkerCount(std::numeric_limits<size_t>::max())
             : 1;
     std::shared_ptr<QueryMemoryCharge> matched_charge;
     if (can_parallelize && want_build_nulls) {

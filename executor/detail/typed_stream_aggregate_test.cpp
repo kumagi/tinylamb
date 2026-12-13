@@ -751,44 +751,34 @@ TEST_F(ResidentAggregateTest, BoundedGroupsKeepDenseAndSparseArithmeticTotals) {
   };
   const std::array measures{
       Measure{.expr = nullptr, .is_double = false, .value = nullptr},
+      Measure{.expr = b, .is_double = false, .value = [](const Row& r) {
+                return static_cast<double>(r[3].AsInt64());
+              }},
       Measure{
-          .expr = b,
-          .is_double = false,
-          .value =
-              [](const Row& r) { return static_cast<double>(r[3].AsInt64()); }},
-      Measure{.expr = mul(key, b),
-              .is_double = false,
-              .value =
-                  [](const Row& r) {
-                    return static_cast<double>(r[2].AsInt64() * r[3].AsInt64());
-                  }},
+          .expr = mul(key, b), .is_double = false, .value = [](const Row& r) {
+            return static_cast<double>(r[2].AsInt64() * r[3].AsInt64());
+          }},
       Measure{.expr = BinaryExpressionExp(mul(key, b), Op::kAdd, b),
               .is_double = false,
-              .value =
-                  [](const Row& r) {
-                    return static_cast<double>((r[2].AsInt64() + 1) *
-                                               r[3].AsInt64());
-                  }},
+              .value = [](const Row& r) {
+                return static_cast<double>((r[2].AsInt64() + 1) *
+                                           r[3].AsInt64());
+              }},
       Measure{.expr = FunctionCallExp("byte_length", {ColumnValueExp("tag")}),
               .is_double = false,
-              .value =
-                  [](const Row& r) {
-                    return static_cast<double>(r[7].AsStringView().size());
-                  }},
-      Measure{.expr = raw,
-              .is_double = true,
-              .value = [](const Row& r) { return r[8].AsDouble(); }},
+              .value = [](const Row& r) {
+                return static_cast<double>(r[7].AsStringView().size());
+              }},
+      Measure{.expr = raw, .is_double = true, .value = [](const Row& r) {
+                return r[8].AsDouble();
+              }},
       Measure{
-          .expr = mul(raw, y),
-          .is_double = true,
-          .value =
-              [](const Row& r) { return r[8].AsDouble() * r[5].AsDouble(); }},
-      Measure{.expr = discounted,
-              .is_double = true,
-              .value =
-                  [](const Row& r) {
-                    return r[4].AsDouble() * (1.0 - r[5].AsDouble());
-                  }},
+          .expr = mul(raw, y), .is_double = true, .value = [](const Row& r) {
+            return r[8].AsDouble() * r[5].AsDouble();
+          }},
+      Measure{.expr = discounted, .is_double = true, .value = [](const Row& r) {
+                return r[4].AsDouble() * (1.0 - r[5].AsDouble());
+              }},
       Measure{.expr = mul(discounted, BinaryExpressionExp(one, Op::kAdd, z)),
               .is_double = true,
               .value = [](const Row& r) {
@@ -825,11 +815,10 @@ TEST_F(ResidentAggregateTest, BoundedGroupsKeepDenseAndSparseArithmeticTotals) {
                  .matches = [](const Row& r) { return r[0].AsInt64() < 69; }},
       FilterCase{.predicates = {compare_id(Op::kGreaterThanEquals, 37),
                                 compare_id(Op::kLessThan, 69)},
-                 .matches =
-                     [](const Row& r) {
-                       const auto n = r[0].AsInt64();
-                       return n >= 37 && n < 69;
-                     }},
+                 .matches = [](const Row& r) {
+                   const auto n = r[0].AsInt64();
+                   return n >= 37 && n < 69;
+                 }},
       FilterCase{
           .predicates = {BinaryExpressionExp(ColumnValueExp("tag"), Op::kEquals,
                                              ConstantValueExp(Value("north")))},
@@ -1031,9 +1020,9 @@ TEST_F(ResidentAggregateTest, DistinctTextAndConditionalTotalsShareGroupState) {
   };
   const std::array cases{
       FilterCase{.predicates = {}, .matches = [](const Row&) { return true; }},
-      FilterCase{
-          .predicates = {filter},
-          .matches = [](const Row& r) { return r[0].AsInt64() % 3 == 1; }},
+      FilterCase{.predicates = {filter}, .matches = [](const Row& r) {
+                   return r[0].AsInt64() % 3 == 1;
+                 }},
       FilterCase{.predicates = {double_in}, .matches = [](const Row& r) {
                    return r[8].AsDouble() == 0.125 || r[8].AsDouble() == 0.625;
                  }}};
@@ -3932,6 +3921,129 @@ TEST(TypedStreamAggregateTest, ScalarInRangeSynopsisMatchesCanonicalFold) {
     ASSERT_EQ(compact_ctx.txn_.PreCommit(), Status::kSuccess);
   }
   verify_all();
+  db->DeleteAll();
+}
+
+TEST(TypedStreamAggregateTest,
+     ParallelDoubleSumAndAvgMatchCanonicalUnderMultiWorker) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "execute_query unavailable";
+  }
+  const std::string prefix = "tsagg_par_dbl_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("dbl_t", {Column("g", ValueType::kInt64),
+                                Column("v", ValueType::kDouble)});
+  constexpr int64_t kRows = 65536;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(ctx, schema).GetStatus(), Status::kSuccess);
+    Table table = db->GetTable(ctx, "dbl_t").MoveValue();
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t g = i % 32;
+      const double v = static_cast<double>((i % 997) - 400) * 0.125 + 1e-4;
+      ASSERT_TRUE(table.Insert(ctx.txn_, Row({Value(g), Value(v)})).HasValue());
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  SqlEngine engine(*db);
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  const std::atomic<size_t> one_active{1};
+  ScopedQueryParallelismBudget multi_worker(&one_active, 4);
+  Status status = Status::kSuccess;
+
+  const std::vector<Row> par_scalar_1 = RunGroupedQuery(
+      &engine, &ctx, "SELECT SUM(v), AVG(v) FROM dbl_t", &status);
+  ASSERT_EQ(status, Status::kSuccess);
+  const std::vector<Row> par_scalar_2 = RunGroupedQuery(
+      &engine, &ctx, "SELECT SUM(v), AVG(v) FROM dbl_t", &status);
+  ASSERT_EQ(status, Status::kSuccess);
+
+  ScopedEnvVar strict_serial("TINYLAMB_STRICT_SERIAL_DOUBLE_AGG", "1");
+  const std::vector<Row> strict_scalar = RunGroupedQuery(
+      &engine, &ctx, "SELECT SUM(v), AVG(v) FROM dbl_t", &status);
+  strict_serial.Set(nullptr);
+  ASSERT_EQ(status, Status::kSuccess);
+
+  ScopedEnvVar disable_typed("TINYLAMB_DISABLE_TYPED_AGG", "1");
+  const std::vector<Row> canon_scalar = RunGroupedQuery(
+      &engine, &ctx, "SELECT SUM(v), AVG(v) FROM dbl_t", &status);
+  disable_typed.Set(nullptr);
+  ASSERT_EQ(status, Status::kSuccess);
+
+  ASSERT_EQ(par_scalar_1.size(), 1U);
+  ASSERT_EQ(par_scalar_2.size(), 1U);
+  ASSERT_EQ(strict_scalar.size(), 1U);
+  ASSERT_EQ(canon_scalar.size(), 1U);
+  EXPECT_EQ(par_scalar_1[0][0].value.double_value,
+            par_scalar_2[0][0].value.double_value);
+  EXPECT_EQ(par_scalar_1[0][1].value.double_value,
+            par_scalar_2[0][1].value.double_value);
+  EXPECT_NEAR(par_scalar_1[0][0].value.double_value,
+              canon_scalar[0][0].value.double_value, 1e-6);
+  EXPECT_NEAR(par_scalar_1[0][1].value.double_value,
+              canon_scalar[0][1].value.double_value, 1e-9);
+  EXPECT_NEAR(strict_scalar[0][0].value.double_value,
+              canon_scalar[0][0].value.double_value, 1e-6);
+
+  const std::vector<Row> par_grouped = RunGroupedQuery(
+      &engine, &ctx,
+      "SELECT g, SUM(v), AVG(v) FROM dbl_t GROUP BY g ORDER BY g", &status);
+  ASSERT_EQ(status, Status::kSuccess);
+  ScopedEnvVar disable_typed_grp("TINYLAMB_DISABLE_TYPED_AGG", "1");
+  const std::vector<Row> canon_grouped = RunGroupedQuery(
+      &engine, &ctx,
+      "SELECT g, SUM(v), AVG(v) FROM dbl_t GROUP BY g ORDER BY g", &status);
+  disable_typed_grp.Set(nullptr);
+  ASSERT_EQ(status, Status::kSuccess);
+
+  ASSERT_EQ(par_grouped.size(), 32U);
+  ASSERT_EQ(canon_grouped.size(), 32U);
+  for (size_t i = 0; i < 32U; ++i) {
+    EXPECT_EQ(par_grouped[i][0], canon_grouped[i][0]);
+    EXPECT_NEAR(par_grouped[i][1].value.double_value,
+                canon_grouped[i][1].value.double_value, 1e-6);
+    EXPECT_NEAR(par_grouped[i][2].value.double_value,
+                canon_grouped[i][2].value.double_value, 1e-9);
+  }
+  db->DeleteAll();
+}
+
+TEST(TypedStreamAggregateTest, HugeOffsetWithSmallLimitDoesNotWrapUnsigned) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "execute_query unavailable";
+  }
+  const std::string prefix = "tsagg_agg09_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("t_off", {Column("k", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(ctx, schema).GetStatus(), Status::kSuccess);
+    Table table = db->GetTable(ctx, "t_off").MoveValue();
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_TRUE(
+          table.Insert(ctx.txn_, Row({Value(i % 20), Value(i)})).HasValue());
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(ctx, "t_off"), Status::kSuccess);
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  SqlEngine engine(*db);
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  Status status = Status::kSuccess;
+  const std::vector<Row> rows = RunGroupedQuery(
+      &engine, &ctx,
+      "SELECT k, SUM(v) AS s FROM t_off GROUP BY k ORDER BY s DESC "
+      "LIMIT 5 OFFSET 9223372036854775807",
+      &status);
+
+  ASSERT_EQ(status, Status::kSuccess);
+  EXPECT_TRUE(rows.empty());
   db->DeleteAll();
 }
 

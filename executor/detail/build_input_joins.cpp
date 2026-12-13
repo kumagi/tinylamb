@@ -1246,11 +1246,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
   const bool fact_is_columnar = relations[fact].HasColumnarOnly();
   const size_t total = relations[fact].TotalRows();
   const size_t workers =
-      total < 16384
-          ? 1
-          : std::min<size_t>({8, (total / 16384) + 1,
-                              QueryParallelWorkerLimit(
-                                  std::thread::hardware_concurrency())});
+      total < 16384 ? 1 : ParallelWorkerCount((total / 16384) + 1);
   if (fact_is_columnar) {
     for (const ColumnarChunk& fc : relations[fact].columnar->chunks) {
       if (fc.rows == 0) {

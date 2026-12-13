@@ -162,6 +162,7 @@ struct Relation {
   void ResetContents();
   void set_runtime(ExecutionRuntime* runtime) { runtime_ = runtime; }
   [[nodiscard]] ExecutionRuntime* runtime() const { return runtime_; }
+  [[nodiscard]] size_t LocalSpills() const noexcept { return local_spills_; }
   // Sticky first-error for spill-write failures on the void AddRow() path
   // (the degraded in-memory fallback and the dropped-row branch).  Callers
   // with an error channel can surface the truncation instead of reporting
@@ -467,6 +468,7 @@ struct Relation {
   // charged_bytes_ = total estimate owned by this Relation; pending_charge_
   // is the not-yet-applied suffix of it.
   size_t pending_charge_{0};
+  size_t local_spills_{0};
 };
 
 struct ColumnTypeTracker {

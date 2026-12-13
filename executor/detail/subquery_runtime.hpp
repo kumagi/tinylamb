@@ -608,7 +608,7 @@ struct BaseRelationArena {
       const VarcharRun& src = run.varchars[v];
       const size_t dst_bytes = dst.bytes.size();
       dst.bytes.insert(dst.bytes.end(), src.bytes.begin(), src.bytes.end());
-      dst.ends.reserve(dst.ends.size() + src.ends.size());
+      ReserveGeometric(dst.ends, src.ends.size());
       for (const size_t end : src.ends) {
         dst.AppendEnd(dst_bytes, end);
       }

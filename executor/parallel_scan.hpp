@@ -8,6 +8,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/parallel_work.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "table/full_scan_iterator.hpp"
@@ -40,7 +42,8 @@ class ParallelScan final : public ExecutorBase {
   // The query owns the transaction and table handles for the lifetime of
   // this executor. Its destructor stops workers before releasing the lease.
   ParallelScan(Transaction& txn, const Table& table,
-               size_t worker_count = std::thread::hardware_concurrency(),
+               size_t worker_count =
+                   ParallelWorkerCount(std::numeric_limits<size_t>::max()),
                size_t pages_per_morsel = 8,
                std::optional<std::vector<slot_t>> projection = std::nullopt,
                std::vector<IntegerPeekCompare> peek_compares = {},
@@ -219,6 +222,7 @@ class ParallelScan final : public ExecutorBase {
   std::mutex mutex_;
   std::condition_variable ready_cv_;
   std::condition_variable space_cv_;
+  size_t space_waiters_{0};
   bool started_{false};
   bool typed_folded_{false};
   std::atomic<bool> cancelled_{false};

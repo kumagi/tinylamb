@@ -331,7 +331,7 @@ void AppendLSTableSubstringSlice(const LSTableColumnBlock& blk_col,
   if (!dst->is_uniform || dst->type != ValueType::kVarChar ||
       dst->is_interval) {
     dst->DemoteToFallback(prev_rows);
-    dst->fallback.reserve(dst->fallback.size() + count);
+    ReserveGeometric(dst->fallback, count);
     for (size_t i = 0; i < count; ++i) {
       const uint32_t r =
           sel != nullptr ? sel[i] : static_cast<uint32_t>(src_offset + i);
@@ -637,7 +637,7 @@ void AppendLSTableColumnSlice(const LSTableColumnBlock& blk_col,
       dst->is_unsigned != blk_col.is_unsigned || dst->is_interval ||
       double_missing_cells || non_flat_type) {
     dst->DemoteToFallback(prev_rows);
-    dst->fallback.reserve(dst->fallback.size() + count);
+    ReserveGeometric(dst->fallback, count);
     if (sel == nullptr) {
       for (size_t i = 0; i < count; ++i) {
         dst->fallback.push_back(ReadLSTableCellValue(
@@ -1769,7 +1769,7 @@ bool TryParallelTableScan(
       if (!str_preds.empty() || !dbl_preds.empty() || !int_preds.empty()) {
         const auto pax_t0 = std::chrono::steady_clock::now();
         const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
-            ParallelWorkerCount(std::thread::hardware_concurrency())));
+            ParallelWorkerCount(std::numeric_limits<size_t>::max())));
 
         // Prefer zero-copy direct execution on `.tlcs` mmap `pax_native_bytes`
         // or in-memory `pax_native` blocks without rebuilding a `PaxChunk`.
@@ -1843,15 +1843,33 @@ bool TryParallelTableScan(
             };
             filtered_opt = PaxCompressedJit::FilterRowIndicesNativeGrid(
                 grid, int_preds, dbl_preds, str_preds, threads);
+            if (filtered_opt && !filtered_opt->status.ok()) {
+              if (error != nullptr) {
+                *error = filtered_opt->status;
+              }
+              return true;
+            }
           }
         }
         if (!filtered_opt) {
           if (auto pax = lstable_store->TryGetCachedFullPaxChunk()) {
             filtered_opt = PaxCompressedJit::FilterRowIndices(
                 *pax, int_preds, dbl_preds, str_preds, threads);
+            if (filtered_opt && !filtered_opt->status.ok()) {
+              if (error != nullptr) {
+                *error = filtered_opt->status;
+              }
+              return true;
+            }
           }
         }
         if (filtered_opt) {
+          if (!filtered_opt->status.ok()) {
+            if (error != nullptr) {
+              *error = filtered_opt->status;
+            }
+            return true;
+          }
           const auto& filtered = *filtered_opt;
           const auto pax_t1 = std::chrono::steady_clock::now();
           const size_t nsurv = filtered.row_indices.size();
@@ -2401,11 +2419,8 @@ bool TryParallelTableScan(
     } else {
       const size_t lstable_row_workers =
           std::max<size_t>(2, lstable_store->total_rows / 4096);
-      workers = std::min<size_t>(
-          {kMaxParallelScanWorkers,
-           QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-           block_morsels, lstable_row_workers});
-      workers = std::max<size_t>(1, workers);
+      workers = ParallelWorkerCount(std::min<size_t>(
+          {kMaxParallelScanWorkers, block_morsels, lstable_row_workers}));
     }
   } else {
     if (!prefer_direct_tlcs_stream && row_workers <= 1) {
@@ -2572,11 +2587,8 @@ bool TryParallelTableScan(
         }
       }
     }
-    constexpr size_t kMaxPageScanWorkers = 16;
-    workers = std::min<size_t>(
-        {kMaxPageScanWorkers,
-         QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-         std::max<size_t>(1, morsels.size()), row_workers});
+    workers = ParallelWorkerCount(
+        std::min<size_t>(std::max<size_t>(1, morsels.size()), row_workers));
     if (!prefer_direct_tlcs_stream && !zm_pruned &&
         (workers <= 1 || morsels.size() < 8)) {
       return false;
@@ -5754,7 +5766,7 @@ bool TryParallelTableScan(
                   }
                 } else if (dst.type == ValueType::kVarChar) {
                   ChunkStringArena* arena = dst.EnsureLocalArena();
-                  dst.strings.reserve(dst.strings.size() + emit_n);
+                  ReserveGeometric(dst.strings, emit_n);
                   if (src_dense) {
                     for (uint32_t r = 0; r < emit_n; ++r) {
                       dst.strings.push_back(arena->Store(src.VarcharAt(r)));

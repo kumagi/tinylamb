@@ -2358,7 +2358,7 @@ Status HashJoin::BuildShards() {
       worker_count_ > 1 && rows.size() >= kParallelBuildMinRows;
   uint32_t bits = 0;
   if (parallel_build) {
-    const size_t want = std::min(worker_count_, size_t{8});
+    const size_t want = std::min(worker_count_, size_t{64});
     while ((size_t{1} << bits) < want) {
       ++bits;
     }

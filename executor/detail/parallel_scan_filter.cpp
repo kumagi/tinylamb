@@ -595,10 +595,8 @@ bool TryFilterColumnarTable(TransactionContext& context,
   const size_t nchunks = input.chunks.size();
   const size_t max_workers =
       (!parallel_disabled && input.total_rows >= 16384 && nchunks >= 2)
-          ? std::min<size_t>(
-                {size_t{16},
-                 QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                 nchunks, std::max<size_t>(1, input.total_rows / 4096)})
+          ? ParallelWorkerCount(std::min<size_t>(
+                nchunks, std::max<size_t>(1, input.total_rows / 4096)))
           : 1;
   const size_t workers = std::max<size_t>(1, max_workers);
 
@@ -2157,7 +2155,6 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
                            Relation* result, Status* error,
                            Relation* movable_source) {
   constexpr size_t kMinParallelFilterRows = 16384;
-  constexpr size_t kMaxParallelFilterWorkers = 16;
   static const bool parallel_filter_disabled =
       ::tinylamb::platform::GetEnv(
           "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER") != nullptr;
@@ -2185,10 +2182,7 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
   if (!programs.complete) {
     return false;
   }
-  const size_t workers =
-      std::min({kMaxParallelFilterWorkers,
-                QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                src_rows.size() / 4096});
+  const size_t workers = ParallelWorkerCount(src_rows.size() / 4096);
   if (workers <= 1) {
     return false;
   }

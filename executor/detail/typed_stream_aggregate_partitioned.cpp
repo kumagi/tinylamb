@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -929,13 +930,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
       req.table_schema, req.preds, req.key_specs, req.agg_specs);
   const size_t ncols = req.table_schema.ColumnCount();
   ASSIGN_OR_RETURN(bool, parallel_aggs_ok, CanFoldAggsInParallelReq(req));
-  const size_t workers =
-      !parallel_aggs_ok
-          ? size_t{1}
-          : std::max<size_t>(
-                1, std::min<size_t>({QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     req.candidate_blocks.size(), size_t{16}}));
+  const size_t workers = !parallel_aggs_ok
+                             ? size_t{1}
+                             : ParallelWorkerCount(req.candidate_blocks.size());
 
   if (use_pair_sharded) {
     // Pass 1 collects non-distinct aggs into compact per-worker
@@ -2303,13 +2300,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
       req.table_schema, req.preds, km.phys_specs, req.agg_specs);
   const size_t ncols = req.table_schema.ColumnCount();
   ASSIGN_OR_RETURN(bool, parallel_aggs_ok, CanFoldAggsInParallelReq(req));
-  const size_t workers =
-      !parallel_aggs_ok
-          ? size_t{1}
-          : std::max<size_t>(
-                1, std::min<size_t>({QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     req.candidate_blocks.size(), size_t{16}}));
+  const size_t workers = !parallel_aggs_ok
+                             ? size_t{1}
+                             : ParallelWorkerCount(req.candidate_blocks.size());
 
   const bool only_count_star =
       (naggs == 1 && req.agg_specs[0].kind == ColAggKind::kCountStar);
@@ -3376,13 +3369,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
       req.table_schema, req.preds, km.phys_specs, req.agg_specs);
   const size_t ncols = req.table_schema.ColumnCount();
   ASSIGN_OR_RETURN(bool, parallel_aggs_ok, CanFoldAggsInParallelReq(req));
-  const size_t workers =
-      !parallel_aggs_ok
-          ? size_t{1}
-          : std::max<size_t>(
-                1, std::min<size_t>({QueryParallelWorkerLimit(
-                                         std::thread::hardware_concurrency()),
-                                     req.candidate_blocks.size(), size_t{16}}));
+  const size_t workers = !parallel_aggs_ok
+                             ? size_t{1}
+                             : ParallelWorkerCount(req.candidate_blocks.size());
   const size_t num_shards =
       req.candidate_blocks.size() <= 16
           ? 16
@@ -4417,12 +4406,18 @@ bool CanFoldAggsInParallel(
     const PartitionedColumnarAggRequest& req,
     const std::vector<std::shared_ptr<const TlcsFile::DirGroup>>& dir_groups) {
   const uint32_t dg_size = req.tlcs->DirGroupSize();
+  const auto int64_max_128 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  const auto int64_min_128 =
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
   for (const ColAggSpec& spec : req.agg_specs) {
     if (spec.kind != ColAggKind::kSumInt64) {
       continue;
     }
     platform::Int128 max_pos_sum = 0;
     platform::Int128 min_neg_sum = 0;
+    bool has_positive = false;
+    bool has_negative = false;
     for (const uint32_t bidx : req.candidate_blocks) {
       const auto& blk = dir_groups[bidx / dg_size]->blocks[bidx % dg_size];
       if (spec.full_col >= blk.columns.size()) {
@@ -4437,20 +4432,23 @@ bool CanFoldAggsInParallel(
         return false;
       }
       if (meta.max_int > 0) {
+        has_positive = true;
         max_pos_sum += static_cast<platform::Int128>(meta.max_int) *
                        static_cast<platform::Int128>(blk.row_count);
-        if (max_pos_sum > static_cast<platform::Int128>(
-                              std::numeric_limits<int64_t>::max())) {
-          return false;
-        }
       }
       if (meta.min_int < 0) {
+        has_negative = true;
         min_neg_sum += static_cast<platform::Int128>(meta.min_int) *
                        static_cast<platform::Int128>(blk.row_count);
-        if (min_neg_sum < static_cast<platform::Int128>(
-                              std::numeric_limits<int64_t>::min())) {
-          return false;
-        }
+      }
+      // Monotonic same-sign sums (all >= 0 or all <= 0) can never experience an
+      // intermediate overflow that later cancels out, so parallel checked
+      // folding has identical overflow semantics to serial row-order folding.
+      // Only mixed-sign inputs whose positive or negative envelope exceeds
+      // int64_t bounds need serial folding.
+      if (has_positive && has_negative &&
+          (max_pos_sum > int64_max_128 || min_neg_sum < int64_min_128)) {
+        return false;
       }
     }
   }
@@ -4834,26 +4832,56 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
     uint32_t epoch{0};
     std::vector<CompactEpochSlot> slots;
   };
-  static constexpr size_t kMaxEpochPool = 16;
-  static std::mutex epoch_pool_mu;
-  static std::array<std::unique_ptr<CompactEpochBuffer>, kMaxEpochPool>
-      epoch_pool;
-  static size_t epoch_pool_size = 0;
+  constexpr size_t kMaxCompactEpochCached = 64;
+  constexpr size_t kMaxCompactEpochPoolBytes = size_t{64} << 20;
+  struct CompactEpochBufferPool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<CompactEpochBuffer>> buffers;
+    ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
+    ScopedReclaimHook reclaim_hook;
+
+    static size_t BufferBytes(const CompactEpochBuffer& buf) noexcept {
+      return buf.slots.capacity() * sizeof(CompactEpochSlot);
+    }
+
+    CompactEpochBufferPool()
+        : reclaim_hook(ReclaimStage::kColumnar,
+                       [this](size_t target_bytes) -> size_t {
+                         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+                         if (!lk.owns_lock() || buffers.empty()) {
+                           return 0;
+                         }
+                         size_t freed = 0;
+                         while (!buffers.empty() &&
+                                (target_bytes == 0 || freed < target_bytes)) {
+                           const size_t b = BufferBytes(*buffers.back());
+                           buffers.pop_back();
+                           if (b > 0) {
+                             charge.Release(std::min(b, charge.Bytes()));
+                             freed += b;
+                           }
+                         }
+                         if (buffers.empty()) {
+                           charge.ReleaseAll();
+                         }
+                         return freed;
+                       }) {}
+  };
+  static auto* const epoch_pool = new CompactEpochBufferPool();
 
   const size_t bytes_per_worker =
       use_compact_epoch
           ? total_slots * sizeof(CompactEpochSlot)
           : total_slots * (sizeof(uint8_t) + naggs * sizeof(RuntimeAggState));
   const bool parallel_ok = CanFoldAggsInParallel(req, dir_groups);
-  const size_t max_hw =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
+  const size_t max_hw = ParallelWorkerCount(std::numeric_limits<size_t>::max());
   const size_t mem_capped_workers = std::max<size_t>(
       1, (size_t{32} << 20) / std::max<size_t>(1, bytes_per_worker));
   const size_t workers_used =
       parallel_ok
           ? std::max<size_t>(
                 1, std::min<size_t>({max_hw, req.candidate_blocks.size(),
-                                     mem_capped_workers, size_t{16}}))
+                                     mem_capped_workers}))
           : 1;
 
   struct alignas(64) TwoKeyWorkerState {
@@ -4880,19 +4908,37 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
       if (states_ptr == nullptr) {
         return;
       }
-      std::scoped_lock lock(epoch_pool_mu);
+      std::scoped_lock lock(epoch_pool->mu);
       for (auto& st : *states_ptr) {
-        if (st.epoch_buf && epoch_pool_size < kMaxEpochPool) {
-          epoch_pool[epoch_pool_size++] = std::move(st.epoch_buf);
+        if (!st.epoch_buf ||
+            epoch_pool->buffers.size() >= kMaxCompactEpochCached) {
+          continue;
+        }
+        const size_t b = CompactEpochBufferPool::BufferBytes(*st.epoch_buf);
+        if (epoch_pool->charge.Bytes() + b > kMaxCompactEpochPoolBytes) {
+          continue;
+        }
+        if (b == 0 || epoch_pool->charge.TryAdd(b)) {
+          epoch_pool->buffers.push_back(std::move(st.epoch_buf));
         }
       }
     }
   } epoch_return_guard{use_compact_epoch ? &states : nullptr};
   if (use_compact_epoch) {
-    std::scoped_lock lock(epoch_pool_mu);
+    std::scoped_lock lock(epoch_pool->mu);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (epoch_pool_size > 0) {
-        states[w].epoch_buf = std::move(epoch_pool[--epoch_pool_size]);
+      if (!epoch_pool->buffers.empty()) {
+        std::unique_ptr<CompactEpochBuffer> buf =
+            std::move(epoch_pool->buffers.back());
+        epoch_pool->buffers.pop_back();
+        const size_t b = CompactEpochBufferPool::BufferBytes(*buf);
+        if (b > 0) {
+          epoch_pool->charge.Release(std::min(b, epoch_pool->charge.Bytes()));
+        }
+        if (epoch_pool->buffers.empty()) {
+          epoch_pool->charge.ReleaseAll();
+        }
+        states[w].epoch_buf = std::move(buf);
       } else {
         states[w].epoch_buf = std::make_unique<CompactEpochBuffer>();
       }
@@ -5204,9 +5250,8 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
   const PartOrderKind fast_order_kind =
       ClassifyPartOrderKind(req.order_bindings, req.key_specs, req.agg_specs);
   const size_t emit_shards =
-      (active_workers.empty() || total_slots < 2048 || max_hw <= 1)
-          ? 1
-          : std::min<size_t>(max_hw, 16);
+      (active_workers.empty() || total_slots < 2048 || max_hw <= 1) ? 1
+                                                                    : max_hw;
   std::vector<std::vector<SurvivorGroupRow>> shard_survivors(emit_shards);
   std::vector<std::unique_ptr<QueryMemoryCharge>> surv_charges(emit_shards);
   std::vector<Status> emit_status(emit_shards, Status::kSuccess);
@@ -5393,13 +5438,11 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
     dir_groups[g] = std::move(grp);
   }
   const bool parallel_ok = CanFoldAggsInParallel(req, dir_groups);
-  const size_t max_hw =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
+  const size_t max_hw = ParallelWorkerCount(std::numeric_limits<size_t>::max());
   const size_t workers_used =
       parallel_ok
           ? std::max<size_t>(
-                1, std::min<size_t>(
-                       {max_hw, req.candidate_blocks.size(), size_t{16}}))
+                1, std::min<size_t>(max_hw, req.candidate_blocks.size()))
           : 1;
 
   struct WorkerState {
@@ -5693,9 +5736,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
         merge_begin, "single-varchar-local-dict", &surv_charges);
   }
 
-  size_t merge_shards = std::bit_floor(
-      std::min<size_t>({workers_used, size_t{16},
-                        std::max<size_t>(1, total_worker_groups / 256 + 1)}));
+  size_t merge_shards = std::bit_floor(std::min<size_t>(
+      workers_used, std::max<size_t>(1, total_worker_groups / 256 + 1)));
   if (merge_shards == 0) {
     merge_shards = 1;
   }
@@ -5960,10 +6002,7 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
       k0_is_pax_native ? 0U
                        : static_cast<uint32_t>(dict_ptr->StringEntryCount());
 
-  const size_t max_hw =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
-  const size_t workers_used = std::max<size_t>(
-      1, std::min<size_t>({max_hw, req.candidate_blocks.size(), size_t{16}}));
+  const size_t workers_used = ParallelWorkerCount(req.candidate_blocks.size());
 
   struct WorkerSt {
     PaxCompressedJit::TemplateTwoKeyAggState st;
@@ -6336,10 +6375,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
     return std::optional<Relation>{};
   }
 
-  const size_t max_hw =
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency());
-  const size_t workers_used = std::max<size_t>(
-      1, std::min<size_t>({max_hw, req.candidate_blocks.size(), size_t{16}}));
+  const size_t workers_used = ParallelWorkerCount(req.candidate_blocks.size());
 
   struct WorkerSt {
     PaxCompressedJit::TemplateSingleKeyAggState st;
@@ -6884,9 +6920,11 @@ StatusOr<std::optional<Relation>> TryRunPartitionedColumnarTlcsAggregate(
   }
 
   // Unordered LIMIT early-stop via Shard-0 capture when safe (`Q18`).
+  // Guard against unsigned wraparound on `Offset() + Limit()` (AGG-09).
   if (req.order_bindings.empty() && req.positional_having.empty() &&
       req.stmt.HasLimit() && req.candidate_blocks.size() > 64 &&
-      req.stmt.Offset() + req.stmt.Limit() <= 1024 && req.stmt.Limit() > 0) {
+      req.stmt.Limit() > 0 && req.stmt.Limit() <= 1024 &&
+      req.stmt.Offset() <= 1024 - req.stmt.Limit()) {
     ASSIGN_OR_RETURN(std::optional<Relation>, s0_res,
                      ExecutePartitionedMixedKeysInternal(
                          req, km, /*shard0_only_attempt=*/true, &spill_store));

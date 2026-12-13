@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -243,11 +244,8 @@ Executor FullScanPlan::EmitExecutor(TransactionContext& txn) const {
   if (!lock_rows_ && !parallel_scan_disabled &&
       MaxRows() == std::numeric_limits<size_t>::max() &&
       stats_.Rows() >= kParallelScanMinRows) {
-    constexpr size_t kMaxParallelScanWorkers = 16;
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(kMaxParallelScanWorkers,
-                            QueryParallelWorkerLimit(static_cast<size_t>(
-                                std::thread::hardware_concurrency()))));
+    const size_t workers =
+        ParallelWorkerCount(std::numeric_limits<size_t>::max());
     return std::make_shared<ParallelScan>(txn.txn_, table_, workers, 8,
                                           projection_, peek_compares_,
                                           ReportsClusteredOrder());
@@ -445,15 +443,8 @@ size_t GroupedAggregateWorkers(size_t child_rows) {
   if (child_rows < kParallelAggregationMinRows) {
     return 1;
   }
-  constexpr size_t kMaxParallelAggregationWorkers = 16;
-  // Match EmitScalarAggregation: respect the per-query admission budget and
-  // scale workers down for smaller inputs instead of always fanning out to
-  // hardware_concurrency().
-  return std::max<size_t>(
-      1, std::min({kMaxParallelAggregationWorkers,
-                   QueryParallelWorkerLimit(static_cast<size_t>(
-                       std::thread::hardware_concurrency())),
-                   child_rows / kParallelAggregationMinRows}));
+  return ParallelWorkerCount(
+      std::max<size_t>(1, child_rows / kParallelAggregationMinRows));
 }
 
 // The no-GROUP-BY-KEYS path, shared by all three shapes: the historical serial
@@ -906,15 +897,8 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
   if (parallel_safe && !counts_only && !integer_columns && !affine_sums &&
       !block_columns && !deduplicated_covering_keys &&
       effective_rows >= kParallelAggregationMinRows) {
-    // Cap workers like the parallel table scan path; unbounded
-    // hardware_concurrency() oversubscribes under nested or concurrent
-    // aggregations.
-    constexpr size_t kMaxParallelAggregationWorkers = 16;
-    const size_t workers = std::max<size_t>(
-        1, std::min({kMaxParallelAggregationWorkers,
-                     QueryParallelWorkerLimit(static_cast<size_t>(
-                         std::thread::hardware_concurrency())),
-                     effective_rows / kParallelAggregationMinRows}));
+    const size_t workers = ParallelWorkerCount(
+        std::max<size_t>(1, effective_rows / kParallelAggregationMinRows));
     return std::make_shared<ParallelAggregationExecutor>(
         std::move(source), source_schema, aggregates, workers);
   }
@@ -1276,13 +1260,9 @@ Executor IndexScanPlan::EmitExecutor(TransactionContext& txn) const {
   if (!parallel_index_scan_disabled && ascending_ && !lock_rows_ &&
       LimitHint() == std::numeric_limits<size_t>::max() &&
       EmitRowCount() >= kParallelIndexScanMinRows) {
-    constexpr size_t kMaxParallelIndexScanWorkers = 16;
     constexpr size_t kLeavesPerIndexMorsel = 8;
-    const size_t workers = std::max<size_t>(
-        1, std::min({kMaxParallelIndexScanWorkers,
-                     QueryParallelWorkerLimit(static_cast<size_t>(
-                         std::thread::hardware_concurrency())),
-                     EmitRowCount() / kParallelIndexScanMinRows}));
+    const size_t workers = ParallelWorkerCount(
+        std::max<size_t>(1, EmitRowCount() / kParallelIndexScanMinRows));
     Executor scan = std::make_shared<ParallelIndexScan>(
         txn.txn_, table_, index_, begin_key, end_key, ascending_, workers,
         kLeavesPerIndexMorsel, std::move(index_read_guard));
@@ -1634,9 +1614,8 @@ Executor MergeJoinPlan::EmitExecutor(TransactionContext& ctx) const {
   if (Kind() == JoinKind::kInner && !Residual() &&
       Left()->EmitRowCount() + Right()->EmitRowCount() >=
           kParallelMergeJoinMinRows) {
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
-                                    std::thread::hardware_concurrency()))));
+    const size_t workers =
+        ParallelWorkerCount(std::numeric_limits<size_t>::max());
     return std::make_shared<ParallelMergeJoin>(
         Left()->EmitExecutor(ctx), std::move(left), Right()->EmitExecutor(ctx),
         std::move(right), workers, Kind(), Residual(), residual_schema,
@@ -1813,9 +1792,8 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     // is a join key, so there is no point lookup to perform in the first
     // place).
     const auto hash_over_full_scan = [&] {
-      const size_t workers = std::max<size_t>(
-          1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
-                                      std::thread::hardware_concurrency()))));
+      const size_t workers =
+          ParallelWorkerCount(std::numeric_limits<size_t>::max());
       auto join = std::make_shared<HashJoin>(
           std::move(left_executor), left,
           std::make_shared<FullScan>(ctx.txn_, *right_tbl_), right, hash_mode_,
@@ -1873,9 +1851,8 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     // Semi/anti and outer hash joins retain the logical join kind.  Widths
     // are explicit because one side may be empty, in which case the executor
     // cannot infer the number of NULL padding columns from a row.
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
-                                    std::thread::hardware_concurrency()))));
+    const size_t workers =
+        ParallelWorkerCount(std::numeric_limits<size_t>::max());
     auto join = std::make_shared<HashJoin>(
         left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
         right, hash_mode_, kind_, workers, right_schema.ColumnCount(),
@@ -1934,9 +1911,8 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
   if (!dynamic_filter && !any_null_safe && fits_budget &&
       left_src_->EmitRowCount() + right_src_->EmitRowCount() >=
           kParallelHashJoinMinRows) {
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
-                                    std::thread::hardware_concurrency()))));
+    const size_t workers =
+        ParallelWorkerCount(std::numeric_limits<size_t>::max());
     auto join = std::make_shared<SharedBuildParallelHashJoin>(
         left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
         right, workers, JoinKind::kInner,
@@ -1947,9 +1923,8 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     }
     return join;
   }
-  const size_t seq_workers = std::max<size_t>(
-      1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
-                                  std::thread::hardware_concurrency()))));
+  const size_t seq_workers =
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
   auto join = std::make_shared<HashJoin>(
       left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx), right,
       hash_mode_, seq_workers, hybrid_partitions);

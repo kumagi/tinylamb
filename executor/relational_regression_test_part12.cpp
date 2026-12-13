@@ -2130,6 +2130,47 @@ TEST_F(RelationalRegressionTest,
 }
 
 TEST_F(RelationalRegressionTest,
+       SharedRowBufferSoleOwnerDetachMovesWithoutDoublingBudget) {
+  auto& qmb = QueryMemoryBudget::Global();
+  const size_t prev_limit = qmb.Limit();
+  const ScopeExit restore_qmb([&] { qmb.ResetForTest(prev_limit); });
+  qmb.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
+  const size_t baseline_used = qmb.Used();
+
+  constexpr size_t kRowCount = 512;
+  const Row* frozen_data = nullptr;
+  size_t frozen_used = 0;
+  {
+    relational_detail::Relation src;
+    src.schema = Schema("sole_owner", {Column("k", ValueType::kInt64),
+                                       Column("v", ValueType::kVarChar)});
+    for (size_t i = 0; i < kRowCount; ++i) {
+      src.AddRow(Row({Value(static_cast<int64_t>(i)),
+                      Value("sole-owner-payload-" + std::to_string(i))}));
+    }
+    src.FreezeSharedRows();
+    ASSERT_TRUE(src.HasSharedRowsOnly());
+    ASSERT_EQ(src.shared_rows.use_count(), 1L);
+    frozen_data = src.shared_rows->rows.data();
+    frozen_used = qmb.Used();
+    ASSERT_GT(frozen_used, baseline_used);
+
+    const Status st = src.EnsureRowsMaterialized();
+
+    ASSERT_EQ(st, Status::kSuccess);
+    EXPECT_FALSE(src.HasSpill());
+    EXPECT_EQ(src.shared_rows, nullptr);
+    ASSERT_EQ(src.rows.size(), kRowCount);
+    EXPECT_EQ(src.rows.data(), frozen_data);
+    EXPECT_EQ(qmb.Used(), frozen_used);
+    EXPECT_EQ(src.ChargedBytes(), frozen_used - baseline_used);
+    EXPECT_EQ(src.rows[100][0], Value(int64_t{100}));
+  }
+
+  EXPECT_EQ(qmb.Used(), baseline_used);
+}
+
+TEST_F(RelationalRegressionTest,
        SharedRowBufferEndToEndCteRecursiveAndCorrelatedReplay) {
   RelationalRun(*rs_,
                 "CREATE TABLE srb_items (id INT64, grp INT64, label STRING);");

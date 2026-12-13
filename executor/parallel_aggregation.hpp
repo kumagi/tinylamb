@@ -4,11 +4,13 @@
 
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
+#include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/executor_base.hpp"
@@ -26,10 +28,11 @@ struct LSTablePageBlock;
 // partial counts, so duplicates spanning morsels remain correct.
 class ParallelAggregationExecutor final : public ExecutorBase {
  public:
-  ParallelAggregationExecutor(
-      std::shared_ptr<ExecutorBase> child, Schema input_schema,
-      std::vector<NamedExpression> aggregates,
-      size_t worker_count = std::thread::hardware_concurrency());
+  ParallelAggregationExecutor(std::shared_ptr<ExecutorBase> child,
+                              Schema input_schema,
+                              std::vector<NamedExpression> aggregates,
+                              size_t worker_count = ParallelWorkerCount(
+                                  std::numeric_limits<size_t>::max()));
 
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
