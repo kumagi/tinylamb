@@ -57,8 +57,12 @@ TEST(WorkTableIndexTest, WidthAndTypeSeparateRows) {
   EXPECT_TRUE(index.Insert(MakeRow({Value(int64_t{1})})));
   // Same bit pattern, different width.
   EXPECT_TRUE(index.Insert(MakeRow({Value(int64_t{1}), Value(int64_t{0})})));
-  // Same numeric value, different type tag (INT64 vs FLOAT64).
-  EXPECT_TRUE(index.Insert(MakeRow({Value(1.0)})));
+  // Same underlying numeric value collapses across INT64/FLOAT64 (matching
+  // CompareForOrderBy and std::hash<Value>).
+  EXPECT_FALSE(index.Insert(MakeRow({Value(1.0)})));
+  // Different type families remain separate peers.
+  EXPECT_TRUE(index.Insert(MakeRow({Value("1")})));
+  EXPECT_TRUE(index.Insert(MakeRow({Value::Date("1970-01-02")})));
   EXPECT_FALSE(index.Insert(MakeRow({Value(int64_t{1})})));
 }
 

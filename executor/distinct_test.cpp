@@ -142,8 +142,15 @@ TEST(DistinctExecutorTest, DistinctDoublesScenarioMatchesGoogleSql) {
 }
 
 TEST(DistinctExecutorTest, TypeSensitiveIntVsDouble) {
-  std::vector<Value> vals{Value(int64_t{1}), Value(1.0)};
-  EXPECT_EQ(CountDistinct(Rows(std::move(vals))), 2);
+  // Transitive numeric equality (INT64 == NUMERIC == DOUBLE, matching
+  // CompareForOrderBy and std::hash<Value>) collapses INT64(1) and DOUBLE(1.0),
+  // while non-numeric types with similar payloads remain distinct.
+  std::vector<Value> numeric_vals{Value(int64_t{1}), Value(1.0)};
+  EXPECT_EQ(CountDistinct(Rows(std::move(numeric_vals))), 1);
+
+  std::vector<Value> cross_type_vals{Value(int64_t{1}), Value("1"),
+                                     Value::Date("1970-01-02")};
+  EXPECT_EQ(CountDistinct(Rows(std::move(cross_type_vals))), 3);
 }
 
 // A positional key past the input width is a plan error. It used to become a
