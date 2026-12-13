@@ -76,6 +76,9 @@ class ForeignKeyCounts {
   [[nodiscard]] size_t InMemoryEntries() const noexcept {
     return counts_.size() + delta_counts_.size() + index_probe_cache_.size();
   }
+  void ClearSpillBlockCachesForTest() const noexcept {
+    ClearSpillBlockCaches();
+  }
 
  private:
   friend StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,

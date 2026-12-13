@@ -1651,7 +1651,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         fsp->GetStats().Rows() >= kParallelScanMinRows;
     auto src = std::make_shared<ParallelTableScanSource>(
         fsp->ScanSource(), fsp->GetSchema(), fsp->Projection(),
-        fsp->PeekCompares(), /*pages_per_morsel=*/8, explain_as_parallel,
+        explain_as_parallel ? fsp->PeekCompares()
+                            : std::vector<IntegerPeekCompare>{},
+        /*pages_per_morsel=*/8, explain_as_parallel,
         /*estimated_rows=*/std::nullopt, fsp->ToString());
     out->source = src;
     out->operators.clear();

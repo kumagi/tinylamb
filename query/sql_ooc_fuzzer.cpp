@@ -32,6 +32,7 @@
 #include "common/digest.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/spill/spill_store.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "page/page_manager.hpp"
@@ -2811,10 +2812,12 @@ class OocSession {
     if (stats_ != nullptr) {
       stats_->max_deleted_fds = std::max(stats_->max_deleted_fds, fds);
     }
-    // The database itself owns a few unlinked files (private spill of
-    // uncommitted pages, replaced TLCS images); statement-scoped ones must
-    // not pile up on top of them.
-    constexpr int kFdSlack = 12;
+    // The database itself owns up to 3 long-lived multi-stripe SpillStores
+    // (PageManager uncommitted spill, TransactionManager write-set and version
+    // spill, each up to SpillStore::kDefaultStripeCount stripes) plus replaced
+    // TLCS images; statement-scoped spill stores must not pile up on top.
+    constexpr int kFdSlack =
+        static_cast<int>(SpillStore::kDefaultStripeCount) * 3 + 12;
     if (fds > fd_baseline_ + kFdSlack) {
       return "unlinked temp files pile up: " + std::to_string(fds) +
              " descriptors of deleted files are open after op `" +

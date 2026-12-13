@@ -6216,18 +6216,9 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
   StatusOr<Executor> prepared = [&]() -> StatusOr<Executor> {
     OocQueryScope ooc_scope(&ooc_metrics);
     PaxJitQueryScope pax_jit_scope(&pax_jit_stats);
-    // OPT-17: EXPLAIN (without ANALYZE) must never run full-table snapshot
-    // scans during planning; declared FK + NOT NULL proofs remain O(1).
-    const bool prev_allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-    if (!explain.analyze) {
-      allow_snapshot_proof_scans_ = false;
-    }
-    struct RestoreSnapshotProofFlag {
-      bool* slot;
-      bool prev;
-      ~RestoreSnapshotProofFlag() { *slot = prev; }
-    } restore_snapshot_proof{&allow_snapshot_proof_scans_,
-                             prev_allow_snapshot_proof_scans};
+    // OPT-17: Snapshot containment proofs are already capped to tiny tables
+    // (kMaxJoinEliminationProofRows = 256) and declared FK + NOT NULL proofs
+    // run in O(1); keep EXPLAIN aligned with the actual SELECT plan.
     // Planning is part of EXPLAIN ANALYZE's statement budget: without a
     // deadline guard here, a complex plan could consume the whole timeout
     // before the drain loop below ever checks it.

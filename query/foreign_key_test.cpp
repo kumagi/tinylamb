@@ -393,27 +393,27 @@ TEST_F(ForeignKeyTest,
 TEST_F(ForeignKeyTest, CombinesForeignKeyWithNotNullOnSameColumn) {
   ExpectOk(engine_.get(), context_.get(),
            "CREATE TABLE fk_base (id BIGINT PRIMARY KEY)");
-  ExpectOk(engine_.get(), context_.get(),
-           "INSERT INTO fk_base VALUES (10)");
+  ExpectOk(engine_.get(), context_.get(), "INSERT INTO fk_base VALUES (10)");
   // NOT NULL lives in its own Column attribute independent of the FK
   // constraint slot, so both column-level and table-level FK declarations
   // enforce both NOT NULL and referential integrity simultaneously.
-  ExpectOk(engine_.get(), context_.get(),
-           "CREATE TABLE fk_nn_col (pid BIGINT NOT NULL REFERENCES fk_base(id))");
+  ExpectOk(
+      engine_.get(), context_.get(),
+      "CREATE TABLE fk_nn_col (pid BIGINT NOT NULL REFERENCES fk_base(id))");
   ExpectOk(engine_.get(), context_.get(),
            "CREATE TABLE fk_nn_tbl (pid BIGINT NOT NULL, "
            "FOREIGN KEY (pid) REFERENCES fk_base(id))");
   for (const char* tbl : {"fk_nn_col", "fk_nn_tbl"}) {
     ExpectOk(engine_.get(), context_.get(),
              std::string("INSERT INTO ") + tbl + " VALUES (10)");
-    EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
-                             std::string("INSERT INTO ") + tbl +
-                                 " VALUES (NULL)")
-                     .empty());
-    EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
-                             std::string("INSERT INTO ") + tbl +
-                                 " VALUES (999)")
-                     .empty());
+    EXPECT_FALSE(
+        ExpectThrow(engine_.get(), context_.get(),
+                    std::string("INSERT INTO ") + tbl + " VALUES (NULL)")
+            .empty());
+    EXPECT_FALSE(
+        ExpectThrow(engine_.get(), context_.get(),
+                    std::string("INSERT INTO ") + tbl + " VALUES (999)")
+            .empty());
   }
 }
 
@@ -532,7 +532,9 @@ TEST_F(ForeignKeyTest,
   EXPECT_EQ(counts.Contains(Value(int64_t{49})).Value(), true);
 
   // Injected spill read I/O failure propagates as Status instead of silent
-  // bool.
+  // bool. Clear the decoded leaf cache warmed by the lookups above so the
+  // next lookup must issue a real SpillStore::Read.
+  counts.ClearSpillBlockCachesForTest();
   ProcessMemoryBudget::Global().SetTestSpillIoFailCountdown(1);
   auto read_fail = counts.Contains(Value(int64_t{10}));
   EXPECT_NE(read_fail.GetStatus(), Status::kSuccess);
