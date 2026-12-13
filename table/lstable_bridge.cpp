@@ -20,20 +20,23 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/serdes.hpp"
 #include "page/page.hpp"
 #include "page/page_manager.hpp"
@@ -2673,9 +2676,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
 
       const size_t max_threads =
           (store->total_rows >= 4096 && active_cols.size() >= 2)
-              ? std::min<size_t>(
-                    active_cols.size(),
-                    std::max<size_t>(1, std::thread::hardware_concurrency()))
+              ? ParallelWorkerCount(active_cols.size())
               : 1;
       if (max_threads <= 1) {
         for (size_t idx = 0; idx < active_cols.size(); ++idx) {
@@ -2686,32 +2687,18 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         }
       } else {
         std::atomic<size_t> next_idx{0};
-        std::vector<std::thread> workers;
-        workers.reserve(max_threads);
-        try {
-          for (size_t t = 0; t < max_threads; ++t) {
-            workers.emplace_back([&]() {
-              while (!pax_aborted.load(std::memory_order_relaxed)) {
-                const size_t idx =
-                    next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= active_cols.size()) {
-                  break;
-                }
-                encode_one_col(idx);
-              }
-            });
+        const Status par_st = RunParallelTasks(max_threads, [&](size_t) {
+          while (!pax_aborted.load(std::memory_order_relaxed)) {
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= active_cols.size()) {
+              break;
+            }
+            encode_one_col(idx);
           }
-        } catch (const std::exception& e) {
+        });
+        if (par_st != Status::kSuccess) {
           pax_aborted.store(true, std::memory_order_relaxed);
-          LOG(WARN) << "PaxNative worker launch aborted: " << e.what();
-        } catch (...) {
-          pax_aborted.store(true, std::memory_order_relaxed);
-          LOG(WARN) << "PaxNative worker launch aborted: unknown exception";
-        }
-        for (auto& w : workers) {
-          if (w.joinable()) {
-            w.join();
-          }
+          LOG(WARN) << "PaxNative parallel encoding aborted: " << par_st;
         }
       }
 
@@ -3507,31 +3494,82 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
   }
 
   if (!table.LSTableCapacityRejected(generation)) {
-    uint64_t full_limit = LSTableStore::kBuildByteLimit;
-    if (!valid_tlcs && projection != nullptr && !projection->empty() &&
-        projection->size() * 2 < col_count && col_count >= 16) {
-      const uint64_t eff =
-          EffectiveBuildByteLimit(LSTableStore::kBuildByteLimit);
-      full_limit =
-          std::min(eff, std::max<uint64_t>(uint64_t{64} << 20, eff / 4));
+    // Per-(incarnation, generation) singleflight prevents concurrent cold
+    // readers from launching N simultaneous full-table builds.
+    struct FullBuildKey {
+      const void* incarnation;
+      uint64_t generation;
+      bool operator==(const FullBuildKey&) const = default;
+    };
+    struct FullBuildKeyHash {
+      size_t operator()(const FullBuildKey& k) const noexcept {
+        return std::hash<const void*>{}(k.incarnation) ^
+               (std::hash<uint64_t>{}(k.generation) * 0x9e3779b97f4a7c15ULL);
+      }
+    };
+    struct InflightFullBuild {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done{false};
+      std::shared_ptr<const LSTableStore> store;
+    };
+    struct FullBuildSingleflight {
+      std::mutex mu;
+      std::unordered_map<FullBuildKey, std::shared_ptr<InflightFullBuild>,
+                         FullBuildKeyHash>
+          inflight;
+    };
+    static auto* sf = new FullBuildSingleflight();
+
+    const void* inc_key = table.IncarnationState().get();
+    const bool use_sf = inc_key != nullptr && txn.IsReadOnly();
+    std::shared_ptr<InflightFullBuild> flight;
+    bool is_leader = true;
+    if (use_sf) {
+      std::unique_lock lk(sf->mu);
+      const FullBuildKey key{inc_key, generation};
+      auto [it, inserted] = sf->inflight.emplace(key, nullptr);
+      if (inserted) {
+        it->second = std::make_shared<InflightFullBuild>();
+        flight = it->second;
+      } else {
+        flight = it->second;
+        is_leader = false;
+      }
     }
-    if (auto full = BuildLSTableStore(txn, table, nullptr, full_limit);
-        full != nullptr &&
-        full->layout_generation == table.LayoutGeneration()) {
-      return full;
-    }
-    if (full_limit != LSTableStore::kBuildByteLimit &&
-        table.LayoutGeneration() == generation) {
-      // A failure under the narrowed limit says nothing about its cause: an
-      // I/O error, snapshot mismatch or transient memory shortage looks the
-      // same as a genuine capacity failure here.  Retry at the full limit and
-      // let BuildLSTableStore record a capacity rejection only when the full
-      // build itself really runs out of budget.
+    if (!is_leader) {
+      std::unique_lock flk(flight->mu);
+      flight->cv.wait(flk, [&] { return flight->done; });
+      if (flight->store != nullptr &&
+          flight->store->layout_generation == table.LayoutGeneration() &&
+          flight->store->first_pid == table.FirstPageId() &&
+          (flight->store->uncommitted_owner_txn == 0 ||
+           flight->store->uncommitted_owner_txn == txn.ID()) &&
+          physical_snapshot_safe()) {
+        return flight->store;
+      }
+    } else {
+      std::shared_ptr<const LSTableStore> built;
       if (auto full = BuildLSTableStore(txn, table, nullptr,
                                         LSTableStore::kBuildByteLimit);
           full != nullptr &&
           full->layout_generation == table.LayoutGeneration()) {
-        return full;
+        built = std::move(full);
+      }
+      if (use_sf) {
+        {
+          std::scoped_lock slk(sf->mu);
+          sf->inflight.erase(FullBuildKey{inc_key, generation});
+        }
+        {
+          std::scoped_lock flk(flight->mu);
+          flight->store = built;
+          flight->done = true;
+        }
+        flight->cv.notify_all();
+      }
+      if (built != nullptr) {
+        return built;
       }
     }
   }

@@ -30,6 +30,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/tlcs_file.hpp"
 
 namespace tinylamb {
@@ -257,6 +258,111 @@ TEST(FastLanesForTest, TlcsEndToEndCompactionScanAndPointRead) {
     EXPECT_EQ(rows2[3][0].value.int_value, 4095);
     EXPECT_EQ(rows2[3][2].value.int_value,
               ((4095 / 1024) * 100000) + (4095 % 97));
+  }
+}
+
+TEST(FastLanesForTest,
+     BitpackSimdMatchesScalarAcrossAllWidthsAndUnalignedOffsets) {
+  std::mt19937_64 rng(20261213ULL);
+  std::vector<uint64_t> deltas(fastlanes::kTileSize);
+  std::vector<int64_t> simd_out(fastlanes::kTileSize);
+  std::vector<int64_t> scalar_out(fastlanes::kTileSize);
+  std::vector<uint32_t> filter_out(fastlanes::kTileSize);
+  const std::array<uint64_t, 3> strides = {1ULL, 7ULL, 0x0000000300000015ULL};
+
+  for (unsigned bw = 1; bw <= 63; ++bw) {
+    const uint64_t mask = (bw == 64) ? ~0ULL : ((uint64_t{1} << bw) - 1ULL);
+    for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+      deltas[i] = rng() & mask;
+    }
+    deltas[0] = 0;
+    deltas[1] = mask;
+    const size_t tile_bytes = fastlanes::TileByteSize(bw);
+    for (size_t misalign = 0; misalign < 4; ++misalign) {
+      std::vector<uint8_t> raw(tile_bytes + 8, 0xA5);
+      uint8_t* tile_ptr = raw.data() + misalign;
+      fastlanes::PackTile1024U64(deltas.data(), bw, tile_ptr);
+
+      for (uint64_t stride : strides) {
+        const uint64_t base_u = 0x123456789ABCDEF0ULL + (bw * 17ULL);
+        fastlanes::UnpackTile1024ForI64(tile_ptr, bw, base_u, stride,
+                                        simd_out.data());
+        fastlanes::UnpackTile1024ForI64Scalar(tile_ptr, bw, base_u, stride,
+                                              scalar_out.data());
+        ASSERT_EQ(simd_out, scalar_out)
+            << "bw=" << bw << " misalign=" << misalign << " stride=" << stride;
+      }
+
+      if (bw <= 32) {
+        const auto ulo = static_cast<uint32_t>(mask / 4);
+        const auto uhi = static_cast<uint32_t>((mask / 4) * 3);
+        const size_t n = fastlanes::FilterRangeTile1024U32(
+            tile_ptr, bw, ulo, uhi, 1000U, filter_out.data());
+        std::vector<uint32_t> expected;
+        for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+          if (deltas[i] >= ulo && deltas[i] <= uhi) {
+            expected.push_back(1000U + i);
+          }
+        }
+        ASSERT_EQ(n, expected.size())
+            << "bw=" << bw << " misalign=" << misalign;
+        for (size_t j = 0; j < n; ++j) {
+          EXPECT_EQ(filter_out[j], expected[j]);
+        }
+      }
+    }
+  }
+}
+
+TEST(FastLanesForTest, AllBitWidthsPartialTailsAndUnalignedBuffersRoundTrip) {
+  std::mt19937_64 rng(99887766ULL);
+  const std::array<size_t, 5> sizes = {1, 15, 16, 17, 1041};
+
+  for (unsigned bw = 0; bw <= 32; ++bw) {
+    const uint64_t max_delta =
+        (bw == 0) ? 0ULL : ((bw == 32) ? 0xFFFFFFFFULL : ((1ULL << bw) - 1ULL));
+    for (size_t count : sizes) {
+      std::vector<int64_t> vals(count);
+      const int64_t base = -1000000000LL + static_cast<int64_t>(bw) * 13LL;
+      for (size_t i = 0; i < count; ++i) {
+        const uint64_t d = (max_delta == 0) ? 0 : (rng() % (max_delta + 1ULL));
+        vals[i] = static_cast<int64_t>(static_cast<uint64_t>(base) + d);
+      }
+      if (count >= 2 && max_delta > 0) {
+        vals[0] = base;
+        vals[count - 1] =
+            static_cast<int64_t>(static_cast<uint64_t>(base) + max_delta);
+      }
+      std::vector<uint8_t> encoded;
+      ASSERT_TRUE(
+          TryEncodeFastLanesForInt64(vals.data(), nullptr, count, &encoded));
+      std::vector<uint8_t> shifted(encoded.size() + 3, 0);
+      std::memcpy(shifted.data() + 3, encoded.data(), encoded.size());
+      const std::span<const uint8_t> unaligned_span(shifted.data() + 3,
+                                                    encoded.size());
+
+      std::vector<int64_t> decoded;
+      std::vector<uint8_t> nulls;
+      ASSERT_TRUE(
+          DecodeFastLanesForInt64(unaligned_span, count, &decoded, &nulls))
+          << "bw=" << bw << " count=" << count;
+      ASSERT_EQ(decoded, vals) << "bw=" << bw << " count=" << count;
+
+      const int64_t lo =
+          static_cast<int64_t>(static_cast<uint64_t>(base) + (max_delta / 3));
+      const int64_t hi = static_cast<int64_t>(static_cast<uint64_t>(base) +
+                                              ((max_delta / 3) * 2));
+      std::vector<uint32_t> matches;
+      ASSERT_TRUE(FilterBetweenFastLanesForInt64(unaligned_span, count, lo, hi,
+                                                 &matches));
+      std::vector<uint32_t> expected;
+      for (size_t i = 0; i < count; ++i) {
+        if (vals[i] >= lo && vals[i] <= hi) {
+          expected.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      ASSERT_EQ(matches, expected) << "bw=" << bw << " count=" << count;
+    }
   }
 }
 

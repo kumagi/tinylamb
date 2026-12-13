@@ -22,13 +22,14 @@
 // All grams that begin with one unit share the prefix 0x02 | unit, which
 // answers a one-character term with a single range scan.
 //
-// Postings are never removed (DELETE, UPDATE, abort compensation and slot
-// reuse all leave them): a stale posting is only a false-positive candidate,
-// removed by re-evaluating SEARCH_SUBSTRING on the visible row, while a
-// missing one could never be recovered.
+// Postings are retained while older MVCC snapshots may still resolve the
+// prior row version; DELETE and UPDATE write transactional tombstones under
+// tag 0x03, and CompactSearchPostings physically deletes stale 0x02 postings
+// and their 0x03 tombstones once no MVCC version chain remains on the page.
 namespace tinylamb {
 
 class Index;
+class Table;
 class Transaction;
 struct Row;
 
@@ -39,6 +40,32 @@ struct Row;
 // reused. The caller holds the index write gate (Table::IndexInsert).
 Status AddSearchPostings(Transaction& txn, const Index& index, const Row& row,
                          const RowPosition& pos);
+
+// Records transactional tombstones for postings removed from `pos` by DELETE
+// (replacement_row == nullptr) or UPDATE (only grams in old_row absent from
+// replacement_row). The caller holds the index write gate on `index.Root()`.
+Status MarkSearchPostingsDeleted(Transaction& txn, const Index& index,
+                                 const Row& old_row, const RowPosition& pos,
+                                 const Row* replacement_row = nullptr);
+
+struct SearchCompactionStats {
+  size_t tombstones_scanned{0};
+  size_t postings_deleted{0};
+  size_t tombstones_deleted{0};
+  size_t skipped_active_mvcc{0};
+};
+
+// Reclaims stale 0x02 postings and their 0x03 tombstones for pages with no
+// remaining MVCC version chains, preserving any live postings if a slot was
+// reused. `max_tombstones == 0` compacts all eligible tombstones. Must not be
+// called while holding a PageRef latch or an index write gate.
+[[nodiscard]] StatusOr<SearchCompactionStats> CompactSearchPostings(
+    Transaction& txn, const Table& table, const Index& index,
+    size_t max_tombstones = 0);
+
+// Returns true once accumulated tombstones for `index_root` cross the
+// incremental auto-compaction threshold (and resets the counter).
+[[nodiscard]] bool ShouldAutoCompactSearchIndex(page_id_t index_root) noexcept;
 
 struct SearchCandidates {
   // Ascending (page_id, slot). A superset of the visible matching rows.

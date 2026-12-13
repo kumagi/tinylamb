@@ -387,7 +387,7 @@ class Database final : public CatalogReader {
       pending_incarnation_restores_;
   void BindPendingIncarnation(Transaction& txn, std::string_view name,
                               std::shared_ptr<TableIncarnation> incarnation);
-  mutable std::mutex tlcs_attach_mu_;
+  mutable std::shared_mutex tlcs_attach_mu_;
   std::unordered_set<page_id_t> tlcs_probed_pids_;
 
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,

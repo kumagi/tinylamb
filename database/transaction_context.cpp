@@ -22,8 +22,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <ostream>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,14 +47,71 @@ thread_local uint64_t tl_active_temp_table_db_id = 0;
 
 using DbTempTableMap = std::unordered_map<uint64_t, TempTableRegistryMap>;
 
-std::unordered_map<uint64_t, DbTempTableMap>& AllTempTableRegistries() {
-  static thread_local std::unordered_map<uint64_t, DbTempTableMap> registries;
+// Thread-local fallback registry for legacy tests that do not assign a
+// non-zero session scope (session_id == 0).
+DbTempTableMap& ThreadLocalZeroScopeRegistries() {
+  static thread_local DbTempTableMap registries;
   return registries;
 }
 
-std::unordered_set<std::string>& MintedTempTablePhysicalNames() {
-  static thread_local std::unordered_set<std::string> minted;
-  return minted;
+// DB-06: Process-wide mutex-protected registry for explicit sessions
+// (session_id != 0) so parallel query workers and cross-thread session
+// teardown resolve and clean up temp tables consistently without leaking
+// thread_local maps.
+struct SharedSessionTempRegistries {
+  std::shared_mutex mu;
+  std::unordered_map<uint64_t, std::unique_ptr<DbTempTableMap>> by_session;
+};
+
+SharedSessionTempRegistries& SharedSessionRegistries() {
+  static auto* state = new SharedSessionTempRegistries();
+  return *state;
+}
+
+// DB-06: Bounded FIFO set (cap 4096) for minted temp table physical names so
+// creating >64 temp tables never wipes active minted entries.
+struct MintedTempNameStore {
+  static constexpr size_t kMaxMintedNames = 4096;
+  std::mutex mu;
+  std::deque<std::string> fifo;
+  std::unordered_set<std::string> live;
+};
+
+MintedTempNameStore& MintedTempNames() {
+  static auto* store = new MintedTempNameStore();
+  return *store;
+}
+
+std::optional<std::string> ResolveSessionTempTableForScope(
+    uint64_t session_scope, uint64_t db_instance_id,
+    std::string_view logical_name) {
+  if (session_scope == 0) {
+    const auto& reg_map = ThreadLocalZeroScopeRegistries();
+    const auto db_it = reg_map.find(db_instance_id);
+    if (db_it == reg_map.end() || db_it->second.empty()) {
+      return std::nullopt;
+    }
+    const auto it = db_it->second.find(AsciiToLower(logical_name));
+    if (it == db_it->second.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+  auto& shared = SharedSessionRegistries();
+  std::shared_lock lk(shared.mu);
+  const auto sess_it = shared.by_session.find(session_scope);
+  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
+    return std::nullopt;
+  }
+  const auto db_it = sess_it->second->find(db_instance_id);
+  if (db_it == sess_it->second->end() || db_it->second.empty()) {
+    return std::nullopt;
+  }
+  const auto it = db_it->second.find(AsciiToLower(logical_name));
+  if (it == db_it->second.end()) {
+    return std::nullopt;
+  }
+  return it->second;
 }
 }  // namespace
 
@@ -77,36 +137,65 @@ std::string MakeTempTablePhysicalName(uint64_t session_id,
   out += std::to_string(session_id);
   out.push_back('_');
   out += AsciiToLower(logical_name);
-  auto& minted = MintedTempTablePhysicalNames();
-  if (minted.size() >= 64) {
-    minted.clear();
+  auto& store = MintedTempNames();
+  std::scoped_lock lk(store.mu);
+  if (store.live.insert(out).second) {
+    store.fifo.push_back(out);
+    while (store.live.size() > MintedTempNameStore::kMaxMintedNames &&
+           !store.fifo.empty()) {
+      store.live.erase(store.fifo.front());
+      store.fifo.pop_front();
+    }
   }
-  minted.insert(out);
   return out;
 }
 
 bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name) {
-  auto& minted = MintedTempTablePhysicalNames();
-  const auto it = minted.find(std::string(physical_name));
-  if (it == minted.end()) {
+  auto& store = MintedTempNames();
+  std::scoped_lock lk(store.mu);
+  const auto it = store.live.find(std::string(physical_name));
+  if (it == store.live.end()) {
     return false;
   }
-  minted.erase(it);
+  store.live.erase(it);
+  while (!store.fifo.empty() && !store.live.contains(store.fifo.front())) {
+    store.fifo.pop_front();
+  }
   return true;
 }
 
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id) {
-  return AllTempTableRegistries()[tl_temp_table_session_scope][db_instance_id];
+  const uint64_t scope = tl_temp_table_session_scope;
+  if (scope == 0) {
+    return ThreadLocalZeroScopeRegistries()[db_instance_id];
+  }
+  auto& shared = SharedSessionRegistries();
+  std::unique_lock lk(shared.mu);
+  auto& db_map_ptr = shared.by_session[scope];
+  if (db_map_ptr == nullptr) {
+    db_map_ptr = std::make_unique<DbTempTableMap>();
+  }
+  return (*db_map_ptr)[db_instance_id];
 }
 
 const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id) {
-  const auto& all = AllTempTableRegistries();
-  const auto sess_it = all.find(tl_temp_table_session_scope);
-  if (sess_it == all.end()) {
+  const uint64_t scope = tl_temp_table_session_scope;
+  if (scope == 0) {
+    const auto& all = ThreadLocalZeroScopeRegistries();
+    const auto db_it = all.find(db_instance_id);
+    if (db_it == all.end()) {
+      return nullptr;
+    }
+    return &db_it->second;
+  }
+  auto& shared = SharedSessionRegistries();
+  std::shared_lock lk(shared.mu);
+  const auto sess_it = shared.by_session.find(scope);
+  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
     return nullptr;
   }
-  const auto db_it = sess_it->second.find(db_instance_id);
-  if (db_it == sess_it->second.end()) {
+  const auto db_it = sess_it->second->find(db_instance_id);
+  if (db_it == sess_it->second->end()) {
     return nullptr;
   }
   return &db_it->second;
@@ -114,37 +203,54 @@ const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id) {
 
 std::optional<std::string> ResolveSessionTempTable(
     uint64_t db_instance_id, std::string_view logical_name) {
-  const TempTableRegistryMap* reg = FindTempTableRegistry(db_instance_id);
-  if (reg == nullptr || reg->empty()) {
-    return std::nullopt;
-  }
-  const auto it = reg->find(AsciiToLower(logical_name));
-  if (it == reg->end()) {
-    return std::nullopt;
-  }
-  return it->second;
+  return ResolveSessionTempTableForScope(tl_temp_table_session_scope,
+                                         db_instance_id, logical_name);
 }
 
 bool HasAnySessionTempTables() noexcept {
-  const auto& all = AllTempTableRegistries();
-  const auto sess_it = all.find(tl_temp_table_session_scope);
-  if (sess_it == all.end()) {
+  const uint64_t scope = tl_temp_table_session_scope;
+  if (scope == 0) {
+    const auto& all = ThreadLocalZeroScopeRegistries();
+    return std::ranges::any_of(
+        all, [](const auto& entry) { return !entry.second.empty(); });
+  }
+  auto& shared = SharedSessionRegistries();
+  std::shared_lock lk(shared.mu);
+  const auto sess_it = shared.by_session.find(scope);
+  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
     return false;
   }
-  return std::ranges::any_of(
-      sess_it->second, [](const auto& entry) { return !entry.second.empty(); });
+  return std::ranges::any_of(*sess_it->second, [](const auto& entry) {
+    return !entry.second.empty();
+  });
 }
 
 std::vector<std::string> CollectAndClearSessionTempTables(
     uint64_t db_instance_id) {
   std::vector<std::string> physical_names;
-  auto& all = AllTempTableRegistries();
-  const auto sess_it = all.find(tl_temp_table_session_scope);
-  if (sess_it == all.end()) {
+  const uint64_t scope = tl_temp_table_session_scope;
+  if (scope == 0) {
+    auto& all = ThreadLocalZeroScopeRegistries();
+    const auto db_it = all.find(db_instance_id);
+    if (db_it == all.end()) {
+      return physical_names;
+    }
+    physical_names.reserve(db_it->second.size());
+    for (const auto& [logical, physical] : db_it->second) {
+      (void)logical;
+      physical_names.push_back(physical);
+    }
+    all.erase(db_it);
     return physical_names;
   }
-  const auto db_it = sess_it->second.find(db_instance_id);
-  if (db_it == sess_it->second.end()) {
+  auto& shared = SharedSessionRegistries();
+  std::unique_lock lk(shared.mu);
+  const auto sess_it = shared.by_session.find(scope);
+  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
+    return physical_names;
+  }
+  const auto db_it = sess_it->second->find(db_instance_id);
+  if (db_it == sess_it->second->end()) {
     return physical_names;
   }
   physical_names.reserve(db_it->second.size());
@@ -152,15 +258,22 @@ std::vector<std::string> CollectAndClearSessionTempTables(
     (void)logical;
     physical_names.push_back(physical);
   }
-  sess_it->second.erase(db_it);
-  if (sess_it->second.empty()) {
-    all.erase(sess_it);
+  sess_it->second->erase(db_it);
+  if (sess_it->second->empty()) {
+    shared.by_session.erase(sess_it);
   }
   return physical_names;
 }
 
 void ClearSessionTempTables() {
-  AllTempTableRegistries().erase(tl_temp_table_session_scope);
+  const uint64_t scope = tl_temp_table_session_scope;
+  if (scope == 0) {
+    ThreadLocalZeroScopeRegistries().clear();
+    return;
+  }
+  auto& shared = SharedSessionRegistries();
+  std::unique_lock lk(shared.mu);
+  shared.by_session.erase(scope);
 }
 
 TransactionContext::ScopedRuntimeOverride::ScopedRuntimeOverride(
@@ -193,8 +306,10 @@ bool TransactionContext::LookupThreadRuntimeOverride(
 void TransactionContext::EraseCachedRelation(std::string_view name) {
   std::optional<std::string> resolved_temp;
   if (catalog_ != nullptr) {
-    resolved_temp =
-        ResolveSessionTempTable(catalog_->CatalogInstanceId(), name);
+    const uint64_t scope = temp_session_scope_ != 0 ? temp_session_scope_
+                                                    : TempTableSessionScope();
+    resolved_temp = ResolveSessionTempTableForScope(
+        scope, catalog_->CatalogInstanceId(), name);
   }
   std::scoped_lock lock(cache_mutex_);
   const std::string key = AsciiToLower(name);
@@ -212,8 +327,10 @@ void TransactionContext::EraseCachedRelation(std::string_view name) {
 StatusOr<bool> TransactionContext::TableExists(std::string_view name) {
   std::optional<std::string> resolved_temp;
   if (catalog_ != nullptr) {
-    resolved_temp =
-        ResolveSessionTempTable(catalog_->CatalogInstanceId(), name);
+    const uint64_t scope = temp_session_scope_ != 0 ? temp_session_scope_
+                                                    : TempTableSessionScope();
+    resolved_temp = ResolveSessionTempTableForScope(
+        scope, catalog_->CatalogInstanceId(), name);
   }
   const std::string_view physical =
       resolved_temp.has_value() ? std::string_view(*resolved_temp) : name;
@@ -233,8 +350,10 @@ StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
     std::string_view table_name) {
   std::optional<std::string> resolved_temp;
   if (catalog_ != nullptr) {
-    resolved_temp =
-        ResolveSessionTempTable(catalog_->CatalogInstanceId(), table_name);
+    const uint64_t scope = temp_session_scope_ != 0 ? temp_session_scope_
+                                                    : TempTableSessionScope();
+    resolved_temp = ResolveSessionTempTableForScope(
+        scope, catalog_->CatalogInstanceId(), table_name);
   }
   const std::string_view physical =
       resolved_temp.has_value() ? std::string_view(*resolved_temp) : table_name;
@@ -262,8 +381,10 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   // caches and physical-name DDL invalidations drop temp-table entries too.
   std::optional<std::string> resolved_temp;
   if (catalog_ != nullptr) {
-    resolved_temp =
-        ResolveSessionTempTable(catalog_->CatalogInstanceId(), table_name);
+    const uint64_t scope = temp_session_scope_ != 0 ? temp_session_scope_
+                                                    : TempTableSessionScope();
+    resolved_temp = ResolveSessionTempTableForScope(
+        scope, catalog_->CatalogInstanceId(), table_name);
   }
   const std::string_view physical =
       resolved_temp.has_value() ? std::string_view(*resolved_temp) : table_name;

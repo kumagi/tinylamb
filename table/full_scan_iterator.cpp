@@ -148,6 +148,8 @@ struct FullScanIterator::StubBlockCache {
   bool output_ready{false};
   std::vector<uint8_t> io_scratch;
   bool has_sparse_cols{false};
+  const TlcsFile* read_ctx_owner{nullptr};
+  TlcsFile::MmapReadContext read_ctx;
 };
 
 FullScanIterator::~FullScanIterator() {
@@ -2780,9 +2782,14 @@ bool FullScanIterator::EnsureStubBlockColumns(
     stub_cache_->block.pid = 0;
     stub_cache_->block.block_index = LSTableStore::kInvalidBlockIndex;
   }
+  if (stub_cache_->read_ctx_owner != tlcs.get()) {
+    stub_cache_->read_ctx = TlcsFile::MmapReadContext{};
+    stub_cache_->read_ctx_owner = tlcs.get();
+  }
   if (stub_cache_->block.pid != pid ||
       stub_cache_->block.block_index != block_idx) {
-    StatusOr<uint32_t> rc = tlcs->BlockRowCount(block_idx);
+    StatusOr<uint32_t> rc =
+        tlcs->BlockRowCount(block_idx, &stub_cache_->read_ctx);
     if (!rc.HasValue()) {
       status_ = rc.GetStatus();
       return false;
@@ -2824,7 +2831,8 @@ bool FullScanIterator::EnsureStubBlockColumns(
   const Status ds = tlcs->DecodeBlockColumnsWithOptions(
       block_idx, missing, table_->GetSchema(), &delta,
       /*materialize_dict_ints=*/true, &stub_cache_->io_scratch, {},
-      /*read_projected_streams_directly=*/false, surviving_rows);
+      /*read_projected_streams_directly=*/false, surviving_rows,
+      /*allow_zero_copy_cache=*/false, &stub_cache_->read_ctx);
   if (!ds.ok()) {
     status_ = ds;
     return false;

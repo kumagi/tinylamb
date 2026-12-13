@@ -279,6 +279,25 @@ Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
     return StatusError(StatusCode::kInvalidArgument,
                        "a search index requires a STRING column");
   }
+  const std::string lower_name = AsciiToLower(idx.name_);
+  for (const Index& existing : indexes_) {
+    if (AsciiToLower(existing.sc_.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + idx.name_);
+    }
+  }
+  for (const Index& existing : search_indexes_) {
+    if (AsciiToLower(existing.sc_.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + idx.name_);
+    }
+  }
+  for (const VectorIndexEntry& existing : vector_indexes_) {
+    if (AsciiToLower(existing.sc.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + idx.name_);
+    }
+  }
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   // Same freshness bracket as CreateIndex: a DML that commits while the
   // build scan runs is invisible to the scan, so its postings would be
@@ -1578,18 +1597,26 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
   if (search_indexes_.empty()) {
     return UpdateWithoutSearch(txn, pos, input_row, std::move(original_row));
   }
+  if (original_row.Count() == 0) {
+    StatusOr<Row> before = Read(txn, pos);
+    if (before.HasValue()) {
+      original_row = before.MoveValue();
+    }
+  }
+  Row search_old_row = original_row;
   // An in-place UPDATE that leaves every searched column alone needs no new
-  // posting. Otherwise register the new text at the row's final position;
-  // the old postings stay for older snapshots (table/search_index.hpp).
+  // posting or tombstone. Otherwise register the new text at the row's final
+  // position and write transactional tombstones for removed old postings so
+  // compaction can reclaim them once older MVCC snapshots finish.
   const bool searched_columns_unchanged =
-      original_row.Count() != 0 &&
+      search_old_row.Count() != 0 &&
       std::ranges::all_of(search_indexes_, [&](const Index& idx) {
         if (idx.sc_.key_.size() != 1) {
           return false;
         }
         const slot_t column = idx.sc_.key_.front();
-        return column < original_row.Count() && column < input_row.Count() &&
-               !KeyColumnChanged(original_row[column], input_row[column]);
+        return column < search_old_row.Count() && column < input_row.Count() &&
+               !KeyColumnChanged(search_old_row[column], input_row[column]);
       });
   ASSIGN_OR_RETURN(
       RowPosition, new_pos,
@@ -1604,6 +1631,24 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
       // repaired later, so the transaction must not commit.
       LogCompensationFailure(txn, "update search postings", status);
       return status;
+    }
+    if (search_old_row.Count() != 0) {
+      auto guard = txn.AcquireIndexWriteGuard(idx.Root());
+      const Status tomb_st = MarkSearchPostingsDeleted(
+          txn, idx, search_old_row, pos, new_pos == pos ? &input_row : nullptr);
+      guard.unlock();
+      if (tomb_st != Status::kSuccess) {
+        LogCompensationFailure(txn, "mark deleted search postings", tomb_st);
+        return tomb_st;
+      }
+      if (ShouldAutoCompactSearchIndex(idx.Root())) {
+        StatusOr<SearchCompactionStats> gc =
+            CompactSearchPostings(txn, *this, idx, /*max_tombstones=*/2048);
+        if (!gc.HasValue()) {
+          LOG(WARN) << "auto search-index compaction skipped: "
+                    << gc.GetStatus();
+        }
+      }
     }
   }
   return new_pos;
@@ -2163,126 +2208,151 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   return new_pos;
 }
 Status Table::Delete(Transaction& txn, RowPosition pos) {
-  // A DELETE vacates the slot for a later reuse, so the row an older snapshot
-  // still resolves and the row a later INSERT may put in the hole differ; the
-  // rewrite latch covers both (see Table::RowsRewrittenInPlace).
-  RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
-  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
-  RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pos.page_id));
-  // Capture the raw visible slot bytes before reserving the write intent so
-  // out-of-line rows preserve their compact reference image in MVCC base
-  // versions (and >64 KiB values never run through the 16-bit inline codec).
-  std::string delete_image;
   Row original_row;
   {
-    ASSIGN_OR_RETURN(PageRef, read_page,
-                     txn.GetPageManager()->GetPage(pos.page_id, true));
-    if (read_page.IsNull()) {
+    // A DELETE vacates the slot for a later reuse, so the row an older snapshot
+    // still resolves and the row a later INSERT may put in the hole differ; the
+    // rewrite latch covers both (see Table::RowsRewrittenInPlace).
+    RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
+    ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+    RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pos.page_id));
+    // Capture the raw visible slot bytes before reserving the write intent so
+    // out-of-line rows preserve their compact reference image in MVCC base
+    // versions (and >64 KiB values never run through the 16-bit inline codec).
+    std::string delete_image;
+    {
+      ASSIGN_OR_RETURN(PageRef, read_page,
+                       txn.GetPageManager()->GetPage(pos.page_id, true));
+      if (read_page.IsNull()) {
+        return Status::kNotExists;
+      }
+      ASSIGN_OR_RETURN(std::string_view, raw_img,
+                       read_page->Read(txn, pos.slot));
+      delete_image.assign(raw_img);
+      read_page.PageUnlock();
+      if (!indexes_.empty() || !search_indexes_.empty()) {
+        if (Row::HasOutOfLineRefs(delete_image)) {
+          const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+          ASSIGN_OR_RETURN(size_t, consumed,
+                           original_row.TryDeserializeWithResolver(
+                               delete_image, schema_, &resolver));
+          (void)consumed;
+        } else {
+          ASSIGN_OR_RETURN(
+              size_t, consumed,
+              original_row.TryDeserialize(
+                  delete_image
+                      .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                  schema_));
+          (void)consumed;
+        }
+      }
+    }
+    if (!txn.AddWriteSet(pos, delete_image)) {
+      return txn.LastWriteSetFailureStatus();
+    }
+    Status failure = Status::kSuccess;
+    size_t deleted = 0;
+    for (; deleted < indexes_.size(); ++deleted) {
+      failure = IndexDelete(txn, indexes_[deleted], pos, original_row);
+      if (failure != Status::kSuccess) {
+        break;
+      }
+    }
+    if (deleted < indexes_.size()) {
+      // The row survives, so every applied index deletion must be undone:
+      // "row present x some index entries gone" is not a legal state.
+      for (size_t j = 0; j < deleted; ++j) {
+        LogCompensationFailure(
+            txn, "delete-rollback IndexInsert",
+            IndexInsert(txn, indexes_[j], original_row, pos));
+      }
+      return failure;
+    }
+    // Every index entry is gone at this point; a page that cannot be fetched
+    // must restore them before failing, or the surviving row is unreachable
+    // from its indexes ("row present x index entries gone").
+    const auto reinstate_indexes = [&]() {
+      for (size_t i = indexes_.size(); 0 < i; --i) {
+        LogCompensationFailure(
+            txn, "delete-rollback IndexInsert",
+            IndexInsert(txn, indexes_[i - 1], original_row, pos));
+      }
+    };
+    StatusOr<PageRef> source_page_or =
+        txn.GetPageManager()->GetPage(pos.page_id);
+    if (!source_page_or.HasValue()) {
+      reinstate_indexes();
+      return source_page_or.GetStatus();
+    }
+    PageRef source_page = source_page_or.MoveValue();
+    if (source_page.IsNull()) {
+      reinstate_indexes();
       return Status::kNotExists;
     }
-    ASSIGN_OR_RETURN(std::string_view, raw_img, read_page->Read(txn, pos.slot));
-    delete_image.assign(raw_img);
-    read_page.PageUnlock();
-    if (!indexes_.empty()) {
-      if (Row::HasOutOfLineRefs(delete_image)) {
-        const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
-        ASSIGN_OR_RETURN(size_t, consumed,
-                         original_row.TryDeserializeWithResolver(
-                             delete_image, schema_, &resolver));
-        (void)consumed;
-      } else {
-        ASSIGN_OR_RETURN(
-            size_t, consumed,
-            original_row.TryDeserialize(
-                delete_image
-                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                schema_));
-        (void)consumed;
+    txn.DebugSetPhase("rowpage-delete");
+    Status delete_status = source_page->Delete(txn, pos.slot);
+    txn.DebugSetPhase(nullptr);
+    if (delete_status == Status::kNotExists) {
+      // The snapshot read above proved the row is logically visible, yet its
+      // physical image is gone from the slot: RowPage::Read fell back to the
+      // MVCC version chain because the slot is vacant. Complete the delete
+      // logically AND append a kDeleteRow WAL record (whose replay is
+      // idempotent on a vacant slot via ApplyCommittedSlot({}, lsn)) so a crash
+      // before checkpoint cannot resurrect the row from an earlier kInsertRow.
+      std::string image(original_row.Size(), '\0');
+      original_row.Serialize(image.data());
+      Status reg_status = txn.RegisterVersionWrite(pos, image, std::nullopt);
+      if (reg_status != Status::kSuccess) {
+        source_page.PageUnlock();
+        reinstate_indexes();
+        txn.MarkFailed();
+        return reg_status;
+      }
+      StatusOr<lsn_t> append = txn.DeleteLog(pos.page_id, pos.slot, image);
+      if (!append.HasValue()) {
+        (void)txn.CancelStagedVersion(pos);
+        source_page.PageUnlock();
+        reinstate_indexes();
+        txn.MarkFailed();
+        return append.GetStatus();
+      }
+      source_page->SetPageLSN(std::max(source_page->PageLSN(), append.Value()));
+      source_page.PageUnlock();
+      mutation.RecordVectorDelta(pos);
+      delete_status = Status::kSuccess;
+    } else if (delete_status != Status::kSuccess) {
+      if (!indexes_.empty()) {
+        // The physical delete failed after all keys were removed: release the
+        // page latch before reinstating indexes (docs/lock_order.md:
+        // IndexInsert acquires AcquireIndexWriteGuard / blocks_mu_ / PageRef).
+        source_page.PageUnlock();
+        reinstate_indexes();
+      }
+      return delete_status;
+    } else {
+      source_page.PageUnlock();
+      mutation.RecordVectorDelta(pos);
+    }
+  }
+  for (const Index& idx : search_indexes_) {
+    auto guard = txn.AcquireIndexWriteGuard(idx.Root());
+    const Status tomb_st =
+        MarkSearchPostingsDeleted(txn, idx, original_row, pos);
+    guard.unlock();
+    if (tomb_st != Status::kSuccess) {
+      LogCompensationFailure(txn, "delete search tombstones", tomb_st);
+      return tomb_st;
+    }
+    if (ShouldAutoCompactSearchIndex(idx.Root())) {
+      StatusOr<SearchCompactionStats> gc =
+          CompactSearchPostings(txn, *this, idx, /*max_tombstones=*/2048);
+      if (!gc.HasValue()) {
+        LOG(WARN) << "auto search-index compaction skipped: " << gc.GetStatus();
       }
     }
   }
-  if (!txn.AddWriteSet(pos, delete_image)) {
-    return txn.LastWriteSetFailureStatus();
-  }
-  Status failure = Status::kSuccess;
-  size_t deleted = 0;
-  for (; deleted < indexes_.size(); ++deleted) {
-    failure = IndexDelete(txn, indexes_[deleted], pos, original_row);
-    if (failure != Status::kSuccess) {
-      break;
-    }
-  }
-  if (deleted < indexes_.size()) {
-    // The row survives, so every applied index deletion must be undone:
-    // "row present x some index entries gone" is not a legal state.
-    for (size_t j = 0; j < deleted; ++j) {
-      LogCompensationFailure(txn, "delete-rollback IndexInsert",
-                             IndexInsert(txn, indexes_[j], original_row, pos));
-    }
-    return failure;
-  }
-  // Every index entry is gone at this point; a page that cannot be fetched
-  // must restore them before failing, or the surviving row is unreachable
-  // from its indexes ("row present x index entries gone").
-  const auto reinstate_indexes = [&]() {
-    for (size_t i = indexes_.size(); 0 < i; --i) {
-      LogCompensationFailure(
-          txn, "delete-rollback IndexInsert",
-          IndexInsert(txn, indexes_[i - 1], original_row, pos));
-    }
-  };
-  StatusOr<PageRef> source_page_or = txn.GetPageManager()->GetPage(pos.page_id);
-  if (!source_page_or.HasValue()) {
-    reinstate_indexes();
-    return source_page_or.GetStatus();
-  }
-  PageRef source_page = source_page_or.MoveValue();
-  if (source_page.IsNull()) {
-    reinstate_indexes();
-    return Status::kNotExists;
-  }
-  txn.DebugSetPhase("rowpage-delete");
-  Status delete_status = source_page->Delete(txn, pos.slot);
-  txn.DebugSetPhase(nullptr);
-  if (delete_status == Status::kNotExists) {
-    // The snapshot read above proved the row is logically visible, yet its
-    // physical image is gone from the slot: RowPage::Read fell back to the
-    // MVCC version chain because the slot is vacant. Complete the delete
-    // logically AND append a kDeleteRow WAL record (whose replay is idempotent
-    // on a vacant slot via ApplyCommittedSlot({}, lsn)) so a crash before
-    // checkpoint cannot resurrect the row from an earlier kInsertRow.
-    std::string image(original_row.Size(), '\0');
-    original_row.Serialize(image.data());
-    Status reg_status = txn.RegisterVersionWrite(pos, image, std::nullopt);
-    if (reg_status != Status::kSuccess) {
-      source_page.PageUnlock();
-      reinstate_indexes();
-      txn.MarkFailed();
-      return reg_status;
-    }
-    StatusOr<lsn_t> append = txn.DeleteLog(pos.page_id, pos.slot, image);
-    if (!append.HasValue()) {
-      (void)txn.CancelStagedVersion(pos);
-      source_page.PageUnlock();
-      reinstate_indexes();
-      txn.MarkFailed();
-      return append.GetStatus();
-    }
-    source_page->SetPageLSN(std::max(source_page->PageLSN(), append.Value()));
-    mutation.RecordVectorDelta(pos);
-    return Status::kSuccess;
-  }
-  if (delete_status != Status::kSuccess && !indexes_.empty()) {
-    // The physical delete failed after all keys were removed: release the
-    // page latch before reinstating indexes (docs/lock_order.md: IndexInsert
-    // acquires AcquireIndexWriteGuard / blocks_mu_ / PageRef).
-    source_page.PageUnlock();
-    reinstate_indexes();
-  }
-  if (delete_status == Status::kSuccess) {
-    mutation.RecordVectorDelta(pos);
-  }
-  return delete_status;
+  return Status::kSuccess;
 }
 
 StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos) const {

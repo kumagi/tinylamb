@@ -3351,7 +3351,7 @@ TlcsFile::~TlcsFile() {
     encoded_cache_lru_.clear();
   }
   {
-    std::scoped_lock lk(dir_cache_mu_);
+    std::unique_lock lk(dir_cache_mu_);
     const size_t total_dir = dir_cache_bytes_ + eager_dir_reserved_bytes_;
     if (total_dir > 0) {
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
@@ -3375,7 +3375,7 @@ TlcsFile::~TlcsFile() {
     page_to_block_.clear();
   }
   {
-    std::scoped_lock lk(resident_mu_);
+    std::unique_lock lk(resident_mu_);
     resident_store_.reset();
     resident_mmap_.reset();
   }
@@ -3553,7 +3553,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     std::unordered_map<page_id_t, uint32_t> dropped_map;
     size_t dir_freed = 0;
     {
-      std::unique_lock<std::mutex> lk(dir_cache_mu_, std::try_to_lock);
+      std::unique_lock<std::shared_mutex> lk(dir_cache_mu_, std::try_to_lock);
       if (lk.owns_lock()) {
         while (freed + dir_freed < target_bytes && !dir_cache_lru_.empty()) {
           const uint32_t gidx = dir_cache_lru_.front();
@@ -3668,7 +3668,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     std::shared_ptr<const LSTableStore> old_resident;
     std::shared_ptr<const platform::MemoryMap> old_mmap;
     {
-      std::unique_lock<std::mutex> lk(resident_mu_, std::try_to_lock);
+      std::unique_lock<std::shared_mutex> lk(resident_mu_, std::try_to_lock);
       if (lk.owns_lock() &&
           (resident_store_ != nullptr || resident_mmap_ != nullptr)) {
         old_resident = std::move(resident_store_);
@@ -3723,7 +3723,7 @@ TlcsFile::LoadDirGroupFromFd(uint32_t group_idx) const {
   }
   std::shared_ptr<const platform::MemoryMap> mmap_copy;
   {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     mmap_copy = resident_mmap_;
   }
   auto group = std::make_shared<DirGroup>();
@@ -3774,51 +3774,92 @@ StatusOr<std::shared_ptr<const TlcsFile::DirGroup>> TlcsFile::GetDirGroup(
 #endif
   }
   {
-    std::scoped_lock lk(dir_cache_mu_);
+    std::shared_lock lk(dir_cache_mu_);
     auto it = dir_cache_map_.find(group_idx);
     if (it != dir_cache_map_.end()) {
-      dir_cache_lru_.splice(dir_cache_lru_.end(), dir_cache_lru_,
-                            it->second.lru_it);
+      it->second.referenced.store(true, std::memory_order_relaxed);
       return it->second.group;
     }
   }
-  ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, loaded,
-                   LoadDirGroupFromFd(group_idx));
+  // Singleflight uncached DirGroup loads so parallel workers hitting the same
+  // paged directory group do not redundantly pread + CRC-check + parse it.
+  std::shared_ptr<InflightDirLoad> flight;
+  bool is_leader = false;
+  {
+    std::scoped_lock lk(dir_inflight_mu_);
+    auto [it, inserted] = dir_inflight_.emplace(group_idx, nullptr);
+    if (inserted) {
+      it->second = std::make_shared<InflightDirLoad>();
+      is_leader = true;
+    }
+    flight = it->second;
+  }
+  if (!is_leader) {
+    std::unique_lock flk(flight->mu);
+    flight->cv.wait(flk, [&] { return flight->done; });
+    return flight->result;
+  }
+  auto publish_flight = [&](StatusOr<std::shared_ptr<const DirGroup>> res)
+      -> StatusOr<std::shared_ptr<const DirGroup>> {
+    {
+      std::scoped_lock il(dir_inflight_mu_);
+      dir_inflight_.erase(group_idx);
+    }
+    {
+      std::scoped_lock flk(flight->mu);
+      flight->result = res;
+      flight->done = true;
+    }
+    flight->cv.notify_all();
+    return res;
+  };
+  StatusOr<std::shared_ptr<const DirGroup>> loaded_or =
+      LoadDirGroupFromFd(group_idx);
+  if (!loaded_or.HasValue()) {
+    return publish_flight(std::move(loaded_or));
+  }
+  std::shared_ptr<const DirGroup> loaded = loaded_or.MoveValue();
   const size_t entry_bytes =
       sizeof(DirGroup) + (loaded->pids.size() * sizeof(page_id_t)) +
       (loaded->blocks.size() *
        (sizeof(BlockDirEntry) + column_count_ * sizeof(ColumnMeta)));
   const size_t cache_cap = DirCacheLimitBytes();
-  std::scoped_lock lk(dir_cache_mu_);
-  if (auto it = dir_cache_map_.find(group_idx); it != dir_cache_map_.end()) {
-    dir_cache_lru_.splice(dir_cache_lru_.end(), dir_cache_lru_,
-                          it->second.lru_it);
-    return it->second.group;
-  }
-  if (entry_bytes <= cache_cap) {
-    while (dir_cache_bytes_ + entry_bytes > cache_cap &&
-           !dir_cache_lru_.empty()) {
-      const uint32_t victim = dir_cache_lru_.front();
-      dir_cache_lru_.pop_front();
-      auto vit = dir_cache_map_.find(victim);
-      if (vit != dir_cache_map_.end()) {
+  {
+    std::unique_lock lk(dir_cache_mu_);
+    if (auto it = dir_cache_map_.find(group_idx); it != dir_cache_map_.end()) {
+      it->second.referenced.store(true, std::memory_order_relaxed);
+      loaded = it->second.group;
+    } else if (entry_bytes <= cache_cap) {
+      // CLOCK eviction: give referenced entries one second chance before
+      // evicting.
+      while (dir_cache_bytes_ + entry_bytes > cache_cap &&
+             !dir_cache_lru_.empty()) {
+        const uint32_t victim = dir_cache_lru_.front();
+        dir_cache_lru_.pop_front();
+        auto vit = dir_cache_map_.find(victim);
+        if (vit == dir_cache_map_.end()) {
+          continue;
+        }
+        if (vit->second.referenced.exchange(false, std::memory_order_relaxed)) {
+          dir_cache_lru_.push_back(victim);
+          vit->second.lru_it = std::prev(dir_cache_lru_.end());
+          continue;
+        }
         const size_t vb = vit->second.bytes;
         dir_cache_map_.erase(vit);
         dir_cache_bytes_ = dir_cache_bytes_ > vb ? dir_cache_bytes_ - vb : 0;
         ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, vb);
       }
-    }
-    if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
-                                                 entry_bytes)) {
-      dir_cache_lru_.push_back(group_idx);
-      auto lru_it = std::prev(dir_cache_lru_.end());
-      dir_cache_map_.emplace(group_idx, CachedDirGroup{.group = loaded,
-                                                       .bytes = entry_bytes,
-                                                       .lru_it = lru_it});
-      dir_cache_bytes_ += entry_bytes;
+      if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
+                                                   entry_bytes)) {
+        dir_cache_lru_.push_back(group_idx);
+        auto lru_it = std::prev(dir_cache_lru_.end());
+        dir_cache_map_.try_emplace(group_idx, loaded, entry_bytes, lru_it);
+        dir_cache_bytes_ += entry_bytes;
+      }
     }
   }
-  return loaded;
+  return publish_flight(std::move(loaded));
 }
 
 Status TlcsFile::LoadDirGroupPids(uint32_t group_idx,
@@ -4019,19 +4060,35 @@ uint32_t TlcsFile::FindBlockIndex(page_id_t pid) const noexcept try {
   return LSTableStore::kInvalidBlockIndex;
 }
 
-StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx) const {
+StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx,
+                                           MmapReadContext* read_ctx) const {
   if (idx >= block_count_ || dir_group_size_ == 0) {
     return StatusError(StatusCode::kInvalidArgument,
                        "tlcs block index out of range");
   }
   const uint32_t gidx = idx / dir_group_size_;
   const uint32_t lidx = idx % dir_group_size_;
-  ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, grp, GetDirGroup(gidx));
-  if (lidx >= grp->blocks.size()) {
+  std::shared_ptr<const DirGroup> local_grp;
+  const DirGroup* grp_ptr = nullptr;
+  if (read_ctx != nullptr) {
+    if (read_ctx->cached_dg_idx != gidx || read_ctx->cached_dg == nullptr) {
+      ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, loaded,
+                       GetDirGroup(gidx));
+      read_ctx->cached_dg = std::move(loaded);
+      read_ctx->cached_dg_idx = gidx;
+    }
+    grp_ptr = read_ctx->cached_dg.get();
+  } else {
+    ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, loaded,
+                     GetDirGroup(gidx));
+    local_grp = std::move(loaded);
+    grp_ptr = local_grp.get();
+  }
+  if (lidx >= grp_ptr->blocks.size()) {
     return StatusError(StatusCode::kCorrupt,
                        "tlcs local block index out of range");
   }
-  return grp->blocks[lidx].row_count;
+  return grp_ptr->blocks[lidx].row_count;
 }
 
 bool TlcsFile::BlockAllRowsMatchPeek(
@@ -5078,7 +5135,7 @@ StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
 
   std::shared_ptr<const platform::MemoryMap> mmap_copy;
   {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     mmap_copy = resident_mmap_;
   }
   const bool have_mmap = mmap_copy != nullptr && mmap_copy->IsValid();
@@ -5193,7 +5250,7 @@ bool TlcsFile::TryGatherMmapFixedColumns(
   }
   decltype(resident_mmap_) mmap_copy;
   {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     mmap_copy = resident_mmap_;
   }
   if (mmap_copy == nullptr) {
@@ -5494,7 +5551,7 @@ bool TlcsFile::TryGetMmapPaxNativeColumn(uint32_t block_idx, slot_t col_id,
     }
   } else {
     {
-      std::scoped_lock lk(resident_mu_);
+      std::shared_lock lk(resident_mu_);
       local_mmap_copy = resident_mmap_;
     }
     if (local_mmap_copy == nullptr) {
@@ -5627,7 +5684,8 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
     std::vector<uint8_t>* io_scratch,
     std::span<const uint8_t> varchar_lengths_only,
     bool read_projected_streams_directly,
-    std::span<const uint32_t> varchar_rows, bool allow_zero_copy_cache) const {
+    std::span<const uint32_t> varchar_rows, bool allow_zero_copy_cache,
+    MmapReadContext* read_ctx) const {
   if (block_idx >= block_count_ || dir_group_size_ == 0 || out == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "tlcs decode invalid block index");
@@ -5635,14 +5693,29 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   if (g_tlcs_telemetry_enabled.load(std::memory_order_relaxed)) [[unlikely]] {
     g_tlcs_decode_calls.fetch_add(1, std::memory_order_relaxed);
   }
-  ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, grp,
-                   GetDirGroup(block_idx / dir_group_size_));
+  const uint32_t dg_idx = block_idx / dir_group_size_;
+  std::shared_ptr<const DirGroup> local_grp;
+  const DirGroup* grp_ptr = nullptr;
+  if (read_ctx != nullptr) {
+    if (read_ctx->cached_dg_idx != dg_idx || read_ctx->cached_dg == nullptr) {
+      ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, loaded,
+                       GetDirGroup(dg_idx));
+      read_ctx->cached_dg = std::move(loaded);
+      read_ctx->cached_dg_idx = dg_idx;
+    }
+    grp_ptr = read_ctx->cached_dg.get();
+  } else {
+    ASSIGN_OR_RETURN(std::shared_ptr<const DirGroup>, loaded,
+                     GetDirGroup(dg_idx));
+    local_grp = std::move(loaded);
+    grp_ptr = local_grp.get();
+  }
   const uint32_t lidx = block_idx % dir_group_size_;
-  if (lidx >= grp->blocks.size()) {
+  if (lidx >= grp_ptr->blocks.size()) {
     return StatusError(StatusCode::kCorrupt,
                        "tlcs decode local block index out of range");
   }
-  const BlockDirEntry& blk = grp->blocks[lidx];
+  const BlockDirEntry& blk = grp_ptr->blocks[lidx];
   out->block_index = block_idx;
   out->pid = blk.pid;
   out->row_count = blk.row_count;
@@ -5706,12 +5779,23 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       io_scratch != nullptr ? *io_scratch : local_scratch;
   const uint32_t n = blk.row_count;
   std::shared_ptr<const platform::MemoryMap> mmap_copy;
-  {
-    std::scoped_lock lk(resident_mu_);
-    mmap_copy = resident_mmap_;
+  const platform::MemoryMap* mmap_ptr = nullptr;
+  if (read_ctx != nullptr) {
+    if (!read_ctx->mmap_checked) {
+      std::shared_lock lk(resident_mu_);
+      read_ctx->mmap_pin = resident_mmap_;
+      read_ctx->mmap_checked = true;
+    }
+    mmap_ptr = read_ctx->mmap_pin.get();
+  } else {
+    {
+      std::shared_lock lk(resident_mu_);
+      mmap_copy = resident_mmap_;
+    }
+    mmap_ptr = mmap_copy.get();
   }
-  const bool have_mmap = mmap_copy != nullptr && mmap_copy->IsValid();
-  const uint8_t* mmap_data = have_mmap ? mmap_copy->Data() : nullptr;
+  const bool have_mmap = mmap_ptr != nullptr && mmap_ptr->IsValid();
+  const uint8_t* mmap_data = have_mmap ? mmap_ptr->Data() : nullptr;
   if (!varchar_rows.empty()) {
     if (varchar_rows.back() >= n ||
         std::ranges::adjacent_find(varchar_rows, std::greater_equal<>{}) !=
@@ -6603,7 +6687,7 @@ Status TlcsFile::DecodeSingleRowByBlockIndex(uint32_t block_idx,
 
   std::shared_ptr<const platform::MemoryMap> mmap_copy;
   {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     mmap_copy = resident_mmap_;
   }
   const bool have_mmap = mmap_copy != nullptr && mmap_copy->IsValid();
@@ -7100,7 +7184,7 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
 std::shared_ptr<const platform::MemoryMap> TlcsFile::EnsureResidentMmap()
     const {
   {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     if (resident_mmap_ != nullptr && resident_mmap_->IsValid()) {
       return resident_mmap_;
     }
@@ -7124,7 +7208,7 @@ std::shared_ptr<const platform::MemoryMap> TlcsFile::EnsureResidentMmap()
   if (mmap->Open(path_) != 0 || !mmap->IsValid()) {
     return nullptr;
   }
-  std::scoped_lock lk(resident_mu_);
+  std::unique_lock lk(resident_mu_);
   if (resident_mmap_ != nullptr && resident_mmap_->IsValid()) {
     return resident_mmap_;
   }
@@ -7144,7 +7228,7 @@ size_t TlcsFile::EstimateColumnsCacheBytes(
   }
   bool using_mmap = false;
   {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     using_mmap = resident_mmap_ != nullptr && resident_mmap_->IsValid();
   }
   uint64_t total = 0;
@@ -8510,7 +8594,7 @@ std::shared_ptr<const LSTableStore> TlcsFile::BuildProjectedResidentStore(
   if (projection == nullptr) {
     std::shared_ptr<const platform::MemoryMap> mmap_copy;
     {
-      std::scoped_lock lk(resident_mu_);
+      std::shared_lock lk(resident_mu_);
       mmap_copy = resident_mmap_;
     }
     if (mmap_copy != nullptr && file_size_ > effective_max_bytes) {
@@ -9093,7 +9177,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
         res_store = file->BuildResidentStoreInternal(*expected_schema, nullptr,
                                                      resident_cap, mmap);
       }
-      std::scoped_lock rlk(file->resident_mu_);
+      std::unique_lock rlk(file->resident_mu_);
       file->resident_mmap_ = std::move(mmap);
       if (res_store != nullptr) {
         file->resident_store_ = std::move(res_store);

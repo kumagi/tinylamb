@@ -116,7 +116,8 @@ class TransactionContext {
       : txn_(std::move(txn)),
         catalog_(catalog),
         catalog_alive_(catalog != nullptr ? catalog->AliveToken()
-                                          : std::weak_ptr<const uint8_t>{}) {}
+                                          : std::weak_ptr<const uint8_t>{}),
+        temp_session_scope_(TempTableSessionScope()) {}
   TransactionContext(const TransactionContext&) = delete;
   TransactionContext& operator=(const TransactionContext&) = delete;
   TransactionContext(TransactionContext&& o) noexcept
@@ -125,6 +126,7 @@ class TransactionContext {
         tables_(std::move(o.tables_)),
         stats_(std::move(o.stats_)),
         catalog_alive_(std::move(o.catalog_alive_)),
+        temp_session_scope_(std::exchange(o.temp_session_scope_, 0)),
         evaluation_context_(o.evaluation_context_),
         execution_runtime_(o.execution_runtime_) {
     o.catalog_alive_.reset();
@@ -146,6 +148,7 @@ class TransactionContext {
     txn_ = std::move(o.txn_);
     catalog_ = std::exchange(o.catalog_, nullptr);
     catalog_alive_ = std::move(o.catalog_alive_);
+    temp_session_scope_ = std::exchange(o.temp_session_scope_, 0);
     o.catalog_alive_.reset();
     // Caches belong to the old context; the moved-in txn must not reuse them.
     // Clear the source too so a moved-from handle cannot observe stale
@@ -279,6 +282,7 @@ class TransactionContext {
       relational_detail::ExecutionRuntime** out);
 
   std::weak_ptr<const uint8_t> catalog_alive_;
+  uint64_t temp_session_scope_{0};
   mutable std::mutex cache_mutex_;
   mutable std::atomic<uint32_t> runtime_override_depth_{0};
   EvaluationContext* evaluation_context_{nullptr};

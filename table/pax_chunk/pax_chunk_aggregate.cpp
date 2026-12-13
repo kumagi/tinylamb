@@ -5534,7 +5534,7 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
   ScanResult total;
   if (parallel && rg > 1 && scan_sweeps > 0) {
     if (nthreads <= 0) {
-      nthreads = static_cast<int>(std::thread::hardware_concurrency());
+      nthreads = static_cast<int>(ParallelWorkerCount(rg));
     }
     nthreads = std::min(nthreads, static_cast<int>(rg));
     nthreads = std::max(nthreads, 1);
@@ -6043,7 +6043,7 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
   ScanResult total;
   if (parallel && rg > 1) {
     if (nthreads <= 0) {
-      nthreads = static_cast<int>(std::thread::hardware_concurrency());
+      nthreads = static_cast<int>(ParallelWorkerCount(rg));
     }
     nthreads = std::min(nthreads, static_cast<int>(rg));
     nthreads = std::max(nthreads, 1);
@@ -9258,7 +9258,7 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
   AggResult total;
   if (parallel && rg > 1 && scan_sweeps > 0) {
     if (nthreads <= 0) {
-      nthreads = static_cast<int>(std::thread::hardware_concurrency());
+      nthreads = static_cast<int>(ParallelWorkerCount(rg));
     }
     nthreads = std::min(nthreads, static_cast<int>(rg));
     nthreads = std::max(nthreads, 1);

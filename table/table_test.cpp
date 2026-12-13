@@ -2380,4 +2380,106 @@ TEST_F(TableTest, FailedRelocationUpdatePreservesVectorDeltaAndSearchPostings) {
   }
 }
 
+TEST_F(TableTest, SearchIndexTombstonesAndCompactionPreserveMvccSnapshots) {
+  const Schema schema("search_gc_tbl", {Column("id", ValueType::kInt64),
+                                        Column("body", ValueType::kVarChar)});
+  RowPosition pos_delete;
+  RowPosition pos_update;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "search_gc_tbl",
+        IndexSchema("idx_body", {1}, {}, IndexMode::kSearchBigram)));
+    // Duplicate search index name must be rejected.
+    EXPECT_EQ(rs_->CreateIndex(
+                     ctx, "search_gc_tbl",
+                     IndexSchema("IDX_BODY", {1}, {}, IndexMode::kSearchBigram))
+                  .GetCode(),
+              StatusCode::kAlreadyExists);
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "search_gc_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p1,
+        tbl.Insert(ctx.txn_, Row{Value(1), Value("quasar nebula alpha")}));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p2,
+        tbl.Insert(ctx.txn_, Row{Value(2), Value("pulsar comet beta")}));
+    pos_delete = p1;
+    pos_update = p2;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Pin an older read-only snapshot BEFORE deleting row 1 and updating row 2.
+  TransactionContext old_snap = rs_->BeginReadOnlyContext();
+  {
+    TransactionContext wr = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(wr, "search_gc_tbl"));
+    ASSERT_SUCCESS(tbl.Delete(wr.txn_, pos_delete));
+    ASSERT_TRUE(
+        tbl.Update(wr.txn_, pos_update, Row{Value(2), Value("zenith gamma")})
+            .HasValue());
+    ASSERT_SUCCESS(wr.PreCommit());
+  }
+
+  // Compaction while old_snap is active must skip postings needed by old_snap.
+  {
+    TransactionContext gc = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(gc, "search_gc_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCompactionStats, stats,
+        CompactSearchPostings(gc.txn_, tbl, tbl.GetSearchIndex(0)));
+    EXPECT_GT(stats.skipped_active_mvcc, 0U);
+    EXPECT_EQ(stats.postings_deleted, 0U);
+    ASSERT_SUCCESS(gc.PreCommit());
+  }
+
+  // Older snapshot must still locate both pre-delete and pre-update rows.
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(old_snap, "search_gc_tbl"));
+    const Index& sidx = tbl.GetSearchIndex(0);
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c1,
+        CollectSearchCandidates(old_snap.txn_, sidx, "quasar", 1024));
+    EXPECT_EQ(c1.positions.size(), 1U);
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c2,
+        CollectSearchCandidates(old_snap.txn_, sidx, "pulsar", 1024));
+    EXPECT_EQ(c2.positions.size(), 1U);
+    ASSERT_SUCCESS(old_snap.PreCommit());
+  }
+
+  // Once old_snap ends, compaction reclaims all stale postings and tombstones
+  // while preserving the updated live postings ("zenith").
+  {
+    TransactionContext gc = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(gc, "search_gc_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCompactionStats, stats,
+        CompactSearchPostings(gc.txn_, tbl, tbl.GetSearchIndex(0)));
+    EXPECT_GT(stats.postings_deleted, 0U);
+    EXPECT_GT(stats.tombstones_deleted, 0U);
+    EXPECT_EQ(stats.skipped_active_mvcc, 0U);
+    ASSERT_SUCCESS(gc.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, "search_gc_tbl"));
+    const Index& sidx = tbl.GetSearchIndex(0);
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c_del,
+        CollectSearchCandidates(ro.txn_, sidx, "quasar", 1024));
+    EXPECT_TRUE(c_del.positions.empty());
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c_old,
+        CollectSearchCandidates(ro.txn_, sidx, "pulsar", 1024));
+    EXPECT_TRUE(c_old.positions.empty());
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c_live,
+        CollectSearchCandidates(ro.txn_, sidx, "zenith", 1024));
+    EXPECT_EQ(c_live.positions.size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

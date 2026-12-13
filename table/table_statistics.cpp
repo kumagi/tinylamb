@@ -17,12 +17,17 @@
 #include "table/table_statistics.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -36,6 +41,7 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/random.hpp"
 #include "common/sublime_sketch.hpp"
 #include "expression/binary_expression.hpp"
@@ -77,17 +83,243 @@ constexpr size_t kStoredStringPrefixLength = 32;
 // are still collected exactly.
 constexpr size_t kStatSampleSize = kHistogramBucketCount * 256;
 
+size_t Utf8SafePrefixLength(std::string_view s, size_t max_bytes) noexcept {
+  if (s.size() <= max_bytes) {
+    return s.size();
+  }
+  size_t len = max_bytes;
+  if ((static_cast<unsigned char>(s[len]) & 0xC0U) != 0x80U) {
+    return len;
+  }
+  // Walk back at most 3 bytes to the lead byte of the split UTF-8 codepoint.
+  size_t back = 0;
+  while (len > 0 && back < 3 &&
+         (static_cast<unsigned char>(s[len - 1]) & 0xC0U) == 0x80U) {
+    --len;
+    ++back;
+  }
+  if (len > 0) {
+    const auto lead = static_cast<unsigned char>(s[len - 1]);
+    if ((lead & 0xC0U) == 0xC0U) {
+      return len - 1;
+    }
+  }
+  return max_bytes;
+}
+
+constexpr uint64_t Mix64(uint64_t x) noexcept {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+uint64_t HashBytes64(std::string_view s) noexcept {
+  constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
+  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (s.size() * kMul);
+  const char* p = s.data();
+  size_t n = s.size();
+  while (n >= 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, sizeof(w));
+    w *= kMul;
+    w ^= w >> 47;
+    w *= kMul;
+    h ^= w;
+    h *= kMul;
+    p += 8;
+    n -= 8;
+  }
+  if (n > 0) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, n);
+    h ^= tail;
+    h *= kMul;
+  }
+  return Mix64(h);
+}
+
+uint64_t HashFullValue(const Value& value) {
+  if (value.type == ValueType::kVarChar) {
+    if (!value.IsInterval() && !value.IsJson() &&
+        CollationOf(value) == Collation::kCaseInsensitive) {
+      return Mix64(static_cast<uint64_t>(
+          HashFoldedForCollation(value.value.varchar_value)));
+    }
+    if (!value.IsInterval()) {
+      return HashBytes64(value.value.varchar_value);
+    }
+  } else if (value.type == ValueType::kBytes) {
+    const uint64_t h = HashBytes64(value.value.varchar_value);
+    return value.IsVector() ? Mix64(h ^ 0x564543544f525631ULL) : h;
+  }
+  return Mix64(std::hash<Value>{}(value));
+}
+
+// Sparse-to-dense HyperLogLog (p=12, 4096 registers = 4 KiB dense, ~1.6% RSE).
+// Tracks exact hashes up to kSparseLimit so low-cardinality columns pay minimal
+// memory and report exact NDV even when strings exceed the 32B stored prefix.
+class HllSketch {
+ public:
+  static constexpr unsigned kPrecision = 12;
+  static constexpr size_t kNumRegisters = size_t{1} << kPrecision;
+  static constexpr size_t kSparseLimit = 256;
+
+  void AddHash(uint64_t hash) {
+    if (!dense_) {
+      const auto it = std::lower_bound(sparse_.begin(), sparse_.end(), hash);
+      if (it != sparse_.end() && *it == hash) {
+        return;
+      }
+      if (sparse_.size() < kSparseLimit) {
+        sparse_.insert(it, hash);
+        return;
+      }
+      PromoteToDense();
+    }
+    AddDense(hash);
+  }
+
+  void Merge(const HllSketch& other) {
+    if (!other.dense_) {
+      for (uint64_t h : other.sparse_) {
+        AddHash(h);
+      }
+      return;
+    }
+    if (!dense_) {
+      PromoteToDense();
+    }
+    for (size_t i = 0; i < kNumRegisters; ++i) {
+      (*dense_)[i] = std::max((*dense_)[i], (*other.dense_)[i]);
+    }
+  }
+
+  [[nodiscard]] size_t Estimate() const {
+    if (!dense_) {
+      return sparse_.size();
+    }
+    static constexpr double kAlphaM =
+        0.7213 / (1.0 + (1.079 / static_cast<double>(kNumRegisters)));
+    static constexpr double kM = static_cast<double>(kNumRegisters);
+    double sum = 0.0;
+    size_t zeros = 0;
+    for (uint8_t reg : *dense_) {
+      if (reg == 0) {
+        ++zeros;
+        sum += 1.0;
+      } else {
+        sum += std::ldexp(1.0, -static_cast<int>(reg));
+      }
+    }
+    const double raw = (kAlphaM * kM * kM) / sum;
+    double estimate = raw;
+    if (raw <= 2.5 * kM && zeros > 0) {
+      estimate = kM * std::log(kM / static_cast<double>(zeros));
+    }
+    if (!std::isfinite(estimate) || estimate <= 0.0) {
+      return 0;
+    }
+    if (estimate >=
+        static_cast<double>(std::numeric_limits<long long>::max())) {
+      return std::numeric_limits<size_t>::max();
+    }
+    return static_cast<size_t>(std::llround(estimate));
+  }
+
+ private:
+  void PromoteToDense() {
+    dense_ = std::make_unique<std::array<uint8_t, kNumRegisters>>();
+    dense_->fill(0);
+    for (uint64_t h : sparse_) {
+      AddDense(h);
+    }
+    std::vector<uint64_t>().swap(sparse_);
+  }
+
+  void AddDense(uint64_t hash) noexcept {
+    const auto idx = static_cast<size_t>(hash >> (64U - kPrecision));
+    const uint64_t suffix =
+        (hash << kPrecision) | (uint64_t{1} << (kPrecision - 1));
+    const auto rho = static_cast<uint8_t>(std::countl_zero(suffix) + 1);
+    if (rho > (*dense_)[idx]) {
+      (*dense_)[idx] = rho;
+    }
+  }
+
+  std::vector<uint64_t> sparse_;
+  std::unique_ptr<std::array<uint8_t, kNumRegisters>> dense_;
+};
+
+template <typename T>
+void MergeUniformReservoir(std::vector<T>* dst, size_t n1, std::vector<T>* src,
+                           size_t n2, size_t cap, std::mt19937_64* rng) {
+  if (n2 == 0) {
+    return;
+  }
+  if (n1 == 0) {
+    *dst = std::move(*src);
+    return;
+  }
+  if (n1 + n2 <= cap) {
+    const size_t merged_size = dst->size() + src->size();
+    dst->reserve(merged_size);
+    for (auto& item : *src) {
+      dst->push_back(std::move(item));
+    }
+    return;
+  }
+  // Exact without-replacement hypergeometric split (k1, k2) with k1 + k2 = cap
+  // preserves a uniform cap-element sample across merged worker shards.
+  size_t r1 = n1;
+  size_t r2 = n2;
+  size_t k1 = 0;
+  size_t k2 = 0;
+  for (size_t d = 0; d < cap; ++d) {
+    const uint64_t pick = platform::UniformInt<uint64_t>(*rng, 0, r1 + r2 - 1);
+    if (pick < r1) {
+      ++k1;
+      --r1;
+    } else {
+      ++k2;
+      --r2;
+    }
+  }
+  k1 = std::min(k1, dst->size());
+  k2 = std::min(k2, src->size());
+  for (size_t i = 0; i < k1; ++i) {
+    const auto j = static_cast<size_t>(
+        platform::UniformInt<uint64_t>(*rng, i, dst->size() - 1));
+    if (j != i) {
+      std::swap((*dst)[i], (*dst)[j]);
+    }
+  }
+  dst->resize(k1);
+  dst->reserve(k1 + k2);
+  for (size_t i = 0; i < k2; ++i) {
+    const auto j = static_cast<size_t>(
+        platform::UniformInt<uint64_t>(*rng, i, src->size() - 1));
+    if (j != i) {
+      std::swap((*src)[i], (*src)[j]);
+    }
+    dst->push_back(std::move((*src)[i]));
+  }
+}
+
 Value CompactValue(const Value& value) {
   if (value.type == ValueType::kVarChar) {
     if (value.value.varchar_value.size() <= kStoredStringPrefixLength) {
       return value;
     }
+    const size_t safe_len = Utf8SafePrefixLength(value.value.varchar_value,
+                                                 kStoredStringPrefixLength);
     // Carry the collation/unsigned/INTERVAL tag across truncation: dropping
     // it made stored boundaries and MCVs bare VARCHARs, so comparisons with
     // tagged query values fell into the tag-mismatch arms of Value equality
     // instead of the ordinary prefix comparison the compaction implies.
-    return Value(std::string(value.value.varchar_value.substr(
-                     0, kStoredStringPrefixLength)))
+    return Value(std::string(value.value.varchar_value.substr(0, safe_len)))
         .WithCollation(value.Collation());
   }
   if (value.type == ValueType::kBytes) {
@@ -155,7 +387,9 @@ size_t ScaleCount(size_t count, double multiplier) {
 
 class ColumnCollector {
  public:
-  explicit ColumnCollector(ValueType type) : type_(type) {}
+  explicit ColumnCollector(ValueType type, uint64_t seed_salt = 0)
+      : type_(type),
+        rng_(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ seed_salt) {}
 
   void AddNull() { ++null_count_; }
 
@@ -166,6 +400,9 @@ class ColumnCollector {
     }
     CHECK_MSG(value.type == type_, "column statistics type mismatch");
     ++non_null_count_;
+    // Hash full untruncated values into HLL so long strings sharing a 32-byte
+    // prefix still produce accurate NDV estimates.
+    hll_.AddHash(HashFullValue(value));
     // Track physical order on the full untruncated Value: truncating VARCHARs
     // to kStoredStringPrefixLength before TrackOrder would compare long
     // strings sharing a 32-byte prefix as equal (<= 0), falsely certifying
@@ -179,6 +416,7 @@ class ColumnCollector {
          value.type == ValueType::kBytes) &&
         value.value.varchar_value.size() > kStoredStringPrefixLength;
     if (oversized) {
+      any_truncated_ = true;
       compacted = CompactValue(value);
     }
     const Value& tracked = oversized ? compacted : value;
@@ -192,11 +430,17 @@ class ColumnCollector {
       LOG(FATAL) << "column statistics type mismatch";
     }
     ++non_null_count_;
+    hll_.AddHash(HashBytes64(val));
     TrackOrderVarChar(val);
-    const std::string_view prefix =
-        val.size() > kStoredStringPrefixLength
-            ? val.substr(0, kStoredStringPrefixLength)
-            : val;
+    std::string_view prefix = val;
+    if (val.size() > kStoredStringPrefixLength) {
+      any_truncated_ = true;
+      const size_t safe_len =
+          type_ == ValueType::kVarChar
+              ? Utf8SafePrefixLength(val, kStoredStringPrefixLength)
+              : kStoredStringPrefixLength;
+      prefix = val.substr(0, safe_len);
+    }
     Value tracked;
     if (type_ == ValueType::kBytes) {
       tracked = Value::Bytes(std::string(prefix));
@@ -206,6 +450,88 @@ class ColumnCollector {
     TrackLowest(tracked);
     TrackHighest(tracked);
     Sample(tracked);
+  }
+
+  // Merge `other` (strictly following `*this` in scan/physical order).
+  void MergeOrdered(ColumnCollector&& other) {
+    null_count_ += other.null_count_;
+    if (other.non_null_count_ == 0) {
+      return;
+    }
+    if (non_null_count_ == 0) {
+      non_null_count_ = other.non_null_count_;
+      any_truncated_ = other.any_truncated_;
+      hll_ = std::move(other.hll_);
+      sample_ = std::move(other.sample_);
+      sketch_ = std::move(other.sketch_);
+      extra_sketches_ = std::move(other.extra_sketches_);
+      sketch_disabled_ = other.sketch_disabled_;
+      lowest_ = std::move(other.lowest_);
+      highest_ = std::move(other.highest_);
+      first_ = std::move(other.first_);
+      has_first_ = other.has_first_;
+      prev_ = std::move(other.prev_);
+      has_prev_ = other.has_prev_;
+      ordered_pairs_ = other.ordered_pairs_;
+      total_pairs_ = other.total_pairs_;
+      return;
+    }
+    const size_t n1 = non_null_count_;
+    const size_t n2 = other.non_null_count_;
+    non_null_count_ = n1 + n2;
+    any_truncated_ = any_truncated_ || other.any_truncated_;
+    hll_.Merge(other.hll_);
+
+    // Stitch physical-order adjacency exactly across the worker slice boundary.
+    if (other.has_first_) {
+      ++total_pairs_;
+      if (CompareForOrderBy(prev_, other.first_) <= 0) {
+        ++ordered_pairs_;
+      }
+      ordered_pairs_ += other.ordered_pairs_;
+      total_pairs_ += other.total_pairs_;
+      prev_ = std::move(other.prev_);
+    }
+
+    for (const ValueFrequency& vf : other.lowest_) {
+      MergeLowestEntry(vf);
+    }
+    for (const ValueFrequency& vf : other.highest_) {
+      MergeHighestEntry(vf);
+    }
+
+    if (type_ == ValueType::kInt64) {
+      if (sketch_disabled_ || other.sketch_disabled_) {
+        sketch_disabled_ = true;
+        sketch_.reset();
+        extra_sketches_.clear();
+      } else if (non_null_count_ > kStatSampleSize) {
+        if (!sketch_) {
+          sketch_.emplace();
+          for (const Value& v : sample_) {
+            sketch_->Update(static_cast<uint64_t>(v.value.int_value));
+          }
+        }
+        if (other.sketch_) {
+          extra_sketches_.push_back(std::move(*other.sketch_));
+          for (auto& s : other.extra_sketches_) {
+            extra_sketches_.push_back(std::move(s));
+          }
+        } else {
+          for (const Value& v : other.sample_) {
+            sketch_->Update(static_cast<uint64_t>(v.value.int_value));
+          }
+        }
+        if (sketch_->MemoryBytes() > size_t{36} * 1024) {
+          sketch_disabled_ = true;
+          sketch_.reset();
+          extra_sketches_.clear();
+        }
+      }
+    }
+
+    MergeUniformReservoir(&sample_, n1, &other.sample_, n2, kStatSampleSize,
+                          &rng_);
   }
 
   [[nodiscard]] CollectedColumn Finish() const {
@@ -238,10 +564,14 @@ class ColumnCollector {
     if (non_null_count_ > kStatSampleSize) {
       scale = static_cast<double>(non_null_count_) /
               static_cast<double>(sorted.size());
-      result.distinct_count = EstimateDistinct(values, sorted.size());
       for (ValueFrequency& frequency : values) {
         frequency.count = ScaleCount(frequency.count, scale);
       }
+    }
+    if (non_null_count_ > kStatSampleSize || any_truncated_) {
+      const size_t floor_distinct = std::min(values.size(), non_null_count_);
+      result.distinct_count =
+          std::clamp(hll_.Estimate(), floor_distinct, non_null_count_);
     }
 
     // The trackers keep the true kBoundaryValueCount smallest/largest
@@ -254,13 +584,17 @@ class ColumnCollector {
     // floor would otherwise turn singletons into spurious heavy hitters.
     // Keep the original sample weights for the equi-depth histogram.
     result.most_common = values;
-    if (sketch_) {
+    if (!sketch_disabled_ &&
+        (sketch_.has_value() || !extra_sketches_.empty())) {
       for (auto& vf : result.most_common) {
         if (vf.count < non_null_count_ / 256) {
           continue;
         }
-        const auto estimated =
-            sketch_->Estimate(static_cast<uint64_t>(vf.value.value.int_value));
+        const auto key = static_cast<uint64_t>(vf.value.value.int_value);
+        uint64_t estimated = sketch_ ? sketch_->Estimate(key) : 0;
+        for (const auto& extra : extra_sketches_) {
+          estimated += extra.Estimate(key);
+        }
         vf.count = std::min<uint64_t>(estimated, non_null_count_);
       }
     }
@@ -317,57 +651,11 @@ class ColumnCollector {
   }
 
  private:
-  // Good-Turing style distinct estimate from the uniform sample: shrink by
-  // the fraction of singleton observations that suggests unseen values.
-  [[nodiscard]] size_t EstimateDistinct(const std::vector<ValueFrequency>& runs,
-                                        size_t sampled) const {
-    size_t singletons = 0;
-    size_t doubletons = 0;
-    for (const ValueFrequency& frequency : runs) {
-      if (frequency.count == 1) {
-        ++singletons;
-      } else if (frequency.count == 2) {
-        ++doubletons;
-      }
-    }
-    auto estimate = static_cast<double>(runs.size());
-    if (singletons > 0 && singletons < sampled) {
-      const double coverage = 1.0 - (static_cast<double>(singletons) /
-                                     static_cast<double>(sampled));
-      if (coverage >= 0.05) {
-        estimate = static_cast<double>(runs.size()) / coverage;
-      } else {
-        // High-distinctness columns leave the sample nearly all singletons
-        // (a 4096-row sample over 200k distinct values sees ~98% of them
-        // once), so the coverage ratio degenerates.  Claiming the full
-        // population here fabricated NDV = row count for exactly the FK
-        // columns join costing multiplies together, collapsing composite-key
-        // estimates by orders of magnitude.  Chao1 (S_obs + f1^2 / 2·f2,
-        // bias-corrected without doubletons) tracks those populations from
-        // the singleton/doubleton shape; cap at the observed count so a
-        // degenerate sample can never exceed the population.
-        const auto observed = static_cast<double>(runs.size());
-        const auto f1 = static_cast<double>(singletons);
-        estimate = doubletons > 0
-                       ? observed + ((f1 * f1) /
-                                     (2.0 * static_cast<double>(doubletons)))
-                       : observed + ((f1 * (f1 - 1.0)) / 2.0);
-      }
-    }
-    const long double capped =
-        std::clamp(static_cast<long double>(estimate),
-                   static_cast<long double>(runs.size()),
-                   static_cast<long double>(non_null_count_));
-    const auto llround_max =
-        static_cast<size_t>(std::numeric_limits<long long>::max());
-    if (capped >=
-        static_cast<long double>(std::numeric_limits<long long>::max())) {
-      return std::min(non_null_count_, llround_max);
-    }
-    return static_cast<size_t>(std::llround(capped));
-  }
-
   void TrackOrder(const Value& value) {
+    if (!has_first_) {
+      first_ = value;
+      has_first_ = true;
+    }
     if (has_prev_) {
       ++total_pairs_;
       // Correlation must certify the same total order ORDER BY elides a sort
@@ -385,6 +673,10 @@ class ColumnCollector {
   }
 
   void TrackOrderVarChar(std::string_view val) {
+    if (!has_first_) {
+      first_.CopyFromStringView(val);
+      has_first_ = true;
+    }
     if (has_prev_) {
       ++total_pairs_;
       if (prev_.type == ValueType::kVarChar && !prev_.IsInterval()) {
@@ -402,6 +694,45 @@ class ColumnCollector {
     }
     prev_.CopyFromStringView(val);
     has_prev_ = true;
+  }
+
+  void MergeLowestEntry(const ValueFrequency& entry) {
+    for (size_t i = 0; i < lowest_.size(); ++i) {
+      if (SameValue(lowest_[i].value, entry.value)) {
+        lowest_[i].count += entry.count;
+        return;
+      }
+      if (CompareForOrderBy(entry.value, lowest_[i].value) < 0) {
+        lowest_.insert(lowest_.begin() + static_cast<std::ptrdiff_t>(i), entry);
+        if (lowest_.size() > kBoundaryValueCount) {
+          lowest_.pop_back();
+        }
+        return;
+      }
+    }
+    if (lowest_.size() < kBoundaryValueCount) {
+      lowest_.push_back(entry);
+    }
+  }
+
+  void MergeHighestEntry(const ValueFrequency& entry) {
+    for (size_t i = 0; i < highest_.size(); ++i) {
+      if (SameValue(highest_[i].value, entry.value)) {
+        highest_[i].count += entry.count;
+        return;
+      }
+      if (CompareForOrderBy(highest_[i].value, entry.value) < 0) {
+        highest_.insert(highest_.begin() + static_cast<std::ptrdiff_t>(i),
+                        entry);
+        if (highest_.size() > kBoundaryValueCount) {
+          highest_.pop_back();
+        }
+        return;
+      }
+    }
+    if (highest_.size() < kBoundaryValueCount) {
+      highest_.push_back(entry);
+    }
   }
 
   void TrackLowest(const Value& value) {
@@ -464,7 +795,8 @@ class ColumnCollector {
   // Reservoir sampling (Algorithm R): after the reservoir fills, the n-th
   // value replaces a uniformly chosen slot with probability S/n.
   void Sample(const Value& value) {
-    if (type_ == ValueType::kInt64 && non_null_count_ > kStatSampleSize) {
+    if (type_ == ValueType::kInt64 && !sketch_disabled_ &&
+        non_null_count_ > kStatSampleSize) {
       // Seed once from the still-exact reservoir before its first eviction.
       if (non_null_count_ == kStatSampleSize + 1) {
         sketch_.emplace();
@@ -477,6 +809,7 @@ class ColumnCollector {
         // Saturated 16-bit tail counters spill into a per-key map. Bound
         // that spill on huge columns by reverting to the reservoir.
         if (sketch_->MemoryBytes() > size_t{36} * 1024) {
+          sketch_disabled_ = true;
           sketch_.reset();
         }
       }
@@ -500,13 +833,19 @@ class ColumnCollector {
   ValueType type_;
   size_t null_count_{0};
   size_t non_null_count_{0};
+  bool any_truncated_{false};
+  HllSketch hll_;
   std::vector<Value> sample_;
   std::optional<SublimeSketch> sketch_;
+  std::vector<SublimeSketch> extra_sketches_;
+  bool sketch_disabled_{false};
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
-  // Physical-order adjacency tracking for the clustering correlation
+  // Physical-order adjacency tracking for the clustering correlation.
   // NULLs neither start nor break a run: they are skipped
   // so the fraction still reflects the order of stored values.
+  Value first_;
+  bool has_first_{false};
   Value prev_;
   bool has_prev_{false};
   size_t ordered_pairs_{0};
@@ -2081,21 +2420,19 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   constexpr size_t kMaxVectorSampleRows = 4096;
   constexpr size_t kMaxVectorSampleTotalBytes = 4ULL * 1024 * 1024;
   struct VectorReservoir {
+    explicit VectorReservoir(uint64_t seed_salt = 0)
+        : rng(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ seed_salt) {}
     std::vector<std::string> samples;
     uint64_t non_null_seen{0};
     uint64_t null_seen{0};
     bool overflowed{false};
-    std::mt19937_64 rng{// NOLINT(cert-msc32-c,cert-msc51-cpp)
-                        kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL};
+    std::mt19937_64 rng;  // NOLINT(cert-msc32-c,cert-msc51-cpp)
   };
 
-  std::vector<ColumnCollector> collectors;
-  collectors.reserve(schema.ColumnCount());
-  std::vector<bool> is_vector_col(schema.ColumnCount(), false);
-  std::vector<VectorReservoir> vector_reservoirs(schema.ColumnCount());
+  const size_t col_count = schema.ColumnCount();
+  std::vector<bool> is_vector_col(col_count, false);
   size_t total_vector_row_bytes = 0;
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    collectors.emplace_back(schema.GetColumn(i).Type());
+  for (size_t i = 0; i < col_count; ++i) {
     if (schema.GetColumn(i).IsVector()) {
       is_vector_col[i] = true;
       total_vector_row_bytes +=
@@ -2109,30 +2446,25 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
                                                       total_vector_row_bytes));
   }
 
-  // Collect into locals first so any malformed row leaves the previous
-  // statistics intact instead of publishing a partial rebuild.
-  size_t scanned_rows = 0;
-  Iterator iterator = target.BeginFullScan(txn);
-  for (; iterator.IsValid(); ++iterator) {
-    const Row& row = *iterator;
-    if (row.Count() != collectors.size()) {
-      // Collectors are locals; nothing is committed to stats_/row_count_
-      // until every row has been scanned successfully below, so this early
-      // return leaves the previous statistics completely intact.
+  auto ingest_row =
+      [&](const Row& row, std::vector<ColumnCollector>* target_collectors,
+          std::vector<std::unique_ptr<VectorReservoir>>* target_reservoirs,
+          size_t* target_rows) -> Status {
+    if (row.Count() != col_count) {
       return StatusError(StatusCode::kCorrupt,
                          "row column count does not match table schema");
     }
-    for (size_t i = 0; i < collectors.size(); ++i) {
+    for (size_t i = 0; i < col_count; ++i) {
       if (!row[i].IsNull() && row[i].type != schema.GetColumn(i).Type()) {
         return StatusError(StatusCode::kCorrupt,
                            "row value type does not match table schema");
       }
     }
-    ++scanned_rows;
-    for (size_t i = 0; i < collectors.size(); ++i) {
-      collectors[i].Add(row[i]);
+    ++(*target_rows);
+    for (size_t i = 0; i < col_count; ++i) {
+      (*target_collectors)[i].Add(row[i]);
       if (is_vector_col[i]) {
-        VectorReservoir& res = vector_reservoirs[i];
+        VectorReservoir& res = *(*target_reservoirs)[i];
         if (row[i].IsNull()) {
           ++res.null_seen;
         } else {
@@ -2150,17 +2482,126 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
         }
       }
     }
+    return Status::kSuccess;
+  };
+
+  // Hold an outer table lease across BuildScanMorsels and all worker scans so
+  // a concurrent DROP cannot commit between morsels.
+  StatusOr<TableLease> scan_lease_or = target.AcquireLease(txn.ID());
+  RETURN_IF_FAIL(scan_lease_or.GetStatus());
+  std::optional<TableLease> scan_lease(scan_lease_or.MoveValue());
+  Status morsel_status = Status::kSuccess;
+  const std::vector<Table::ScanMorsel> morsels =
+      target.BuildScanMorsels(txn, /*pages_per_morsel=*/8, &morsel_status);
+  RETURN_IF_FAIL(morsel_status);
+
+  const size_t nworkers =
+      morsels.size() >= 2 ? ParallelWorkerCount(morsels.size()) : 1;
+
+  // Collect into locals first so any malformed row leaves the previous
+  // statistics intact instead of publishing a partial rebuild.
+  std::vector<ColumnCollector> collectors;
+  std::vector<std::unique_ptr<VectorReservoir>> vector_reservoirs(col_count);
+  size_t scanned_rows = 0;
+
+  if (nworkers <= 1) {
+    collectors.reserve(col_count);
+    for (size_t i = 0; i < col_count; ++i) {
+      collectors.emplace_back(schema.GetColumn(i).Type());
+      if (is_vector_col[i]) {
+        vector_reservoirs[i] = std::make_unique<VectorReservoir>();
+      }
+    }
+    Iterator iterator = target.BeginFullScan(txn);
+    for (; iterator.IsValid(); ++iterator) {
+      RETURN_IF_FAIL(ingest_row(*iterator, &collectors, &vector_reservoirs,
+                                &scanned_rows));
+    }
+    RETURN_IF_FAIL(iterator.GetStatus());
+  } else {
+    struct alignas(64) WorkerState {
+      std::vector<ColumnCollector> collectors;
+      std::vector<std::unique_ptr<VectorReservoir>> vector_reservoirs;
+      size_t scanned_rows{0};
+      Status status{Status::kSuccess};
+    };
+    std::vector<WorkerState> workers(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      const uint64_t salt = static_cast<uint64_t>(w) * 0xBF58476D1CE4E5B9ULL;
+      workers[w].collectors.reserve(col_count);
+      workers[w].vector_reservoirs.resize(col_count);
+      for (size_t i = 0; i < col_count; ++i) {
+        workers[w].collectors.emplace_back(schema.GetColumn(i).Type(), salt);
+        if (is_vector_col[i]) {
+          workers[w].vector_reservoirs[i] =
+              std::make_unique<VectorReservoir>(salt);
+        }
+      }
+    }
+    std::atomic<bool> failed{false};
+    RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
+      const size_t m_begin = (w * morsels.size()) / nworkers;
+      const size_t m_end = ((w + 1) * morsels.size()) / nworkers;
+      WorkerState& ws = workers[w];
+      for (size_t m = m_begin;
+           m < m_end && !failed.load(std::memory_order_relaxed); ++m) {
+        Iterator iterator = target.BeginMorselScan(txn, morsels[m]);
+        for (; iterator.IsValid() && !failed.load(std::memory_order_relaxed);
+             ++iterator) {
+          const Status st = ingest_row(*iterator, &ws.collectors,
+                                       &ws.vector_reservoirs, &ws.scanned_rows);
+          if (st != Status::kSuccess) {
+            ws.status = st;
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if (failed.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const Status it_st = iterator.GetStatus();
+        if (it_st != Status::kSuccess) {
+          ws.status = it_st;
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    }));
+    for (const WorkerState& ws : workers) {
+      RETURN_IF_FAIL(ws.status);
+    }
+    collectors = std::move(workers[0].collectors);
+    vector_reservoirs = std::move(workers[0].vector_reservoirs);
+    scanned_rows = workers[0].scanned_rows;
+    for (size_t w = 1; w < nworkers; ++w) {
+      scanned_rows += workers[w].scanned_rows;
+      for (size_t i = 0; i < col_count; ++i) {
+        collectors[i].MergeOrdered(std::move(workers[w].collectors[i]));
+        if (is_vector_col[i]) {
+          VectorReservoir& dst = *vector_reservoirs[i];
+          VectorReservoir& src = *workers[w].vector_reservoirs[i];
+          const uint64_t n1 = dst.non_null_seen;
+          const uint64_t n2 = src.non_null_seen;
+          dst.null_seen += src.null_seen;
+          dst.non_null_seen = n1 + n2;
+          if (dst.non_null_seen > vector_sample_cap) {
+            dst.overflowed = true;
+          } else {
+            dst.overflowed = dst.overflowed || src.overflowed;
+          }
+          MergeUniformReservoir(&dst.samples, static_cast<size_t>(n1),
+                                &src.samples, static_cast<size_t>(n2),
+                                vector_sample_cap, &dst.rng);
+        }
+      }
+    }
   }
-  // A scan that stopped on an error would otherwise persist partial counts
-  // as if they were complete.
-  RETURN_IF_FAIL(iterator.GetStatus());
 
   std::vector<ColumnStats> rebuilt;
-  rebuilt.reserve(collectors.size());
+  rebuilt.reserve(col_count);
   std::vector<size_t> streaming_cols;
-  std::vector<std::optional<VectorColumnStatistics>> streaming_stats(
-      collectors.size());
-  for (size_t i = 0; i < collectors.size(); ++i) {
+  std::vector<std::optional<VectorColumnStatistics>> streaming_stats(col_count);
+  for (size_t i = 0; i < col_count; ++i) {
     CollectedColumn collected = collectors[i].Finish();
     ColumnStats stats(schema.GetColumn(i).Type());
     stats.non_null_count_ = collected.non_null_count;
@@ -2174,7 +2615,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     stats.degree_l2_norm_ = collected.degree_l2_norm;
     stats.degree_linf_norm_ = collected.degree_linf_norm;
     if (is_vector_col[i] && scanned_rows > 0) {
-      VectorReservoir& res = vector_reservoirs[i];
+      VectorReservoir& res = *vector_reservoirs[i];
       StatusOr<VectorColumnStatistics> vs_or =
           VectorColumnStatistics::BuildCentroidsFromSample(
               schema.GetColumn(i).VectorDimension(), res.samples,
@@ -2215,28 +2656,113 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     rebuilt.push_back(std::move(stats));
   }
   if (!streaming_cols.empty()) {
-    Iterator pass1 = target.BeginFullScan(txn);
-    for (; pass1.IsValid(); ++pass1) {
-      const Row& row = *pass1;
-      if (row.Count() != collectors.size()) {
-        return StatusError(StatusCode::kCorrupt,
-                           "row column count does not match table schema");
+    if (nworkers <= 1) {
+      Iterator pass1 = target.BeginFullScan(txn);
+      for (; pass1.IsValid(); ++pass1) {
+        const Row& row = *pass1;
+        if (row.Count() != col_count) {
+          return StatusError(StatusCode::kCorrupt,
+                             "row column count does not match table schema");
+        }
+        for (const size_t col_idx : streaming_cols) {
+          if (!streaming_stats[col_idx].has_value()) {
+            continue;
+          }
+          const std::optional<std::string_view> payload =
+              row[col_idx].IsNull() ? std::nullopt
+                                    : std::optional<std::string_view>(
+                                          row[col_idx].value.varchar_value);
+          if (streaming_stats[col_idx]->AccumulateRow(payload) !=
+              Status::kSuccess) {
+            streaming_stats[col_idx].reset();
+          }
+        }
+      }
+      RETURN_IF_FAIL(pass1.GetStatus());
+    } else {
+      struct alignas(64) VecPassState {
+        std::vector<std::optional<VectorColumnStatistics>> stats;
+        Status status{Status::kSuccess};
+      };
+      std::vector<VecPassState> pass_states(nworkers);
+      for (size_t w = 0; w < nworkers; ++w) {
+        pass_states[w].stats = streaming_stats;
+      }
+      std::atomic<bool> failed{false};
+      RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
+        const size_t m_begin = (w * morsels.size()) / nworkers;
+        const size_t m_end = ((w + 1) * morsels.size()) / nworkers;
+        VecPassState& ps = pass_states[w];
+        for (size_t m = m_begin;
+             m < m_end && !failed.load(std::memory_order_relaxed); ++m) {
+          Iterator it = target.BeginMorselScan(txn, morsels[m]);
+          for (; it.IsValid() && !failed.load(std::memory_order_relaxed);
+               ++it) {
+            const Row& row = *it;
+            if (row.Count() != col_count) {
+              ps.status =
+                  StatusError(StatusCode::kCorrupt,
+                              "row column count does not match table schema");
+              failed.store(true, std::memory_order_relaxed);
+              return;
+            }
+            for (const size_t col_idx : streaming_cols) {
+              if (!ps.stats[col_idx].has_value()) {
+                continue;
+              }
+              const std::optional<std::string_view> payload =
+                  row[col_idx].IsNull() ? std::nullopt
+                                        : std::optional<std::string_view>(
+                                              row[col_idx].value.varchar_value);
+              if (ps.stats[col_idx]->AccumulateRow(payload) !=
+                  Status::kSuccess) {
+                ps.stats[col_idx].reset();
+              }
+            }
+          }
+          if (failed.load(std::memory_order_relaxed)) {
+            return;
+          }
+          const Status it_st = it.GetStatus();
+          if (it_st != Status::kSuccess) {
+            ps.status = it_st;
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+      }));
+      for (const VecPassState& ps : pass_states) {
+        RETURN_IF_FAIL(ps.status);
       }
       for (const size_t col_idx : streaming_cols) {
-        if (!streaming_stats[col_idx].has_value()) {
+        bool ok = true;
+        for (size_t w = 0; w < nworkers; ++w) {
+          if (!pass_states[w].stats[col_idx].has_value()) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
+          streaming_stats[col_idx].reset();
           continue;
         }
-        const std::optional<std::string_view> payload =
-            row[col_idx].IsNull() ? std::nullopt
-                                  : std::optional<std::string_view>(
-                                        row[col_idx].value.varchar_value);
-        if (streaming_stats[col_idx]->AccumulateRow(payload) !=
-            Status::kSuccess) {
-          streaming_stats[col_idx].reset();
+        VectorColumnStatistics merged =
+            std::move(*pass_states[0].stats[col_idx]);
+        for (size_t w = 1; w < nworkers; ++w) {
+          const VectorColumnStatistics& src = *pass_states[w].stats[col_idx];
+          merged.total_rows += src.total_rows;
+          merged.null_count += src.null_count;
+          merged.zero_count += src.zero_count;
+          for (size_t c = 0; c < merged.centroids.size(); ++c) {
+            merged.centroids[c].count += src.centroids[c].count;
+            merged.centroids[c].max_euclid_dist =
+                std::max(merged.centroids[c].max_euclid_dist,
+                         src.centroids[c].max_euclid_dist);
+          }
         }
+        streaming_stats[col_idx] = std::move(merged);
       }
     }
-    RETURN_IF_FAIL(pass1.GetStatus());
 
     bool need_hist_pass = false;
     for (const size_t col_idx : streaming_cols) {
@@ -2247,29 +2773,114 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       }
     }
     if (need_hist_pass) {
-      Iterator pass2 = target.BeginFullScan(txn);
-      for (; pass2.IsValid(); ++pass2) {
-        const Row& row = *pass2;
-        if (row.Count() != collectors.size()) {
-          return StatusError(StatusCode::kCorrupt,
-                             "row column count does not match table schema");
+      if (nworkers <= 1) {
+        Iterator pass2 = target.BeginFullScan(txn);
+        for (; pass2.IsValid(); ++pass2) {
+          const Row& row = *pass2;
+          if (row.Count() != col_count) {
+            return StatusError(StatusCode::kCorrupt,
+                               "row column count does not match table schema");
+          }
+          for (const size_t col_idx : streaming_cols) {
+            if (!streaming_stats[col_idx].has_value() ||
+                streaming_stats[col_idx]->centroids.empty()) {
+              continue;
+            }
+            const std::optional<std::string_view> payload =
+                row[col_idx].IsNull() ? std::nullopt
+                                      : std::optional<std::string_view>(
+                                            row[col_idx].value.varchar_value);
+            if (streaming_stats[col_idx]->AccumulateHistogramRow(payload) !=
+                Status::kSuccess) {
+              streaming_stats[col_idx].reset();
+            }
+          }
+        }
+        RETURN_IF_FAIL(pass2.GetStatus());
+      } else {
+        struct alignas(64) VecHistState {
+          std::vector<std::optional<VectorColumnStatistics>> stats;
+          Status status{Status::kSuccess};
+        };
+        std::vector<VecHistState> hist_states(nworkers);
+        for (size_t w = 0; w < nworkers; ++w) {
+          hist_states[w].stats = streaming_stats;
+        }
+        std::atomic<bool> failed{false};
+        RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
+          const size_t m_begin = (w * morsels.size()) / nworkers;
+          const size_t m_end = ((w + 1) * morsels.size()) / nworkers;
+          VecHistState& hs = hist_states[w];
+          for (size_t m = m_begin;
+               m < m_end && !failed.load(std::memory_order_relaxed); ++m) {
+            Iterator it = target.BeginMorselScan(txn, morsels[m]);
+            for (; it.IsValid() && !failed.load(std::memory_order_relaxed);
+                 ++it) {
+              const Row& row = *it;
+              if (row.Count() != col_count) {
+                hs.status =
+                    StatusError(StatusCode::kCorrupt,
+                                "row column count does not match table schema");
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
+              for (const size_t col_idx : streaming_cols) {
+                if (!hs.stats[col_idx].has_value() ||
+                    hs.stats[col_idx]->centroids.empty()) {
+                  continue;
+                }
+                const std::optional<std::string_view> payload =
+                    row[col_idx].IsNull()
+                        ? std::nullopt
+                        : std::optional<std::string_view>(
+                              row[col_idx].value.varchar_value);
+                if (hs.stats[col_idx]->AccumulateHistogramRow(payload) !=
+                    Status::kSuccess) {
+                  hs.stats[col_idx].reset();
+                }
+              }
+            }
+            if (failed.load(std::memory_order_relaxed)) {
+              return;
+            }
+            const Status it_st = it.GetStatus();
+            if (it_st != Status::kSuccess) {
+              hs.status = it_st;
+              failed.store(true, std::memory_order_relaxed);
+              return;
+            }
+          }
+        }));
+        for (const VecHistState& hs : hist_states) {
+          RETURN_IF_FAIL(hs.status);
         }
         for (const size_t col_idx : streaming_cols) {
           if (!streaming_stats[col_idx].has_value() ||
               streaming_stats[col_idx]->centroids.empty()) {
             continue;
           }
-          const std::optional<std::string_view> payload =
-              row[col_idx].IsNull() ? std::nullopt
-                                    : std::optional<std::string_view>(
-                                          row[col_idx].value.varchar_value);
-          if (streaming_stats[col_idx]->AccumulateHistogramRow(payload) !=
-              Status::kSuccess) {
+          bool ok = true;
+          for (size_t w = 0; w < nworkers; ++w) {
+            if (!hist_states[w].stats[col_idx].has_value()) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) {
             streaming_stats[col_idx].reset();
+            continue;
+          }
+          VectorColumnStatistics& dst = *streaming_stats[col_idx];
+          for (size_t w = 0; w < nworkers; ++w) {
+            const VectorColumnStatistics& src = *hist_states[w].stats[col_idx];
+            for (size_t c = 0; c < dst.centroids.size(); ++c) {
+              for (size_t b = 0; b < VectorCentroidStats::kHistogramBins; ++b) {
+                dst.centroids[c].hist_bins[b] += src.centroids[c].hist_bins[b];
+              }
+            }
           }
         }
       }
-      RETURN_IF_FAIL(pass2.GetStatus());
     }
     for (const size_t col_idx : streaming_cols) {
       if (streaming_stats[col_idx].has_value()) {
@@ -2277,6 +2888,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       }
     }
   }
+  scan_lease.reset();
   const bool stable =
       generation != 0 && target.LayoutGeneration() == generation;
   row_count_ = scanned_rows;

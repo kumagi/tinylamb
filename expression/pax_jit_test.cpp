@@ -16,8 +16,10 @@
 #include <utility>
 #include <vector>
 
+#include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/pax_jit_internal.hpp"
 #include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
@@ -5928,6 +5930,79 @@ TEST(PaxCompressedJitTest,
 
   EXPECT_EQ(r5.status.GetCode(), StatusCode::kMemoryLimitExceeded);
   EXPECT_TRUE(r5.row_indices.empty());
+}
+
+TEST(PaxCompressedJitTest, SharedLlvmConcurrentEvictionAndDynamicMorselParity) {
+  std::vector<Column> cols;
+  cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  cols.emplace_back(ColumnName("qty"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("ext"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("disc"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("tax"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("shipdate"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("rf"), ValueType::kVarChar);
+  cols.emplace_back(ColumnName("ls"), ValueType::kVarChar);
+  const Schema sc("jit06_morsel_test", std::move(cols), 0, 1);
+
+  constexpr uint32_t kN = 32U * PaxChunk::kRowGroupSize;
+  std::vector<Row> rows;
+  rows.reserve(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint32_t rg = i / PaxChunk::kRowGroupSize;
+    const int64_t shipdate =
+        (rg % 3 == 0) ? 1000 : static_cast<int64_t>(9000 + (i % 50));
+    const double ext = 10.0 + static_cast<double>(i % 25);
+    rows.emplace_back(std::vector<Value>{
+        Value(static_cast<int64_t>(i)), Value(2.0), Value(ext), Value(0.05),
+        Value(0.02), Value(shipdate), Value(i % 2 == 0 ? "A" : "N"),
+        Value(i % 3 == 0 ? "F" : "O")});
+  }
+  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+  const std::array<PaxIntRangePred, 1> ipreds = {
+      {{.col = 5, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9030}}};
+  const PaxDoubleAggSpec agg{.shape = PaxDoubleAggShape::kSingleCol, .col0 = 2};
+
+  const auto ref_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
+      chunk, ipreds, {}, {}, agg, 1);
+  const auto ref_rows =
+      PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, 1);
+  const auto ref_q1 =
+      PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 9030, 6, 7, 1, 2, 3, 4, 1);
+  const auto par_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
+      chunk, ipreds, {}, {}, agg, 4);
+  const auto par_rows =
+      PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, 4);
+  const auto par_q1 =
+      PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 9030, 6, 7, 1, 2, 3, 4, 4);
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto post_evict_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
+      chunk, ipreds, {}, {}, agg, 4);
+  const auto post_evict_rows =
+      PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, 4);
+
+  EXPECT_TRUE(par_agg.status.ok());
+  EXPECT_EQ(par_agg.count, ref_agg.count);
+  EXPECT_NEAR(par_agg.sum, ref_agg.sum, 1e-6);
+  EXPECT_TRUE(par_rows.status.ok());
+  EXPECT_EQ(par_rows.row_indices, ref_rows.row_indices);
+  EXPECT_TRUE(
+      std::is_sorted(par_rows.row_indices.begin(), par_rows.row_indices.end()));
+  EXPECT_TRUE(par_q1.status.ok());
+  ASSERT_EQ(par_q1.groups.size(), ref_q1.groups.size());
+  for (size_t i = 0; i < ref_q1.groups.size(); ++i) {
+    EXPECT_EQ(par_q1.groups[i].returnflag, ref_q1.groups[i].returnflag);
+    EXPECT_EQ(par_q1.groups[i].linestatus, ref_q1.groups[i].linestatus);
+    EXPECT_EQ(par_q1.groups[i].count_order, ref_q1.groups[i].count_order);
+    EXPECT_NEAR(par_q1.groups[i].sum_base_price,
+                ref_q1.groups[i].sum_base_price, 1e-6);
+  }
+  EXPECT_TRUE(post_evict_agg.status.ok());
+  EXPECT_EQ(post_evict_agg.count, ref_agg.count);
+  EXPECT_NEAR(post_evict_agg.sum, ref_agg.sum, 1e-6);
+  EXPECT_EQ(post_evict_rows.row_indices, ref_rows.row_indices);
 }
 
 }  // namespace

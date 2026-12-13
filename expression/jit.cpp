@@ -31,6 +31,7 @@
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/jit_runtime.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -57,11 +58,13 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/SmallVectorMemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
@@ -93,6 +96,269 @@ llvm::Function* IntrinsicDecl(llvm::Module* module, llvm::Intrinsic::ID id,
 #endif
 
 namespace tinylamb {
+
+namespace jit_detail {
+
+JitCacheRegistry& JitCacheRegistry::Global() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const instance = new JitCacheRegistry();
+  return *instance;
+}
+
+JitCacheRegistry::JitCacheRegistry() {
+  reclaim_hook_id_ = ProcessMemoryBudget::Global().RegisterReclaimHook(
+      ReclaimStage::kColumnar,
+      [this](size_t target_bytes) -> size_t { return Reclaim(target_bytes); });
+}
+
+void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn) {
+  std::scoped_lock lk(mu_);
+  reclaim_fns_.push_back(std::move(reclaim_fn));
+}
+
+size_t JitCacheRegistry::Reclaim(size_t target_bytes) noexcept {
+  std::vector<ReclaimFn> snapshot;
+  {
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+      return 0;
+    }
+    snapshot = reclaim_fns_;
+  }
+  size_t total_freed = 0;
+  for (const auto& fn : snapshot) {
+    if (target_bytes > 0 && total_freed >= target_bytes) {
+      break;
+    }
+    const size_t remaining =
+        target_bytes > 0 ? (target_bytes - total_freed) : 0;
+    total_freed += fn(remaining);
+  }
+  return total_freed;
+}
+
+#ifdef TINYLAMB_HAS_LLVM
+
+CompiledModuleHandle::~CompiledModuleHandle() {
+  if (charged_to_budget_ && charged_bytes_ > 0) {
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                          charged_bytes_);
+  }
+  if (tracker_ != nullptr && !IsJitProcessExiting()) {
+    SharedOrcJitEngine::Global().RemoveTracker(std::move(tracker_));
+  }
+}
+
+SharedOrcJitEngine& SharedOrcJitEngine::Global() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const instance = new SharedOrcJitEngine();
+  return *instance;
+}
+
+SharedOrcJitEngine::SharedOrcJitEngine() {
+  static std::once_flag init_flag;
+  std::call_once(init_flag, [] {
+    llvm::InitializeNativeTarget();
+    llvm::InitializeNativeTargetAsmPrinter();
+    std::atexit(
+        [] { JitProcessExitingFlag().store(true, std::memory_order_release); });
+  });
+
+  auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
+  if (!target) {
+    llvm::consumeError(target.takeError());
+    return;
+  }
+#if LLVM_VERSION_MAJOR >= 18
+  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
+#else
+  target->setCodeGenOptLevel(llvm::CodeGenOpt::Aggressive);
+#endif
+  auto tm = target->createTargetMachine();
+  if (!tm) {
+    llvm::consumeError(tm.takeError());
+    return;
+  }
+  data_layout_ = (*tm)->createDataLayout();
+  target_triple_ = target->getTargetTriple().str();
+  cpu_ = target->getCPU();
+  features_ = target->getFeatures().getString();
+
+  auto jit =
+      llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(*target).create();
+  if (!jit) {
+    llvm::consumeError(jit.takeError());
+    return;
+  }
+  jtmb_ =
+      std::make_unique<llvm::orc::JITTargetMachineBuilder>(std::move(*target));
+  jit_ = std::move(*jit);
+}
+
+std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
+    std::unique_ptr<llvm::Module> module,
+    std::unique_ptr<llvm::LLVMContext> context, std::string_view dump_tag) {
+  if (!jit_ || !jtmb_ || !module || !context) {
+    return nullptr;
+  }
+
+  // Step 1 (100% lock-free & parallel across threads): configure target attrs,
+  // run LLVM O3 middle-end pipeline, rename external symbols with a unique
+  // module suffix, and emit a native object buffer.
+  auto machine = jtmb_->createTargetMachine();
+  if (!machine) {
+    llvm::consumeError(machine.takeError());
+    return nullptr;
+  }
+  module->setDataLayout(data_layout_);
+#if LLVM_VERSION_MAJOR >= 21
+  module->setTargetTriple(jtmb_->getTargetTriple());
+#else
+  module->setTargetTriple(target_triple_);
+#endif
+  for (auto& fn : *module) {
+    if (!fn.isDeclaration()) {
+      fn.addFnAttr("target-cpu", cpu_);
+      fn.addFnAttr("target-features", features_);
+    }
+  }
+  if (llvm::verifyModule(*module, &llvm::errs())) {
+    return nullptr;
+  }
+  if (::tinylamb::platform::GetEnv("TINYLAMB_JIT_DISABLE_OPT") == nullptr) {
+    llvm::LoopAnalysisManager loops;
+    llvm::FunctionAnalysisManager functions;
+    llvm::CGSCCAnalysisManager cgscc;
+    llvm::ModuleAnalysisManager modules;
+    llvm::PassBuilder passes(machine->get());
+    passes.registerModuleAnalyses(modules);
+    passes.registerCGSCCAnalyses(cgscc);
+    passes.registerFunctionAnalyses(functions);
+    passes.registerLoopAnalyses(loops);
+    passes.crossRegisterProxies(loops, functions, cgscc, modules);
+    auto pipeline =
+        passes.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+    pipeline.run(*module, modules);
+  }
+
+  const uint64_t seq = module_seq_.fetch_add(1, std::memory_order_relaxed);
+  std::string dump_prefix;
+  if (const char* directory =
+          ::tinylamb::platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (!error) {
+      const std::string_view tag =
+          !dump_tag.empty() ? dump_tag : std::string_view("jit");
+      dump_prefix = (std::filesystem::path(directory) /
+                     (std::string(tag) + "-" + std::to_string(seq)))
+                        .string();
+      llvm::raw_fd_ostream ir(dump_prefix + ".ll", error);
+      if (!error) {
+        module->print(ir, nullptr);
+      }
+    }
+  }
+
+  // Assign a unique suffix to every defined external function and global so
+  // concurrent modules in the single shared MainJITDylib never collide.
+  const std::string suffix = "$tl" + std::to_string(seq);
+  std::vector<std::pair<std::string, std::string>> exported;
+  for (auto& fn : *module) {
+    if (!fn.isDeclaration() && fn.hasExternalLinkage()) {
+      std::string orig = fn.getName().str();
+      std::string mangled = orig + suffix;
+      fn.setName(mangled);
+      exported.emplace_back(std::move(orig), std::move(mangled));
+    }
+  }
+  for (auto& gv : module->globals()) {
+    if (!gv.isDeclaration() && gv.hasExternalLinkage()) {
+      gv.setName(gv.getName().str() + suffix);
+    }
+  }
+
+  llvm::SmallVector<char, 0> obj_vec;
+  {
+    llvm::raw_svector_ostream obj_os(obj_vec);
+    llvm::legacy::PassManager cg_pm;
+    if ((*machine)->addPassesToEmitFile(cg_pm, obj_os, nullptr,
+                                        llvm::CodeGenFileType::ObjectFile)) {
+      return nullptr;
+    }
+    cg_pm.run(*module);
+  }
+  if (obj_vec.empty()) {
+    return nullptr;
+  }
+  if (!dump_prefix.empty()) {
+    std::ofstream file(dump_prefix + ".o", std::ios::binary);
+    file.write(obj_vec.data(), static_cast<std::streamsize>(obj_vec.size()));
+  }
+
+  const size_t obj_bytes = obj_vec.size();
+  // Release IR/Context memory before linking or waiting on link_mu_.
+  module.reset();
+  context.reset();
+
+  const size_t charge_bytes = std::max<size_t>(2048, obj_bytes + 1024);
+  if (!ProcessMemoryBudget::Global().TryReserveWithReclaim(
+          MemoryPoolKind::kColumnar, charge_bytes)) {
+    return nullptr;
+  }
+
+  auto obj_buf = std::make_unique<llvm::SmallVectorMemoryBuffer>(
+      std::move(obj_vec), "tl_jit_obj_" + std::to_string(seq),
+      /*RequiresNullTerminator=*/false);
+
+  // Step 2 (short critical section): link object buffer into the shared LLJIT
+  // under its own evictable ResourceTracker and resolve exported addresses.
+  llvm::orc::ResourceTrackerSP rt;
+  std::vector<std::pair<std::string, void*>> resolved;
+  resolved.reserve(exported.size());
+  {
+    std::scoped_lock lk(link_mu_);
+    rt = jit_->getMainJITDylib().createResourceTracker();
+    if (llvm::Error err = jit_->addObjectFile(rt, std::move(obj_buf))) {
+      llvm::consumeError(std::move(err));
+      llvm::consumeError(rt->remove());
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            charge_bytes);
+      return nullptr;
+    }
+    for (const auto& [orig, mangled] : exported) {
+      auto sym = jit_->lookup(mangled);
+      if (!sym) {
+        llvm::consumeError(sym.takeError());
+        llvm::consumeError(rt->remove());
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              charge_bytes);
+        return nullptr;
+      }
+      resolved.emplace_back(orig, sym->toPtr<void*>());
+    }
+  }
+  total_compiles_.fetch_add(1, std::memory_order_relaxed);
+  return std::make_shared<CompiledModuleHandle>(
+      std::move(rt), std::move(resolved), charge_bytes,
+      /*charged_to_budget=*/true);
+}
+
+void SharedOrcJitEngine::RemoveTracker(
+    llvm::orc::ResourceTrackerSP tracker) noexcept {
+  if (!tracker || !jit_ || IsJitProcessExiting()) {
+    return;
+  }
+  std::scoped_lock lk(link_mu_);
+  if (llvm::Error err = tracker->remove()) {
+    llvm::consumeError(std::move(err));
+  }
+  total_removals_.fetch_add(1, std::memory_order_relaxed);
+}
+
+#endif  // TINYLAMB_HAS_LLVM
+
+}  // namespace jit_detail
 
 void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
                              uint8_t* out_bytes) noexcept {
@@ -213,7 +479,7 @@ bool JitInt64Kernels::CanUseFilterProjectSum(int64_t min_value,
 
 struct JitInt64Kernels::Impl {
 #ifdef TINYLAMB_HAS_LLVM
-  std::unique_ptr<llvm::orc::LLJIT> jit;
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   FilterFn filter{nullptr};
   ProjectionFn projection{nullptr};
@@ -228,134 +494,40 @@ struct JitInt64Kernels::Impl {
 
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
-// The process-wide kernel caches are intentionally never destroyed. Tearing
-// an LLJIT down during static destruction races LLVM's own statics: on
-// Darwin, ORC deregisters compact-unwind sections through a function-local
-// static UnwindInfoManager that may already be gone at exit (SIGSEGV in
-// UnwindInfoManager::deregisterSectionsImpl). The OS reclaims the JIT memory
-// at exit anyway.
 using KernelImplPtr = std::shared_ptr<JitInt64Kernels::Impl>;
-// The single process-wide JIT cache latch. Most kernel paths scope it around
-// cache lookup and publication, but some specialized Compile routines hold it
-// while compiling their ORC module. No path may acquire another mutex while
-// holding it, which keeps the lock order acyclic.
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-std::mutex& jit_cache_mutex = *new std::mutex;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-std::unordered_map<BinaryOperation, KernelImplPtr>& filter_kernel_cache =
-    *new std::unordered_map<BinaryOperation, KernelImplPtr>;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-auto& filter_project_sum_cache =
-    *new std::array<std::unordered_map<BinaryOperation, KernelImplPtr>, 2>;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-auto& filter_hash_probe_cache =
-    *new std::unordered_map<BinaryOperation, KernelImplPtr>;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-KernelImplPtr& projection_kernel_cache = *new KernelImplPtr;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-KernelImplPtr& sum_kernel_cache = *new KernelImplPtr;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-KernelImplPtr& masked_sum_kernel_cache = *new KernelImplPtr;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-KernelImplPtr& projection_checked_kernel_cache = *new KernelImplPtr;
-// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-KernelImplPtr& sum_checked_kernel_cache = *new KernelImplPtr;
 
-void InitializeLlvm() {
-  static std::once_flag initialized;
-  std::call_once(initialized, [] {
-    llvm::InitializeNativeTarget();
-    llvm::InitializeNativeTargetAsmPrinter();
-  });
+struct Int64KernelKey {
+  uint8_t kind{0};
+  uint8_t op{0};
+  uint8_t flag{0};
+  bool operator==(const Int64KernelKey&) const noexcept = default;
+};
+
+struct Int64KernelKeyHash {
+  size_t operator()(const Int64KernelKey& k) const noexcept {
+    return (static_cast<size_t>(k.kind) << 16U) |
+           (static_cast<size_t>(k.op) << 8U) | static_cast<size_t>(k.flag);
+  }
+};
+
+using Int64KernelCache =
+    jit_detail::SingleflightJitCache<Int64KernelKey, KernelImplPtr,
+                                     Int64KernelKeyHash>;
+
+Int64KernelCache& Int64KernelsCache() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new Int64KernelCache(64, size_t{4} << 20);
+  return *cache;
 }
 
-std::unique_ptr<llvm::orc::LLJIT> OptimizeAndCompileModule(
-    std::unique_ptr<llvm::Module> module,
-    std::unique_ptr<llvm::LLVMContext> context, std::string_view dump_tag) {
-  auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
-  if (!target) {
-    llvm::consumeError(target.takeError());
-    return nullptr;
-  }
-#if LLVM_VERSION_MAJOR >= 18
-  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
-#else
-  target->setCodeGenOptLevel(llvm::CodeGenOpt::Aggressive);
-#endif
-  auto machine = target->createTargetMachine();
-  if (!machine) {
-    llvm::consumeError(machine.takeError());
-    return nullptr;
-  }
-  module->setDataLayout((*machine)->createDataLayout());
-#if LLVM_VERSION_MAJOR >= 21
-  module->setTargetTriple(target->getTargetTriple());
-#else
-  module->setTargetTriple(target->getTargetTriple().str());
-#endif
-  for (auto& function : *module) {
-    if (!function.isDeclaration()) {
-      function.addFnAttr("target-cpu", target->getCPU());
-      function.addFnAttr("target-features", target->getFeatures().getString());
-    }
-  }
-  if (llvm::verifyModule(*module, &llvm::errs())) {
-    return nullptr;
-  }
-  // ORC compiles IR to machine code; it does not implicitly run the LLVM
-  // middle-end. Run the same target-aware O3 loop/vector pipeline as AOT.
-  if (::tinylamb::platform::GetEnv("TINYLAMB_JIT_DISABLE_OPT") == nullptr) {
-    llvm::LoopAnalysisManager loops;
-    llvm::FunctionAnalysisManager functions;
-    llvm::CGSCCAnalysisManager cgscc;
-    llvm::ModuleAnalysisManager modules;
-    llvm::PassBuilder passes(machine->get());
-    passes.registerModuleAnalyses(modules);
-    passes.registerCGSCCAnalyses(cgscc);
-    passes.registerFunctionAnalyses(functions);
-    passes.registerLoopAnalyses(loops);
-    passes.crossRegisterProxies(loops, functions, cgscc, modules);
-    auto pipeline =
-        passes.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-    pipeline.run(*module, modules);
-  }
-  auto jit = llvm::orc::LLJITBuilder()
-                 .setJITTargetMachineBuilder(std::move(*target))
-                 .create();
-  if (!jit) {
-    llvm::consumeError(jit.takeError());
-    return nullptr;
-  }
-  if (const char* directory =
-          ::tinylamb::platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
-    static std::atomic<uint64_t> sequence{0};
-    std::error_code error;
-    std::filesystem::create_directories(directory, error);
-    if (!error) {
-      const auto prefix = (std::filesystem::path(directory) /
-                           (std::string(dump_tag) + "-" +
-                            std::to_string(sequence.fetch_add(1))))
-                              .string();
-      llvm::raw_fd_ostream ir(prefix + ".ll", error);
-      if (!error) {
-        module->print(ir, nullptr);
-      }
-      (*jit)->getObjTransformLayer().setTransform(
-          [prefix](std::unique_ptr<llvm::MemoryBuffer> object)
-              -> llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> {
-            std::ofstream file(prefix + ".o", std::ios::binary);
-            file.write(object->getBufferStart(),
-                       static_cast<std::streamsize>(object->getBufferSize()));
-            return object;
-          });
-    }
-  }
-  if (llvm::Error error = (*jit)->addIRModule(
-          llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
-    llvm::consumeError(std::move(error));
-    return nullptr;
-  }
-  return std::move(*jit);
+void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
+
+std::shared_ptr<const jit_detail::CompiledModuleHandle>
+OptimizeAndCompileModule(std::unique_ptr<llvm::Module> module,
+                         std::unique_ptr<llvm::LLVMContext> context,
+                         std::string_view dump_tag) {
+  return jit_detail::SharedOrcJitEngine::Global().CompileModule(
+      std::move(module), std::move(context), dump_tag);
 }
 
 std::shared_ptr<JitInt64Kernels::Impl> CreateImpl(
@@ -367,34 +539,32 @@ std::shared_ptr<JitInt64Kernels::Impl> CreateImpl(
   if (!impl->jit) {
     return nullptr;
   }
-  auto address = impl->jit->lookup(symbol);
-  if (!address) {
-    llvm::consumeError(address.takeError());
+  void* address = impl->jit->LookupRaw(symbol);
+  if (address == nullptr) {
     return nullptr;
   }
   if (symbol == "tinylamb_filter") {
-    impl->filter = address->toPtr<JitInt64Kernels::FilterFn>();
+    impl->filter = reinterpret_cast<JitInt64Kernels::FilterFn>(address);
   } else if (symbol == "tinylamb_project") {
-    impl->projection = address->toPtr<JitInt64Kernels::ProjectionFn>();
+    impl->projection = reinterpret_cast<JitInt64Kernels::ProjectionFn>(address);
   } else if (symbol == "tinylamb_sum") {
-    impl->sum = address->toPtr<JitInt64Kernels::SumFn>();
+    impl->sum = reinterpret_cast<JitInt64Kernels::SumFn>(address);
   } else if (symbol == "tinylamb_masked_sum") {
-    impl->masked_sum = address->toPtr<JitInt64Kernels::MaskedSumFn>();
+    impl->masked_sum = reinterpret_cast<JitInt64Kernels::MaskedSumFn>(address);
   } else if (symbol == "tinylamb_filter_project_sum") {
     impl->filter_project_sum =
-        address->toPtr<JitInt64Kernels::FilterProjectSumFn>();
+        reinterpret_cast<JitInt64Kernels::FilterProjectSumFn>(address);
   } else if (symbol == "tinylamb_filter_hash_probe") {
     impl->filter_hash_probe =
-        address->toPtr<JitInt64Kernels::FilterHashProbeFn>();
+        reinterpret_cast<JitInt64Kernels::FilterHashProbeFn>(address);
   } else if (symbol == "tinylamb_project_checked") {
     impl->projection_checked =
-        address->toPtr<JitInt64Kernels::ProjectionCheckedFn>();
+        reinterpret_cast<JitInt64Kernels::ProjectionCheckedFn>(address);
   } else if (symbol != "tinylamb_sum_checked") {
-    // Unknown symbol: fail closed instead of relying on assert(), which is
-    // compiled out in NDEBUG builds.
     return nullptr;
   } else {
-    impl->sum_checked = address->toPtr<JitInt64Kernels::SumCheckedFn>();
+    impl->sum_checked =
+        reinterpret_cast<JitInt64Kernels::SumCheckedFn>(address);
   }
   return impl;
 }
@@ -448,71 +618,73 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilter(
   if (!IsComparison(operation)) {
     return std::nullopt;
   }
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    const auto cached = filter_kernel_cache.find(operation);
-    if (cached != filter_kernel_cache.end()) {
-      return JitInt64Kernels(cached->second);
-    }
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb_filter", *context);
-  llvm::IRBuilder<> builder(*context);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  auto* type = llvm::FunctionType::get(
-      builder.getVoidTy(),
-      {llvm::PointerType::getUnqual(*context),
-       llvm::PointerType::getUnqual(*context), i64, i64},
-      false);
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          "tinylamb_filter", *module);
-  function->addParamAttr(0, llvm::Attribute::NoAlias);
-  function->addParamAttr(1, llvm::Attribute::NoAlias);
-  auto* argument = function->arg_begin();
-  llvm::Value* input = argument++;
-  llvm::Value* output = argument++;
-  llvm::Value* count = argument++;
-  llvm::Value* constant = argument++;
-  auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(*context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2, "index");
-  index->addIncoming(builder.getInt64(0), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* input_ptr = builder.CreateGEP(i64, input, index);
-  auto* value = builder.CreateLoad(i64, input_ptr);
-  auto* compared = Comparison(builder, operation, value, constant);
-  if (compared == nullptr) {
-    return std::nullopt;
-  }
-  auto* output_ptr = builder.CreateGEP(i8, output, index);
-  builder.CreateStore(builder.CreateZExt(compared, i8), output_ptr);
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  builder.SetInsertPoint(exit);
-  builder.CreateRetVoid();
-  auto impl =
-      CreateImpl(std::move(module), std::move(context), "tinylamb_filter");
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    auto [it, inserted] = filter_kernel_cache.try_emplace(operation, impl);
-    return JitInt64Kernels(it->second);
-  }
+  const Int64KernelKey cache_key{
+      .kind = 0, .op = static_cast<uint8_t>(operation), .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      [&]() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb_filter", *context);
+        llvm::IRBuilder<> builder(*context);
+        llvm::Type* i64 = builder.getInt64Ty();
+        llvm::Type* i8 = builder.getInt8Ty();
+        auto* type = llvm::FunctionType::get(
+            builder.getVoidTy(),
+            {llvm::PointerType::getUnqual(*context),
+             llvm::PointerType::getUnqual(*context), i64, i64},
+            false);
+        auto* function = llvm::Function::Create(
+            type, llvm::Function::ExternalLinkage, "tinylamb_filter", *module);
+        function->addParamAttr(0, llvm::Attribute::NoAlias);
+        function->addParamAttr(1, llvm::Attribute::NoAlias);
+        auto* argument = function->arg_begin();
+        llvm::Value* input = argument++;
+        llvm::Value* output = argument++;
+        llvm::Value* count = argument++;
+        llvm::Value* constant = argument++;
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+        auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+        auto* body = llvm::BasicBlock::Create(*context, "body", function);
+        auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2, "index");
+        index->addIncoming(builder.getInt64(0), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* input_ptr = builder.CreateGEP(i64, input, index);
+        auto* value = builder.CreateLoad(i64, input_ptr);
+        auto* compared = Comparison(builder, operation, value, constant);
+        if (compared == nullptr) {
+          return nullptr;
+        }
+        auto* output_ptr = builder.CreateGEP(i8, output, index);
+        builder.CreateStore(builder.CreateZExt(compared, i8), output_ptr);
+        auto* next = builder.CreateAdd(index, builder.getInt64(1));
+        builder.CreateBr(loop);
+        index->addIncoming(next, body);
+        builder.SetInsertPoint(exit);
+        builder.CreateRetVoid();
+        auto impl = CreateImpl(std::move(module), std::move(context),
+                               "tinylamb_filter");
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -520,68 +692,69 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjection() {
 #ifndef TINYLAMB_HAS_LLVM
   return std::nullopt;
 #else
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (projection_kernel_cache) {
-      return JitInt64Kernels(projection_kernel_cache);
-    }
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb_project", *context);
-  llvm::IRBuilder<> builder(*context);
-  llvm::Type* i64 = builder.getInt64Ty();
-  auto* type = llvm::FunctionType::get(
-      builder.getVoidTy(),
-      {llvm::PointerType::getUnqual(*context),
-       llvm::PointerType::getUnqual(*context), i64, i64, i64},
-      false);
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          "tinylamb_project", *module);
-  function->addParamAttr(0, llvm::Attribute::NoAlias);
-  function->addParamAttr(1, llvm::Attribute::NoAlias);
-  auto* argument = function->arg_begin();
-  llvm::Value* input = argument++;
-  llvm::Value* output = argument++;
-  llvm::Value* count = argument++;
-  llvm::Value* multiplier = argument++;
-  llvm::Value* addend = argument++;
-  auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(*context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2);
-  index->addIncoming(builder.getInt64(0), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* value = builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
-  auto* projected =
-      builder.CreateAdd(builder.CreateMul(value, multiplier), addend);
-  builder.CreateStore(projected, builder.CreateGEP(i64, output, index));
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  builder.SetInsertPoint(exit);
-  builder.CreateRetVoid();
-  auto impl =
-      CreateImpl(std::move(module), std::move(context), "tinylamb_project");
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (!projection_kernel_cache) {
-      projection_kernel_cache = std::move(impl);
-    }
-    return JitInt64Kernels(projection_kernel_cache);
-  }
+  const Int64KernelKey cache_key{.kind = 1, .op = 0, .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      []() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb_project", *context);
+        llvm::IRBuilder<> builder(*context);
+        llvm::Type* i64 = builder.getInt64Ty();
+        auto* type = llvm::FunctionType::get(
+            builder.getVoidTy(),
+            {llvm::PointerType::getUnqual(*context),
+             llvm::PointerType::getUnqual(*context), i64, i64, i64},
+            false);
+        auto* function = llvm::Function::Create(
+            type, llvm::Function::ExternalLinkage, "tinylamb_project", *module);
+        function->addParamAttr(0, llvm::Attribute::NoAlias);
+        function->addParamAttr(1, llvm::Attribute::NoAlias);
+        auto* argument = function->arg_begin();
+        llvm::Value* input = argument++;
+        llvm::Value* output = argument++;
+        llvm::Value* count = argument++;
+        llvm::Value* multiplier = argument++;
+        llvm::Value* addend = argument++;
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+        auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+        auto* body = llvm::BasicBlock::Create(*context, "body", function);
+        auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2);
+        index->addIncoming(builder.getInt64(0), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* value =
+            builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
+        auto* projected =
+            builder.CreateAdd(builder.CreateMul(value, multiplier), addend);
+        builder.CreateStore(projected, builder.CreateGEP(i64, output, index));
+        auto* next = builder.CreateAdd(index, builder.getInt64(1));
+        builder.CreateBr(loop);
+        index->addIncoming(next, body);
+        builder.SetInsertPoint(exit);
+        builder.CreateRetVoid();
+        auto impl = CreateImpl(std::move(module), std::move(context),
+                               "tinylamb_project");
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -589,61 +762,62 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileSum() {
 #ifndef TINYLAMB_HAS_LLVM
   return std::nullopt;
 #else
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (sum_kernel_cache) {
-      return JitInt64Kernels(sum_kernel_cache);
-    }
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb_sum", *context);
-  llvm::IRBuilder<> builder(*context);
-  llvm::Type* i64 = builder.getInt64Ty();
-  auto* type = llvm::FunctionType::get(
-      i64, {llvm::PointerType::getUnqual(*context), i64}, false);
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          "tinylamb_sum", *module);
-  function->addParamAttr(0, llvm::Attribute::NoAlias);
-  auto* argument = function->arg_begin();
-  llvm::Value* input = argument++;
-  llvm::Value* count = argument++;
-  auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(*context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2);
-  auto* total = builder.CreatePHI(i64, 2);
-  index->addIncoming(builder.getInt64(0), entry);
-  total->addIncoming(builder.getInt64(0), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* value = builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
-  auto* next_total = builder.CreateAdd(total, value);
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  total->addIncoming(next_total, body);
-  builder.SetInsertPoint(exit);
-  builder.CreateRet(total);
-  auto impl = CreateImpl(std::move(module), std::move(context), "tinylamb_sum");
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (!sum_kernel_cache) {
-      sum_kernel_cache = std::move(impl);
-    }
-    return JitInt64Kernels(sum_kernel_cache);
-  }
+  const Int64KernelKey cache_key{.kind = 2, .op = 0, .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      []() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>("tinylamb_sum", *context);
+        llvm::IRBuilder<> builder(*context);
+        llvm::Type* i64 = builder.getInt64Ty();
+        auto* type = llvm::FunctionType::get(
+            i64, {llvm::PointerType::getUnqual(*context), i64}, false);
+        auto* function = llvm::Function::Create(
+            type, llvm::Function::ExternalLinkage, "tinylamb_sum", *module);
+        function->addParamAttr(0, llvm::Attribute::NoAlias);
+        auto* argument = function->arg_begin();
+        llvm::Value* input = argument++;
+        llvm::Value* count = argument++;
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+        auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+        auto* body = llvm::BasicBlock::Create(*context, "body", function);
+        auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2);
+        auto* total = builder.CreatePHI(i64, 2);
+        index->addIncoming(builder.getInt64(0), entry);
+        total->addIncoming(builder.getInt64(0), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* value =
+            builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
+        auto* next_total = builder.CreateAdd(total, value);
+        auto* next = builder.CreateAdd(index, builder.getInt64(1));
+        builder.CreateBr(loop);
+        index->addIncoming(next, body);
+        total->addIncoming(next_total, body);
+        builder.SetInsertPoint(exit);
+        builder.CreateRet(total);
+        auto impl =
+            CreateImpl(std::move(module), std::move(context), "tinylamb_sum");
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -653,68 +827,72 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileMaskedSum() {
 #ifndef TINYLAMB_HAS_LLVM
   return std::nullopt;
 #else
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (masked_sum_kernel_cache) {
-      return JitInt64Kernels(masked_sum_kernel_cache);
-    }
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb_masked_sum", *context);
-  llvm::IRBuilder<> builder(*context);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  auto* ptr_ty = llvm::PointerType::getUnqual(*context);
-  auto* type = llvm::FunctionType::get(i64, {ptr_ty, ptr_ty, i64}, false);
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          "tinylamb_masked_sum", *module);
-  function->addParamAttr(0, llvm::Attribute::NoAlias);
-  function->addParamAttr(1, llvm::Attribute::NoAlias);
-  auto* argument = function->arg_begin();
-  llvm::Value* input = argument++;
-  llvm::Value* nulls = argument++;
-  llvm::Value* count = argument++;
-  auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(*context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2);
-  auto* total = builder.CreatePHI(i64, 2);
-  index->addIncoming(builder.getInt64(0), entry);
-  total->addIncoming(builder.getInt64(0), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* value = builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
-  auto* null_byte = builder.CreateLoad(i8, builder.CreateGEP(i8, nulls, index));
-  auto* is_null = builder.CreateICmpNE(null_byte, builder.getInt8(0));
-  auto* masked = builder.CreateSelect(is_null, builder.getInt64(0), value);
-  auto* next_total = builder.CreateAdd(total, masked);
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  total->addIncoming(next_total, body);
-  builder.SetInsertPoint(exit);
-  builder.CreateRet(total);
-  auto impl =
-      CreateImpl(std::move(module), std::move(context), "tinylamb_masked_sum");
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (!masked_sum_kernel_cache) {
-      masked_sum_kernel_cache = std::move(impl);
-    }
-    return JitInt64Kernels(masked_sum_kernel_cache);
-  }
+  const Int64KernelKey cache_key{.kind = 3, .op = 0, .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      []() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb_masked_sum", *context);
+        llvm::IRBuilder<> builder(*context);
+        llvm::Type* i64 = builder.getInt64Ty();
+        llvm::Type* i8 = builder.getInt8Ty();
+        auto* ptr_ty = llvm::PointerType::getUnqual(*context);
+        auto* type = llvm::FunctionType::get(i64, {ptr_ty, ptr_ty, i64}, false);
+        auto* function =
+            llvm::Function::Create(type, llvm::Function::ExternalLinkage,
+                                   "tinylamb_masked_sum", *module);
+        function->addParamAttr(0, llvm::Attribute::NoAlias);
+        function->addParamAttr(1, llvm::Attribute::NoAlias);
+        auto* argument = function->arg_begin();
+        llvm::Value* input = argument++;
+        llvm::Value* nulls = argument++;
+        llvm::Value* count = argument++;
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+        auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+        auto* body = llvm::BasicBlock::Create(*context, "body", function);
+        auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2);
+        auto* total = builder.CreatePHI(i64, 2);
+        index->addIncoming(builder.getInt64(0), entry);
+        total->addIncoming(builder.getInt64(0), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* value =
+            builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
+        auto* null_byte =
+            builder.CreateLoad(i8, builder.CreateGEP(i8, nulls, index));
+        auto* is_null = builder.CreateICmpNE(null_byte, builder.getInt8(0));
+        auto* masked =
+            builder.CreateSelect(is_null, builder.getInt64(0), value);
+        auto* next_total = builder.CreateAdd(total, masked);
+        auto* next = builder.CreateAdd(index, builder.getInt64(1));
+        builder.CreateBr(loop);
+        index->addIncoming(next, body);
+        total->addIncoming(next_total, body);
+        builder.SetInsertPoint(exit);
+        builder.CreateRet(total);
+        auto impl = CreateImpl(std::move(module), std::move(context),
+                               "tinylamb_masked_sum");
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -730,97 +908,110 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilterProjectSum(
   if (!IsComparison(op)) {
     return std::nullopt;
   }
-  auto& cache = filter_project_sum_cache[skip_rejected_loads ? 1 : 0];
-  const std::scoped_lock lock(jit_cache_mutex);
-  if (const auto hit = cache.find(op); hit != cache.end()) {
-    return JitInt64Kernels(hit->second);
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>(
-      skip_rejected_loads ? "fused_sum_conditional_load" : "fused_sum_masked",
-      *context);
-  llvm::IRBuilder<> builder(*context);
-  auto* i64 = builder.getInt64Ty();
-  auto* ptr = builder.getPtrTy();
-  auto* type = llvm::FunctionType::get(
-      i64, {ptr, ptr, i64, i64, i64, i64, i64, ptr}, false);
-  constexpr const char* kSymbol = "tinylamb_filter_project_sum";
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          kSymbol, *module);
-  function->addParamAttr(7, llvm::Attribute::NoAlias);
-  auto* keys = function->getArg(0);
-  auto* payload = function->getArg(1);
-  auto* count = function->getArg(2);
-  auto* constant = function->getArg(3);
-  auto* multiplier = function->getArg(4);
-  auto* addend = function->getArg(5);
-  auto* initial = function->getArg(6);
-  auto* output_count = function->getArg(7);
+  const Int64KernelKey cache_key{
+      .kind = 4,
+      .op = static_cast<uint8_t>(op),
+      .flag = static_cast<uint8_t>(skip_rejected_loads ? 1 : 0)};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      [&]() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            skip_rejected_loads ? "fused_sum_conditional_load"
+                                : "fused_sum_masked",
+            *context);
+        llvm::IRBuilder<> builder(*context);
+        auto* i64 = builder.getInt64Ty();
+        auto* ptr = builder.getPtrTy();
+        auto* type = llvm::FunctionType::get(
+            i64, {ptr, ptr, i64, i64, i64, i64, i64, ptr}, false);
+        constexpr const char* kSymbol = "tinylamb_filter_project_sum";
+        auto* function = llvm::Function::Create(
+            type, llvm::Function::ExternalLinkage, kSymbol, *module);
+        function->addParamAttr(7, llvm::Attribute::NoAlias);
+        auto* keys = function->getArg(0);
+        auto* payload = function->getArg(1);
+        auto* count = function->getArg(2);
+        auto* constant = function->getArg(3);
+        auto* multiplier = function->getArg(4);
+        auto* addend = function->getArg(5);
+        auto* initial = function->getArg(6);
+        auto* output_count = function->getArg(7);
 
-  auto block = [&](const char* name) {
-    return llvm::BasicBlock::Create(*context, name, function);
-  };
-  auto* entry = block("entry");
-  auto* loop = block("loop");
-  auto* body = block("body");
-  auto* exit = block("exit");
-  auto* zero = builder.getInt64(0);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2, "row");
-  auto* sum = builder.CreatePHI(i64, 2, "sum");
-  auto* kept = builder.CreatePHI(i64, 2, "kept");
-  index->addIncoming(zero, entry);
-  sum->addIncoming(initial, entry);
-  kept->addIncoming(zero, entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* key = builder.CreateLoad(i64, builder.CreateGEP(i64, keys, index));
-  auto* pass = Comparison(builder, op, key, constant);
-  if (pass == nullptr) {
-    return std::nullopt;
-  }
-  const auto project = [&] {
-    auto* value =
-        builder.CreateLoad(i64, builder.CreateGEP(i64, payload, index));
-    return builder.CreateAdd(builder.CreateMul(value, multiplier), addend);
-  };
-  llvm::Value* contribution = nullptr;
-  if (skip_rejected_loads) {
-    auto* accepted = block("accepted");
-    auto* latch = block("latch");
-    builder.CreateCondBr(pass, accepted, latch);
-    builder.SetInsertPoint(accepted);
-    auto* value = project();
-    builder.CreateBr(latch);
-    builder.SetInsertPoint(latch);
-    auto* selected = builder.CreatePHI(i64, 2, "contribution");
-    selected->addIncoming(zero, body);
-    selected->addIncoming(value, accepted);
-    contribution = selected;
-  } else {
-    contribution = builder.CreateSelect(pass, project(), zero);
-  }
-  auto* latch = builder.GetInsertBlock();
-  index->addIncoming(builder.CreateAdd(index, builder.getInt64(1)), latch);
-  sum->addIncoming(builder.CreateAdd(sum, contribution), latch);
-  kept->addIncoming(builder.CreateAdd(kept, builder.CreateZExt(pass, i64)),
-                    latch);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(exit);
-  builder.CreateStore(kept, output_count);
-  builder.CreateRet(sum);
-  auto impl = CreateImpl(std::move(module), std::move(context), kSymbol);
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  return JitInt64Kernels(cache.emplace(op, std::move(impl)).first->second);
+        auto block = [&](const char* name) {
+          return llvm::BasicBlock::Create(*context, name, function);
+        };
+        auto* entry = block("entry");
+        auto* loop = block("loop");
+        auto* body = block("body");
+        auto* exit = block("exit");
+        auto* zero = builder.getInt64(0);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2, "row");
+        auto* sum = builder.CreatePHI(i64, 2, "sum");
+        auto* kept = builder.CreatePHI(i64, 2, "kept");
+        index->addIncoming(zero, entry);
+        sum->addIncoming(initial, entry);
+        kept->addIncoming(zero, entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* key =
+            builder.CreateLoad(i64, builder.CreateGEP(i64, keys, index));
+        auto* pass = Comparison(builder, op, key, constant);
+        if (pass == nullptr) {
+          return nullptr;
+        }
+        const auto project = [&] {
+          auto* value =
+              builder.CreateLoad(i64, builder.CreateGEP(i64, payload, index));
+          return builder.CreateAdd(builder.CreateMul(value, multiplier),
+                                   addend);
+        };
+        llvm::Value* contribution = nullptr;
+        if (skip_rejected_loads) {
+          auto* accepted = block("accepted");
+          auto* latch = block("latch");
+          builder.CreateCondBr(pass, accepted, latch);
+          builder.SetInsertPoint(accepted);
+          auto* value = project();
+          builder.CreateBr(latch);
+          builder.SetInsertPoint(latch);
+          auto* selected = builder.CreatePHI(i64, 2, "contribution");
+          selected->addIncoming(zero, body);
+          selected->addIncoming(value, accepted);
+          contribution = selected;
+        } else {
+          contribution = builder.CreateSelect(pass, project(), zero);
+        }
+        auto* latch = builder.GetInsertBlock();
+        index->addIncoming(builder.CreateAdd(index, builder.getInt64(1)),
+                           latch);
+        sum->addIncoming(builder.CreateAdd(sum, contribution), latch);
+        kept->addIncoming(
+            builder.CreateAdd(kept, builder.CreateZExt(pass, i64)), latch);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(exit);
+        builder.CreateStore(kept, output_count);
+        builder.CreateRet(sum);
+        auto impl = CreateImpl(std::move(module), std::move(context), kSymbol);
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -836,161 +1027,177 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilterHashProbe(
       std::endian::native != std::endian::little || !IsComparison(op)) {
     return std::nullopt;
   }
-  const std::scoped_lock lock(jit_cache_mutex);
-  if (const auto hit = filter_hash_probe_cache.find(op);
-      hit != filter_hash_probe_cache.end()) {
-    return JitInt64Kernels(hit->second);
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("filter_hash_probe", *context);
-  llvm::IRBuilder<> builder(*context);
-  auto* i64 = builder.getInt64Ty();
-  auto* ptr = builder.getPtrTy();
-  auto* type = llvm::FunctionType::get(
-      i64, {ptr, ptr, i64, i64, ptr, ptr, i64, ptr, ptr, ptr}, false);
-  constexpr const char* kSymbol = "tinylamb_filter_hash_probe";
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          kSymbol, *module);
-  auto* filter = function->getArg(0);
-  auto* keys = function->getArg(1);
-  auto* count = function->getArg(2);
-  auto* constant = function->getArg(3);
-  auto* heads = function->getArg(4);
-  auto* slot_keys = function->getArg(5);
-  auto* mask = function->getArg(6);
-  auto* cursor = function->getArg(7);
-  auto* output_row = function->getArg(8);
-  auto* accepted = function->getArg(9);
+  const Int64KernelKey cache_key{
+      .kind = 5, .op = static_cast<uint8_t>(op), .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      [&]() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("filter_hash_probe", *context);
+        llvm::IRBuilder<> builder(*context);
+        auto* i64 = builder.getInt64Ty();
+        auto* ptr = builder.getPtrTy();
+        auto* type = llvm::FunctionType::get(
+            i64, {ptr, ptr, i64, i64, ptr, ptr, i64, ptr, ptr, ptr}, false);
+        constexpr const char* kSymbol = "tinylamb_filter_hash_probe";
+        auto* function = llvm::Function::Create(
+            type, llvm::Function::ExternalLinkage, kSymbol, *module);
+        auto* filter = function->getArg(0);
+        auto* keys = function->getArg(1);
+        auto* count = function->getArg(2);
+        auto* constant = function->getArg(3);
+        auto* heads = function->getArg(4);
+        auto* slot_keys = function->getArg(5);
+        auto* mask = function->getArg(6);
+        auto* cursor = function->getArg(7);
+        auto* output_row = function->getArg(8);
+        auto* accepted = function->getArg(9);
 
-  const auto block = [&](const char* name) {
-    return llvm::BasicBlock::Create(*context, name, function);
-  };
-  auto* entry = block("entry");
-  auto* loop = block("mask_loop");
-  auto* refill = block("refill");
-  auto* test_width = block("test_width");
-  auto* compare_vector = block("compare_vector");
-  auto* compare_tail = block("compare_tail");
-  auto* hash_key = block("hash");
-  auto* slot_loop = block("slot_loop");
-  auto* test_key = block("test_key");
-  auto* collision = block("collision");
-  auto* done = block("done");
-  auto* one = builder.getInt64(1);
-  auto* width = builder.getInt64(8);
-  auto* empty = builder.getInt64(UINT64_MAX);
-  auto* zero = builder.getInt64(0);
-  const auto load = [&](llvm::Value* base, llvm::Value* offset) {
-    return builder.CreateLoad(i64, builder.CreateGEP(i64, base, offset));
-  };
+        const auto block = [&](const char* name) {
+          return llvm::BasicBlock::Create(*context, name, function);
+        };
+        auto* entry = block("entry");
+        auto* loop = block("mask_loop");
+        auto* refill = block("refill");
+        auto* test_width = block("test_width");
+        auto* compare_vector = block("compare_vector");
+        auto* compare_tail = block("compare_tail");
+        auto* hash_key = block("hash");
+        auto* slot_loop = block("slot_loop");
+        auto* test_key = block("test_key");
+        auto* collision = block("collision");
+        auto* done = block("done");
+        auto* one = builder.getInt64(1);
+        auto* width = builder.getInt64(8);
+        auto* empty = builder.getInt64(UINT64_MAX);
+        auto* zero = builder.getInt64(0);
+        const auto load = [&](llvm::Value* base, llvm::Value* offset) {
+          return builder.CreateLoad(i64, builder.CreateGEP(i64, base, offset));
+        };
 
-  builder.SetInsertPoint(entry);
-  auto* packed = builder.CreateLoad(i64, cursor);
-  auto* begin_block = builder.CreateLShr(packed, 8);
-  auto* begin_mask = builder.CreateAnd(packed, builder.getInt64(255));
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* block_end = builder.CreatePHI(i64, 4, "block_end");
-  auto* pending = builder.CreatePHI(i64, 4, "pending");
-  auto* kept = builder.CreatePHI(i64, 4, "kept");
-  block_end->addIncoming(begin_block, entry);
-  pending->addIncoming(begin_mask, entry);
-  kept->addIncoming(zero, entry);
-  builder.CreateCondBr(builder.CreateICmpNE(pending, zero), hash_key, refill);
+        builder.SetInsertPoint(entry);
+        auto* packed = builder.CreateLoad(i64, cursor);
+        auto* begin_block = builder.CreateLShr(packed, 8);
+        auto* begin_mask = builder.CreateAnd(packed, builder.getInt64(255));
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* block_end = builder.CreatePHI(i64, 4, "block_end");
+        auto* pending = builder.CreatePHI(i64, 4, "pending");
+        auto* kept = builder.CreatePHI(i64, 4, "kept");
+        block_end->addIncoming(begin_block, entry);
+        pending->addIncoming(begin_mask, entry);
+        kept->addIncoming(zero, entry);
+        builder.CreateCondBr(builder.CreateICmpNE(pending, zero), hash_key,
+                             refill);
 
-  builder.SetInsertPoint(refill);
-  builder.CreateCondBr(builder.CreateICmpULT(block_end, count), test_width,
-                       done);
-  builder.SetInsertPoint(test_width);
-  builder.CreateCondBr(
-      builder.CreateICmpUGE(builder.CreateSub(count, block_end), width),
-      compare_vector, compare_tail);
-  builder.SetInsertPoint(compare_vector);
-  auto* vector_type = llvm::FixedVectorType::get(i64, 8);
-  auto* vector = builder.CreateAlignedLoad(
-      vector_type, builder.CreateGEP(i64, filter, block_end), llvm::Align(8));
-  auto* passes =
-      Comparison(builder, op, vector, builder.CreateVectorSplat(8, constant));
-  if (passes == nullptr) {
-    return std::nullopt;
-  }
-  auto* bits = builder.CreateBitCast(passes, builder.getInt8Ty());
-  block_end->addIncoming(builder.CreateAdd(block_end, width), compare_vector);
-  pending->addIncoming(builder.CreateZExt(bits, i64), compare_vector);
-  kept->addIncoming(kept, compare_vector);
-  builder.CreateBr(loop);
+        builder.SetInsertPoint(refill);
+        builder.CreateCondBr(builder.CreateICmpULT(block_end, count),
+                             test_width, done);
+        builder.SetInsertPoint(test_width);
+        builder.CreateCondBr(
+            builder.CreateICmpUGE(builder.CreateSub(count, block_end), width),
+            compare_vector, compare_tail);
+        builder.SetInsertPoint(compare_vector);
+        auto* vector_type = llvm::FixedVectorType::get(i64, 8);
+        auto* vector = builder.CreateAlignedLoad(
+            vector_type, builder.CreateGEP(i64, filter, block_end),
+            llvm::Align(8));
+        auto* passes = Comparison(builder, op, vector,
+                                  builder.CreateVectorSplat(8, constant));
+        if (passes == nullptr) {
+          return nullptr;
+        }
+        auto* bits = builder.CreateBitCast(passes, builder.getInt8Ty());
+        block_end->addIncoming(builder.CreateAdd(block_end, width),
+                               compare_vector);
+        pending->addIncoming(builder.CreateZExt(bits, i64), compare_vector);
+        kept->addIncoming(kept, compare_vector);
+        builder.CreateBr(loop);
 
-  builder.SetInsertPoint(compare_tail);
-  auto* pass = Comparison(builder, op, load(filter, block_end), constant);
-  if (pass == nullptr) {
-    return std::nullopt;
-  }
-  block_end->addIncoming(builder.CreateAdd(block_end, one), compare_tail);
-  pending->addIncoming(builder.CreateSelect(pass, builder.getInt64(128), zero),
-                       compare_tail);
-  kept->addIncoming(kept, compare_tail);
-  builder.CreateBr(loop);
+        builder.SetInsertPoint(compare_tail);
+        auto* pass = Comparison(builder, op, load(filter, block_end), constant);
+        if (pass == nullptr) {
+          return nullptr;
+        }
+        block_end->addIncoming(builder.CreateAdd(block_end, one), compare_tail);
+        pending->addIncoming(
+            builder.CreateSelect(pass, builder.getInt64(128), zero),
+            compare_tail);
+        kept->addIncoming(kept, compare_tail);
+        builder.CreateBr(loop);
 
-  builder.SetInsertPoint(hash_key);
-  auto* cttz = IntrinsicDecl(module.get(), llvm::Intrinsic::cttz, {i64});
-  auto* lane = builder.CreateCall(cttz, {pending, builder.getTrue()});
-  auto* row = builder.CreateSub(block_end, builder.CreateSub(width, lane));
-  auto* remaining = builder.CreateAnd(pending, builder.CreateSub(pending, one));
-  auto* after_kept = builder.CreateAdd(kept, one);
-  auto* key = load(keys, row);
-  llvm::Value* hash =
-      builder.CreateMul(key, builder.getInt64(kJoinHashMultiplier1));
-  hash = builder.CreateXor(hash, builder.CreateLShr(hash, kJoinHashShift1));
-  hash = builder.CreateMul(hash, builder.getInt64(kJoinHashMultiplier2));
-  hash = builder.CreateXor(hash, builder.CreateLShr(hash, kJoinHashShift2));
-  auto* home = builder.CreateAnd(hash, mask);
-  builder.CreateBr(slot_loop);
+        builder.SetInsertPoint(hash_key);
+        auto* cttz = IntrinsicDecl(module.get(), llvm::Intrinsic::cttz, {i64});
+        auto* lane = builder.CreateCall(cttz, {pending, builder.getTrue()});
+        auto* row =
+            builder.CreateSub(block_end, builder.CreateSub(width, lane));
+        auto* remaining =
+            builder.CreateAnd(pending, builder.CreateSub(pending, one));
+        auto* after_kept = builder.CreateAdd(kept, one);
+        auto* key = load(keys, row);
+        llvm::Value* hash =
+            builder.CreateMul(key, builder.getInt64(kJoinHashMultiplier1));
+        hash =
+            builder.CreateXor(hash, builder.CreateLShr(hash, kJoinHashShift1));
+        hash = builder.CreateMul(hash, builder.getInt64(kJoinHashMultiplier2));
+        hash =
+            builder.CreateXor(hash, builder.CreateLShr(hash, kJoinHashShift2));
+        auto* home = builder.CreateAnd(hash, mask);
+        builder.CreateBr(slot_loop);
 
-  builder.SetInsertPoint(slot_loop);
-  auto* slot = builder.CreatePHI(i64, 2, "slot");
-  slot->addIncoming(home, hash_key);
-  auto* head = load(heads, slot);
-  block_end->addIncoming(block_end, slot_loop);
-  pending->addIncoming(remaining, slot_loop);
-  kept->addIncoming(after_kept, slot_loop);
-  builder.CreateCondBr(builder.CreateICmpEQ(head, empty), loop, test_key);
-  builder.SetInsertPoint(test_key);
-  builder.CreateCondBr(builder.CreateICmpEQ(load(slot_keys, slot), key), done,
-                       collision);
-  builder.SetInsertPoint(collision);
-  slot->addIncoming(builder.CreateAnd(builder.CreateAdd(slot, one), mask),
-                    collision);
-  builder.CreateBr(slot_loop);
+        builder.SetInsertPoint(slot_loop);
+        auto* slot = builder.CreatePHI(i64, 2, "slot");
+        slot->addIncoming(home, hash_key);
+        auto* head = load(heads, slot);
+        block_end->addIncoming(block_end, slot_loop);
+        pending->addIncoming(remaining, slot_loop);
+        kept->addIncoming(after_kept, slot_loop);
+        builder.CreateCondBr(builder.CreateICmpEQ(head, empty), loop, test_key);
+        builder.SetInsertPoint(test_key);
+        builder.CreateCondBr(builder.CreateICmpEQ(load(slot_keys, slot), key),
+                             done, collision);
+        builder.SetInsertPoint(collision);
+        slot->addIncoming(builder.CreateAnd(builder.CreateAdd(slot, one), mask),
+                          collision);
+        builder.CreateBr(slot_loop);
 
-  builder.SetInsertPoint(done);
-  auto* result = builder.CreatePHI(i64, 2);
-  auto* result_row = builder.CreatePHI(i64, 2);
-  auto* result_mask = builder.CreatePHI(i64, 2);
-  auto* selected = builder.CreatePHI(i64, 2);
-  result->addIncoming(empty, refill);
-  result->addIncoming(head, test_key);
-  result_row->addIncoming(count, refill);
-  result_row->addIncoming(row, test_key);
-  result_mask->addIncoming(zero, refill);
-  result_mask->addIncoming(remaining, test_key);
-  selected->addIncoming(kept, refill);
-  selected->addIncoming(after_kept, test_key);
-  builder.CreateStore(
-      builder.CreateOr(builder.CreateShl(block_end, 8), result_mask), cursor);
-  builder.CreateStore(result_row, output_row);
-  builder.CreateStore(selected, accepted);
-  builder.CreateRet(result);
-  auto impl = CreateImpl(std::move(module), std::move(context), kSymbol);
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  return JitInt64Kernels(
-      filter_hash_probe_cache.emplace(op, std::move(impl)).first->second);
+        builder.SetInsertPoint(done);
+        auto* result = builder.CreatePHI(i64, 2);
+        auto* result_row = builder.CreatePHI(i64, 2);
+        auto* result_mask = builder.CreatePHI(i64, 2);
+        auto* selected = builder.CreatePHI(i64, 2);
+        result->addIncoming(empty, refill);
+        result->addIncoming(head, test_key);
+        result_row->addIncoming(count, refill);
+        result_row->addIncoming(row, test_key);
+        result_mask->addIncoming(zero, refill);
+        result_mask->addIncoming(remaining, test_key);
+        selected->addIncoming(kept, refill);
+        selected->addIncoming(after_kept, test_key);
+        builder.CreateStore(
+            builder.CreateOr(builder.CreateShl(block_end, 8), result_mask),
+            cursor);
+        builder.CreateStore(result_row, output_row);
+        builder.CreateStore(selected, accepted);
+        builder.CreateRet(result);
+        auto impl = CreateImpl(std::move(module), std::move(context), kSymbol);
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -998,94 +1205,98 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjectionChecked() {
 #ifndef TINYLAMB_HAS_LLVM
   return std::nullopt;
 #else
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (projection_checked_kernel_cache) {
-      return JitInt64Kernels(projection_checked_kernel_cache);
-    }
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb_project_checked", *context);
-  llvm::IRBuilder<> builder(*context);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  llvm::Type* i1 = builder.getInt1Ty();
-  auto* i8_ptr = llvm::PointerType::getUnqual(*context);
-  auto* type = llvm::FunctionType::get(
-      builder.getVoidTy(),
-      {llvm::PointerType::getUnqual(*context),
-       llvm::PointerType::getUnqual(*context), i64, i64, i64, i8_ptr, i8_ptr},
-      false);
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          "tinylamb_project_checked", *module);
-  function->addParamAttr(0, llvm::Attribute::NoAlias);
-  function->addParamAttr(1, llvm::Attribute::NoAlias);
-  function->addParamAttr(5, llvm::Attribute::NoAlias);
-  function->addParamAttr(6, llvm::Attribute::NoAlias);
-  auto* argument = function->arg_begin();
-  llvm::Value* input = argument++;
-  llvm::Value* output = argument++;
-  llvm::Value* count = argument++;
-  llvm::Value* multiplier = argument++;
-  llvm::Value* addend = argument++;
-  llvm::Value* mul_overflow_out = argument++;
-  llvm::Value* add_overflow_out = argument++;
-  llvm::Function* smul =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::smul_with_overflow, {i64});
-  llvm::Function* sadd =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::sadd_with_overflow, {i64});
-  auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(*context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2);
-  auto* mul_overflow = builder.CreatePHI(i1, 2);
-  auto* add_overflow = builder.CreatePHI(i1, 2);
-  index->addIncoming(builder.getInt64(0), entry);
-  mul_overflow->addIncoming(builder.getFalse(), entry);
-  add_overflow->addIncoming(builder.getFalse(), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* value = builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
-  auto* mul_pair = builder.CreateCall(smul, {value, multiplier});
-  auto* product = builder.CreateExtractValue(mul_pair, 0);
-  auto* mul_of = builder.CreateExtractValue(mul_pair, 1);
-  auto* add_pair = builder.CreateCall(sadd, {product, addend});
-  auto* projected = builder.CreateExtractValue(add_pair, 0);
-  auto* add_of = builder.CreateExtractValue(add_pair, 1);
-  builder.CreateStore(projected, builder.CreateGEP(i64, output, index));
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  auto* next_mul_overflow = builder.CreateOr(mul_overflow, mul_of);
-  auto* next_add_overflow = builder.CreateOr(add_overflow, add_of);
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  mul_overflow->addIncoming(next_mul_overflow, body);
-  add_overflow->addIncoming(next_add_overflow, body);
-  builder.SetInsertPoint(exit);
-  builder.CreateStore(builder.CreateZExt(mul_overflow, i8), mul_overflow_out);
-  builder.CreateStore(builder.CreateZExt(add_overflow, i8), add_overflow_out);
-  builder.CreateRetVoid();
-  auto impl = CreateImpl(std::move(module), std::move(context),
-                         "tinylamb_project_checked");
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (!projection_checked_kernel_cache) {
-      projection_checked_kernel_cache = std::move(impl);
-    }
-    return JitInt64Kernels(projection_checked_kernel_cache);
-  }
+  const Int64KernelKey cache_key{.kind = 6, .op = 0, .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      []() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>("tinylamb_project_checked",
+                                                     *context);
+        llvm::IRBuilder<> builder(*context);
+        llvm::Type* i64 = builder.getInt64Ty();
+        llvm::Type* i8 = builder.getInt8Ty();
+        llvm::Type* i1 = builder.getInt1Ty();
+        auto* i8_ptr = llvm::PointerType::getUnqual(*context);
+        auto* type =
+            llvm::FunctionType::get(builder.getVoidTy(),
+                                    {llvm::PointerType::getUnqual(*context),
+                                     llvm::PointerType::getUnqual(*context),
+                                     i64, i64, i64, i8_ptr, i8_ptr},
+                                    false);
+        auto* function =
+            llvm::Function::Create(type, llvm::Function::ExternalLinkage,
+                                   "tinylamb_project_checked", *module);
+        function->addParamAttr(0, llvm::Attribute::NoAlias);
+        function->addParamAttr(1, llvm::Attribute::NoAlias);
+        function->addParamAttr(5, llvm::Attribute::NoAlias);
+        function->addParamAttr(6, llvm::Attribute::NoAlias);
+        auto* argument = function->arg_begin();
+        llvm::Value* input = argument++;
+        llvm::Value* output = argument++;
+        llvm::Value* count = argument++;
+        llvm::Value* multiplier = argument++;
+        llvm::Value* addend = argument++;
+        llvm::Value* mul_overflow_out = argument++;
+        llvm::Value* add_overflow_out = argument++;
+        llvm::Function* smul = IntrinsicDecl(
+            module.get(), llvm::Intrinsic::smul_with_overflow, {i64});
+        llvm::Function* sadd = IntrinsicDecl(
+            module.get(), llvm::Intrinsic::sadd_with_overflow, {i64});
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+        auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+        auto* body = llvm::BasicBlock::Create(*context, "body", function);
+        auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2);
+        auto* mul_overflow = builder.CreatePHI(i1, 2);
+        auto* add_overflow = builder.CreatePHI(i1, 2);
+        index->addIncoming(builder.getInt64(0), entry);
+        mul_overflow->addIncoming(builder.getFalse(), entry);
+        add_overflow->addIncoming(builder.getFalse(), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* value =
+            builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
+        auto* mul_pair = builder.CreateCall(smul, {value, multiplier});
+        auto* product = builder.CreateExtractValue(mul_pair, 0);
+        auto* mul_of = builder.CreateExtractValue(mul_pair, 1);
+        auto* add_pair = builder.CreateCall(sadd, {product, addend});
+        auto* projected = builder.CreateExtractValue(add_pair, 0);
+        auto* add_of = builder.CreateExtractValue(add_pair, 1);
+        builder.CreateStore(projected, builder.CreateGEP(i64, output, index));
+        auto* next = builder.CreateAdd(index, builder.getInt64(1));
+        auto* next_mul_overflow = builder.CreateOr(mul_overflow, mul_of);
+        auto* next_add_overflow = builder.CreateOr(add_overflow, add_of);
+        builder.CreateBr(loop);
+        index->addIncoming(next, body);
+        mul_overflow->addIncoming(next_mul_overflow, body);
+        add_overflow->addIncoming(next_add_overflow, body);
+        builder.SetInsertPoint(exit);
+        builder.CreateStore(builder.CreateZExt(mul_overflow, i8),
+                            mul_overflow_out);
+        builder.CreateStore(builder.CreateZExt(add_overflow, i8),
+                            add_overflow_out);
+        builder.CreateRetVoid();
+        auto impl = CreateImpl(std::move(module), std::move(context),
+                               "tinylamb_project_checked");
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -1093,79 +1304,80 @@ std::optional<JitInt64Kernels> JitInt64Kernels::CompileSumChecked() {
 #ifndef TINYLAMB_HAS_LLVM
   return std::nullopt;
 #else
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (sum_checked_kernel_cache) {
-      return JitInt64Kernels(sum_checked_kernel_cache);
-    }
-  }
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb_sum_checked", *context);
-  llvm::IRBuilder<> builder(*context);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  llvm::Type* i1 = builder.getInt1Ty();
-  auto* type =
-      llvm::FunctionType::get(i64,
-                              {llvm::PointerType::getUnqual(*context), i64,
-                               llvm::PointerType::getUnqual(*context)},
-                              false);
-  auto* function = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                          "tinylamb_sum_checked", *module);
-  function->addParamAttr(0, llvm::Attribute::NoAlias);
-  function->addParamAttr(2, llvm::Attribute::NoAlias);
-  auto* argument = function->arg_begin();
-  llvm::Value* input = argument++;
-  llvm::Value* count = argument++;
-  llvm::Value* overflow_out = argument++;
-  llvm::Function* sadd =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::sadd_with_overflow, {i64});
-  auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(*context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2);
-  auto* total = builder.CreatePHI(i64, 2);
-  auto* overflow = builder.CreatePHI(i1, 2);
-  index->addIncoming(builder.getInt64(0), entry);
-  total->addIncoming(builder.getInt64(0), entry);
-  overflow->addIncoming(builder.getFalse(), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-  builder.SetInsertPoint(body);
-  auto* value = builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
-  auto* pair = builder.CreateCall(sadd, {total, value});
-  auto* next_total = builder.CreateExtractValue(pair, 0);
-  auto* step_overflow = builder.CreateExtractValue(pair, 1);
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  auto* next_overflow = builder.CreateOr(overflow, step_overflow);
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  total->addIncoming(next_total, body);
-  overflow->addIncoming(next_overflow, body);
-  builder.SetInsertPoint(exit);
-  builder.CreateStore(builder.CreateZExt(overflow, i8), overflow_out);
-  builder.CreateRet(total);
-  auto impl =
-      CreateImpl(std::move(module), std::move(context), "tinylamb_sum_checked");
-  if (!impl) {
-    return std::nullopt;
-  }
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (!sum_checked_kernel_cache) {
-      sum_checked_kernel_cache = std::move(impl);
-    }
-    return JitInt64Kernels(sum_checked_kernel_cache);
-  }
+  const Int64KernelKey cache_key{.kind = 7, .op = 0, .flag = 0};
+  auto cached = Int64KernelsCache().GetOrCompile(
+      cache_key,
+      []() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb_sum_checked", *context);
+        llvm::IRBuilder<> builder(*context);
+        llvm::Type* i64 = builder.getInt64Ty();
+        llvm::Type* i8 = builder.getInt8Ty();
+        llvm::Type* i1 = builder.getInt1Ty();
+        auto* type = llvm::FunctionType::get(
+            i64,
+            {llvm::PointerType::getUnqual(*context), i64,
+             llvm::PointerType::getUnqual(*context)},
+            false);
+        auto* function =
+            llvm::Function::Create(type, llvm::Function::ExternalLinkage,
+                                   "tinylamb_sum_checked", *module);
+        function->addParamAttr(0, llvm::Attribute::NoAlias);
+        function->addParamAttr(2, llvm::Attribute::NoAlias);
+        auto* argument = function->arg_begin();
+        llvm::Value* input = argument++;
+        llvm::Value* count = argument++;
+        llvm::Value* overflow_out = argument++;
+        llvm::Function* sadd = IntrinsicDecl(
+            module.get(), llvm::Intrinsic::sadd_with_overflow, {i64});
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+        auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+        auto* body = llvm::BasicBlock::Create(*context, "body", function);
+        auto* exit = llvm::BasicBlock::Create(*context, "exit", function);
+        builder.SetInsertPoint(entry);
+        builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* index = builder.CreatePHI(i64, 2);
+        auto* total = builder.CreatePHI(i64, 2);
+        auto* overflow = builder.CreatePHI(i1, 2);
+        index->addIncoming(builder.getInt64(0), entry);
+        total->addIncoming(builder.getInt64(0), entry);
+        overflow->addIncoming(builder.getFalse(), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
+        builder.SetInsertPoint(body);
+        auto* value =
+            builder.CreateLoad(i64, builder.CreateGEP(i64, input, index));
+        auto* pair = builder.CreateCall(sadd, {total, value});
+        auto* next_total = builder.CreateExtractValue(pair, 0);
+        auto* step_overflow = builder.CreateExtractValue(pair, 1);
+        auto* next = builder.CreateAdd(index, builder.getInt64(1));
+        auto* next_overflow = builder.CreateOr(overflow, step_overflow);
+        builder.CreateBr(loop);
+        index->addIncoming(next, body);
+        total->addIncoming(next_total, body);
+        overflow->addIncoming(next_overflow, body);
+        builder.SetInsertPoint(exit);
+        builder.CreateStore(builder.CreateZExt(overflow, i8), overflow_out);
+        builder.CreateRet(total);
+        auto impl = CreateImpl(std::move(module), std::move(context),
+                               "tinylamb_sum_checked");
+        if (!impl) {
+          return nullptr;
+        }
+        impl->compile_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - begin)
+                               .count();
+        return impl;
+      },
+      [](const KernelImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return cached ? std::optional<JitInt64Kernels>(
+                      JitInt64Kernels(std::move(cached)))
+                : std::nullopt;
 #endif
 }
 
@@ -1208,169 +1420,173 @@ std::optional<JitLiteralSearch> JitLiteralSearch::Compile(
 #endif
   const size_t lanes = full_literal_mask ? 64 : 32;
   struct Entry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
-    FindFn find;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+    FindFn find{nullptr};
   };
-  // ORC must outlive the compiled handles, including at static destruction.
-  // Process-lifetime cache: lazy init is thread-safe by C++11 and every
-  // subsequent access is serialized by jit_cache_mutex below.
+  using EntryPtr = std::shared_ptr<const Entry>;
+  using Cache = jit_detail::SingleflightJitCache<std::string, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new std::unordered_map<std::string, Entry>();
-  const std::scoped_lock lock(jit_cache_mutex);
-  std::string key(needle);
-  const auto cached = cache->find(key);
-  if (cached != cache->end()) {
-    return JitLiteralSearch(cached->second.find, needle.size());
-  }
-  if (cache->size() == kMaxCachedNeedles) {
-    return std::nullopt;
-  }
+  static auto* const cache = new Cache(kMaxCachedNeedles, size_t{4} << 20);
+  const std::string key(needle);
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb.literal_search", *context);
+        llvm::IRBuilder<> builder(*context);
+        constexpr std::string_view kSymbol = "tinylamb_find_literal";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(builder.getInt64Ty(),
+                                    {builder.getPtrTy(), builder.getInt64Ty()},
+                                    false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        auto* bytes = fn->getArg(0);
+        auto* size = fn->getArg(1);
+        auto block = [&](std::string_view name) {
+          return llvm::BasicBlock::Create(*context, name, fn);
+        };
+        auto* entry = block("entry");
+        auto* loop = block("loop");
+        auto* dispatch = block("dispatch");
+        auto* vector = block("vector");
+        auto* advance = block("advance");
+        auto* candidate = block("candidate");
+        auto* verify = block("verify");
+        auto* next = block("next");
+        auto* hit = block("hit");
+        auto* miss = block("miss");
 
-  InitializeLlvm();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.literal_search", *context);
-  llvm::IRBuilder<> builder(*context);
-  constexpr std::string_view kSymbol = "tinylamb_find_literal";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(builder.getInt64Ty(),
-                              {builder.getPtrTy(), builder.getInt64Ty()},
-                              false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  auto* bytes = fn->getArg(0);
-  auto* size = fn->getArg(1);
-  auto block = [&](std::string_view name) {
-    return llvm::BasicBlock::Create(*context, name, fn);
-  };
-  auto* entry = block("entry");
-  auto* loop = block("loop");
-  auto* dispatch = block("dispatch");
-  auto* vector = block("vector");
-  auto* advance = block("advance");
-  auto* candidate = block("candidate");
-  auto* verify = block("verify");
-  auto* next = block("next");
-  auto* hit = block("hit");
-  auto* miss = block("miss");
+        builder.SetInsertPoint(entry);
+        const size_t last = needle.size() - 1;
+        const size_t starts = full_literal_mask ? lanes - last : lanes;
+        auto* mask_type = builder.getIntNTy(static_cast<unsigned>(lanes));
+        auto* limit = builder.CreateSub(size, builder.getInt64(last));
+        builder.CreateBr(loop);
 
-  builder.SetInsertPoint(entry);
-  const size_t last = needle.size() - 1;
-  const size_t starts = full_literal_mask ? lanes - last : lanes;
-  auto* mask_type = builder.getIntNTy(static_cast<unsigned>(lanes));
-  auto* limit = builder.CreateSub(size, builder.getInt64(last));
-  builder.CreateBr(loop);
+        builder.SetInsertPoint(loop);
+        auto* offset = builder.CreatePHI(builder.getInt64Ty(), 3, "offset");
+        offset->addIncoming(builder.getInt64(0), entry);
+        builder.CreateCondBr(builder.CreateICmpULT(offset, limit), dispatch,
+                             miss);
 
-  builder.SetInsertPoint(loop);
-  auto* offset = builder.CreatePHI(builder.getInt64Ty(), 3, "offset");
-  offset->addIncoming(builder.getInt64(0), entry);
-  builder.CreateCondBr(builder.CreateICmpULT(offset, limit), dispatch, miss);
+        builder.SetInsertPoint(dispatch);
+        builder.CreateCondBr(
+            builder.CreateICmpUGE(limit, builder.getInt64(starts)), vector,
+            verify);
 
-  builder.SetInsertPoint(dispatch);
-  builder.CreateCondBr(builder.CreateICmpUGE(limit, builder.getInt64(starts)),
-                       vector, verify);
+        auto load_at = [&](llvm::Type* type, llvm::Value* start, size_t delta) {
+          auto* index = builder.CreateAdd(start, builder.getInt64(delta));
+          auto* ptr =
+              builder.CreateInBoundsGEP(builder.getInt8Ty(), bytes, index);
+          return builder.CreateAlignedLoad(type, ptr, llvm::Align(1));
+        };
+        auto byte = [&](size_t i) {
+          return builder.getInt8(static_cast<uint8_t>(needle[i]));
+        };
 
-  auto load_at = [&](llvm::Type* type, llvm::Value* start, size_t delta) {
-    auto* index = builder.CreateAdd(start, builder.getInt64(delta));
-    auto* ptr = builder.CreateInBoundsGEP(builder.getInt8Ty(), bytes, index);
-    return builder.CreateAlignedLoad(type, ptr, llvm::Align(1));
-  };
-  auto byte = [&](size_t i) {
-    return builder.getInt8(static_cast<uint8_t>(needle[i]));
-  };
-
-  builder.SetInsertPoint(vector);
-  // For the tail, load the last complete SIMD window. Mask out the starts
-  // already visited by the loop. Its last lane still fits the original input.
-  auto* last_vector = builder.CreateSub(limit, builder.getInt64(starts));
-  auto* base = builder.CreateSelect(builder.CreateICmpULT(offset, last_vector),
-                                    offset, last_vector);
-  const auto splat = [&](size_t i) {
-    return llvm::ConstantVector::getSplat(
-        llvm::ElementCount::getFixed(static_cast<unsigned>(lanes)), byte(i));
-  };
-  auto* vector_type = splat(0)->getType();
-  llvm::Value* mask = nullptr;
-  if (full_literal_mask) {
-    auto* window = load_at(vector_type, base, 0);
-    std::array<llvm::Value*, 256> equals{};
-    mask = llvm::ConstantInt::getAllOnesValue(mask_type);
-    for (size_t i = 0; i < needle.size(); ++i) {
-      auto*& same = equals[static_cast<uint8_t>(needle[i])];
-      if (same == nullptr) {
-        same = builder.CreateBitCast(builder.CreateICmpEQ(window, splat(i)),
-                                     mask_type);
-      }
-      mask = builder.CreateAnd(mask, builder.CreateLShr(same, i));
-    }
-  } else {
-    auto* first_matches =
-        builder.CreateICmpEQ(load_at(vector_type, base, 0), splat(0));
-    auto* last_matches =
-        builder.CreateICmpEQ(load_at(vector_type, base, last), splat(last));
-    mask = builder.CreateBitCast(builder.CreateAnd(first_matches, last_matches),
-                                 mask_type);
-  }
-  mask = builder.CreateAnd(
-      mask, builder.CreateShl(llvm::ConstantInt::getAllOnesValue(mask_type),
+        builder.SetInsertPoint(vector);
+        // For the tail, load the last complete SIMD window. Mask out the starts
+        // already visited by the loop. Its last lane still fits the original
+        // input.
+        auto* last_vector = builder.CreateSub(limit, builder.getInt64(starts));
+        auto* base = builder.CreateSelect(
+            builder.CreateICmpULT(offset, last_vector), offset, last_vector);
+        const auto splat = [&](size_t i) {
+          return llvm::ConstantVector::getSplat(
+              llvm::ElementCount::getFixed(static_cast<unsigned>(lanes)),
+              byte(i));
+        };
+        auto* vector_type = splat(0)->getType();
+        llvm::Value* mask = nullptr;
+        if (full_literal_mask) {
+          auto* window = load_at(vector_type, base, 0);
+          std::array<llvm::Value*, 256> equals{};
+          mask = llvm::ConstantInt::getAllOnesValue(mask_type);
+          for (size_t i = 0; i < needle.size(); ++i) {
+            auto*& same = equals[static_cast<uint8_t>(needle[i])];
+            if (same == nullptr) {
+              same = builder.CreateBitCast(
+                  builder.CreateICmpEQ(window, splat(i)), mask_type);
+            }
+            mask = builder.CreateAnd(mask, builder.CreateLShr(same, i));
+          }
+        } else {
+          auto* first_matches =
+              builder.CreateICmpEQ(load_at(vector_type, base, 0), splat(0));
+          auto* last_matches = builder.CreateICmpEQ(
+              load_at(vector_type, base, last), splat(last));
+          mask = builder.CreateBitCast(
+              builder.CreateAnd(first_matches, last_matches), mask_type);
+        }
+        mask = builder.CreateAnd(
+            mask,
+            builder.CreateShl(llvm::ConstantInt::getAllOnesValue(mask_type),
                               builder.CreateZExtOrTrunc(
                                   builder.CreateSub(offset, base), mask_type)));
-  builder.CreateCondBr(
-      builder.CreateICmpEQ(mask, llvm::ConstantInt::get(mask_type, 0)), advance,
-      candidate);
+        builder.CreateCondBr(
+            builder.CreateICmpEQ(mask, llvm::ConstantInt::get(mask_type, 0)),
+            advance, candidate);
 
-  builder.SetInsertPoint(advance);
-  offset->addIncoming(builder.CreateAdd(base, builder.getInt64(starts)),
-                      advance);
-  builder.CreateBr(loop);
+        builder.SetInsertPoint(advance);
+        offset->addIncoming(builder.CreateAdd(base, builder.getInt64(starts)),
+                            advance);
+        builder.CreateBr(loop);
 
-  builder.SetInsertPoint(candidate);
-  auto* lane = builder.CreateCall(
-      IntrinsicDecl(module.get(), llvm::Intrinsic::cttz, {mask_type}),
-      {mask, builder.getTrue()});
-  auto* start = builder.CreateAdd(
-      base, builder.CreateZExtOrTrunc(lane, builder.getInt64Ty()));
-  if (full_literal_mask) {
-    builder.CreateRet(start);
-  } else {
-    builder.CreateBr(verify);
-  }
+        builder.SetInsertPoint(candidate);
+        auto* lane = builder.CreateCall(
+            IntrinsicDecl(module.get(), llvm::Intrinsic::cttz, {mask_type}),
+            {mask, builder.getTrue()});
+        auto* start = builder.CreateAdd(
+            base, builder.CreateZExtOrTrunc(lane, builder.getInt64Ty()));
+        if (full_literal_mask) {
+          builder.CreateRet(start);
+        } else {
+          builder.CreateBr(verify);
+        }
 
-  builder.SetInsertPoint(verify);
-  auto* position = builder.CreatePHI(builder.getInt64Ty(), 2, "position");
-  position->addIncoming(offset, dispatch);
-  if (!full_literal_mask) {
-    position->addIncoming(start, candidate);
-  }
-  llvm::Value* equal = builder.getTrue();
-  for (size_t i = 0; i < needle.size(); ++i) {
-    equal = builder.CreateAnd(
-        equal, builder.CreateICmpEQ(load_at(builder.getInt8Ty(), position, i),
-                                    byte(i)));
-  }
-  builder.CreateCondBr(equal, hit, next);
+        builder.SetInsertPoint(verify);
+        auto* position = builder.CreatePHI(builder.getInt64Ty(), 2, "position");
+        position->addIncoming(offset, dispatch);
+        if (!full_literal_mask) {
+          position->addIncoming(start, candidate);
+        }
+        llvm::Value* equal = builder.getTrue();
+        for (size_t i = 0; i < needle.size(); ++i) {
+          equal = builder.CreateAnd(
+              equal, builder.CreateICmpEQ(
+                         load_at(builder.getInt8Ty(), position, i), byte(i)));
+        }
+        builder.CreateCondBr(equal, hit, next);
 
-  builder.SetInsertPoint(next);
-  offset->addIncoming(builder.CreateAdd(position, builder.getInt64(1)), next);
-  builder.CreateBr(loop);
+        builder.SetInsertPoint(next);
+        offset->addIncoming(builder.CreateAdd(position, builder.getInt64(1)),
+                            next);
+        builder.CreateBr(loop);
 
-  builder.SetInsertPoint(hit);
-  builder.CreateRet(position);
-  builder.SetInsertPoint(miss);
-  builder.CreateRet(size);
+        builder.SetInsertPoint(hit);
+        builder.CreateRet(position);
+        builder.SetInsertPoint(miss);
+        builder.CreateRet(size);
 
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "literal-search");
-  if (jit == nullptr) {
+        auto jit = OptimizeAndCompileModule(
+            std::move(module), std::move(context), "literal-search");
+        if (jit == nullptr) {
+          return nullptr;
+        }
+        const auto find = jit->Lookup<FindFn>(kSymbol);
+        if (find == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<Entry>(
+            Entry{.jit = std::move(jit), .find = find});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto address = jit->lookup(kSymbol);
-  if (!address) {
-    llvm::consumeError(address.takeError());
-    return std::nullopt;
-  }
-  const auto find = address->toPtr<FindFn>();
-  cache->emplace(std::move(key), Entry{.jit = std::move(jit), .find = find});
-  return JitLiteralSearch(find, needle.size());
+  return JitLiteralSearch(entry_ptr->find, needle.size(), std::move(entry_ptr));
 #endif
 }
 
@@ -1401,146 +1617,150 @@ std::optional<JitDelimitedCapture> JitDelimitedCapture::Compile(
     return std::nullopt;
   }
   struct Entry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
-    CaptureFn capture;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+    CaptureFn capture{nullptr};
   };
-  // ORC must outlive compiled function pointers, including at static
-  // destruction (process-lifetime cache).
+  using EntryPtr = std::shared_ptr<const Entry>;
+  using Cache = jit_detail::SingleflightJitCache<std::string, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new std::unordered_map<std::string, Entry>();
+  static auto* const cache = new Cache(64, size_t{4} << 20);
   std::string key(1, static_cast<char>(capture.delimiter));
   for (const auto& prefix : capture.prefixes) {
     key.push_back(static_cast<char>(prefix.size()));
     key += prefix;
   }
-  const std::scoped_lock lock(jit_cache_mutex);
-  if (const auto found = cache->find(key); found != cache->end()) {
-    return JitDelimitedCapture(found->second.capture);
-  }
-  if (cache->size() >= 32) {
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.delimited_capture", *context);
+        llvm::IRBuilder<> b(*context);
+        constexpr std::string_view kSymbol = "tinylamb_delimited_capture";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(b.getInt64Ty(),
+                                    {b.getPtrTy(), b.getInt64Ty()}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        auto* bytes = fn->getArg(0);
+        auto* size = fn->getArg(1);
+        const auto block = [&](std::string_view name) {
+          return llvm::BasicBlock::Create(*context, name, fn);
+        };
+        const auto load = [&](llvm::Type* type, llvm::Value* index) {
+          return b.CreateAlignedLoad(
+              type, b.CreateInBoundsGEP(b.getInt8Ty(), bytes, index),
+              llvm::Align(1));
+        };
+        auto* next = block("entry");
+        auto* delimiter = b.getInt8(capture.delimiter);
+        auto* delimiter_vector = llvm::ConstantVector::getSplat(
+            llvm::ElementCount::getFixed(kLanes), delimiter);
+        auto* cttz = IntrinsicDecl(module.get(), llvm::Intrinsic::cttz,
+                                   {b.getInt32Ty()});
+        for (const auto& prefix : capture.prefixes) {
+          auto* guard = next;
+          auto* compare = block("prefix");
+          auto* loop = block("delimiter");
+          auto* dispatch = block("delimiter.dispatch");
+          auto* vector = block("delimiter.vector");
+          auto* vector_step = block("delimiter.vector.step");
+          auto* vector_hit = block("delimiter.vector.hit");
+          auto* scalar = block("delimiter.scalar");
+          auto* scalar_step = block("delimiter.scalar.step");
+          auto* found = block("delimiter.found");
+          auto* result = block("capture");
+          next = block("next.prefix");
+          auto* start = b.getInt64(prefix.size());
+          b.SetInsertPoint(guard);
+          b.CreateCondBr(b.CreateICmpUGE(size, b.getInt64(prefix.size() + 2)),
+                         compare, next);
+          b.SetInsertPoint(compare);
+          llvm::Value* matches = b.getTrue();
+          for (size_t i = 0; i < prefix.size();) {
+            const size_t width =
+                std::bit_floor(std::min<size_t>(8, prefix.size() - i));
+            uint64_t value = 0;
+            for (size_t j = 0; j < width; ++j) {
+              value |=
+                  static_cast<uint64_t>(static_cast<uint8_t>(prefix[i + j]))
+                  << (8 * j);
+            }
+            auto* type = b.getIntNTy(static_cast<unsigned>(8 * width));
+            matches = b.CreateAnd(
+                matches, b.CreateICmpEQ(load(type, b.getInt64(i)),
+                                        llvm::ConstantInt::get(type, value)));
+            i += width;
+          }
+          b.CreateCondBr(matches, loop, next);
+
+          b.SetInsertPoint(loop);
+          auto* offset = b.CreatePHI(b.getInt64Ty(), 3);
+          offset->addIncoming(start, compare);
+          b.CreateCondBr(b.CreateICmpULT(offset, size), dispatch, next);
+          b.SetInsertPoint(dispatch);
+          b.CreateCondBr(b.CreateICmpUGE(size, b.getInt64(kLanes)), vector,
+                         scalar);
+
+          b.SetInsertPoint(vector);
+          auto* last = b.CreateSub(size, b.getInt64(kLanes));
+          auto* base =
+              b.CreateSelect(b.CreateICmpULT(offset, last), offset, last);
+          auto* bits = b.CreateBitCast(
+              b.CreateICmpEQ(load(delimiter_vector->getType(), base),
+                             delimiter_vector),
+              b.getInt32Ty());
+          auto* mask = b.CreateAnd(
+              bits, b.CreateShl(b.getInt32(UINT32_MAX),
+                                b.CreateTrunc(b.CreateSub(offset, base),
+                                              b.getInt32Ty())));
+          b.CreateCondBr(b.CreateICmpNE(mask, b.getInt32(0)), vector_hit,
+                         vector_step);
+          b.SetInsertPoint(vector_step);
+          offset->addIncoming(b.CreateAdd(base, b.getInt64(kLanes)),
+                              vector_step);
+          b.CreateBr(loop);
+          b.SetInsertPoint(vector_hit);
+          auto* lane = b.CreateCall(cttz, {mask, b.getTrue()});
+          auto* position =
+              b.CreateAdd(base, b.CreateZExt(lane, b.getInt64Ty()));
+          b.CreateBr(found);
+
+          b.SetInsertPoint(scalar);
+          b.CreateCondBr(b.CreateICmpEQ(load(b.getInt8Ty(), offset), delimiter),
+                         found, scalar_step);
+          b.SetInsertPoint(scalar_step);
+          offset->addIncoming(b.CreateAdd(offset, b.getInt64(1)), scalar_step);
+          b.CreateBr(loop);
+
+          b.SetInsertPoint(found);
+          auto* end = b.CreatePHI(b.getInt64Ty(), 2);
+          end->addIncoming(position, vector_hit);
+          end->addIncoming(offset, scalar);
+          b.CreateCondBr(b.CreateICmpUGT(end, start), result, next);
+          b.SetInsertPoint(result);
+          b.CreateRet(b.CreateOr(b.getInt64(uint64_t{prefix.size()} << 32),
+                                 b.CreateSub(end, start)));
+        }
+        b.SetInsertPoint(next);
+        b.CreateRet(b.getInt64(0));
+        auto jit = OptimizeAndCompileModule(
+            std::move(module), std::move(context), "delimited-capture");
+        if (jit == nullptr) {
+          return nullptr;
+        }
+        const auto compiled = jit->Lookup<CaptureFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<Entry>(
+            Entry{.jit = std::move(jit), .capture = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-
-  InitializeLlvm();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.delimited_capture", *context);
-  llvm::IRBuilder<> b(*context);
-  constexpr std::string_view kSymbol = "tinylamb_delimited_capture";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getInt64Ty(), {b.getPtrTy(), b.getInt64Ty()},
-                              false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  auto* bytes = fn->getArg(0);
-  auto* size = fn->getArg(1);
-  const auto block = [&](std::string_view name) {
-    return llvm::BasicBlock::Create(*context, name, fn);
-  };
-  const auto load = [&](llvm::Type* type, llvm::Value* index) {
-    return b.CreateAlignedLoad(
-        type, b.CreateInBoundsGEP(b.getInt8Ty(), bytes, index), llvm::Align(1));
-  };
-  auto* next = block("entry");
-  auto* delimiter = b.getInt8(capture.delimiter);
-  auto* delimiter_vector = llvm::ConstantVector::getSplat(
-      llvm::ElementCount::getFixed(kLanes), delimiter);
-  auto* cttz =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::cttz, {b.getInt32Ty()});
-  for (const auto& prefix : capture.prefixes) {
-    auto* guard = next;
-    auto* compare = block("prefix");
-    auto* loop = block("delimiter");
-    auto* dispatch = block("delimiter.dispatch");
-    auto* vector = block("delimiter.vector");
-    auto* vector_step = block("delimiter.vector.step");
-    auto* vector_hit = block("delimiter.vector.hit");
-    auto* scalar = block("delimiter.scalar");
-    auto* scalar_step = block("delimiter.scalar.step");
-    auto* found = block("delimiter.found");
-    auto* result = block("capture");
-    next = block("next.prefix");
-    auto* start = b.getInt64(prefix.size());
-    b.SetInsertPoint(guard);
-    b.CreateCondBr(b.CreateICmpUGE(size, b.getInt64(prefix.size() + 2)),
-                   compare, next);
-    b.SetInsertPoint(compare);
-    llvm::Value* matches = b.getTrue();
-    for (size_t i = 0; i < prefix.size();) {
-      const size_t width =
-          std::bit_floor(std::min<size_t>(8, prefix.size() - i));
-      uint64_t value = 0;
-      for (size_t j = 0; j < width; ++j) {
-        value |= static_cast<uint64_t>(static_cast<uint8_t>(prefix[i + j]))
-                 << (8 * j);
-      }
-      auto* type = b.getIntNTy(static_cast<unsigned>(8 * width));
-      matches = b.CreateAnd(
-          matches, b.CreateICmpEQ(load(type, b.getInt64(i)),
-                                  llvm::ConstantInt::get(type, value)));
-      i += width;
-    }
-    b.CreateCondBr(matches, loop, next);
-
-    b.SetInsertPoint(loop);
-    auto* offset = b.CreatePHI(b.getInt64Ty(), 3);
-    offset->addIncoming(start, compare);
-    b.CreateCondBr(b.CreateICmpULT(offset, size), dispatch, next);
-    b.SetInsertPoint(dispatch);
-    b.CreateCondBr(b.CreateICmpUGE(size, b.getInt64(kLanes)), vector, scalar);
-
-    b.SetInsertPoint(vector);
-    auto* last = b.CreateSub(size, b.getInt64(kLanes));
-    auto* base = b.CreateSelect(b.CreateICmpULT(offset, last), offset, last);
-    auto* bits =
-        b.CreateBitCast(b.CreateICmpEQ(load(delimiter_vector->getType(), base),
-                                       delimiter_vector),
-                        b.getInt32Ty());
-    auto* mask = b.CreateAnd(
-        bits,
-        b.CreateShl(b.getInt32(UINT32_MAX),
-                    b.CreateTrunc(b.CreateSub(offset, base), b.getInt32Ty())));
-    b.CreateCondBr(b.CreateICmpNE(mask, b.getInt32(0)), vector_hit,
-                   vector_step);
-    b.SetInsertPoint(vector_step);
-    offset->addIncoming(b.CreateAdd(base, b.getInt64(kLanes)), vector_step);
-    b.CreateBr(loop);
-    b.SetInsertPoint(vector_hit);
-    auto* lane = b.CreateCall(cttz, {mask, b.getTrue()});
-    auto* position = b.CreateAdd(base, b.CreateZExt(lane, b.getInt64Ty()));
-    b.CreateBr(found);
-
-    b.SetInsertPoint(scalar);
-    b.CreateCondBr(b.CreateICmpEQ(load(b.getInt8Ty(), offset), delimiter),
-                   found, scalar_step);
-    b.SetInsertPoint(scalar_step);
-    offset->addIncoming(b.CreateAdd(offset, b.getInt64(1)), scalar_step);
-    b.CreateBr(loop);
-
-    b.SetInsertPoint(found);
-    auto* end = b.CreatePHI(b.getInt64Ty(), 2);
-    end->addIncoming(position, vector_hit);
-    end->addIncoming(offset, scalar);
-    b.CreateCondBr(b.CreateICmpUGT(end, start), result, next);
-    b.SetInsertPoint(result);
-    b.CreateRet(b.CreateOr(b.getInt64(uint64_t{prefix.size()} << 32),
-                           b.CreateSub(end, start)));
-  }
-  b.SetInsertPoint(next);
-  b.CreateRet(b.getInt64(0));
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "delimited-capture");
-  if (jit == nullptr) {
-    return std::nullopt;
-  }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  const auto compiled = symbol->toPtr<CaptureFn>();
-  cache->emplace(std::move(key),
-                 Entry{.jit = std::move(jit), .capture = compiled});
-  return JitDelimitedCapture(compiled);
+  return JitDelimitedCapture(entry_ptr->capture, std::move(entry_ptr));
 #endif
 }
 
@@ -1627,52 +1847,62 @@ std::optional<JitGroupHash> JitGroupHash::Compile() {
       nullptr) {
     return std::nullopt;
   }
-  const std::scoped_lock lock(jit_cache_mutex);
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): process-lifetime.
-  static auto* const owner = new std::unique_ptr<llvm::orc::LLJIT>;
-  static HashFn compiled = nullptr;
-  if (compiled != nullptr) {
-    return JitGroupHash(compiled);
-  }
-  InitializeLlvm();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb.group_hash", *context);
-  llvm::IRBuilder<> b(*context);
-  constexpr std::string_view kSymbol = "tinylamb_group_hash";
-  auto* i64 = b.getInt64Ty();
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getVoidTy(),
-                              {b.getPtrTy(), b.getPtrTy(), i64, i64}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  fn->addParamAttr(0, llvm::Attribute::NoAlias);
-  fn->addParamAttr(1, llvm::Attribute::NoAlias);
-  auto* input = fn->getArg(0);
-  auto* output = fn->getArg(1);
-  auto* size = fn->getArg(2);
-  auto* seed = fn->getArg(3);
-  EmitGroupHashLoop(
-      b, fn, size, seed,
-      [&](llvm::Type* type, llvm::Value* index, llvm::Value* group_seed) {
-        auto* key = b.CreateAlignedLoad(
-            type, b.CreateInBoundsGEP(i64, input, index), llvm::Align(8));
-        auto* hash =
-            EmitGroupMix64(b, b.CreateXor(group_seed, EmitGroupMix64(b, key)));
-        b.CreateAlignedStore(hash, b.CreateInBoundsGEP(i64, output, index),
-                             llvm::Align(8));
-      });
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "group-hash");
-  if (jit == nullptr) {
+  struct Entry {
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+    HashFn hash{nullptr};
+  };
+  using EntryPtr = std::shared_ptr<const Entry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new Cache(4, size_t{1} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      uint8_t{0},
+      []() -> EntryPtr {
+        InitializeLlvm();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb.group_hash", *context);
+        llvm::IRBuilder<> b(*context);
+        constexpr std::string_view kSymbol = "tinylamb_group_hash";
+        auto* i64 = b.getInt64Ty();
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(
+                b.getVoidTy(), {b.getPtrTy(), b.getPtrTy(), i64, i64}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(1, llvm::Attribute::NoAlias);
+        auto* input = fn->getArg(0);
+        auto* output = fn->getArg(1);
+        auto* size = fn->getArg(2);
+        auto* seed = fn->getArg(3);
+        EmitGroupHashLoop(
+            b, fn, size, seed,
+            [&](llvm::Type* type, llvm::Value* index, llvm::Value* group_seed) {
+              auto* key = b.CreateAlignedLoad(
+                  type, b.CreateInBoundsGEP(i64, input, index), llvm::Align(8));
+              auto* hash = EmitGroupMix64(
+                  b, b.CreateXor(group_seed, EmitGroupMix64(b, key)));
+              b.CreateAlignedStore(hash,
+                                   b.CreateInBoundsGEP(i64, output, index),
+                                   llvm::Align(8));
+            });
+        auto jit = OptimizeAndCompileModule(std::move(module),
+                                            std::move(context), "group-hash");
+        if (jit == nullptr) {
+          return nullptr;
+        }
+        const auto compiled = jit->Lookup<HashFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<Entry>(
+            Entry{.jit = std::move(jit), .hash = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  compiled = symbol->toPtr<HashFn>();
-  *owner = std::move(jit);
-  return JitGroupHash(compiled);
+  return JitGroupHash(entry_ptr->hash, std::move(entry_ptr));
 #endif
 }
 
@@ -1696,95 +1926,99 @@ std::optional<JitDatePartHash> JitDatePartHash::Compile(unsigned offset) {
     return std::nullopt;
   }
   struct Entry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     HashFn hash{nullptr};
   };
-  // Process-lifetime cache: lazy init is thread-safe by C++11 and all slot
-  // reads/writes below are serialized by jit_cache_mutex.
+  using EntryPtr = std::shared_ptr<const Entry>;
+  using Cache = jit_detail::SingleflightJitCache<unsigned, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new std::array<Entry, 2>;
-  const std::scoped_lock lock(jit_cache_mutex);
-  auto& slot = (*cache)[offset == 11 ? 0 : 1];
-  if (slot.hash != nullptr) {
-    return JitDatePartHash(slot.hash);
-  }
-  InitializeLlvm();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.date_part_hash", *context);
-  llvm::IRBuilder<> b(*context);
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_date_part_hash";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getVoidTy(),
-                              {ptr, ptr, ptr, ptr, ptr, i64, i64}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  for (unsigned i = 0; i < 5; ++i) {
-    fn->addParamAttr(i, llvm::Attribute::NoAlias);
-  }
-  auto* keys = fn->getArg(0);
-  auto* bytes = fn->getArg(1);
-  auto* starts = fn->getArg(2);
-  auto* parts = fn->getArg(3);
-  auto* hashes = fn->getArg(4);
-  auto* i32_vector = llvm::FixedVectorType::get(i32, kGroupHashLanes);
-  EmitGroupHashLoop(
-      b, fn, fn->getArg(5), fn->getArg(6),
-      [&](llvm::Type* type, llvm::Value* index, llvm::Value* seed) {
-        const bool vector = type->isVectorTy();
-        llvm::Type* index_type =
-            vector ? static_cast<llvm::Type*>(i32_vector) : i32;
-        auto* start = b.CreateAlignedLoad(
-            index_type, b.CreateInBoundsGEP(i32, starts, index),
-            llvm::Align(4));
-        auto* location = b.CreateAdd(b.CreateZExt(start, type),
-                                     GroupHashConstant(type, offset));
-        auto* address = b.CreateInBoundsGEP(b.getInt8Ty(), bytes, location);
-        llvm::Value* packed =
-            vector ? static_cast<llvm::Value*>(b.CreateMaskedGather(
-                         index_type, address, llvm::Align(1)))
-                   : b.CreateAlignedLoad(i32, address, llvm::Align(1));
-        const auto digit = [&](unsigned shift) {
-          return b.CreateSub(
-              b.CreateAnd(
-                  b.CreateLShr(packed, GroupHashConstant(index_type, shift)),
-                  GroupHashConstant(index_type, 255)),
-              GroupHashConstant(index_type, '0'));
-        };
-        auto* part = b.CreateZExt(
-            b.CreateAdd(
-                b.CreateMul(digit(0), GroupHashConstant(index_type, 10)),
-                digit(8)),
-            type);
-        auto* key = b.CreateAlignedLoad(
-            type, b.CreateInBoundsGEP(i64, keys, index), llvm::Align(8));
-        auto* first =
-            EmitGroupMix64(b, b.CreateXor(seed, EmitGroupMix64(b, key)));
-        auto* second = EmitGroupMix64(
-            b,
-            b.CreateXor(first, b.CreateAdd(EmitGroupMix64(b, part),
-                                           GroupHashConstant(
-                                               type, 0x9e3779b97f4a7c15ULL))));
-        b.CreateAlignedStore(part, b.CreateInBoundsGEP(i64, parts, index),
-                             llvm::Align(8));
-        b.CreateAlignedStore(second, b.CreateInBoundsGEP(i64, hashes, index),
-                             llvm::Align(8));
-      });
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "date-part-hash");
-  if (jit == nullptr) {
+  static auto* const cache = new Cache(4, size_t{1} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      offset,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb.date_part_hash", *context);
+        llvm::IRBuilder<> b(*context);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_date_part_hash";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(b.getVoidTy(),
+                                    {ptr, ptr, ptr, ptr, ptr, i64, i64}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        for (unsigned i = 0; i < 5; ++i) {
+          fn->addParamAttr(i, llvm::Attribute::NoAlias);
+        }
+        auto* keys = fn->getArg(0);
+        auto* bytes = fn->getArg(1);
+        auto* starts = fn->getArg(2);
+        auto* parts = fn->getArg(3);
+        auto* hashes = fn->getArg(4);
+        auto* i32_vector = llvm::FixedVectorType::get(i32, kGroupHashLanes);
+        EmitGroupHashLoop(
+            b, fn, fn->getArg(5), fn->getArg(6),
+            [&](llvm::Type* type, llvm::Value* index, llvm::Value* seed) {
+              const bool vector = type->isVectorTy();
+              llvm::Type* index_type =
+                  vector ? static_cast<llvm::Type*>(i32_vector) : i32;
+              auto* start = b.CreateAlignedLoad(
+                  index_type, b.CreateInBoundsGEP(i32, starts, index),
+                  llvm::Align(4));
+              auto* location = b.CreateAdd(b.CreateZExt(start, type),
+                                           GroupHashConstant(type, offset));
+              auto* address =
+                  b.CreateInBoundsGEP(b.getInt8Ty(), bytes, location);
+              llvm::Value* packed =
+                  vector ? static_cast<llvm::Value*>(b.CreateMaskedGather(
+                               index_type, address, llvm::Align(1)))
+                         : b.CreateAlignedLoad(i32, address, llvm::Align(1));
+              const auto digit = [&](unsigned shift) {
+                return b.CreateSub(
+                    b.CreateAnd(b.CreateLShr(packed, GroupHashConstant(
+                                                         index_type, shift)),
+                                GroupHashConstant(index_type, 255)),
+                    GroupHashConstant(index_type, '0'));
+              };
+              auto* part = b.CreateZExt(
+                  b.CreateAdd(
+                      b.CreateMul(digit(0), GroupHashConstant(index_type, 10)),
+                      digit(8)),
+                  type);
+              auto* key = b.CreateAlignedLoad(
+                  type, b.CreateInBoundsGEP(i64, keys, index), llvm::Align(8));
+              auto* first =
+                  EmitGroupMix64(b, b.CreateXor(seed, EmitGroupMix64(b, key)));
+              auto* second = EmitGroupMix64(
+                  b, b.CreateXor(
+                         first, b.CreateAdd(EmitGroupMix64(b, part),
+                                            GroupHashConstant(
+                                                type, 0x9e3779b97f4a7c15ULL))));
+              b.CreateAlignedStore(part, b.CreateInBoundsGEP(i64, parts, index),
+                                   llvm::Align(8));
+              b.CreateAlignedStore(second,
+                                   b.CreateInBoundsGEP(i64, hashes, index),
+                                   llvm::Align(8));
+            });
+        auto jit = OptimizeAndCompileModule(
+            std::move(module), std::move(context), "date-part-hash");
+        if (jit == nullptr) {
+          return nullptr;
+        }
+        const auto compiled = jit->Lookup<HashFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<Entry>(
+            Entry{.jit = std::move(jit), .hash = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  slot.hash = symbol->toPtr<HashFn>();
-  slot.jit = std::move(jit);
-  return JitDatePartHash(slot.hash);
+  return JitDatePartHash(entry_ptr->hash, std::move(entry_ptr));
 #endif
 }
 
@@ -1835,119 +2069,133 @@ std::optional<JitStringFingerprint> JitStringFingerprint::Compile() {
           nullptr) {
     return std::nullopt;
   }
-  const std::scoped_lock lock(jit_cache_mutex);
-  // Both statics are guarded by jit_cache_mutex, acquired just above; the
-  // ORC owner must outlive the compiled handle even at process exit.
+  struct Entry {
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+    HashFn hash{nullptr};
+  };
+  using EntryPtr = std::shared_ptr<const Entry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const owner = new std::unique_ptr<llvm::orc::LLJIT>;
-  static HashFn compiled = nullptr;
-  if (compiled != nullptr) {
-    return JitStringFingerprint(compiled);
-  }
-  InitializeLlvm();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.string_fingerprint", *context);
-  llvm::IRBuilder<> b(*context);
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_string_fingerprint";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getVoidTy(),
-                              {ptr, i64, ptr, ptr, ptr, i64, i64}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  fn->addParamAttr(4, llvm::Attribute::NoAlias);
-  auto* data = fn->getArg(0);
-  auto* byte_count = fn->getArg(1);
-  auto* starts = fn->getArg(2);
-  auto* ends = fn->getArg(3);
-  auto* output = fn->getArg(4);
-  auto* i32_vector = llvm::FixedVectorType::get(i32, kGroupHashLanes);
-  EmitGroupHashLoop(
-      b, fn, fn->getArg(5), fn->getArg(6),
-      [&](llvm::Type* type, llvm::Value* index, llvm::Value* seed) {
-        const bool vector = type->isVectorTy();
-        llvm::Type* words = vector ? static_cast<llvm::Type*>(i32_vector) : i32;
-        const auto c = [&](uint64_t value) {
-          return GroupHashConstant(type, value);
-        };
-        const auto c32 = [&](uint32_t value) {
-          return GroupHashConstant(words, value);
-        };
-        const auto offset = [&](llvm::Value* base) {
-          return b.CreateZExt(
-              b.CreateAlignedLoad(words, b.CreateInBoundsGEP(i32, base, index),
-                                  llvm::Align(4)),
-              type);
-        };
-        auto* start = offset(starts);
-        auto* end = offset(ends);
-        auto* size = vector ? b.CreateVectorSplat(kGroupHashLanes, byte_count)
-                            : byte_count;
-        auto* valid = b.CreateAnd(b.CreateICmpULE(start, end),
-                                  b.CreateICmpULE(end, size));
-        start = b.CreateSelect(valid, start, c(0));
-        end = b.CreateSelect(valid, end, c(0));
-        auto* length = b.CreateSub(end, start);
-        auto* long_value = b.CreateICmpUGE(length, c(4));
-        auto* extent =
-            b.CreateSelect(long_value, b.CreateSub(length, c(4)), c(0));
-        auto* last_safe = b.CreateSub(size, c(4));
-        auto* first_position =
-            b.CreateSelect(b.CreateICmpULE(start, last_safe), start, last_safe);
-        const auto load = [&](llvm::Value* position) -> llvm::Value* {
-          auto* address = b.CreateInBoundsGEP(b.getInt8Ty(), data, position);
-          if (vector) {
-            return b.CreateMaskedGather(words, address, llvm::Align(1));
-          }
-          return b.CreateAlignedLoad(i32, address, llvm::Align(1));
-        };
-        auto* short_shift = b.CreateMul(
-            b.CreateAnd(b.CreateSub(start, first_position), c(3)), c(8));
-        auto* mask_shift =
-            b.CreateMul(b.CreateAnd(b.CreateSub(c(4), length), c(3)), c(8));
-        mask_shift = b.CreateSelect(long_value, c(0), mask_shift);
-        auto* first = b.CreateAnd(
-            b.CreateLShr(load(first_position),
-                         b.CreateTrunc(short_shift, words)),
-            b.CreateLShr(c32(UINT32_MAX), b.CreateTrunc(mask_shift, words)));
-        first = b.CreateSelect(b.CreateICmpEQ(length, c(0)), c32(0), first);
-        auto* middle = b.CreateSelect(
-            long_value,
-            load(b.CreateSelect(long_value,
-                                b.CreateAdd(start, b.CreateLShr(extent, c(1))),
-                                first_position)),
-            first);
-        auto* last = b.CreateSelect(
-            long_value,
-            load(b.CreateSelect(long_value, b.CreateSub(end, c(4)),
-                                first_position)),
-            first);
-        auto* x = b.CreateXor(
-            seed, b.CreateMul(length, c(kFingerprintMultipliers[0])));
-        const std::array samples{first, middle, last};
-        for (size_t j = 0; j < samples.size(); ++j) {
-          x = b.CreateXor(x, b.CreateMul(b.CreateZExt(samples[j], type),
-                                         c(kFingerprintMultipliers[j + 1])));
+  static auto* const cache = new Cache(4, size_t{1} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      uint8_t{0},
+      []() -> EntryPtr {
+        InitializeLlvm();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.string_fingerprint", *context);
+        llvm::IRBuilder<> b(*context);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_string_fingerprint";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(b.getVoidTy(),
+                                    {ptr, i64, ptr, ptr, ptr, i64, i64}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
+        auto* data = fn->getArg(0);
+        auto* byte_count = fn->getArg(1);
+        auto* starts = fn->getArg(2);
+        auto* ends = fn->getArg(3);
+        auto* output = fn->getArg(4);
+        auto* i32_vector = llvm::FixedVectorType::get(i32, kGroupHashLanes);
+        EmitGroupHashLoop(
+            b, fn, fn->getArg(5), fn->getArg(6),
+            [&](llvm::Type* type, llvm::Value* index, llvm::Value* seed) {
+              const bool vector = type->isVectorTy();
+              llvm::Type* words =
+                  vector ? static_cast<llvm::Type*>(i32_vector) : i32;
+              const auto c = [&](uint64_t value) {
+                return GroupHashConstant(type, value);
+              };
+              const auto c32 = [&](uint32_t value) {
+                return GroupHashConstant(words, value);
+              };
+              const auto offset = [&](llvm::Value* base) {
+                return b.CreateZExt(
+                    b.CreateAlignedLoad(words,
+                                        b.CreateInBoundsGEP(i32, base, index),
+                                        llvm::Align(4)),
+                    type);
+              };
+              auto* start = offset(starts);
+              auto* end = offset(ends);
+              auto* size =
+                  vector ? b.CreateVectorSplat(kGroupHashLanes, byte_count)
+                         : byte_count;
+              auto* valid = b.CreateAnd(b.CreateICmpULE(start, end),
+                                        b.CreateICmpULE(end, size));
+              start = b.CreateSelect(valid, start, c(0));
+              end = b.CreateSelect(valid, end, c(0));
+              auto* length = b.CreateSub(end, start);
+              auto* long_value = b.CreateICmpUGE(length, c(4));
+              auto* extent =
+                  b.CreateSelect(long_value, b.CreateSub(length, c(4)), c(0));
+              auto* last_safe = b.CreateSub(size, c(4));
+              auto* first_position = b.CreateSelect(
+                  b.CreateICmpULE(start, last_safe), start, last_safe);
+              const auto load = [&](llvm::Value* position) -> llvm::Value* {
+                auto* address =
+                    b.CreateInBoundsGEP(b.getInt8Ty(), data, position);
+                if (vector) {
+                  return b.CreateMaskedGather(words, address, llvm::Align(1));
+                }
+                return b.CreateAlignedLoad(i32, address, llvm::Align(1));
+              };
+              auto* short_shift = b.CreateMul(
+                  b.CreateAnd(b.CreateSub(start, first_position), c(3)), c(8));
+              auto* mask_shift = b.CreateMul(
+                  b.CreateAnd(b.CreateSub(c(4), length), c(3)), c(8));
+              mask_shift = b.CreateSelect(long_value, c(0), mask_shift);
+              auto* first =
+                  b.CreateAnd(b.CreateLShr(load(first_position),
+                                           b.CreateTrunc(short_shift, words)),
+                              b.CreateLShr(c32(UINT32_MAX),
+                                           b.CreateTrunc(mask_shift, words)));
+              first =
+                  b.CreateSelect(b.CreateICmpEQ(length, c(0)), c32(0), first);
+              auto* middle = b.CreateSelect(
+                  long_value,
+                  load(b.CreateSelect(
+                      long_value,
+                      b.CreateAdd(start, b.CreateLShr(extent, c(1))),
+                      first_position)),
+                  first);
+              auto* last = b.CreateSelect(
+                  long_value,
+                  load(b.CreateSelect(long_value, b.CreateSub(end, c(4)),
+                                      first_position)),
+                  first);
+              auto* x = b.CreateXor(
+                  seed, b.CreateMul(length, c(kFingerprintMultipliers[0])));
+              const std::array samples{first, middle, last};
+              for (size_t j = 0; j < samples.size(); ++j) {
+                x = b.CreateXor(x,
+                                b.CreateMul(b.CreateZExt(samples[j], type),
+                                            c(kFingerprintMultipliers[j + 1])));
+              }
+              b.CreateAlignedStore(EmitGroupMix64(b, x),
+                                   b.CreateInBoundsGEP(i64, output, index),
+                                   llvm::Align(8));
+            });
+        auto jit = OptimizeAndCompileModule(
+            std::move(module), std::move(context), "string-fingerprint");
+        if (jit == nullptr) {
+          return nullptr;
         }
-        b.CreateAlignedStore(EmitGroupMix64(b, x),
-                             b.CreateInBoundsGEP(i64, output, index),
-                             llvm::Align(8));
-      });
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "string-fingerprint");
-  if (jit == nullptr) {
+        const auto compiled = jit->Lookup<HashFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<Entry>(
+            Entry{.jit = std::move(jit), .hash = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  compiled = symbol->toPtr<HashFn>();
-  *owner = std::move(jit);
-  return JitStringFingerprint(compiled);
+  return JitStringFingerprint(entry_ptr->hash, std::move(entry_ptr));
 #endif
 }
 
@@ -2093,8 +2341,8 @@ constexpr size_t kZeroNullSliceRows = 4096;
 alignas(64) constexpr std::array<uint8_t, kZeroNullSliceRows> kZeroNullSlice{};
 constexpr int64_t kDummyDictZero = 0;
 
-std::atomic<size_t> g_fast_compose_stencil_hits{0};
-std::atomic<size_t> g_fast_compose_stencil_misses{0};
+alignas(64) std::atomic<size_t> g_fast_compose_stencil_hits{0};
+alignas(64) std::atomic<size_t> g_fast_compose_stencil_misses{0};
 
 struct ValidatedProgram {
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
@@ -2517,19 +2765,26 @@ struct JitBranchlessProgram::Impl {
                             const int64_t* const_pool, uint8_t* out_keep,
                             uint8_t* out_any_err);
 
-#ifdef TINYLAMB_HAS_LLVM
-  std::unique_ptr<llvm::orc::LLJIT> jit;
-#endif
+  static constexpr size_t VariantIndex(bool nullable_cols, bool filter_only,
+                                       bool checked,
+                                       bool has_fallible_ops) noexcept {
+    const size_t unchecked_bit = (!checked && has_fallible_ops) ? 4U : 0U;
+    return (nullable_cols ? 1U : 0U) | (filter_only ? 2U : 0U) | unchecked_bit;
+  }
+
   ValidatedProgram spec;
-  EvalFn eval_nonnull_checked{nullptr};
-  EvalFn eval_nullable_checked{nullptr};
-  EvalFn eval_nonnull_unchecked{nullptr};
-  EvalFn eval_nullable_unchecked{nullptr};
-  FilterFn filter_nonnull_checked{nullptr};
-  FilterFn filter_nullable_checked{nullptr};
-  FilterFn filter_nonnull_unchecked{nullptr};
-  FilterFn filter_nullable_unchecked{nullptr};
-  double compile_ms{0.0};
+  std::array<std::atomic<void*>, 8> variant_fns_{};
+#ifdef TINYLAMB_HAS_LLVM
+  std::array<std::shared_ptr<const jit_detail::CompiledModuleHandle>, 8>
+      variant_handles_;
+  alignas(64) std::array<std::mutex, 8> variant_mu_;
+#endif
+  std::atomic<uint64_t> compile_ns_{0};
+  std::atomic<size_t> compiled_variants_{0};
+  std::atomic<size_t> charged_bytes_{4096};
+
+  [[nodiscard]] void* EnsureVariant(bool nullable_cols, bool filter_only,
+                                    bool checked);
 };
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -2537,10 +2792,12 @@ namespace {
 
 using BranchlessImplPtr = std::shared_ptr<JitBranchlessProgram::Impl>;
 // Live programs retain their own shared ownership after cache eviction.
-constexpr size_t kMaxBranchlessCacheEntries = 128;
+constexpr size_t kMaxBranchlessCacheEntries = 256;
+using BranchlessCache =
+    jit_detail::SingleflightJitCache<std::string, BranchlessImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-std::unordered_map<std::string, BranchlessImplPtr>& branchless_program_cache =
-    *new std::unordered_map<std::string, BranchlessImplPtr>;
+BranchlessCache& branchless_program_cache =
+    *new BranchlessCache(kMaxBranchlessCacheEntries, size_t{16} << 20);
 
 struct SsaLane {
   llvm::Value* bits{nullptr};     // i64
@@ -4689,66 +4946,104 @@ BranchlessImplPtr TryCompileTpdeArm64(ValidatedProgram&& validated) {
   }
   const auto begin = std::chrono::steady_clock::now();
   auto impl = std::make_shared<JitBranchlessProgram::Impl>();
-  impl->eval_nonnull_checked =
-      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
-          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                              /*filter_only=*/false, /*checked=*/true));
-  impl->eval_nullable_checked =
-      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
-          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                              /*filter_only=*/false, /*checked=*/true));
-  impl->filter_nonnull_checked =
-      reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
-          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                              /*filter_only=*/true, /*checked=*/true));
-  impl->filter_nullable_checked =
-      reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
-          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                              /*filter_only=*/true, /*checked=*/true));
-  if (impl->eval_nonnull_checked == nullptr ||
-      impl->eval_nullable_checked == nullptr ||
-      impl->filter_nonnull_checked == nullptr ||
-      impl->filter_nullable_checked == nullptr) {
+  const auto emit_slot = [&](bool nullable_cols, bool filter_only,
+                             bool checked) -> bool {
+    void* fn =
+        EmitTpdeArm64Kernel(validated, nullable_cols, filter_only, checked);
+    if (fn == nullptr) {
+      return false;
+    }
+    const size_t idx = JitBranchlessProgram::Impl::VariantIndex(
+        nullable_cols, filter_only, checked, validated.has_fallible_ops);
+    impl->variant_fns_[idx].store(fn, std::memory_order_release);
+    impl->compiled_variants_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  };
+  if (!emit_slot(false, false, true) || !emit_slot(true, false, true) ||
+      !emit_slot(false, true, true) || !emit_slot(true, true, true)) {
     return nullptr;
   }
   if (validated.has_fallible_ops) {
-    impl->eval_nonnull_unchecked =
-        reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
-            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                                /*filter_only=*/false, /*checked=*/false));
-    impl->eval_nullable_unchecked =
-        reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
-            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                                /*filter_only=*/false, /*checked=*/false));
-    impl->filter_nonnull_unchecked =
-        reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
-            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
-                                /*filter_only=*/true, /*checked=*/false));
-    impl->filter_nullable_unchecked =
-        reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
-            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
-                                /*filter_only=*/true, /*checked=*/false));
-    if (impl->eval_nonnull_unchecked == nullptr ||
-        impl->eval_nullable_unchecked == nullptr ||
-        impl->filter_nonnull_unchecked == nullptr ||
-        impl->filter_nullable_unchecked == nullptr) {
+    if (!emit_slot(false, false, false) || !emit_slot(true, false, false) ||
+        !emit_slot(false, true, false) || !emit_slot(true, true, false)) {
       return nullptr;
     }
-  } else {
-    impl->eval_nonnull_unchecked = impl->eval_nonnull_checked;
-    impl->eval_nullable_unchecked = impl->eval_nullable_checked;
-    impl->filter_nonnull_unchecked = impl->filter_nonnull_checked;
-    impl->filter_nullable_unchecked = impl->filter_nullable_checked;
   }
   impl->spec = std::move(validated);
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
+  impl->compile_ns_.store(
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - begin)
+              .count()),
+      std::memory_order_relaxed);
   return impl;
 }
 #endif  // defined(__APPLE__) && defined(__aarch64__)
 
 }  // namespace
+
+void* JitBranchlessProgram::Impl::EnsureVariant(bool nullable_cols,
+                                                bool filter_only,
+                                                bool checked) {
+  const bool eff_checked = checked || !spec.has_fallible_ops;
+  const size_t idx = VariantIndex(nullable_cols, filter_only, eff_checked,
+                                  spec.has_fallible_ops);
+  if (void* cached = variant_fns_[idx].load(std::memory_order_acquire);
+      cached != nullptr) {
+    return cached;
+  }
+  std::scoped_lock lk(variant_mu_[idx]);
+  if (void* cached = variant_fns_[idx].load(std::memory_order_acquire);
+      cached != nullptr) {
+    return cached;
+  }
+
+  InitializeLlvm();
+  const auto begin = std::chrono::steady_clock::now();
+  auto context = std::make_unique<llvm::LLVMContext>();
+  auto module =
+      std::make_unique<llvm::Module>("tinylamb_branchless_bytecode", *context);
+  static constexpr std::array<std::string_view, 8> kVariantSymbols{{
+      "tinylamb_bc_eval_nonnull_checked",
+      "tinylamb_bc_eval_nullable_checked",
+      "tinylamb_bc_filter_nonnull_checked",
+      "tinylamb_bc_filter_nullable_checked",
+      "tinylamb_bc_eval_nonnull_unchecked",
+      "tinylamb_bc_eval_nullable_unchecked",
+      "tinylamb_bc_filter_nonnull_unchecked",
+      "tinylamb_bc_filter_nullable_unchecked",
+  }};
+  const std::string_view symbol = kVariantSymbols[idx];
+  if (!EmitBranchlessKernelPair(module.get(), spec, nullable_cols, eff_checked,
+                                filter_only, symbol)) {
+    return nullptr;
+  }
+  auto handle = OptimizeAndCompileModule(std::move(module), std::move(context),
+                                         "tinylamb_branchless_bc");
+  if (!handle) {
+    return nullptr;
+  }
+  void* fn = handle->LookupRaw(symbol);
+  if (fn == nullptr) {
+    return nullptr;
+  }
+  const size_t bytes = handle->ChargedBytes();
+  variant_handles_[idx] = std::move(handle);
+  charged_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+  compile_ns_.fetch_add(
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - begin)
+              .count()),
+      std::memory_order_relaxed);
+  compiled_variants_.fetch_add(1, std::memory_order_relaxed);
+  variant_fns_[idx].store(fn, std::memory_order_release);
+  return fn;
+}
+#else
+void* JitBranchlessProgram::Impl::EnsureVariant(bool, bool, bool) {
+  return nullptr;
+}
 #endif
 
 bool JitBranchlessProgram::IsFastComposeEnabled() noexcept {
@@ -4800,195 +5095,46 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
   if (!validated) {
     return std::nullopt;
   }
-  const auto find_compiled = [&]() -> BranchlessImplPtr {
-    std::scoped_lock lock(jit_cache_mutex);
-    const auto it = branchless_program_cache.find(validated->cache_key);
-    return it == branchless_program_cache.end() ? nullptr : it->second;
-  };
-  if (auto cached = find_compiled()) {
-    if (validated->use_const_pool) {
-      g_fast_compose_stencil_hits.fetch_add(1, std::memory_order_relaxed);
-    }
-    return JitBranchlessProgram(std::move(cached),
-                                std::move(validated->referenced_columns),
-                                std::move(validated->bound_consts));
-  }
-
-  // Only the first miss for a key needs to build the LLVM module. Shard the
-  // compilation locks so unrelated modules can still build in parallel.
-  static std::array<std::mutex, 16> compile_mutexes;
-  const size_t stripe =
-      std::hash<std::string>{}(validated->cache_key) % compile_mutexes.size();
-  std::unique_lock compile_lock(compile_mutexes[stripe]);
-  if (auto cached = find_compiled()) {
-    if (validated->use_const_pool) {
-      g_fast_compose_stencil_hits.fetch_add(1, std::memory_order_relaxed);
-    }
-    return JitBranchlessProgram(std::move(cached),
-                                std::move(validated->referenced_columns),
-                                std::move(validated->bound_consts));
-  }
-
-#if defined(__APPLE__) && defined(__aarch64__)
-  if (CanUseTpdeArm64(*validated)) {
-    std::vector<uint16_t> refs = validated->referenced_columns;
-    std::vector<int64_t> bound_consts = validated->bound_consts;
-    const bool used_const_pool = validated->use_const_pool;
-    std::string cache_key = validated->cache_key;
-    if (BranchlessImplPtr tpde_impl =
-            TryCompileTpdeArm64(std::move(*validated))) {
-      if (used_const_pool) {
-        g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
-      }
-      BranchlessImplPtr evicted;
-      {
-        std::scoped_lock lock(jit_cache_mutex);
-        if (branchless_program_cache.size() >= kMaxBranchlessCacheEntries) {
-          auto victim = branchless_program_cache.begin();
-          evicted = std::move(victim->second);
-          branchless_program_cache.erase(victim);
-        }
-        branchless_program_cache.emplace(std::move(cache_key), tpde_impl);
-      }
-      compile_lock.unlock();
-      return JitBranchlessProgram(std::move(tpde_impl), std::move(refs),
-                                  std::move(bound_consts));
-    }
-    validated = ValidateForBranchlessJit(program, schema, column_encodings);
-    if (!validated) {
-      return std::nullopt;
-    }
-  }
-#endif
-
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb_branchless_bytecode", *context);
-
-  struct KernelVariant {
-    bool nullable_cols;
-    bool filter_only;
-    std::string_view checked_symbol;
-    std::string_view unchecked_symbol;
-  };
-  constexpr std::array<KernelVariant, 4> variants{{
-      {.nullable_cols = false,
-       .filter_only = false,
-       .checked_symbol = "tinylamb_bc_eval_nonnull_checked",
-       .unchecked_symbol = "tinylamb_bc_eval_nonnull_unchecked"},
-      {.nullable_cols = true,
-       .filter_only = false,
-       .checked_symbol = "tinylamb_bc_eval_nullable_checked",
-       .unchecked_symbol = "tinylamb_bc_eval_nullable_unchecked"},
-      {.nullable_cols = false,
-       .filter_only = true,
-       .checked_symbol = "tinylamb_bc_filter_nonnull_checked",
-       .unchecked_symbol = "tinylamb_bc_filter_nonnull_unchecked"},
-      {.nullable_cols = true,
-       .filter_only = true,
-       .checked_symbol = "tinylamb_bc_filter_nullable_checked",
-       .unchecked_symbol = "tinylamb_bc_filter_nullable_unchecked"},
-  }};
-  for (const auto& variant : variants) {
-    if (!EmitBranchlessKernelPair(
-            module.get(), *validated, variant.nullable_cols, true,
-            variant.filter_only, variant.checked_symbol) ||
-        (validated->has_fallible_ops &&
-         !EmitBranchlessKernelPair(
-             module.get(), *validated, variant.nullable_cols, false,
-             variant.filter_only, variant.unchecked_symbol))) {
-      return std::nullopt;
-    }
-  }
-
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "tinylamb_branchless_bc");
-  if (!jit) {
-    return std::nullopt;
-  }
-
-  auto impl = std::make_shared<Impl>();
-  impl->jit = std::move(jit);
-  auto lookup_eval = [&](const char* name) -> Impl::EvalFn {
-    auto sym = impl->jit->lookup(name);
-    if (!sym) {
-      llvm::consumeError(sym.takeError());
-      return nullptr;
-    }
-    return sym->toPtr<Impl::EvalFn>();
-  };
-  auto lookup_filter = [&](const char* name) -> Impl::FilterFn {
-    auto sym = impl->jit->lookup(name);
-    if (!sym) {
-      llvm::consumeError(sym.takeError());
-      return nullptr;
-    }
-    return sym->toPtr<Impl::FilterFn>();
-  };
-
-  impl->eval_nonnull_checked = lookup_eval("tinylamb_bc_eval_nonnull_checked");
-  impl->eval_nullable_checked =
-      lookup_eval("tinylamb_bc_eval_nullable_checked");
-  impl->filter_nonnull_checked =
-      lookup_filter("tinylamb_bc_filter_nonnull_checked");
-  impl->filter_nullable_checked =
-      lookup_filter("tinylamb_bc_filter_nullable_checked");
-  if (impl->eval_nonnull_checked == nullptr ||
-      impl->eval_nullable_checked == nullptr ||
-      impl->filter_nonnull_checked == nullptr ||
-      impl->filter_nullable_checked == nullptr) {
-    return std::nullopt;
-  }
-
-  if (validated->has_fallible_ops) {
-    impl->eval_nonnull_unchecked =
-        lookup_eval("tinylamb_bc_eval_nonnull_unchecked");
-    impl->eval_nullable_unchecked =
-        lookup_eval("tinylamb_bc_eval_nullable_unchecked");
-    impl->filter_nonnull_unchecked =
-        lookup_filter("tinylamb_bc_filter_nonnull_unchecked");
-    impl->filter_nullable_unchecked =
-        lookup_filter("tinylamb_bc_filter_nullable_unchecked");
-    if (impl->eval_nonnull_unchecked == nullptr ||
-        impl->eval_nullable_unchecked == nullptr ||
-        impl->filter_nonnull_unchecked == nullptr ||
-        impl->filter_nullable_unchecked == nullptr) {
-      return std::nullopt;
-    }
-  } else {
-    // No fallible ops: checked and unchecked IR are already identical!
-    impl->eval_nonnull_unchecked = impl->eval_nonnull_checked;
-    impl->eval_nullable_unchecked = impl->eval_nullable_checked;
-    impl->filter_nonnull_unchecked = impl->filter_nonnull_checked;
-    impl->filter_nullable_unchecked = impl->filter_nullable_checked;
-  }
-
   std::vector<uint16_t> refs = validated->referenced_columns;
   std::vector<int64_t> bound_consts = validated->bound_consts;
   const bool used_const_pool = validated->use_const_pool;
-  impl->spec = std::move(*validated);
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
+  const std::string cache_key = validated->cache_key;
+
+  bool cache_hit = false;
+  auto impl = branchless_program_cache.GetOrCompile(
+      cache_key,
+      [&]() -> BranchlessImplPtr {
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (CanUseTpdeArm64(*validated)) {
+          ValidatedProgram tpde_spec = *validated;
+          if (BranchlessImplPtr tpde_impl =
+                  TryCompileTpdeArm64(std::move(tpde_spec))) {
+            return tpde_impl;
+          }
+        }
+#endif
+        // On-demand LLVM compilation (JIT-07): store the validated spec now
+        // and compile only the exact (nullable, filter, checked) variant
+        // actually invoked at runtime instead of eagerly O3-compiling 4..8
+        // variants up front.
+        auto lazy_impl = std::make_shared<Impl>();
+        lazy_impl->spec = std::move(*validated);
+        return lazy_impl;
+      },
+      [](const BranchlessImplPtr& p) {
+        return p ? p->charged_bytes_.load(std::memory_order_relaxed) : 0;
+      },
+      &cache_hit);
+  if (!impl) {
+    return std::nullopt;
+  }
   if (used_const_pool) {
-    g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
-  }
-  // Retain an evicted LLJIT until after both cache and stripe locks are
-  // released; its destructor can be expensive and must not run under either.
-  BranchlessImplPtr evicted;
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (branchless_program_cache.size() >= kMaxBranchlessCacheEntries) {
-      auto victim = branchless_program_cache.begin();
-      evicted = std::move(victim->second);
-      branchless_program_cache.erase(victim);
+    if (cache_hit) {
+      g_fast_compose_stencil_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
     }
-    branchless_program_cache.emplace(impl->spec.cache_key, impl);
   }
-  // LLJIT destruction can be expensive; do it outside the shared cache lock.
-  compile_lock.unlock();
   return JitBranchlessProgram(std::move(impl), std::move(refs),
                               std::move(bound_consts));
 #endif
@@ -5024,11 +5170,18 @@ JitBranchlessProgram::ColumnEncodings() const noexcept {
 }
 
 double JitBranchlessProgram::CompileMilliseconds() const noexcept {
-  return impl_ ? impl_->compile_ms : 0.0;
+  return impl_ ? static_cast<double>(
+                     impl_->compile_ns_.load(std::memory_order_relaxed)) /
+                     1e6
+               : 0.0;
 }
 
 bool JitBranchlessProgram::HasUncheckedFastPath() const noexcept {
-  return impl_ != nullptr && impl_->eval_nonnull_unchecked != nullptr;
+  return impl_ != nullptr;
+}
+
+size_t JitBranchlessProgram::CompiledVariantCountForTest() const noexcept {
+  return impl_ ? impl_->compiled_variants_.load(std::memory_order_relaxed) : 0;
 }
 
 // Lean proofs: lean/TinylambOpt/BranchlessJitCodegen.lean
@@ -5728,11 +5881,15 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
       bound_consts_.empty() ? nullptr : bound_consts_.data();
 
   if (!any_input_nulls) {
+    const auto fn = reinterpret_cast<Impl::EvalFn>(impl_->EnsureVariant(
+        /*nullable_cols=*/false, /*filter_only=*/false,
+        /*checked=*/!unchecked));
+    if (fn == nullptr) {
+      return false;
+    }
     FillColDescs(impl_->spec, columns, 0, false, descs.data());
     uint8_t any_null = 0;
     uint8_t any_err = 0;
-    const Impl::EvalFn fn =
-        unchecked ? impl_->eval_nonnull_unchecked : impl_->eval_nonnull_checked;
     fn(descs.data(), static_cast<uint64_t>(count), const_pool, out_values,
        out_nulls, &any_null, &any_err);
     if (out_has_any_null != nullptr) {
@@ -5741,8 +5898,11 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
     return any_err == 0;
   }
 
-  const Impl::EvalFn fn =
-      unchecked ? impl_->eval_nullable_unchecked : impl_->eval_nullable_checked;
+  const auto fn = reinterpret_cast<Impl::EvalFn>(impl_->EnsureVariant(
+      /*nullable_cols=*/true, /*filter_only=*/false, /*checked=*/!unchecked));
+  if (fn == nullptr) {
+    return false;
+  }
   bool accumulated_null = false;
   size_t offset = 0;
   while (offset < count) {
@@ -5803,17 +5963,23 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
       bound_consts_.empty() ? nullptr : bound_consts_.data();
 
   if (!any_input_nulls) {
+    const auto fn = reinterpret_cast<Impl::FilterFn>(impl_->EnsureVariant(
+        /*nullable_cols=*/false, /*filter_only=*/true, /*checked=*/!unchecked));
+    if (fn == nullptr) {
+      return false;
+    }
     FillColDescs(impl_->spec, columns, 0, false, descs.data());
     uint8_t any_err = 0;
-    const Impl::FilterFn fn = unchecked ? impl_->filter_nonnull_unchecked
-                                        : impl_->filter_nonnull_checked;
     fn(descs.data(), static_cast<uint64_t>(count), const_pool, out_keep,
        &any_err);
     return any_err == 0;
   }
 
-  const Impl::FilterFn fn = unchecked ? impl_->filter_nullable_unchecked
-                                      : impl_->filter_nullable_checked;
+  const auto fn = reinterpret_cast<Impl::FilterFn>(impl_->EnsureVariant(
+      /*nullable_cols=*/true, /*filter_only=*/true, /*checked=*/!unchecked));
+  if (fn == nullptr) {
+    return false;
+  }
   size_t offset = 0;
   while (offset < count) {
     const size_t slice = std::min(count - offset, kZeroNullSliceRows);
@@ -5860,11 +6026,11 @@ bool JitBranchlessProgram::FilterFirstMatch(
     *out_used_unchecked = unchecked;
   }
 
-  const Impl::FilterFn fn = any_input_nulls
-                                ? (unchecked ? impl_->filter_nullable_unchecked
-                                             : impl_->filter_nullable_checked)
-                                : (unchecked ? impl_->filter_nonnull_unchecked
-                                             : impl_->filter_nonnull_checked);
+  const auto fn = reinterpret_cast<Impl::FilterFn>(impl_->EnsureVariant(
+      any_input_nulls, /*filter_only=*/true, /*checked=*/!unchecked));
+  if (fn == nullptr) {
+    return false;
+  }
 
   std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
   const int64_t* const_pool =
@@ -5914,7 +6080,6 @@ static_assert(offsetof(JitStageAggState, max_prefix) == 32);
 namespace {
 
 constexpr size_t kMaxStageOutputs = 32;
-constexpr size_t kMaxStageCacheEntries = 128;
 
 enum class StageMode : uint8_t {
   kFilterProject = 0,
@@ -5933,6 +6098,9 @@ struct ValidatedStage {
   std::vector<std::vector<uint16_t>> expr_col_maps;
   std::string cache_key;
 };
+
+#ifdef TINYLAMB_HAS_LLVM
+constexpr size_t kMaxStageCacheEntries = 128;
 
 void AppendExprCacheKey(const ValidatedProgram& prog,
                         std::span<const uint16_t> col_map, std::string* key) {
@@ -6102,6 +6270,7 @@ bool FinalizeStageColumnsAndKey(
   stage->cache_key = std::move(key);
   return true;
 }
+#endif  // TINYLAMB_HAS_LLVM
 
 }  // namespace
 
@@ -6116,7 +6285,7 @@ struct JitStageProgram::Impl {
                                   uint64_t* out_selected_rows);
 
 #ifdef TINYLAMB_HAS_LLVM
-  std::unique_ptr<llvm::orc::LLJIT> jit;
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   ValidatedStage spec;
   FilterProjectFn fp_nonnull{nullptr};
@@ -6130,9 +6299,10 @@ struct JitStageProgram::Impl {
 namespace {
 
 using StageImplPtr = std::shared_ptr<JitStageProgram::Impl>;
+using StageCache = jit_detail::SingleflightJitCache<std::string, StageImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-std::unordered_map<std::string, StageImplPtr>& stage_program_cache =
-    *new std::unordered_map<std::string, StageImplPtr>;
+StageCache& stage_program_cache =
+    *new StageCache(kMaxStageCacheEntries, size_t{16} << 20);
 
 llvm::MDNode* StageUnlikelyWeights(llvm::LLVMContext& ctx) {
   auto* i32 = llvm::Type::getInt32Ty(ctx);
@@ -6986,76 +7156,51 @@ std::optional<JitStageProgram> JitStageProgram::CompileFilterProject(
     return std::nullopt;
   }
 
-  const auto find_compiled = [&]() -> StageImplPtr {
-    std::scoped_lock lock(jit_cache_mutex);
-    const auto it = stage_program_cache.find(stage.cache_key);
-    return it == stage_program_cache.end() ? nullptr : it->second;
-  };
-  if (auto cached = find_compiled()) {
-    return JitStageProgram(std::move(cached),
-                           std::move(stage.referenced_columns));
-  }
-
-  static std::array<std::mutex, 16> stage_compile_mutexes;
-  const size_t stripe =
-      std::hash<std::string>{}(stage.cache_key) % stage_compile_mutexes.size();
-  std::unique_lock compile_lock(stage_compile_mutexes[stripe]);
-  if (auto cached = find_compiled()) {
-    return JitStageProgram(std::move(cached),
-                           std::move(stage.referenced_columns));
-  }
-
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb_stage_fp", *context);
-  if (!EmitStageFilterProjectKernelPair(module.get(), stage,
-                                        /*nullable_cols=*/false,
-                                        "tinylamb_stage_fp_nonnull") ||
-      !EmitStageFilterProjectKernelPair(module.get(), stage,
-                                        /*nullable_cols=*/true,
-                                        "tinylamb_stage_fp_nullable")) {
-    return std::nullopt;
-  }
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "tinylamb_stage_fp");
-  if (!jit) {
-    return std::nullopt;
-  }
-
-  auto impl = std::make_shared<Impl>();
-  impl->jit = std::move(jit);
-  auto lookup_fp = [&](const char* name) -> Impl::FilterProjectFn {
-    auto sym = impl->jit->lookup(name);
-    if (!sym) {
-      llvm::consumeError(sym.takeError());
-      return nullptr;
-    }
-    return sym->toPtr<Impl::FilterProjectFn>();
-  };
-  impl->fp_nonnull = lookup_fp("tinylamb_stage_fp_nonnull");
-  impl->fp_nullable = lookup_fp("tinylamb_stage_fp_nullable");
-  if (impl->fp_nonnull == nullptr || impl->fp_nullable == nullptr) {
-    return std::nullopt;
-  }
-
   std::vector<uint16_t> refs = stage.referenced_columns;
-  impl->spec = std::move(stage);
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-
-  StageImplPtr evicted;
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (stage_program_cache.size() >= kMaxStageCacheEntries) {
-      auto victim = stage_program_cache.begin();
-      evicted = std::move(victim->second);
-      stage_program_cache.erase(victim);
-    }
-    stage_program_cache.emplace(impl->spec.cache_key, impl);
+  const std::string cache_key = stage.cache_key;
+  auto impl = stage_program_cache.GetOrCompile(
+      cache_key,
+      [&]() -> StageImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb_stage_fp", *context);
+        if (!EmitStageFilterProjectKernelPair(module.get(), stage,
+                                              /*nullable_cols=*/false,
+                                              "tinylamb_stage_fp_nonnull") ||
+            !EmitStageFilterProjectKernelPair(module.get(), stage,
+                                              /*nullable_cols=*/true,
+                                              "tinylamb_stage_fp_nullable")) {
+          return nullptr;
+        }
+        auto jit = OptimizeAndCompileModule(
+            std::move(module), std::move(context), "tinylamb_stage_fp");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = std::make_shared<Impl>();
+        compiled->jit = std::move(jit);
+        compiled->fp_nonnull = compiled->jit->Lookup<Impl::FilterProjectFn>(
+            "tinylamb_stage_fp_nonnull");
+        compiled->fp_nullable = compiled->jit->Lookup<Impl::FilterProjectFn>(
+            "tinylamb_stage_fp_nullable");
+        if (compiled->fp_nonnull == nullptr ||
+            compiled->fp_nullable == nullptr) {
+          return nullptr;
+        }
+        compiled->spec = std::move(stage);
+        compiled->compile_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - begin)
+                                   .count();
+        return compiled;
+      },
+      [](const StageImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  if (!impl) {
+    return std::nullopt;
   }
-  compile_lock.unlock();
   return JitStageProgram(std::move(impl), std::move(refs));
 #endif
 }
@@ -7136,76 +7281,51 @@ std::optional<JitStageProgram> JitStageProgram::CompileFilterAggregate(
     return std::nullopt;
   }
 
-  const auto find_compiled = [&]() -> StageImplPtr {
-    std::scoped_lock lock(jit_cache_mutex);
-    const auto it = stage_program_cache.find(stage.cache_key);
-    return it == stage_program_cache.end() ? nullptr : it->second;
-  };
-  if (auto cached = find_compiled()) {
-    return JitStageProgram(std::move(cached),
-                           std::move(stage.referenced_columns));
-  }
-
-  static std::array<std::mutex, 16> stage_compile_mutexes;
-  const size_t stripe =
-      std::hash<std::string>{}(stage.cache_key) % stage_compile_mutexes.size();
-  std::unique_lock compile_lock(stage_compile_mutexes[stripe]);
-  if (auto cached = find_compiled()) {
-    return JitStageProgram(std::move(cached),
-                           std::move(stage.referenced_columns));
-  }
-
-  InitializeLlvm();
-  const auto begin = std::chrono::steady_clock::now();
-  auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>("tinylamb_stage_fa", *context);
-  if (!EmitStageFilterAggKernelPair(module.get(), stage,
-                                    /*nullable_cols=*/false,
-                                    "tinylamb_stage_fa_nonnull") ||
-      !EmitStageFilterAggKernelPair(module.get(), stage,
-                                    /*nullable_cols=*/true,
-                                    "tinylamb_stage_fa_nullable")) {
-    return std::nullopt;
-  }
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
-                                      "tinylamb_stage_fa");
-  if (!jit) {
-    return std::nullopt;
-  }
-
-  auto impl = std::make_shared<Impl>();
-  impl->jit = std::move(jit);
-  auto lookup_fa = [&](const char* name) -> Impl::FilterAggFn {
-    auto sym = impl->jit->lookup(name);
-    if (!sym) {
-      llvm::consumeError(sym.takeError());
-      return nullptr;
-    }
-    return sym->toPtr<Impl::FilterAggFn>();
-  };
-  impl->fa_nonnull = lookup_fa("tinylamb_stage_fa_nonnull");
-  impl->fa_nullable = lookup_fa("tinylamb_stage_fa_nullable");
-  if (impl->fa_nonnull == nullptr || impl->fa_nullable == nullptr) {
-    return std::nullopt;
-  }
-
   std::vector<uint16_t> refs = stage.referenced_columns;
-  impl->spec = std::move(stage);
-  impl->compile_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - begin)
-                         .count();
-
-  StageImplPtr evicted;
-  {
-    std::scoped_lock lock(jit_cache_mutex);
-    if (stage_program_cache.size() >= kMaxStageCacheEntries) {
-      auto victim = stage_program_cache.begin();
-      evicted = std::move(victim->second);
-      stage_program_cache.erase(victim);
-    }
-    stage_program_cache.emplace(impl->spec.cache_key, impl);
+  const std::string cache_key = stage.cache_key;
+  auto impl = stage_program_cache.GetOrCompile(
+      cache_key,
+      [&]() -> StageImplPtr {
+        InitializeLlvm();
+        const auto begin = std::chrono::steady_clock::now();
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb_stage_fa", *context);
+        if (!EmitStageFilterAggKernelPair(module.get(), stage,
+                                          /*nullable_cols=*/false,
+                                          "tinylamb_stage_fa_nonnull") ||
+            !EmitStageFilterAggKernelPair(module.get(), stage,
+                                          /*nullable_cols=*/true,
+                                          "tinylamb_stage_fa_nullable")) {
+          return nullptr;
+        }
+        auto jit = OptimizeAndCompileModule(
+            std::move(module), std::move(context), "tinylamb_stage_fa");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = std::make_shared<Impl>();
+        compiled->jit = std::move(jit);
+        compiled->fa_nonnull = compiled->jit->Lookup<Impl::FilterAggFn>(
+            "tinylamb_stage_fa_nonnull");
+        compiled->fa_nullable = compiled->jit->Lookup<Impl::FilterAggFn>(
+            "tinylamb_stage_fa_nullable");
+        if (compiled->fa_nonnull == nullptr ||
+            compiled->fa_nullable == nullptr) {
+          return nullptr;
+        }
+        compiled->spec = std::move(stage);
+        compiled->compile_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - begin)
+                                   .count();
+        return compiled;
+      },
+      [](const StageImplPtr& p) {
+        return p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  if (!impl) {
+    return std::nullopt;
   }
-  compile_lock.unlock();
   return JitStageProgram(std::move(impl), std::move(refs));
 #endif
 }
@@ -7609,281 +7729,295 @@ JitDenseSplitRadixAgg::CompileExtract(ExtractSpec spec) {
       (static_cast<uint32_t>(spec.part_shift) << 12U);
 
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     ExtractFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint32_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::unordered_map<uint32_t, CacheEntry>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return ExtractKernel(it->second.fn);
-  }
+  static auto* const cache = new Cache(256, size_t{8} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.dense_split_extract", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i8 = b.getInt8Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* f64 = b.getDoubleTy();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_dense_split_extract";
+        std::array<llvm::Type*, 27> arg_tys{i32, ptr, ptr, ptr, i64, i64, ptr,
+                                            ptr, ptr, i64, i64, ptr, i32, ptr,
+                                            ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+                                            f64, ptr, ptr, ptr, i32, i64};
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(i32, arg_tys, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        for (unsigned ai = 1; ai <= 20; ++ai) {
+          if (arg_tys[ai] == ptr) {
+            fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
+          }
+        }
+        fn->addParamAttr(22, llvm::Attribute::NoAlias);
+        fn->addParamAttr(23, llvm::Attribute::NoAlias);
+        fn->addParamAttr(24, llvm::Attribute::NoAlias);
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.dense_split_extract", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i8 = b.getInt8Ty();
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* f64 = b.getDoubleTy();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_dense_split_extract";
-  std::array<llvm::Type*, 27> arg_tys{
-      i32, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64, ptr, i32, ptr,
-      ptr, ptr, ptr, ptr, ptr, ptr, ptr, f64, ptr, ptr, ptr, i32, i64};
-  auto* fn =
-      llvm::Function::Create(llvm::FunctionType::get(i32, arg_tys, false),
-                             llvm::Function::ExternalLinkage, kSymbol, *module);
-  for (unsigned ai = 1; ai <= 20; ++ai) {
-    if (arg_tys[ai] == ptr) {
-      fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
-    }
-  }
-  fn->addParamAttr(22, llvm::Attribute::NoAlias);
-  fn->addParamAttr(23, llvm::Attribute::NoAlias);
-  fn->addParamAttr(24, llvm::Attribute::NoAlias);
+        auto* count = fn->getArg(0);
+        auto* sel = fn->getArg(1);
+        auto* jk_vals = fn->getArg(2);
+        auto* jk_nulls = fn->getArg(3);
+        auto* jk_min = fn->getArg(4);
+        auto* jk_span = fn->getArg(5);
+        auto* key_to_rsubgid = fn->getArg(6);
+        auto* pk0_vals = fn->getArg(7);
+        auto* pk0_nulls = fn->getArg(8);
+        auto* pk0_min = fn->getArg(9);
+        auto* pk0_span = fn->getArg(10);
+        auto* pk0_subgid = fn->getArg(11);
+        auto* pk0_card = fn->getArg(12);
+        std::array<llvm::Value*, 4> v_ptrs{fn->getArg(13), fn->getArg(15),
+                                           fn->getArg(17), fn->getArg(19)};
+        std::array<llvm::Value*, 4> n_ptrs{fn->getArg(14), fn->getArg(16),
+                                           fn->getArg(18), fn->getArg(20)};
+        auto* div_const = fn->getArg(21);
+        auto* out_tagged = fn->getArg(22);
+        auto* out_vals = fn->getArg(23);
+        auto* part_hist = fn->getArg(24);
+        auto* source_count = fn->getArg(25);
+        auto* part_count = fn->getArg(26);
 
-  auto* count = fn->getArg(0);
-  auto* sel = fn->getArg(1);
-  auto* jk_vals = fn->getArg(2);
-  auto* jk_nulls = fn->getArg(3);
-  auto* jk_min = fn->getArg(4);
-  auto* jk_span = fn->getArg(5);
-  auto* key_to_rsubgid = fn->getArg(6);
-  auto* pk0_vals = fn->getArg(7);
-  auto* pk0_nulls = fn->getArg(8);
-  auto* pk0_min = fn->getArg(9);
-  auto* pk0_span = fn->getArg(10);
-  auto* pk0_subgid = fn->getArg(11);
-  auto* pk0_card = fn->getArg(12);
-  std::array<llvm::Value*, 4> v_ptrs{fn->getArg(13), fn->getArg(15),
-                                     fn->getArg(17), fn->getArg(19)};
-  std::array<llvm::Value*, 4> n_ptrs{fn->getArg(14), fn->getArg(16),
-                                     fn->getArg(18), fn->getArg(20)};
-  auto* div_const = fn->getArg(21);
-  auto* out_tagged = fn->getArg(22);
-  auto* out_vals = fn->getArg(23);
-  auto* part_hist = fn->getArg(24);
-  auto* source_count = fn->getArg(25);
-  auto* part_count = fn->getArg(26);
+        const auto blk = [&](std::string_view name) {
+          return llvm::BasicBlock::Create(*ctx, name, fn);
+        };
+        auto* entry = blk("entry");
+        auto* valid_input = blk("valid.input");
+        auto* loop_hdr = blk("loop.hdr");
+        auto* loop_latch = blk("loop.latch");
+        auto* exit_blk = blk("exit");
+        auto* invalid_input = blk("invalid.input");
 
-  const auto blk = [&](std::string_view name) {
-    return llvm::BasicBlock::Create(*ctx, name, fn);
-  };
-  auto* entry = blk("entry");
-  auto* valid_input = blk("valid.input");
-  auto* loop_hdr = blk("loop.hdr");
-  auto* loop_latch = blk("loop.latch");
-  auto* exit_blk = blk("exit");
-  auto* invalid_input = blk("invalid.input");
+        b.SetInsertPoint(entry);
+        b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk,
+                       valid_input);
 
-  b.SetInsertPoint(entry);
-  b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk, valid_input);
+        b.SetInsertPoint(valid_input);
+        auto* inputs_ok = spec.use_sel ? b.CreateIsNotNull(sel)
+                                       : b.CreateICmpULE(count, source_count);
+        b.CreateCondBr(inputs_ok, loop_hdr, invalid_input);
 
-  b.SetInsertPoint(valid_input);
-  auto* inputs_ok = spec.use_sel ? b.CreateIsNotNull(sel)
-                                 : b.CreateICmpULE(count, source_count);
-  b.CreateCondBr(inputs_ok, loop_hdr, invalid_input);
+        b.SetInsertPoint(loop_hdr);
+        auto* idx_phi = b.CreatePHI(i32, 2, "idx");
+        auto* m_phi = b.CreatePHI(i32, 2, "m");
+        idx_phi->addIncoming(b.getInt32(0), valid_input);
+        m_phi->addIncoming(b.getInt32(0), valid_input);
 
-  b.SetInsertPoint(loop_hdr);
-  auto* idx_phi = b.CreatePHI(i32, 2, "idx");
-  auto* m_phi = b.CreatePHI(i32, 2, "m");
-  idx_phi->addIncoming(b.getInt32(0), valid_input);
-  m_phi->addIncoming(b.getInt32(0), valid_input);
+        llvm::Value* r64 = b.CreateZExt(idx_phi, i64);
+        if (spec.use_sel) {
+          auto* r32 = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, sel, r64));
+          auto* selected_row = blk("selected.row");
+          b.CreateCondBr(b.CreateICmpULT(r32, source_count), selected_row,
+                         invalid_input);
+          b.SetInsertPoint(selected_row);
+          r64 = b.CreateZExt(r32, i64);
+        }
 
-  llvm::Value* r64 = b.CreateZExt(idx_phi, i64);
-  if (spec.use_sel) {
-    auto* r32 = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, sel, r64));
-    auto* selected_row = blk("selected.row");
-    b.CreateCondBr(b.CreateICmpULT(r32, source_count), selected_row,
-                   invalid_input);
-    b.SetInsertPoint(selected_row);
-    r64 = b.CreateZExt(r32, i64);
-  }
+        std::vector<llvm::BasicBlock*> skip_blocks;
+        if (spec.jk_has_null) {
+          auto* next_b = blk("jk.lookup");
+          auto* jkn = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, jk_nulls, r64));
+          auto* cur = b.GetInsertBlock();
+          b.CreateCondBr(b.CreateICmpEQ(jkn, b.getInt8(0)), next_b, loop_latch);
+          skip_blocks.push_back(cur);
+          b.SetInsertPoint(next_b);
+        }
 
-  std::vector<llvm::BasicBlock*> skip_blocks;
-  if (spec.jk_has_null) {
-    auto* next_b = blk("jk.lookup");
-    auto* jkn = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, jk_nulls, r64));
-    auto* cur = b.GetInsertBlock();
-    b.CreateCondBr(b.CreateICmpEQ(jkn, b.getInt8(0)), next_b, loop_latch);
-    skip_blocks.push_back(cur);
-    b.SetInsertPoint(next_b);
-  }
+        auto* jk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, jk_vals, r64));
+        auto* jk_off = b.CreateSub(jk, jk_min);
+        {
+          auto* next_b = blk("jk.table");
+          auto* cur = b.GetInsertBlock();
+          b.CreateCondBr(b.CreateICmpULT(jk_off, jk_span), next_b, loop_latch);
+          skip_blocks.push_back(cur);
+          b.SetInsertPoint(next_b);
+        }
+        auto* r_subgid =
+            b.CreateLoad(i32, b.CreateInBoundsGEP(i32, key_to_rsubgid, jk_off));
+        {
+          auto* next_b = blk(spec.pk0_has_null ? "pk0.null" : "pk0.lookup");
+          auto* cur = b.GetInsertBlock();
+          b.CreateCondBr(b.CreateICmpNE(r_subgid, b.getInt32(UINT32_MAX)),
+                         next_b, loop_latch);
+          skip_blocks.push_back(cur);
+          b.SetInsertPoint(next_b);
+        }
 
-  auto* jk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, jk_vals, r64));
-  auto* jk_off = b.CreateSub(jk, jk_min);
-  {
-    auto* next_b = blk("jk.table");
-    auto* cur = b.GetInsertBlock();
-    b.CreateCondBr(b.CreateICmpULT(jk_off, jk_span), next_b, loop_latch);
-    skip_blocks.push_back(cur);
-    b.SetInsertPoint(next_b);
-  }
-  auto* r_subgid =
-      b.CreateLoad(i32, b.CreateInBoundsGEP(i32, key_to_rsubgid, jk_off));
-  {
-    auto* next_b = blk(spec.pk0_has_null ? "pk0.null" : "pk0.lookup");
-    auto* cur = b.GetInsertBlock();
-    b.CreateCondBr(b.CreateICmpNE(r_subgid, b.getInt32(UINT32_MAX)), next_b,
-                   loop_latch);
-    skip_blocks.push_back(cur);
-    b.SetInsertPoint(next_b);
-  }
+        if (spec.pk0_has_null) {
+          auto* next_b = blk("pk0.lookup");
+          auto* pkn = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, pk0_nulls, r64));
+          auto* cur = b.GetInsertBlock();
+          b.CreateCondBr(b.CreateICmpEQ(pkn, b.getInt8(0)), next_b, loop_latch);
+          skip_blocks.push_back(cur);
+          b.SetInsertPoint(next_b);
+        }
 
-  if (spec.pk0_has_null) {
-    auto* next_b = blk("pk0.lookup");
-    auto* pkn = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, pk0_nulls, r64));
-    auto* cur = b.GetInsertBlock();
-    b.CreateCondBr(b.CreateICmpEQ(pkn, b.getInt8(0)), next_b, loop_latch);
-    skip_blocks.push_back(cur);
-    b.SetInsertPoint(next_b);
-  }
+        auto* pk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, pk0_vals, r64));
+        auto* pk_off = b.CreateSub(pk, pk0_min);
+        {
+          auto* next_b = blk("pk0.table");
+          auto* cur = b.GetInsertBlock();
+          b.CreateCondBr(b.CreateICmpULT(pk_off, pk0_span), next_b, loop_latch);
+          skip_blocks.push_back(cur);
+          b.SetInsertPoint(next_b);
+        }
+        auto* p_subgid =
+            b.CreateLoad(i32, b.CreateInBoundsGEP(i32, pk0_subgid, pk_off));
+        {
+          auto* next_b = blk("emit");
+          auto* cur = b.GetInsertBlock();
+          b.CreateCondBr(b.CreateICmpNE(p_subgid, b.getInt32(UINT32_MAX)),
+                         next_b, loop_latch);
+          skip_blocks.push_back(cur);
+          b.SetInsertPoint(next_b);
+        }
 
-  auto* pk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, pk0_vals, r64));
-  auto* pk_off = b.CreateSub(pk, pk0_min);
-  {
-    auto* next_b = blk("pk0.table");
-    auto* cur = b.GetInsertBlock();
-    b.CreateCondBr(b.CreateICmpULT(pk_off, pk0_span), next_b, loop_latch);
-    skip_blocks.push_back(cur);
-    b.SetInsertPoint(next_b);
-  }
-  auto* p_subgid =
-      b.CreateLoad(i32, b.CreateInBoundsGEP(i32, pk0_subgid, pk_off));
-  {
-    auto* next_b = blk("emit");
-    auto* cur = b.GetInsertBlock();
-    b.CreateCondBr(b.CreateICmpNE(p_subgid, b.getInt32(UINT32_MAX)), next_b,
-                   loop_latch);
-    skip_blocks.push_back(cur);
-    b.SetInsertPoint(next_b);
-  }
+        auto* gid = b.CreateAdd(b.CreateMul(r_subgid, pk0_card), p_subgid);
+        llvm::Value* any_null = b.getFalse();
+        for (uint8_t c = 0; c < 4; ++c) {
+          if ((masked_val_nulls & (1U << c)) != 0U) {
+            auto* nc =
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n_ptrs[c], r64));
+            any_null = b.CreateOr(any_null, b.CreateICmpNE(nc, b.getInt8(0)));
+          }
+        }
 
-  auto* gid = b.CreateAdd(b.CreateMul(r_subgid, pk0_card), p_subgid);
-  llvm::Value* any_null = b.getFalse();
-  for (uint8_t c = 0; c < 4; ++c) {
-    if ((masked_val_nulls & (1U << c)) != 0U) {
-      auto* nc = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n_ptrs[c], r64));
-      any_null = b.CreateOr(any_null, b.CreateICmpNE(nc, b.getInt8(0)));
-    }
-  }
+        const auto [raw_val,
+                    is_coalesce] = [&]() -> std::pair<llvm::Value*, bool> {
+          switch (spec.op) {
+            case ExprOp::kColDouble:
+              return {LoadAsDouble(b, v_ptrs[0], r64, false), false};
+            case ExprOp::kColInt64:
+              return {LoadAsDouble(b, v_ptrs[0], r64, true), false};
+            case ExprOp::kSubDouble:
+              return {b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                   LoadAsDouble(b, v_ptrs[1], r64, false)),
+                      false};
+            case ExprOp::kAddDouble:
+              return {b.CreateFAdd(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                   LoadAsDouble(b, v_ptrs[1], r64, false)),
+                      false};
+            case ExprOp::kSubDivConst:
+              return {b.CreateFDiv(
+                          b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                       LoadAsDouble(b, v_ptrs[1], r64, false)),
+                          div_const),
+                      false};
+            case ExprOp::kSubSubAddDivConst: {
+              auto* d01 = b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                       LoadAsDouble(b, v_ptrs[1], r64, false));
+              auto* d2 =
+                  b.CreateFSub(d01, LoadAsDouble(b, v_ptrs[2], r64, false));
+              auto* d3 =
+                  b.CreateFAdd(d2, LoadAsDouble(b, v_ptrs[3], r64, false));
+              return {b.CreateFDiv(d3, div_const), false};
+            }
+            case ExprOp::kMulDoubleInt:
+              return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                   LoadAsDouble(b, v_ptrs[1], r64, true)),
+                      false};
+            case ExprOp::kCoalesceMulZero:
+              return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                   LoadAsDouble(b, v_ptrs[1], r64, true)),
+                      true};
+            case ExprOp::kMulDoubleDouble:
+              return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                   LoadAsDouble(b, v_ptrs[1], r64, false)),
+                      false};
+            case ExprOp::kCoalesceMulDoubleZero:
+              return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                   LoadAsDouble(b, v_ptrs[1], r64, false)),
+                      true};
+            case ExprOp::kMulIntInt:
+              return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
+                                   LoadAsDouble(b, v_ptrs[1], r64, true)),
+                      false};
+            case ExprOp::kCoalesceMulIntZero:
+              return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
+                                   LoadAsDouble(b, v_ptrs[1], r64, true)),
+                      true};
+            default:
+              llvm_unreachable(
+                  "unexpected expression op in fused grouped join");
+          }
+        }();
 
-  const auto [raw_val, is_coalesce] = [&]() -> std::pair<llvm::Value*, bool> {
-    switch (spec.op) {
-      case ExprOp::kColDouble:
-        return {LoadAsDouble(b, v_ptrs[0], r64, false), false};
-      case ExprOp::kColInt64:
-        return {LoadAsDouble(b, v_ptrs[0], r64, true), false};
-      case ExprOp::kSubDouble:
-        return {b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
-                             LoadAsDouble(b, v_ptrs[1], r64, false)),
-                false};
-      case ExprOp::kAddDouble:
-        return {b.CreateFAdd(LoadAsDouble(b, v_ptrs[0], r64, false),
-                             LoadAsDouble(b, v_ptrs[1], r64, false)),
-                false};
-      case ExprOp::kSubDivConst:
-        return {
-            b.CreateFDiv(b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
-                                      LoadAsDouble(b, v_ptrs[1], r64, false)),
-                         div_const),
-            false};
-      case ExprOp::kSubSubAddDivConst: {
-        auto* d01 = b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
-                                 LoadAsDouble(b, v_ptrs[1], r64, false));
-        auto* d2 = b.CreateFSub(d01, LoadAsDouble(b, v_ptrs[2], r64, false));
-        auto* d3 = b.CreateFAdd(d2, LoadAsDouble(b, v_ptrs[3], r64, false));
-        return {b.CreateFDiv(d3, div_const), false};
-      }
-      case ExprOp::kMulDoubleInt:
-        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                             LoadAsDouble(b, v_ptrs[1], r64, true)),
-                false};
-      case ExprOp::kCoalesceMulZero:
-        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                             LoadAsDouble(b, v_ptrs[1], r64, true)),
-                true};
-      case ExprOp::kMulDoubleDouble:
-        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                             LoadAsDouble(b, v_ptrs[1], r64, false)),
-                false};
-      case ExprOp::kCoalesceMulDoubleZero:
-        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                             LoadAsDouble(b, v_ptrs[1], r64, false)),
-                true};
-      case ExprOp::kMulIntInt:
-        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
-                             LoadAsDouble(b, v_ptrs[1], r64, true)),
-                false};
-      case ExprOp::kCoalesceMulIntZero:
-        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
-                             LoadAsDouble(b, v_ptrs[1], r64, true)),
-                true};
-      default:
-        llvm_unreachable("unexpected expression op in fused grouped join");
-    }
-  }();
+        auto* emit_val =
+            b.CreateSelect(any_null, llvm::ConstantFP::get(f64, 0.0), raw_val);
+        // The fusion caller bounds dom = r_subgid * pk0_card + p_subgid to
+        // 2^21, so a valid gid never sets bit31 and cannot collide with the
+        // NULL marker added below.
+        llvm::Value* tagged = gid;
+        if (!is_coalesce && masked_val_nulls != 0U) {
+          auto* sign_bit =
+              b.CreateShl(b.CreateZExt(any_null, i32), b.getInt32(31));
+          tagged = b.CreateOr(gid, sign_bit);
+        }
+        auto* p64 =
+            b.CreateZExt(b.CreateLShr(gid, b.getInt32(spec.part_shift)), i64);
+        auto* emit_blk = blk("emit");
+        b.CreateCondBr(b.CreateICmpULT(p64, part_count), emit_blk,
+                       invalid_input);
+        b.SetInsertPoint(emit_blk);
+        auto* m64 = b.CreateZExt(m_phi, i64);
+        b.CreateStore(tagged, b.CreateInBoundsGEP(i32, out_tagged, m64));
+        b.CreateStore(emit_val, b.CreateInBoundsGEP(f64, out_vals, m64));
+        auto* hist_p = b.CreateInBoundsGEP(i32, part_hist, p64);
+        b.CreateStore(b.CreateAdd(b.CreateLoad(i32, hist_p), b.getInt32(1)),
+                      hist_p);
+        auto* m_inc = b.CreateAdd(m_phi, b.getInt32(1));
+        b.CreateBr(loop_latch);
 
-  auto* emit_val =
-      b.CreateSelect(any_null, llvm::ConstantFP::get(f64, 0.0), raw_val);
-  // The fusion caller bounds dom = r_subgid * pk0_card + p_subgid to 2^21,
-  // so a valid gid never sets bit31 and cannot collide with the NULL marker
-  // added below.
-  llvm::Value* tagged = gid;
-  if (!is_coalesce && masked_val_nulls != 0U) {
-    auto* sign_bit = b.CreateShl(b.CreateZExt(any_null, i32), b.getInt32(31));
-    tagged = b.CreateOr(gid, sign_bit);
-  }
-  auto* p64 = b.CreateZExt(b.CreateLShr(gid, b.getInt32(spec.part_shift)), i64);
-  auto* emit_blk = blk("emit");
-  b.CreateCondBr(b.CreateICmpULT(p64, part_count), emit_blk, invalid_input);
-  b.SetInsertPoint(emit_blk);
-  auto* m64 = b.CreateZExt(m_phi, i64);
-  b.CreateStore(tagged, b.CreateInBoundsGEP(i32, out_tagged, m64));
-  b.CreateStore(emit_val, b.CreateInBoundsGEP(f64, out_vals, m64));
-  auto* hist_p = b.CreateInBoundsGEP(i32, part_hist, p64);
-  b.CreateStore(b.CreateAdd(b.CreateLoad(i32, hist_p), b.getInt32(1)), hist_p);
-  auto* m_inc = b.CreateAdd(m_phi, b.getInt32(1));
-  b.CreateBr(loop_latch);
+        b.SetInsertPoint(loop_latch);
+        auto* m_next =
+            b.CreatePHI(i32, static_cast<unsigned>(skip_blocks.size() + 1));
+        for (llvm::BasicBlock* sb : skip_blocks) {
+          m_next->addIncoming(m_phi, sb);
+        }
+        m_next->addIncoming(m_inc, emit_blk);
+        auto* idx_next = b.CreateAdd(idx_phi, b.getInt32(1));
+        idx_phi->addIncoming(idx_next, loop_latch);
+        m_phi->addIncoming(m_next, loop_latch);
+        b.CreateCondBr(b.CreateICmpULT(idx_next, count), loop_hdr, exit_blk);
 
-  b.SetInsertPoint(loop_latch);
-  auto* m_next =
-      b.CreatePHI(i32, static_cast<unsigned>(skip_blocks.size() + 1));
-  for (llvm::BasicBlock* sb : skip_blocks) {
-    m_next->addIncoming(m_phi, sb);
-  }
-  m_next->addIncoming(m_inc, emit_blk);
-  auto* idx_next = b.CreateAdd(idx_phi, b.getInt32(1));
-  idx_phi->addIncoming(idx_next, loop_latch);
-  m_phi->addIncoming(m_next, loop_latch);
-  b.CreateCondBr(b.CreateICmpULT(idx_next, count), loop_hdr, exit_blk);
+        b.SetInsertPoint(exit_blk);
+        auto* ret_phi = b.CreatePHI(i32, 2);
+        ret_phi->addIncoming(b.getInt32(0), entry);
+        ret_phi->addIncoming(m_next, loop_latch);
+        b.CreateRet(ret_phi);
 
-  b.SetInsertPoint(exit_blk);
-  auto* ret_phi = b.CreatePHI(i32, 2);
-  ret_phi->addIncoming(b.getInt32(0), entry);
-  ret_phi->addIncoming(m_next, loop_latch);
-  b.CreateRet(ret_phi);
+        b.SetInsertPoint(invalid_input);
+        b.CreateRet(b.getInt32(kInvalidExtractCount));
 
-  b.SetInsertPoint(invalid_input);
-  b.CreateRet(b.getInt32(kInvalidExtractCount));
-
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "dense-split-extract");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "dense-split-extract");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<ExtractFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<ExtractFn>();
-  cache.emplace(key, CacheEntry{.jit = std::move(jit), .fn = compiled});
-  return ExtractKernel(compiled);
+  return ExtractKernel(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -7897,90 +8031,94 @@ JitDenseSplitRadixAgg::CompileScatter(uint8_t part_shift) {
     return std::nullopt;
   }
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     ScatterFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::unordered_map<uint8_t, CacheEntry>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  if (auto it = cache.find(part_shift); it != cache.end()) {
-    return ScatterKernel(it->second.fn);
-  }
+  static auto* const cache = new Cache(32, size_t{2} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      part_shift,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.dense_split_scatter", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* f64 = b.getDoubleTy();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_dense_split_scatter";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(b.getVoidTy(),
+                                    {i32, ptr, ptr, ptr, ptr, ptr}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(3, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(4, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.dense_split_scatter", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* f64 = b.getDoubleTy();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_dense_split_scatter";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getVoidTy(), {i32, ptr, ptr, ptr, ptr, ptr},
-                              false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(2, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(3, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(4, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
+        auto* count = fn->getArg(0);
+        auto* in_tgs = fn->getArg(1);
+        auto* in_vals = fn->getArg(2);
+        auto* dst_gids = fn->getArg(3);
+        auto* dst_vals = fn->getArg(4);
+        auto* dst_pos = fn->getArg(5);
 
-  auto* count = fn->getArg(0);
-  auto* in_tgs = fn->getArg(1);
-  auto* in_vals = fn->getArg(2);
-  auto* dst_gids = fn->getArg(3);
-  auto* dst_vals = fn->getArg(4);
-  auto* dst_pos = fn->getArg(5);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* body = llvm::BasicBlock::Create(*ctx, "body", fn);
+        auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* body = llvm::BasicBlock::Create(*ctx, "body", fn);
-  auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        b.SetInsertPoint(entry);
+        b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk, body);
 
-  b.SetInsertPoint(entry);
-  b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk, body);
+        b.SetInsertPoint(body);
+        auto* i_phi = b.CreatePHI(i32, 2);
+        i_phi->addIncoming(b.getInt32(0), entry);
+        auto* i64_v = b.CreateZExt(i_phi, i64);
+        auto* tg = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, in_tgs, i64_v));
+        auto* val = b.CreateLoad(f64, b.CreateInBoundsGEP(f64, in_vals, i64_v));
+        auto* gid = b.CreateAnd(tg, b.getInt32(0x7FFFFFFFU));
+        auto* p64 =
+            b.CreateZExt(b.CreateLShr(gid, b.getInt32(part_shift)), i64);
+        const uint32_t low_mask = (uint32_t{1} << part_shift) - 1U;
+        auto* local_tg = b.CreateOr(b.CreateAnd(gid, b.getInt32(low_mask)),
+                                    b.CreateAnd(tg, b.getInt32(0x80000000U)));
+        auto* pos_ptr = b.CreateInBoundsGEP(i32, dst_pos, p64);
+        auto* pos = b.CreateLoad(i32, pos_ptr);
+        b.CreateStore(b.CreateAdd(pos, b.getInt32(1)), pos_ptr);
+        auto* pos64 = b.CreateZExt(pos, i64);
+        auto* gp = b.CreateLoad(ptr, b.CreateInBoundsGEP(ptr, dst_gids, p64));
+        auto* vp = b.CreateLoad(ptr, b.CreateInBoundsGEP(ptr, dst_vals, p64));
+        b.CreateStore(local_tg, b.CreateInBoundsGEP(i32, gp, pos64));
+        b.CreateStore(val, b.CreateInBoundsGEP(f64, vp, pos64));
+        auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
+        i_phi->addIncoming(i_next, body);
+        b.CreateCondBr(b.CreateICmpULT(i_next, count), body, exit_blk);
 
-  b.SetInsertPoint(body);
-  auto* i_phi = b.CreatePHI(i32, 2);
-  i_phi->addIncoming(b.getInt32(0), entry);
-  auto* i64_v = b.CreateZExt(i_phi, i64);
-  auto* tg = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, in_tgs, i64_v));
-  auto* val = b.CreateLoad(f64, b.CreateInBoundsGEP(f64, in_vals, i64_v));
-  auto* gid = b.CreateAnd(tg, b.getInt32(0x7FFFFFFFU));
-  auto* p64 = b.CreateZExt(b.CreateLShr(gid, b.getInt32(part_shift)), i64);
-  const uint32_t low_mask = (uint32_t{1} << part_shift) - 1U;
-  auto* local_tg = b.CreateOr(b.CreateAnd(gid, b.getInt32(low_mask)),
-                              b.CreateAnd(tg, b.getInt32(0x80000000U)));
-  auto* pos_ptr = b.CreateInBoundsGEP(i32, dst_pos, p64);
-  auto* pos = b.CreateLoad(i32, pos_ptr);
-  b.CreateStore(b.CreateAdd(pos, b.getInt32(1)), pos_ptr);
-  auto* pos64 = b.CreateZExt(pos, i64);
-  auto* gp = b.CreateLoad(ptr, b.CreateInBoundsGEP(ptr, dst_gids, p64));
-  auto* vp = b.CreateLoad(ptr, b.CreateInBoundsGEP(ptr, dst_vals, p64));
-  b.CreateStore(local_tg, b.CreateInBoundsGEP(i32, gp, pos64));
-  b.CreateStore(val, b.CreateInBoundsGEP(f64, vp, pos64));
-  auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
-  i_phi->addIncoming(i_next, body);
-  b.CreateCondBr(b.CreateICmpULT(i_next, count), body, exit_blk);
+        b.SetInsertPoint(exit_blk);
+        b.CreateRetVoid();
 
-  b.SetInsertPoint(exit_blk);
-  b.CreateRetVoid();
-
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "dense-split-scatter");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "dense-split-scatter");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<ScatterFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<ScatterFn>();
-  cache.emplace(part_shift, CacheEntry{.jit = std::move(jit), .fn = compiled});
-  return ScatterKernel(compiled);
+  return ScatterKernel(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -7994,162 +8132,173 @@ JitDenseSplitRadixAgg::CompileAccum(bool is_avg, bool check_inf) {
   const auto key =
       static_cast<uint8_t>((is_avg ? 1U : 0U) | (check_inf ? 2U : 0U));
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     AccumFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::array<CacheEntry, 4>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  if (cache[key].fn != nullptr) {
-    return AccumKernel(cache[key].fn);
-  }
+  static auto* const cache = new Cache(8, size_t{2} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module =
+            std::make_unique<llvm::Module>("tinylamb.dense_split_accum", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* f64 = b.getDoubleTy();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_dense_split_accum";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(
+                b.getVoidTy(), {i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(3, llvm::Attribute::NoAlias);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
+        fn->addParamAttr(6, llvm::Attribute::NoAlias);
+        fn->addParamAttr(7, llvm::Attribute::NoAlias);
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.dense_split_accum", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* f64 = b.getDoubleTy();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_dense_split_accum";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getVoidTy(),
-                              {i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(2, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(3, llvm::Attribute::NoAlias);
-  fn->addParamAttr(4, llvm::Attribute::NoAlias);
-  fn->addParamAttr(5, llvm::Attribute::NoAlias);
-  fn->addParamAttr(6, llvm::Attribute::NoAlias);
-  fn->addParamAttr(7, llvm::Attribute::NoAlias);
+        auto* count = fn->getArg(0);
+        auto* in_tgs = fn->getArg(1);
+        auto* in_vals = fn->getArg(2);
+        auto* sums = fn->getArg(3);
+        auto* counts = fn->getArg(4);
+        auto* matched_bits = fn->getArg(5);
+        auto* nonnull_bits = fn->getArg(6);
+        auto* inf_flag = fn->getArg(7);
 
-  auto* count = fn->getArg(0);
-  auto* in_tgs = fn->getArg(1);
-  auto* in_vals = fn->getArg(2);
-  auto* sums = fn->getArg(3);
-  auto* counts = fn->getArg(4);
-  auto* matched_bits = fn->getArg(5);
-  auto* nonnull_bits = fn->getArg(6);
-  auto* inf_flag = fn->getArg(7);
-
-  llvm::Function* pf_fn =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
-  llvm::Function* fabs_fn =
-      check_inf ? IntrinsicDecl(module.get(), llvm::Intrinsic::fabs, {f64})
+        llvm::Function* pf_fn =
+            IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
+        llvm::Function* fabs_fn =
+            check_inf
+                ? IntrinsicDecl(module.get(), llvm::Intrinsic::fabs, {f64})
                 : nullptr;
-  llvm::Constant* pos_inf =
-      check_inf ? llvm::ConstantFP::getInfinity(f64) : nullptr;
-  llvm::MDNode* unlikely_md = check_inf ? UnlikelyBranchWeights(*ctx) : nullptr;
+        llvm::Constant* pos_inf =
+            check_inf ? llvm::ConstantFP::getInfinity(f64) : nullptr;
+        llvm::MDNode* unlikely_md =
+            check_inf ? UnlikelyBranchWeights(*ctx) : nullptr;
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
-  auto* tail_cond = llvm::BasicBlock::Create(*ctx, "tail.cond", fn);
-  auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
+        auto* tail_cond = llvm::BasicBlock::Create(*ctx, "tail.cond", fn);
+        auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* has_pf = b.CreateICmpUGT(count, b.getInt32(8));
-  auto* pf_end =
-      b.CreateSelect(has_pf, b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
-  b.CreateBr(pf_cond);
+        b.SetInsertPoint(entry);
+        auto* has_pf = b.CreateICmpUGT(count, b.getInt32(8));
+        auto* pf_end = b.CreateSelect(has_pf, b.CreateSub(count, b.getInt32(8)),
+                                      b.getInt32(0));
+        b.CreateBr(pf_cond);
 
-  const auto build_stage =
-      [&](llvm::BasicBlock* cond_blk, llvm::BasicBlock* prev_blk,
-          llvm::BasicBlock* next_stage, llvm::Value* start_i,
-          llvm::Value* end_i, bool do_pf,
-          std::string_view tag) -> llvm::Value* {
-    const auto mk = [&](std::string_view s) {
-      return llvm::BasicBlock::Create(*ctx, std::string(tag) + std::string(s),
-                                      fn);
-    };
-    auto* body = mk(".body");
-    auto* nonnull_blk = mk(".nonnull");
-    auto* latch = mk(".latch");
+        const auto build_stage =
+            [&](llvm::BasicBlock* cond_blk, llvm::BasicBlock* prev_blk,
+                llvm::BasicBlock* next_stage, llvm::Value* start_i,
+                llvm::Value* end_i, bool do_pf,
+                std::string_view tag) -> llvm::Value* {
+          const auto mk = [&](std::string_view s) {
+            return llvm::BasicBlock::Create(
+                *ctx, std::string(tag) + std::string(s), fn);
+          };
+          auto* body = mk(".body");
+          auto* nonnull_blk = mk(".nonnull");
+          auto* latch = mk(".latch");
 
-    b.SetInsertPoint(cond_blk);
-    auto* i_phi = b.CreatePHI(i32, 2);
-    i_phi->addIncoming(start_i, prev_blk);
-    b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
+          b.SetInsertPoint(cond_blk);
+          auto* i_phi = b.CreatePHI(i32, 2);
+          i_phi->addIncoming(start_i, prev_blk);
+          b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
 
-    b.SetInsertPoint(body);
-    auto* i64_v = b.CreateZExt(i_phi, i64);
-    if (do_pf) {
-      auto* pf_idx = b.CreateAdd(i64_v, b.getInt64(8));
-      auto* pf_tg = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, in_tgs, pf_idx));
-      auto* pf_lg =
-          b.CreateZExt(b.CreateAnd(pf_tg, b.getInt32(0x7FFFFFFFU)), i64);
-      EmitPrefetchWrite(b, pf_fn, b.CreateInBoundsGEP(f64, sums, pf_lg));
-    }
-    auto* tg = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, in_tgs, i64_v));
-    auto* lg32 = b.CreateAnd(tg, b.getInt32(0x7FFFFFFFU));
-    auto* lg64 = b.CreateZExt(lg32, i64);
-    auto* widx = b.CreateLShr(lg64, b.getInt64(6));
-    auto* bit = b.CreateShl(b.getInt64(1), b.CreateAnd(lg64, b.getInt64(63)));
-    auto* mb_ptr = b.CreateInBoundsGEP(i64, matched_bits, widx);
-    b.CreateStore(b.CreateOr(b.CreateLoad(i64, mb_ptr), bit), mb_ptr);
-    b.CreateCondBr(b.CreateICmpSGE(tg, b.getInt32(0)), nonnull_blk, latch);
+          b.SetInsertPoint(body);
+          auto* i64_v = b.CreateZExt(i_phi, i64);
+          if (do_pf) {
+            auto* pf_idx = b.CreateAdd(i64_v, b.getInt64(8));
+            auto* pf_tg =
+                b.CreateLoad(i32, b.CreateInBoundsGEP(i32, in_tgs, pf_idx));
+            auto* pf_lg =
+                b.CreateZExt(b.CreateAnd(pf_tg, b.getInt32(0x7FFFFFFFU)), i64);
+            EmitPrefetchWrite(b, pf_fn, b.CreateInBoundsGEP(f64, sums, pf_lg));
+          }
+          auto* tg = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, in_tgs, i64_v));
+          auto* lg32 = b.CreateAnd(tg, b.getInt32(0x7FFFFFFFU));
+          auto* lg64 = b.CreateZExt(lg32, i64);
+          auto* widx = b.CreateLShr(lg64, b.getInt64(6));
+          auto* bit =
+              b.CreateShl(b.getInt64(1), b.CreateAnd(lg64, b.getInt64(63)));
+          auto* mb_ptr = b.CreateInBoundsGEP(i64, matched_bits, widx);
+          b.CreateStore(b.CreateOr(b.CreateLoad(i64, mb_ptr), bit), mb_ptr);
+          b.CreateCondBr(b.CreateICmpSGE(tg, b.getInt32(0)), nonnull_blk,
+                         latch);
 
-    b.SetInsertPoint(nonnull_blk);
-    auto* nb_ptr = b.CreateInBoundsGEP(i64, nonnull_bits, widx);
-    b.CreateStore(b.CreateOr(b.CreateLoad(i64, nb_ptr), bit), nb_ptr);
-    auto* s_ptr = b.CreateInBoundsGEP(f64, sums, lg64);
-    auto* prev = b.CreateLoad(f64, s_ptr);
-    auto* dv = b.CreateLoad(f64, b.CreateInBoundsGEP(f64, in_vals, i64_v));
-    auto* next_s = b.CreateFAdd(prev, dv);
-    if (check_inf) {
-      auto* inf_next =
-          b.CreateFCmpOEQ(b.CreateCall(fabs_fn, {next_s}), pos_inf);
-      auto* fin_prev = b.CreateFCmpUNE(b.CreateCall(fabs_fn, {prev}), pos_inf);
-      auto* fin_dv = b.CreateFCmpUNE(b.CreateCall(fabs_fn, {dv}), pos_inf);
-      auto* ovf = b.CreateAnd(inf_next, b.CreateAnd(fin_prev, fin_dv));
-      auto* set_inf = mk(".set_inf");
-      auto* after_inf = mk(".after_inf");
-      auto* br = b.CreateCondBr(ovf, set_inf, after_inf);
-      br->setMetadata(llvm::LLVMContext::MD_prof, unlikely_md);
-      b.SetInsertPoint(set_inf);
-      b.CreateStore(b.getInt8(1), inf_flag);
-      b.CreateBr(after_inf);
-      b.SetInsertPoint(after_inf);
-    }
-    b.CreateStore(next_s, s_ptr);
-    if (is_avg) {
-      auto* c_ptr = b.CreateInBoundsGEP(i64, counts, lg64);
-      b.CreateStore(b.CreateAdd(b.CreateLoad(i64, c_ptr), b.getInt64(1)),
-                    c_ptr);
-    }
-    b.CreateBr(latch);
+          b.SetInsertPoint(nonnull_blk);
+          auto* nb_ptr = b.CreateInBoundsGEP(i64, nonnull_bits, widx);
+          b.CreateStore(b.CreateOr(b.CreateLoad(i64, nb_ptr), bit), nb_ptr);
+          auto* s_ptr = b.CreateInBoundsGEP(f64, sums, lg64);
+          auto* prev = b.CreateLoad(f64, s_ptr);
+          auto* dv =
+              b.CreateLoad(f64, b.CreateInBoundsGEP(f64, in_vals, i64_v));
+          auto* next_s = b.CreateFAdd(prev, dv);
+          if (check_inf) {
+            auto* inf_next =
+                b.CreateFCmpOEQ(b.CreateCall(fabs_fn, {next_s}), pos_inf);
+            auto* fin_prev =
+                b.CreateFCmpUNE(b.CreateCall(fabs_fn, {prev}), pos_inf);
+            auto* fin_dv =
+                b.CreateFCmpUNE(b.CreateCall(fabs_fn, {dv}), pos_inf);
+            auto* ovf = b.CreateAnd(inf_next, b.CreateAnd(fin_prev, fin_dv));
+            auto* set_inf = mk(".set_inf");
+            auto* after_inf = mk(".after_inf");
+            auto* br = b.CreateCondBr(ovf, set_inf, after_inf);
+            br->setMetadata(llvm::LLVMContext::MD_prof, unlikely_md);
+            b.SetInsertPoint(set_inf);
+            b.CreateStore(b.getInt8(1), inf_flag);
+            b.CreateBr(after_inf);
+            b.SetInsertPoint(after_inf);
+          }
+          b.CreateStore(next_s, s_ptr);
+          if (is_avg) {
+            auto* c_ptr = b.CreateInBoundsGEP(i64, counts, lg64);
+            b.CreateStore(b.CreateAdd(b.CreateLoad(i64, c_ptr), b.getInt64(1)),
+                          c_ptr);
+          }
+          b.CreateBr(latch);
 
-    b.SetInsertPoint(latch);
-    auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
-    i_phi->addIncoming(i_next, latch);
-    b.CreateBr(cond_blk);
-    return end_i;
-  };
+          b.SetInsertPoint(latch);
+          auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
+          i_phi->addIncoming(i_next, latch);
+          b.CreateBr(cond_blk);
+          return end_i;
+        };
 
-  llvm::Value* tail_start =
-      build_stage(pf_cond, entry, tail_cond, b.getInt32(0), pf_end, true, "pf");
-  (void)build_stage(tail_cond, pf_cond, exit_blk, tail_start, count, false,
-                    "tl");
+        llvm::Value* tail_start = build_stage(
+            pf_cond, entry, tail_cond, b.getInt32(0), pf_end, true, "pf");
+        (void)build_stage(tail_cond, pf_cond, exit_blk, tail_start, count,
+                          false, "tl");
 
-  b.SetInsertPoint(exit_blk);
-  b.CreateRetVoid();
+        b.SetInsertPoint(exit_blk);
+        b.CreateRetVoid();
 
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "dense-split-accum");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "dense-split-accum");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<AccumFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<AccumFn>();
-  cache[key] = CacheEntry{.jit = std::move(jit), .fn = compiled};
-  return AccumKernel(compiled);
+  return AccumKernel(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -8207,233 +8356,248 @@ std::optional<JitPacked2x32HashProbe> JitPacked2x32HashProbe::Compile(
       static_cast<uint8_t>((has_null0 ? 1U : 0U) | (has_null1 ? 2U : 0U) |
                            (has_bloom ? 4U : 0U) | (has_bias ? 8U : 0U));
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     ProbeFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::array<CacheEntry, 16>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  if (cache[key].fn != nullptr) {
-    return JitPacked2x32HashProbe(cache[key].fn);
-  }
+  static auto* const cache = new Cache(16, size_t{2} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.packed2x32_hash_probe", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i8 = b.getInt8Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_packed2x32_hash_probe";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(b.getVoidTy(),
+                                    {i32, ptr, ptr, ptr, ptr, i64, i64, ptr,
+                                     i64, ptr, ptr, i64, ptr},
+                                    false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        for (unsigned ai : {1U, 2U, 3U, 4U, 7U, 9U, 10U}) {
+          fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
+        }
+        fn->addParamAttr(12, llvm::Attribute::NoAlias);
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.packed2x32_hash_probe", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i8 = b.getInt8Ty();
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_packed2x32_hash_probe";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(
-          b.getVoidTy(),
-          {i32, ptr, ptr, ptr, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr},
-          false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  for (unsigned ai : {1U, 2U, 3U, 4U, 7U, 9U, 10U}) {
-    fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
-  }
-  fn->addParamAttr(12, llvm::Attribute::NoAlias);
+        auto* count = fn->getArg(0);
+        auto* k0_ptr = fn->getArg(1);
+        auto* n0_ptr = fn->getArg(2);
+        auto* k1_ptr = fn->getArg(3);
+        auto* n1_ptr = fn->getArg(4);
+        auto* bias0 = fn->getArg(5);
+        auto* bias1 = fn->getArg(6);
+        auto* bloom_words = fn->getArg(7);
+        auto* bloom_mask = fn->getArg(8);
+        auto* ht_keys = fn->getArg(9);
+        auto* ht_heads = fn->getArg(10);
+        auto* ht_mask = fn->getArg(11);
+        auto* out_heads = fn->getArg(12);
 
-  auto* count = fn->getArg(0);
-  auto* k0_ptr = fn->getArg(1);
-  auto* n0_ptr = fn->getArg(2);
-  auto* k1_ptr = fn->getArg(3);
-  auto* n1_ptr = fn->getArg(4);
-  auto* bias0 = fn->getArg(5);
-  auto* bias1 = fn->getArg(6);
-  auto* bloom_words = fn->getArg(7);
-  auto* bloom_mask = fn->getArg(8);
-  auto* ht_keys = fn->getArg(9);
-  auto* ht_heads = fn->getArg(10);
-  auto* ht_mask = fn->getArg(11);
-  auto* out_heads = fn->getArg(12);
+        llvm::Function* pf_fn =
+            IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
 
-  llvm::Function* pf_fn =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
+        auto* tl_cond = llvm::BasicBlock::Create(*ctx, "tl.cond", fn);
+        auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
-  auto* tl_cond = llvm::BasicBlock::Create(*ctx, "tl.cond", fn);
-  auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        b.SetInsertPoint(entry);
+        auto* pf_end =
+            b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(8)),
+                           b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
+        b.CreateBr(pf_cond);
 
-  b.SetInsertPoint(entry);
-  auto* pf_end =
-      b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(8)),
-                     b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
-  b.CreateBr(pf_cond);
+        const auto pack_and_hash = [&](llvm::Value* v0, llvm::Value* v1,
+                                       llvm::Value** out_packed,
+                                       llvm::Value** out_fits) {
+          if (has_bias) {
+            v0 = b.CreateAdd(v0, bias0);
+            v1 = b.CreateAdd(v1, bias1);
+          }
+          auto* t0 = b.CreateTrunc(v0, i32);
+          auto* t1 = b.CreateTrunc(v1, i32);
+          *out_fits = b.CreateAnd(b.CreateICmpEQ(b.CreateSExt(t0, i64), v0),
+                                  b.CreateICmpEQ(b.CreateSExt(t1, i64), v1));
+          *out_packed =
+              b.CreateOr(b.CreateShl(b.CreateZExt(t0, i64), b.getInt64(32)),
+                         b.CreateZExt(t1, i64));
+          return EmitSplitMix64Packed(b, *out_packed);
+        };
 
-  const auto pack_and_hash = [&](llvm::Value* v0, llvm::Value* v1,
-                                 llvm::Value** out_packed,
-                                 llvm::Value** out_fits) {
-    if (has_bias) {
-      v0 = b.CreateAdd(v0, bias0);
-      v1 = b.CreateAdd(v1, bias1);
-    }
-    auto* t0 = b.CreateTrunc(v0, i32);
-    auto* t1 = b.CreateTrunc(v1, i32);
-    *out_fits = b.CreateAnd(b.CreateICmpEQ(b.CreateSExt(t0, i64), v0),
-                            b.CreateICmpEQ(b.CreateSExt(t1, i64), v1));
-    *out_packed = b.CreateOr(b.CreateShl(b.CreateZExt(t0, i64), b.getInt64(32)),
-                             b.CreateZExt(t1, i64));
-    return EmitSplitMix64Packed(b, *out_packed);
-  };
+        const auto build_stage = [&](llvm::BasicBlock* cond_blk,
+                                     llvm::BasicBlock* prev_blk,
+                                     llvm::BasicBlock* next_stage,
+                                     llvm::Value* start_i, llvm::Value* end_i,
+                                     bool do_pf, std::string_view tag) {
+          const auto mk = [&](std::string_view s) {
+            return llvm::BasicBlock::Create(
+                *ctx, std::string(tag) + std::string(s), fn);
+          };
+          auto* body = mk(".body");
+          auto* check_range = mk(".range");
+          auto* probe_hdr = mk(".probe.hdr");
+          auto* probe_key = mk(".probe.key");
+          auto* write_miss = mk(".miss");
+          auto* latch = mk(".latch");
 
-  const auto build_stage = [&](llvm::BasicBlock* cond_blk,
-                               llvm::BasicBlock* prev_blk,
-                               llvm::BasicBlock* next_stage,
-                               llvm::Value* start_i, llvm::Value* end_i,
-                               bool do_pf, std::string_view tag) {
-    const auto mk = [&](std::string_view s) {
-      return llvm::BasicBlock::Create(*ctx, std::string(tag) + std::string(s),
-                                      fn);
-    };
-    auto* body = mk(".body");
-    auto* check_range = mk(".range");
-    auto* probe_hdr = mk(".probe.hdr");
-    auto* probe_key = mk(".probe.key");
-    auto* write_miss = mk(".miss");
-    auto* latch = mk(".latch");
+          b.SetInsertPoint(cond_blk);
+          auto* i_phi = b.CreatePHI(i32, 2);
+          i_phi->addIncoming(start_i, prev_blk);
+          b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
 
-    b.SetInsertPoint(cond_blk);
-    auto* i_phi = b.CreatePHI(i32, 2);
-    i_phi->addIncoming(start_i, prev_blk);
-    b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
+          b.SetInsertPoint(body);
+          auto* i64_v = b.CreateZExt(i_phi, i64);
+          if (do_pf) {
+            auto* pi = b.CreateAdd(i64_v, b.getInt64(8));
+            auto* pv0 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k0_ptr, pi));
+            auto* pv1 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k1_ptr, pi));
+            llvm::Value* pf_packed = nullptr;
+            llvm::Value* pf_fits = nullptr;
+            auto* ph = pack_and_hash(pv0, pv1, &pf_packed, &pf_fits);
+            (void)pf_packed;
+            (void)pf_fits;
+            if (has_bloom) {
+              auto* bw =
+                  b.CreateAnd(b.CreateLShr(ph, b.getInt64(6)), bloom_mask);
+              EmitPrefetchRead(b, pf_fn,
+                               b.CreateInBoundsGEP(i64, bloom_words, bw));
+            } else {
+              auto* ps = b.CreateAnd(ph, ht_mask);
+              EmitPrefetchRead(b, pf_fn,
+                               b.CreateInBoundsGEP(i32, ht_heads, ps));
+              EmitPrefetchRead(b, pf_fn, b.CreateInBoundsGEP(i64, ht_keys, ps));
+            }
+          }
 
-    b.SetInsertPoint(body);
-    auto* i64_v = b.CreateZExt(i_phi, i64);
-    if (do_pf) {
-      auto* pi = b.CreateAdd(i64_v, b.getInt64(8));
-      auto* pv0 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k0_ptr, pi));
-      auto* pv1 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k1_ptr, pi));
-      llvm::Value* pf_packed = nullptr;
-      llvm::Value* pf_fits = nullptr;
-      auto* ph = pack_and_hash(pv0, pv1, &pf_packed, &pf_fits);
-      (void)pf_packed;
-      (void)pf_fits;
-      if (has_bloom) {
-        auto* bw = b.CreateAnd(b.CreateLShr(ph, b.getInt64(6)), bloom_mask);
-        EmitPrefetchRead(b, pf_fn, b.CreateInBoundsGEP(i64, bloom_words, bw));
-      } else {
-        auto* ps = b.CreateAnd(ph, ht_mask);
-        EmitPrefetchRead(b, pf_fn, b.CreateInBoundsGEP(i32, ht_heads, ps));
-        EmitPrefetchRead(b, pf_fn, b.CreateInBoundsGEP(i64, ht_keys, ps));
-      }
-    }
+          if (has_null0 || has_null1) {
+            llvm::Value* any_null = b.getFalse();
+            if (has_null0) {
+              auto* nv0 =
+                  b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n0_ptr, i64_v));
+              any_null =
+                  b.CreateOr(any_null, b.CreateICmpNE(nv0, b.getInt8(0)));
+            }
+            if (has_null1) {
+              auto* nv1 =
+                  b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n1_ptr, i64_v));
+              any_null =
+                  b.CreateOr(any_null, b.CreateICmpNE(nv1, b.getInt8(0)));
+            }
+            b.CreateCondBr(any_null, write_miss, check_range);
+          } else {
+            b.CreateBr(check_range);
+          }
 
-    if (has_null0 || has_null1) {
-      llvm::Value* any_null = b.getFalse();
-      if (has_null0) {
-        auto* nv0 = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n0_ptr, i64_v));
-        any_null = b.CreateOr(any_null, b.CreateICmpNE(nv0, b.getInt8(0)));
-      }
-      if (has_null1) {
-        auto* nv1 = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n1_ptr, i64_v));
-        any_null = b.CreateOr(any_null, b.CreateICmpNE(nv1, b.getInt8(0)));
-      }
-      b.CreateCondBr(any_null, write_miss, check_range);
-    } else {
-      b.CreateBr(check_range);
-    }
+          b.SetInsertPoint(check_range);
+          auto* v0 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k0_ptr, i64_v));
+          auto* v1 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k1_ptr, i64_v));
+          llvm::Value* packed = nullptr;
+          llvm::Value* fits = nullptr;
+          auto* h = pack_and_hash(v0, v1, &packed, &fits);
+          auto* init_slot = b.CreateAnd(h, ht_mask);
+          if (has_bloom) {
+            auto* bloom_chk = mk(".bloom");
+            b.CreateCondBr(fits, bloom_chk, write_miss);
+            b.SetInsertPoint(bloom_chk);
+            auto* w0_idx =
+                b.CreateAnd(b.CreateLShr(h, b.getInt64(6)), bloom_mask);
+            auto* w1_idx =
+                b.CreateAnd(b.CreateLShr(h, b.getInt64(30)), bloom_mask);
+            auto* w0 = b.CreateLoad(
+                i64, b.CreateInBoundsGEP(i64, bloom_words, w0_idx));
+            auto* w1 = b.CreateLoad(
+                i64, b.CreateInBoundsGEP(i64, bloom_words, w1_idx));
+            auto* b0 =
+                b.CreateAnd(b.CreateLShr(w0, b.CreateAnd(h, b.getInt64(63))),
+                            b.getInt64(1));
+            auto* b1 = b.CreateAnd(
+                b.CreateLShr(w1, b.CreateAnd(b.CreateLShr(h, b.getInt64(24)),
+                                             b.getInt64(63))),
+                b.getInt64(1));
+            auto* both = b.CreateICmpNE(b.CreateAnd(b0, b1), b.getInt64(0));
+            b.CreateCondBr(both, probe_hdr, write_miss);
+          } else {
+            b.CreateCondBr(fits, probe_hdr, write_miss);
+          }
 
-    b.SetInsertPoint(check_range);
-    auto* v0 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k0_ptr, i64_v));
-    auto* v1 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k1_ptr, i64_v));
-    llvm::Value* packed = nullptr;
-    llvm::Value* fits = nullptr;
-    auto* h = pack_and_hash(v0, v1, &packed, &fits);
-    auto* init_slot = b.CreateAnd(h, ht_mask);
-    if (has_bloom) {
-      auto* bloom_chk = mk(".bloom");
-      b.CreateCondBr(fits, bloom_chk, write_miss);
-      b.SetInsertPoint(bloom_chk);
-      auto* w0_idx = b.CreateAnd(b.CreateLShr(h, b.getInt64(6)), bloom_mask);
-      auto* w1_idx = b.CreateAnd(b.CreateLShr(h, b.getInt64(30)), bloom_mask);
-      auto* w0 =
-          b.CreateLoad(i64, b.CreateInBoundsGEP(i64, bloom_words, w0_idx));
-      auto* w1 =
-          b.CreateLoad(i64, b.CreateInBoundsGEP(i64, bloom_words, w1_idx));
-      auto* b0 = b.CreateAnd(b.CreateLShr(w0, b.CreateAnd(h, b.getInt64(63))),
-                             b.getInt64(1));
-      auto* b1 = b.CreateAnd(
-          b.CreateLShr(
-              w1, b.CreateAnd(b.CreateLShr(h, b.getInt64(24)), b.getInt64(63))),
-          b.getInt64(1));
-      auto* both = b.CreateICmpNE(b.CreateAnd(b0, b1), b.getInt64(0));
-      b.CreateCondBr(both, probe_hdr, write_miss);
-    } else {
-      b.CreateCondBr(fits, probe_hdr, write_miss);
-    }
+          llvm::BasicBlock* probe_pred = b.GetInsertBlock();
+          b.SetInsertPoint(probe_hdr);
+          auto* slot_phi = b.CreatePHI(i64, 2);
+          slot_phi->addIncoming(init_slot, probe_pred);
+          auto* probes_phi = b.CreatePHI(i64, 2);
+          probes_phi->addIncoming(b.getInt64(0), probe_pred);
+          // A full walk of the table is the longest useful probe. Without this
+          // bound a completely full hash table spins forever on a missing key.
+          auto* exhausted = b.CreateICmpUGT(probes_phi, ht_mask);
+          auto* check_head = mk(".check_head");
+          b.CreateCondBr(exhausted, write_miss, check_head);
+          b.SetInsertPoint(check_head);
+          auto* head =
+              b.CreateLoad(i32, b.CreateInBoundsGEP(i32, ht_heads, slot_phi));
+          b.CreateCondBr(b.CreateICmpEQ(head, b.getInt32(UINT32_MAX)),
+                         write_miss, probe_key);
 
-    llvm::BasicBlock* probe_pred = b.GetInsertBlock();
-    b.SetInsertPoint(probe_hdr);
-    auto* slot_phi = b.CreatePHI(i64, 2);
-    slot_phi->addIncoming(init_slot, probe_pred);
-    auto* probes_phi = b.CreatePHI(i64, 2);
-    probes_phi->addIncoming(b.getInt64(0), probe_pred);
-    // A full walk of the table is the longest useful probe. Without this
-    // bound a completely full hash table spins forever on a missing key.
-    auto* exhausted = b.CreateICmpUGT(probes_phi, ht_mask);
-    auto* check_head = mk(".check_head");
-    b.CreateCondBr(exhausted, write_miss, check_head);
-    b.SetInsertPoint(check_head);
-    auto* head =
-        b.CreateLoad(i32, b.CreateInBoundsGEP(i32, ht_heads, slot_phi));
-    b.CreateCondBr(b.CreateICmpEQ(head, b.getInt32(UINT32_MAX)), write_miss,
-                   probe_key);
+          b.SetInsertPoint(probe_key);
+          auto* hk =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
+          auto* hit_blk = mk(".hit");
+          auto* next_slot_blk = mk(".next_slot");
+          b.CreateCondBr(b.CreateICmpEQ(hk, packed), hit_blk, next_slot_blk);
 
-    b.SetInsertPoint(probe_key);
-    auto* hk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
-    auto* hit_blk = mk(".hit");
-    auto* next_slot_blk = mk(".next_slot");
-    b.CreateCondBr(b.CreateICmpEQ(hk, packed), hit_blk, next_slot_blk);
+          b.SetInsertPoint(hit_blk);
+          b.CreateStore(head, b.CreateInBoundsGEP(i32, out_heads, i64_v));
+          b.CreateBr(latch);
 
-    b.SetInsertPoint(hit_blk);
-    b.CreateStore(head, b.CreateInBoundsGEP(i32, out_heads, i64_v));
-    b.CreateBr(latch);
+          b.SetInsertPoint(next_slot_blk);
+          auto* next_slot =
+              b.CreateAnd(b.CreateAdd(slot_phi, b.getInt64(1)), ht_mask);
+          slot_phi->addIncoming(next_slot, next_slot_blk);
+          probes_phi->addIncoming(b.CreateAdd(probes_phi, b.getInt64(1)),
+                                  next_slot_blk);
+          b.CreateBr(probe_hdr);
 
-    b.SetInsertPoint(next_slot_blk);
-    auto* next_slot =
-        b.CreateAnd(b.CreateAdd(slot_phi, b.getInt64(1)), ht_mask);
-    slot_phi->addIncoming(next_slot, next_slot_blk);
-    probes_phi->addIncoming(b.CreateAdd(probes_phi, b.getInt64(1)),
-                            next_slot_blk);
-    b.CreateBr(probe_hdr);
+          b.SetInsertPoint(write_miss);
+          b.CreateStore(b.getInt32(UINT32_MAX),
+                        b.CreateInBoundsGEP(i32, out_heads, i64_v));
+          b.CreateBr(latch);
 
-    b.SetInsertPoint(write_miss);
-    b.CreateStore(b.getInt32(UINT32_MAX),
-                  b.CreateInBoundsGEP(i32, out_heads, i64_v));
-    b.CreateBr(latch);
+          b.SetInsertPoint(latch);
+          auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
+          i_phi->addIncoming(i_next, latch);
+          b.CreateBr(cond_blk);
+        };
 
-    b.SetInsertPoint(latch);
-    auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
-    i_phi->addIncoming(i_next, latch);
-    b.CreateBr(cond_blk);
-  };
+        build_stage(pf_cond, entry, tl_cond, b.getInt32(0), pf_end, true, "pf");
+        build_stage(tl_cond, pf_cond, exit_blk, pf_end, count, false, "tl");
 
-  build_stage(pf_cond, entry, tl_cond, b.getInt32(0), pf_end, true, "pf");
-  build_stage(tl_cond, pf_cond, exit_blk, pf_end, count, false, "tl");
+        b.SetInsertPoint(exit_blk);
+        b.CreateRetVoid();
 
-  b.SetInsertPoint(exit_blk);
-  b.CreateRetVoid();
-
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "packed2x32-hash-probe");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "packed2x32-hash-probe");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<ProbeFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<ProbeFn>();
-  cache[key] = CacheEntry{.jit = std::move(jit), .fn = compiled};
-  return JitPacked2x32HashProbe(compiled);
+  return JitPacked2x32HashProbe(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -8471,156 +8635,161 @@ JitPacked2x32RadixDedup::CompilePack(bool has_null0, bool has_null1,
                        (use_sel ? 4U : 0U) |
                        (static_cast<uint32_t>(part_shift) << 8U);
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     PackFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint32_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::unordered_map<uint32_t, CacheEntry>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  if (auto it = cache.find(key); it != cache.end()) {
-    return PackKernel(it->second.fn);
-  }
+  static auto* const cache = new Cache(128, size_t{4} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.packed2x32_dedup_pack", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i8 = b.getInt8Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_packed2x32_dedup_pack";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(
+                b.getVoidTy(),
+                {i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        for (unsigned ai : {1U, 2U, 3U, 4U, 5U}) {
+          fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
+        }
+        for (unsigned ai : {6U, 7U, 8U, 9U, 10U}) {
+          fn->addParamAttr(ai, llvm::Attribute::NoAlias);
+        }
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.packed2x32_dedup_pack", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i8 = b.getInt8Ty();
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_packed2x32_dedup_pack";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(
-          b.getVoidTy(),
-          {i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  for (unsigned ai : {1U, 2U, 3U, 4U, 5U}) {
-    fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
-  }
-  for (unsigned ai : {6U, 7U, 8U, 9U, 10U}) {
-    fn->addParamAttr(ai, llvm::Attribute::NoAlias);
-  }
+        auto* count = fn->getArg(0);
+        auto* sel = fn->getArg(1);
+        auto* k0_ptr = fn->getArg(2);
+        auto* n0_ptr = fn->getArg(3);
+        auto* k1_ptr = fn->getArg(4);
+        auto* n1_ptr = fn->getArg(5);
+        auto* out_packed = fn->getArg(6);
+        auto* out_hist = fn->getArg(7);
+        auto* out_fb = fn->getArg(8);
+        auto* out_packed_cnt = fn->getArg(9);
+        auto* out_fb_cnt = fn->getArg(10);
 
-  auto* count = fn->getArg(0);
-  auto* sel = fn->getArg(1);
-  auto* k0_ptr = fn->getArg(2);
-  auto* n0_ptr = fn->getArg(3);
-  auto* k1_ptr = fn->getArg(4);
-  auto* n1_ptr = fn->getArg(5);
-  auto* out_packed = fn->getArg(6);
-  auto* out_hist = fn->getArg(7);
-  auto* out_fb = fn->getArg(8);
-  auto* out_packed_cnt = fn->getArg(9);
-  auto* out_fb_cnt = fn->getArg(10);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
+        auto* range_chk = llvm::BasicBlock::Create(*ctx, "range.chk", fn);
+        auto* emit_pack = llvm::BasicBlock::Create(*ctx, "emit.pack", fn);
+        auto* emit_fb = llvm::BasicBlock::Create(*ctx, "emit.fb", fn);
+        auto* loop_latch = llvm::BasicBlock::Create(*ctx, "loop.latch", fn);
+        auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
-  auto* range_chk = llvm::BasicBlock::Create(*ctx, "range.chk", fn);
-  auto* emit_pack = llvm::BasicBlock::Create(*ctx, "emit.pack", fn);
-  auto* emit_fb = llvm::BasicBlock::Create(*ctx, "emit.fb", fn);
-  auto* loop_latch = llvm::BasicBlock::Create(*ctx, "loop.latch", fn);
-  auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        b.SetInsertPoint(entry);
+        b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk,
+                       loop_hdr);
 
-  b.SetInsertPoint(entry);
-  b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk, loop_hdr);
+        b.SetInsertPoint(loop_hdr);
+        auto* idx_phi = b.CreatePHI(i32, 2);
+        auto* m_phi = b.CreatePHI(i32, 2);
+        auto* fb_phi = b.CreatePHI(i32, 2);
+        idx_phi->addIncoming(b.getInt32(0), entry);
+        m_phi->addIncoming(b.getInt32(0), entry);
+        fb_phi->addIncoming(b.getInt32(0), entry);
 
-  b.SetInsertPoint(loop_hdr);
-  auto* idx_phi = b.CreatePHI(i32, 2);
-  auto* m_phi = b.CreatePHI(i32, 2);
-  auto* fb_phi = b.CreatePHI(i32, 2);
-  idx_phi->addIncoming(b.getInt32(0), entry);
-  m_phi->addIncoming(b.getInt32(0), entry);
-  fb_phi->addIncoming(b.getInt32(0), entry);
+        llvm::Value* r32 = idx_phi;
+        if (use_sel) {
+          r32 = b.CreateLoad(
+              i32, b.CreateInBoundsGEP(i32, sel, b.CreateZExt(idx_phi, i64)));
+        }
+        auto* r64 = b.CreateZExt(r32, i64);
+        if (has_null0 || has_null1) {
+          llvm::Value* any_null = b.getFalse();
+          if (has_null0) {
+            auto* nv0 = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n0_ptr, r64));
+            any_null = b.CreateOr(any_null, b.CreateICmpNE(nv0, b.getInt8(0)));
+          }
+          if (has_null1) {
+            auto* nv1 = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n1_ptr, r64));
+            any_null = b.CreateOr(any_null, b.CreateICmpNE(nv1, b.getInt8(0)));
+          }
+          b.CreateCondBr(any_null, emit_fb, range_chk);
+        } else {
+          b.CreateBr(range_chk);
+        }
 
-  llvm::Value* r32 = idx_phi;
-  if (use_sel) {
-    r32 = b.CreateLoad(
-        i32, b.CreateInBoundsGEP(i32, sel, b.CreateZExt(idx_phi, i64)));
-  }
-  auto* r64 = b.CreateZExt(r32, i64);
-  if (has_null0 || has_null1) {
-    llvm::Value* any_null = b.getFalse();
-    if (has_null0) {
-      auto* nv0 = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n0_ptr, r64));
-      any_null = b.CreateOr(any_null, b.CreateICmpNE(nv0, b.getInt8(0)));
-    }
-    if (has_null1) {
-      auto* nv1 = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, n1_ptr, r64));
-      any_null = b.CreateOr(any_null, b.CreateICmpNE(nv1, b.getInt8(0)));
-    }
-    b.CreateCondBr(any_null, emit_fb, range_chk);
-  } else {
-    b.CreateBr(range_chk);
-  }
+        b.SetInsertPoint(range_chk);
+        auto* v0 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k0_ptr, r64));
+        auto* v1 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k1_ptr, r64));
+        auto* t0 = b.CreateTrunc(v0, i32);
+        auto* t1 = b.CreateTrunc(v1, i32);
+        auto* fits = b.CreateAnd(b.CreateICmpEQ(b.CreateSExt(t0, i64), v0),
+                                 b.CreateICmpEQ(b.CreateSExt(t1, i64), v1));
+        b.CreateCondBr(fits, emit_pack, emit_fb);
 
-  b.SetInsertPoint(range_chk);
-  auto* v0 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k0_ptr, r64));
-  auto* v1 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, k1_ptr, r64));
-  auto* t0 = b.CreateTrunc(v0, i32);
-  auto* t1 = b.CreateTrunc(v1, i32);
-  auto* fits = b.CreateAnd(b.CreateICmpEQ(b.CreateSExt(t0, i64), v0),
-                           b.CreateICmpEQ(b.CreateSExt(t1, i64), v1));
-  b.CreateCondBr(fits, emit_pack, emit_fb);
+        b.SetInsertPoint(emit_pack);
+        auto* packed =
+            b.CreateOr(b.CreateShl(b.CreateZExt(t0, i64), b.getInt64(32)),
+                       b.CreateZExt(t1, i64));
+        auto* h = EmitSplitMix64Packed(b, packed);
+        auto* part = b.CreateLShr(h, b.getInt64(part_shift));
+        b.CreateStore(packed, b.CreateInBoundsGEP(i64, out_packed,
+                                                  b.CreateZExt(m_phi, i64)));
+        auto* hist_ptr = b.CreateInBoundsGEP(i32, out_hist, part);
+        b.CreateStore(b.CreateAdd(b.CreateLoad(i32, hist_ptr), b.getInt32(1)),
+                      hist_ptr);
+        auto* m_inc = b.CreateAdd(m_phi, b.getInt32(1));
+        b.CreateBr(loop_latch);
 
-  b.SetInsertPoint(emit_pack);
-  auto* packed = b.CreateOr(b.CreateShl(b.CreateZExt(t0, i64), b.getInt64(32)),
-                            b.CreateZExt(t1, i64));
-  auto* h = EmitSplitMix64Packed(b, packed);
-  auto* part = b.CreateLShr(h, b.getInt64(part_shift));
-  b.CreateStore(packed,
-                b.CreateInBoundsGEP(i64, out_packed, b.CreateZExt(m_phi, i64)));
-  auto* hist_ptr = b.CreateInBoundsGEP(i32, out_hist, part);
-  b.CreateStore(b.CreateAdd(b.CreateLoad(i32, hist_ptr), b.getInt32(1)),
-                hist_ptr);
-  auto* m_inc = b.CreateAdd(m_phi, b.getInt32(1));
-  b.CreateBr(loop_latch);
+        b.SetInsertPoint(emit_fb);
+        b.CreateStore(
+            r32, b.CreateInBoundsGEP(i32, out_fb, b.CreateZExt(fb_phi, i64)));
+        auto* fb_inc = b.CreateAdd(fb_phi, b.getInt32(1));
+        b.CreateBr(loop_latch);
 
-  b.SetInsertPoint(emit_fb);
-  b.CreateStore(r32,
-                b.CreateInBoundsGEP(i32, out_fb, b.CreateZExt(fb_phi, i64)));
-  auto* fb_inc = b.CreateAdd(fb_phi, b.getInt32(1));
-  b.CreateBr(loop_latch);
+        b.SetInsertPoint(loop_latch);
+        auto* m_next = b.CreatePHI(i32, 2);
+        m_next->addIncoming(m_inc, emit_pack);
+        m_next->addIncoming(m_phi, emit_fb);
+        auto* fb_next = b.CreatePHI(i32, 2);
+        fb_next->addIncoming(fb_phi, emit_pack);
+        fb_next->addIncoming(fb_inc, emit_fb);
+        auto* idx_next = b.CreateAdd(idx_phi, b.getInt32(1));
+        idx_phi->addIncoming(idx_next, loop_latch);
+        m_phi->addIncoming(m_next, loop_latch);
+        fb_phi->addIncoming(fb_next, loop_latch);
+        b.CreateCondBr(b.CreateICmpULT(idx_next, count), loop_hdr, exit_blk);
 
-  b.SetInsertPoint(loop_latch);
-  auto* m_next = b.CreatePHI(i32, 2);
-  m_next->addIncoming(m_inc, emit_pack);
-  m_next->addIncoming(m_phi, emit_fb);
-  auto* fb_next = b.CreatePHI(i32, 2);
-  fb_next->addIncoming(fb_phi, emit_pack);
-  fb_next->addIncoming(fb_inc, emit_fb);
-  auto* idx_next = b.CreateAdd(idx_phi, b.getInt32(1));
-  idx_phi->addIncoming(idx_next, loop_latch);
-  m_phi->addIncoming(m_next, loop_latch);
-  fb_phi->addIncoming(fb_next, loop_latch);
-  b.CreateCondBr(b.CreateICmpULT(idx_next, count), loop_hdr, exit_blk);
+        b.SetInsertPoint(exit_blk);
+        auto* m_final = b.CreatePHI(i32, 2);
+        m_final->addIncoming(b.getInt32(0), entry);
+        m_final->addIncoming(m_next, loop_latch);
+        auto* fb_final = b.CreatePHI(i32, 2);
+        fb_final->addIncoming(b.getInt32(0), entry);
+        fb_final->addIncoming(fb_next, loop_latch);
+        b.CreateStore(m_final, out_packed_cnt);
+        b.CreateStore(fb_final, out_fb_cnt);
+        b.CreateRetVoid();
 
-  b.SetInsertPoint(exit_blk);
-  auto* m_final = b.CreatePHI(i32, 2);
-  m_final->addIncoming(b.getInt32(0), entry);
-  m_final->addIncoming(m_next, loop_latch);
-  auto* fb_final = b.CreatePHI(i32, 2);
-  fb_final->addIncoming(b.getInt32(0), entry);
-  fb_final->addIncoming(fb_next, loop_latch);
-  b.CreateStore(m_final, out_packed_cnt);
-  b.CreateStore(fb_final, out_fb_cnt);
-  b.CreateRetVoid();
-
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "packed2x32-dedup-pack");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "packed2x32-dedup-pack");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<PackFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<PackFn>();
-  cache.emplace(key, CacheEntry{.jit = std::move(jit), .fn = compiled});
-  return PackKernel(compiled);
+  return PackKernel(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -8634,78 +8803,84 @@ JitPacked2x32RadixDedup::CompileScatter(uint8_t part_shift) {
     return std::nullopt;
   }
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     ScatterFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::unordered_map<uint8_t, CacheEntry>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  if (auto it = cache.find(part_shift); it != cache.end()) {
-    return ScatterKernel(it->second.fn);
-  }
+  static auto* const cache = new Cache(32, size_t{2} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      part_shift,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.packed2x32_dedup_scatter", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol =
+            "tinylamb_packed2x32_dedup_scatter";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(b.getVoidTy(), {i32, ptr, ptr, ptr}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(3, llvm::Attribute::NoAlias);
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.packed2x32_dedup_scatter", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_packed2x32_dedup_scatter";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(b.getVoidTy(), {i32, ptr, ptr, ptr}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(2, llvm::Attribute::ReadOnly);
-  fn->addParamAttr(3, llvm::Attribute::NoAlias);
+        auto* count = fn->getArg(0);
+        auto* in_packed = fn->getArg(1);
+        auto* dst_ptrs = fn->getArg(2);
+        auto* dst_pos = fn->getArg(3);
 
-  auto* count = fn->getArg(0);
-  auto* in_packed = fn->getArg(1);
-  auto* dst_ptrs = fn->getArg(2);
-  auto* dst_pos = fn->getArg(3);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* body = llvm::BasicBlock::Create(*ctx, "body", fn);
+        auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* body = llvm::BasicBlock::Create(*ctx, "body", fn);
-  auto* exit_blk = llvm::BasicBlock::Create(*ctx, "exit", fn);
+        b.SetInsertPoint(entry);
+        b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk, body);
 
-  b.SetInsertPoint(entry);
-  b.CreateCondBr(b.CreateICmpEQ(count, b.getInt32(0)), exit_blk, body);
+        b.SetInsertPoint(body);
+        auto* i_phi = b.CreatePHI(i32, 2);
+        i_phi->addIncoming(b.getInt32(0), entry);
+        auto* i64_v = b.CreateZExt(i_phi, i64);
+        auto* packed =
+            b.CreateLoad(i64, b.CreateInBoundsGEP(i64, in_packed, i64_v));
+        auto* p = b.CreateLShr(EmitSplitMix64Packed(b, packed),
+                               b.getInt64(part_shift));
+        auto* pos_ptr = b.CreateInBoundsGEP(i32, dst_pos, p);
+        auto* pos = b.CreateLoad(i32, pos_ptr);
+        b.CreateStore(b.CreateAdd(pos, b.getInt32(1)), pos_ptr);
+        auto* dst_base =
+            b.CreateLoad(ptr, b.CreateInBoundsGEP(ptr, dst_ptrs, p));
+        b.CreateStore(
+            packed, b.CreateInBoundsGEP(i64, dst_base, b.CreateZExt(pos, i64)));
+        auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
+        i_phi->addIncoming(i_next, body);
+        b.CreateCondBr(b.CreateICmpULT(i_next, count), body, exit_blk);
 
-  b.SetInsertPoint(body);
-  auto* i_phi = b.CreatePHI(i32, 2);
-  i_phi->addIncoming(b.getInt32(0), entry);
-  auto* i64_v = b.CreateZExt(i_phi, i64);
-  auto* packed = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, in_packed, i64_v));
-  auto* p =
-      b.CreateLShr(EmitSplitMix64Packed(b, packed), b.getInt64(part_shift));
-  auto* pos_ptr = b.CreateInBoundsGEP(i32, dst_pos, p);
-  auto* pos = b.CreateLoad(i32, pos_ptr);
-  b.CreateStore(b.CreateAdd(pos, b.getInt32(1)), pos_ptr);
-  auto* dst_base = b.CreateLoad(ptr, b.CreateInBoundsGEP(ptr, dst_ptrs, p));
-  b.CreateStore(packed,
-                b.CreateInBoundsGEP(i64, dst_base, b.CreateZExt(pos, i64)));
-  auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
-  i_phi->addIncoming(i_next, body);
-  b.CreateCondBr(b.CreateICmpULT(i_next, count), body, exit_blk);
+        b.SetInsertPoint(exit_blk);
+        b.CreateRetVoid();
 
-  b.SetInsertPoint(exit_blk);
-  b.CreateRetVoid();
-
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "packed2x32-dedup-scatter");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "packed2x32-dedup-scatter");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<ScatterFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<ScatterFn>();
-  cache.emplace(part_shift, CacheEntry{.jit = std::move(jit), .fn = compiled});
-  return ScatterKernel(compiled);
+  return ScatterKernel(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -8714,191 +8889,209 @@ JitPacked2x32RadixDedup::CompileOpenAddrDedup() {
 #ifndef TINYLAMB_HAS_LLVM
   return std::nullopt;
 #else
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const owner = new std::unique_ptr<llvm::orc::LLJIT>;
-  static DedupFn compiled = nullptr;
-  if (compiled != nullptr) {
-    return DedupKernel(compiled);
-  }
-
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module = std::make_unique<llvm::Module>(
-      "tinylamb.packed2x32_open_addr_dedup", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_packed2x32_open_addr_dedup";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(
-          i32, {i32, ptr, ptr, ptr, i32, i64, i32, ptr, ptr, ptr}, false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  fn->addParamAttr(1, llvm::Attribute::ReadOnly);
-  for (unsigned ai : {2U, 3U, 7U, 8U, 9U}) {
-    fn->addParamAttr(ai, llvm::Attribute::NoAlias);
-  }
-
-  auto* count = fn->getArg(0);
-  auto* in_keys = fn->getArg(1);
-  auto* ht_keys = fn->getArg(2);
-  auto* ht_gens = fn->getArg(3);
-  auto* cur_gen = fn->getArg(4);
-  auto* ht_mask = fn->getArg(5);
-  auto* max_load = fn->getArg(6);
-  auto* n_occ_ptr = fn->getArg(7);
-  auto* out_k0 = fn->getArg(8);
-  auto* out_k1 = fn->getArg(9);
-
-  llvm::Function* pf_fn =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
-
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
-  auto* tl_cond = llvm::BasicBlock::Create(*ctx, "tl.cond", fn);
-  auto* full_exit = llvm::BasicBlock::Create(*ctx, "full.exit", fn);
-  auto* done_exit = llvm::BasicBlock::Create(*ctx, "done.exit", fn);
-
-  b.SetInsertPoint(entry);
-  auto* init_occ = b.CreateLoad(i32, n_occ_ptr);
-  auto* pf_end =
-      b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(8)),
-                     b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
-  b.CreateBr(pf_cond);
-
-  std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_preds;
-  std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_occ_preds;
-
-  const auto build_stage = [&](llvm::BasicBlock* cond_blk,
-                               llvm::BasicBlock* prev_blk, llvm::Value* start_i,
-                               llvm::Value* start_occ,
-                               llvm::BasicBlock* next_stage, llvm::Value* end_i,
-                               bool do_pf, std::string_view tag) {
-    const auto mk = [&](std::string_view s) {
-      return llvm::BasicBlock::Create(*ctx, std::string(tag) + std::string(s),
-                                      fn);
-    };
-    auto* body = mk(".body");
-    auto* probe_hdr = mk(".probe.hdr");
-    auto* probe_key = mk(".probe.key");
-    auto* ins_check = mk(".ins.chk");
-    auto* ins_do = mk(".ins.do");
-    auto* next_slot = mk(".next.slot");
-    auto* latch = mk(".latch");
-
-    b.SetInsertPoint(cond_blk);
-    auto* i_phi = b.CreatePHI(i32, 2);
-    auto* occ_phi = b.CreatePHI(i32, 2);
-    i_phi->addIncoming(start_i, prev_blk);
-    occ_phi->addIncoming(start_occ, prev_blk);
-    b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
-
-    b.SetInsertPoint(body);
-    auto* i64_v = b.CreateZExt(i_phi, i64);
-    if (do_pf) {
-      auto* pf_k = b.CreateLoad(
-          i64,
-          b.CreateInBoundsGEP(i64, in_keys, b.CreateAdd(i64_v, b.getInt64(8))));
-      auto* pf_slot = b.CreateAnd(EmitSplitMix64Packed(b, pf_k), ht_mask);
-      EmitPrefetchRead(b, pf_fn, b.CreateInBoundsGEP(i32, ht_gens, pf_slot));
-      EmitPrefetchRead(b, pf_fn, b.CreateInBoundsGEP(i64, ht_keys, pf_slot));
-    }
-    auto* k = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, in_keys, i64_v));
-    auto* init_slot = b.CreateAnd(EmitSplitMix64Packed(b, k), ht_mask);
-    b.CreateBr(probe_hdr);
-
-    b.SetInsertPoint(probe_hdr);
-    auto* slot_phi = b.CreatePHI(i64, 2);
-    slot_phi->addIncoming(init_slot, body);
-    auto* g = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
-    b.CreateCondBr(b.CreateICmpNE(g, cur_gen), ins_check, probe_key);
-
-    b.SetInsertPoint(ins_check);
-    b.CreateCondBr(b.CreateICmpUGE(occ_phi, max_load), full_exit, ins_do);
-    full_preds.emplace_back(i_phi, ins_check);
-    full_occ_preds.emplace_back(occ_phi, ins_check);
-
-    b.SetInsertPoint(ins_do);
-    b.CreateStore(k, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
-    b.CreateStore(cur_gen, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
-    auto* occ64 = b.CreateZExt(occ_phi, i64);
-    auto* k0_val =
-        b.CreateSExt(b.CreateTrunc(b.CreateLShr(k, b.getInt64(32)), i32), i64);
-    auto* k1_val = b.CreateSExt(b.CreateTrunc(k, i32), i64);
-    b.CreateStore(k0_val, b.CreateInBoundsGEP(i64, out_k0, occ64));
-    b.CreateStore(k1_val, b.CreateInBoundsGEP(i64, out_k1, occ64));
-    auto* occ_inc = b.CreateAdd(occ_phi, b.getInt32(1));
-    b.CreateBr(latch);
-
-    b.SetInsertPoint(probe_key);
-    auto* hk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
-    b.CreateCondBr(b.CreateICmpEQ(hk, k), latch, next_slot);
-
-    b.SetInsertPoint(next_slot);
-    // Lean proof:
-    //   lean/TinylambOpt/ResearchProofs/JitFrontiers/BailoutState/
-    //     (Goal_CountRows_FullTableHit, Goal_CountRows_BailReason,
-    //      Goal_CountRows_RestartRow)
-    // At capacity (occ_phi == max_load), probing an existing key must NOT
-    // spuriously bail out on a hash collision; stop only if the linear probe
-    // wraps all the way back to init_slot (table completely full of cur_gen).
-    auto* next_s = b.CreateAnd(b.CreateAdd(slot_phi, b.getInt64(1)), ht_mask);
-    auto* wrapped = b.CreateICmpEQ(next_s, init_slot);
-    full_preds.emplace_back(i_phi, next_slot);
-    full_occ_preds.emplace_back(occ_phi, next_slot);
-    slot_phi->addIncoming(next_s, next_slot);
-    b.CreateCondBr(wrapped, full_exit, probe_hdr);
-
-    b.SetInsertPoint(latch);
-    auto* occ_next = b.CreatePHI(i32, 2);
-    occ_next->addIncoming(occ_inc, ins_do);
-    occ_next->addIncoming(occ_phi, probe_key);
-    auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
-    i_phi->addIncoming(i_next, latch);
-    occ_phi->addIncoming(occ_next, latch);
-    b.CreateBr(cond_blk);
-
-    return std::pair<llvm::Value*, llvm::Value*>{i_phi, occ_phi};
+  struct CacheEntry {
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+    DedupFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new Cache(4, size_t{1} << 20);
+  auto entry_ptr = cache->GetOrCompile(
+      uint8_t{0},
+      []() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.packed2x32_open_addr_dedup", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol =
+            "tinylamb_packed2x32_open_addr_dedup";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(
+                i32, {i32, ptr, ptr, ptr, i32, i64, i32, ptr, ptr, ptr}, false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+        for (unsigned ai : {2U, 3U, 7U, 8U, 9U}) {
+          fn->addParamAttr(ai, llvm::Attribute::NoAlias);
+        }
 
-  auto [pf_end_i, pf_end_occ] = build_stage(
-      pf_cond, entry, b.getInt32(0), init_occ, tl_cond, pf_end, true, "pf");
-  auto [tl_end_i, tl_end_occ] = build_stage(
-      tl_cond, pf_cond, pf_end_i, pf_end_occ, done_exit, count, false, "tl");
-  (void)tl_end_i;
+        auto* count = fn->getArg(0);
+        auto* in_keys = fn->getArg(1);
+        auto* ht_keys = fn->getArg(2);
+        auto* ht_gens = fn->getArg(3);
+        auto* cur_gen = fn->getArg(4);
+        auto* ht_mask = fn->getArg(5);
+        auto* max_load = fn->getArg(6);
+        auto* n_occ_ptr = fn->getArg(7);
+        auto* out_k0 = fn->getArg(8);
+        auto* out_k1 = fn->getArg(9);
 
-  b.SetInsertPoint(full_exit);
-  auto* ret_full = b.CreatePHI(i32, static_cast<unsigned>(full_preds.size()));
-  auto* occ_full =
-      b.CreatePHI(i32, static_cast<unsigned>(full_occ_preds.size()));
-  for (const auto& [v, bb] : full_preds) {
-    ret_full->addIncoming(v, bb);
-  }
-  for (const auto& [v, bb] : full_occ_preds) {
-    occ_full->addIncoming(v, bb);
-  }
-  b.CreateStore(occ_full, n_occ_ptr);
-  b.CreateRet(ret_full);
+        llvm::Function* pf_fn =
+            IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
 
-  b.SetInsertPoint(done_exit);
-  b.CreateStore(tl_end_occ, n_occ_ptr);
-  b.CreateRet(count);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
+        auto* tl_cond = llvm::BasicBlock::Create(*ctx, "tl.cond", fn);
+        auto* full_exit = llvm::BasicBlock::Create(*ctx, "full.exit", fn);
+        auto* done_exit = llvm::BasicBlock::Create(*ctx, "done.exit", fn);
 
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "packed2x32-open-addr-dedup");
-  if (!jit) {
+        b.SetInsertPoint(entry);
+        auto* init_occ = b.CreateLoad(i32, n_occ_ptr);
+        auto* pf_end =
+            b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(8)),
+                           b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
+        b.CreateBr(pf_cond);
+
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_preds;
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_occ_preds;
+
+        const auto build_stage = [&](llvm::BasicBlock* cond_blk,
+                                     llvm::BasicBlock* prev_blk,
+                                     llvm::Value* start_i,
+                                     llvm::Value* start_occ,
+                                     llvm::BasicBlock* next_stage,
+                                     llvm::Value* end_i, bool do_pf,
+                                     std::string_view tag) {
+          const auto mk = [&](std::string_view s) {
+            return llvm::BasicBlock::Create(
+                *ctx, std::string(tag) + std::string(s), fn);
+          };
+          auto* body = mk(".body");
+          auto* probe_hdr = mk(".probe.hdr");
+          auto* probe_key = mk(".probe.key");
+          auto* ins_check = mk(".ins.chk");
+          auto* ins_do = mk(".ins.do");
+          auto* next_slot = mk(".next.slot");
+          auto* latch = mk(".latch");
+
+          b.SetInsertPoint(cond_blk);
+          auto* i_phi = b.CreatePHI(i32, 2);
+          auto* occ_phi = b.CreatePHI(i32, 2);
+          i_phi->addIncoming(start_i, prev_blk);
+          occ_phi->addIncoming(start_occ, prev_blk);
+          b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
+
+          b.SetInsertPoint(body);
+          auto* i64_v = b.CreateZExt(i_phi, i64);
+          if (do_pf) {
+            auto* pf_k = b.CreateLoad(
+                i64, b.CreateInBoundsGEP(i64, in_keys,
+                                         b.CreateAdd(i64_v, b.getInt64(8))));
+            auto* pf_slot = b.CreateAnd(EmitSplitMix64Packed(b, pf_k), ht_mask);
+            EmitPrefetchRead(b, pf_fn,
+                             b.CreateInBoundsGEP(i32, ht_gens, pf_slot));
+            EmitPrefetchRead(b, pf_fn,
+                             b.CreateInBoundsGEP(i64, ht_keys, pf_slot));
+          }
+          auto* k = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, in_keys, i64_v));
+          auto* init_slot = b.CreateAnd(EmitSplitMix64Packed(b, k), ht_mask);
+          b.CreateBr(probe_hdr);
+
+          b.SetInsertPoint(probe_hdr);
+          auto* slot_phi = b.CreatePHI(i64, 2);
+          slot_phi->addIncoming(init_slot, body);
+          auto* g =
+              b.CreateLoad(i32, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
+          b.CreateCondBr(b.CreateICmpNE(g, cur_gen), ins_check, probe_key);
+
+          b.SetInsertPoint(ins_check);
+          b.CreateCondBr(b.CreateICmpUGE(occ_phi, max_load), full_exit, ins_do);
+          full_preds.emplace_back(i_phi, ins_check);
+          full_occ_preds.emplace_back(occ_phi, ins_check);
+
+          b.SetInsertPoint(ins_do);
+          b.CreateStore(k, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
+          b.CreateStore(cur_gen, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
+          auto* occ64 = b.CreateZExt(occ_phi, i64);
+          auto* k0_val = b.CreateSExt(
+              b.CreateTrunc(b.CreateLShr(k, b.getInt64(32)), i32), i64);
+          auto* k1_val = b.CreateSExt(b.CreateTrunc(k, i32), i64);
+          b.CreateStore(k0_val, b.CreateInBoundsGEP(i64, out_k0, occ64));
+          b.CreateStore(k1_val, b.CreateInBoundsGEP(i64, out_k1, occ64));
+          auto* occ_inc = b.CreateAdd(occ_phi, b.getInt32(1));
+          b.CreateBr(latch);
+
+          b.SetInsertPoint(probe_key);
+          auto* hk =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
+          b.CreateCondBr(b.CreateICmpEQ(hk, k), latch, next_slot);
+
+          b.SetInsertPoint(next_slot);
+          // Lean proof:
+          //   lean/TinylambOpt/ResearchProofs/JitFrontiers/BailoutState/
+          //     (Goal_CountRows_FullTableHit, Goal_CountRows_BailReason,
+          //      Goal_CountRows_RestartRow)
+          // At capacity (occ_phi == max_load), probing an existing key must NOT
+          // spuriously bail out on a hash collision; stop only if the linear
+          // probe wraps all the way back to init_slot (table completely full of
+          // cur_gen).
+          auto* next_s =
+              b.CreateAnd(b.CreateAdd(slot_phi, b.getInt64(1)), ht_mask);
+          auto* wrapped = b.CreateICmpEQ(next_s, init_slot);
+          full_preds.emplace_back(i_phi, next_slot);
+          full_occ_preds.emplace_back(occ_phi, next_slot);
+          slot_phi->addIncoming(next_s, next_slot);
+          b.CreateCondBr(wrapped, full_exit, probe_hdr);
+
+          b.SetInsertPoint(latch);
+          auto* occ_next = b.CreatePHI(i32, 2);
+          occ_next->addIncoming(occ_inc, ins_do);
+          occ_next->addIncoming(occ_phi, probe_key);
+          auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
+          i_phi->addIncoming(i_next, latch);
+          occ_phi->addIncoming(occ_next, latch);
+          b.CreateBr(cond_blk);
+
+          return std::pair<llvm::Value*, llvm::Value*>{i_phi, occ_phi};
+        };
+
+        auto [pf_end_i, pf_end_occ] =
+            build_stage(pf_cond, entry, b.getInt32(0), init_occ, tl_cond,
+                        pf_end, true, "pf");
+        auto [tl_end_i, tl_end_occ] =
+            build_stage(tl_cond, pf_cond, pf_end_i, pf_end_occ, done_exit,
+                        count, false, "tl");
+        (void)tl_end_i;
+
+        b.SetInsertPoint(full_exit);
+        auto* ret_full =
+            b.CreatePHI(i32, static_cast<unsigned>(full_preds.size()));
+        auto* occ_full =
+            b.CreatePHI(i32, static_cast<unsigned>(full_occ_preds.size()));
+        for (const auto& [v, bb] : full_preds) {
+          ret_full->addIncoming(v, bb);
+        }
+        for (const auto& [v, bb] : full_occ_preds) {
+          occ_full->addIncoming(v, bb);
+        }
+        b.CreateStore(occ_full, n_occ_ptr);
+        b.CreateRet(ret_full);
+
+        b.SetInsertPoint(done_exit);
+        b.CreateStore(tl_end_occ, n_occ_ptr);
+        b.CreateRet(count);
+
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "packed2x32-open-addr-dedup");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<DedupFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  compiled = symbol->toPtr<DedupFn>();
-  *owner = std::move(jit);
-  return DedupKernel(compiled);
+  return DedupKernel(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
@@ -8939,247 +9132,270 @@ std::optional<JitRadixKeyDoubleAgg> JitRadixKeyDoubleAgg::Compile(
   return std::nullopt;
 #else
   struct CacheEntry {
-    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
     AggFn fn{nullptr};
   };
+  using EntryPtr = std::shared_ptr<const CacheEntry>;
+  using Cache = jit_detail::SingleflightJitCache<uint8_t, EntryPtr>;
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto& cache = *new std::array<CacheEntry, 2>;
-  static std::mutex cache_mutex;
-  const std::scoped_lock lock(cache_mutex);
-  const size_t key = check_inf ? 1U : 0U;
-  if (cache[key].fn != nullptr) {
-    return JitRadixKeyDoubleAgg(cache[key].fn);
-  }
+  static auto* const cache = new Cache(4, size_t{2} << 20);
+  const uint8_t key = check_inf ? 1U : 0U;
+  auto entry_ptr = cache->GetOrCompile(
+      key,
+      [&]() -> EntryPtr {
+        InitializeLlvm();
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto module = std::make_unique<llvm::Module>(
+            "tinylamb.radix_key_double_agg", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i8 = b.getInt8Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* f64 = b.getDoubleTy();
+        auto* ptr = b.getPtrTy();
+        constexpr std::string_view kSymbol = "tinylamb_radix_key_double_agg";
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(i32,
+                                    {i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+                                     ptr, i32, i64, i32, ptr, ptr},
+                                    false),
+            llvm::Function::ExternalLinkage, kSymbol, *module);
+        for (unsigned ai : {1U, 2U, 3U}) {
+          fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
+        }
+        for (unsigned ai : {4U, 5U, 6U, 7U, 8U, 12U, 13U}) {
+          fn->addParamAttr(ai, llvm::Attribute::NoAlias);
+        }
 
-  InitializeLlvm();
-  auto ctx = std::make_unique<llvm::LLVMContext>();
-  auto module =
-      std::make_unique<llvm::Module>("tinylamb.radix_key_double_agg", *ctx);
-  llvm::IRBuilder<> b(*ctx);
-  auto* i8 = b.getInt8Ty();
-  auto* i32 = b.getInt32Ty();
-  auto* i64 = b.getInt64Ty();
-  auto* f64 = b.getDoubleTy();
-  auto* ptr = b.getPtrTy();
-  constexpr std::string_view kSymbol = "tinylamb_radix_key_double_agg";
-  auto* fn = llvm::Function::Create(
-      llvm::FunctionType::get(i32,
-                              {i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i32,
-                               i64, i32, ptr, ptr},
-                              false),
-      llvm::Function::ExternalLinkage, kSymbol, *module);
-  for (unsigned ai : {1U, 2U, 3U}) {
-    fn->addParamAttr(ai, llvm::Attribute::ReadOnly);
-  }
-  for (unsigned ai : {4U, 5U, 6U, 7U, 8U, 12U, 13U}) {
-    fn->addParamAttr(ai, llvm::Attribute::NoAlias);
-  }
+        auto* count = fn->getArg(0);
+        auto* in_keys = fn->getArg(1);
+        auto* in_vals = fn->getArg(2);
+        auto* in_valids = fn->getArg(3);
+        auto* ht_keys = fn->getArg(4);
+        auto* ht_sums = fn->getArg(5);
+        auto* ht_counts = fn->getArg(6);
+        auto* ht_gens = fn->getArg(7);
+        auto* ht_inf = fn->getArg(8);
+        auto* cur_gen = fn->getArg(9);
+        auto* ht_mask = fn->getArg(10);
+        auto* max_load = fn->getArg(11);
+        auto* occupied = fn->getArg(12);
+        auto* n_occ_ptr = fn->getArg(13);
 
-  auto* count = fn->getArg(0);
-  auto* in_keys = fn->getArg(1);
-  auto* in_vals = fn->getArg(2);
-  auto* in_valids = fn->getArg(3);
-  auto* ht_keys = fn->getArg(4);
-  auto* ht_sums = fn->getArg(5);
-  auto* ht_counts = fn->getArg(6);
-  auto* ht_gens = fn->getArg(7);
-  auto* ht_inf = fn->getArg(8);
-  auto* cur_gen = fn->getArg(9);
-  auto* ht_mask = fn->getArg(10);
-  auto* max_load = fn->getArg(11);
-  auto* occupied = fn->getArg(12);
-  auto* n_occ_ptr = fn->getArg(13);
-
-  llvm::Function* pf_fn =
-      IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
-  llvm::Function* fabs_fn =
-      check_inf ? IntrinsicDecl(module.get(), llvm::Intrinsic::fabs, {f64})
+        llvm::Function* pf_fn =
+            IntrinsicDecl(module.get(), llvm::Intrinsic::prefetch, {ptr});
+        llvm::Function* fabs_fn =
+            check_inf
+                ? IntrinsicDecl(module.get(), llvm::Intrinsic::fabs, {f64})
                 : nullptr;
-  llvm::Constant* pos_inf =
-      check_inf ? llvm::ConstantFP::getInfinity(f64) : nullptr;
-  llvm::MDNode* unlikely_md = check_inf ? UnlikelyBranchWeights(*ctx) : nullptr;
+        llvm::Constant* pos_inf =
+            check_inf ? llvm::ConstantFP::getInfinity(f64) : nullptr;
+        llvm::MDNode* unlikely_md =
+            check_inf ? UnlikelyBranchWeights(*ctx) : nullptr;
 
-  auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-  auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
-  auto* tl_cond = llvm::BasicBlock::Create(*ctx, "tl.cond", fn);
-  auto* full_exit = llvm::BasicBlock::Create(*ctx, "full.exit", fn);
-  auto* done_exit = llvm::BasicBlock::Create(*ctx, "done.exit", fn);
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* pf_cond = llvm::BasicBlock::Create(*ctx, "pf.cond", fn);
+        auto* tl_cond = llvm::BasicBlock::Create(*ctx, "tl.cond", fn);
+        auto* full_exit = llvm::BasicBlock::Create(*ctx, "full.exit", fn);
+        auto* done_exit = llvm::BasicBlock::Create(*ctx, "done.exit", fn);
 
-  b.SetInsertPoint(entry);
-  auto* init_occ = b.CreateLoad(i32, n_occ_ptr);
-  auto* pf_end =
-      b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(8)),
-                     b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
-  b.CreateBr(pf_cond);
+        b.SetInsertPoint(entry);
+        auto* init_occ = b.CreateLoad(i32, n_occ_ptr);
+        auto* pf_end =
+            b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(8)),
+                           b.CreateSub(count, b.getInt32(8)), b.getInt32(0));
+        b.CreateBr(pf_cond);
 
-  std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_preds;
-  std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_occ_preds;
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_preds;
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> full_occ_preds;
 
-  const auto build_stage = [&](llvm::BasicBlock* cond_blk,
-                               llvm::BasicBlock* prev_blk, llvm::Value* start_i,
-                               llvm::Value* start_occ,
-                               llvm::BasicBlock* next_stage, llvm::Value* end_i,
-                               bool do_pf, std::string_view tag) {
-    const auto mk = [&](std::string_view s) {
-      return llvm::BasicBlock::Create(*ctx, std::string(tag) + std::string(s),
-                                      fn);
-    };
-    auto* body = mk(".body");
-    auto* probe_hdr = mk(".probe.hdr");
-    auto* probe_key = mk(".probe.key");
-    auto* ins_chk = mk(".ins.chk");
-    auto* ins_do = mk(".ins.do");
-    auto* next_slot = mk(".next.slot");
-    auto* check_valid = mk(".chk.valid");
-    auto* do_add = mk(".do.add");
-    auto* latch = mk(".latch");
+        const auto build_stage = [&](llvm::BasicBlock* cond_blk,
+                                     llvm::BasicBlock* prev_blk,
+                                     llvm::Value* start_i,
+                                     llvm::Value* start_occ,
+                                     llvm::BasicBlock* next_stage,
+                                     llvm::Value* end_i, bool do_pf,
+                                     std::string_view tag) {
+          const auto mk = [&](std::string_view s) {
+            return llvm::BasicBlock::Create(
+                *ctx, std::string(tag) + std::string(s), fn);
+          };
+          auto* body = mk(".body");
+          auto* probe_hdr = mk(".probe.hdr");
+          auto* probe_key = mk(".probe.key");
+          auto* ins_chk = mk(".ins.chk");
+          auto* ins_do = mk(".ins.do");
+          auto* next_slot = mk(".next.slot");
+          auto* check_valid = mk(".chk.valid");
+          auto* do_add = mk(".do.add");
+          auto* latch = mk(".latch");
 
-    b.SetInsertPoint(cond_blk);
-    auto* i_phi = b.CreatePHI(i32, 2);
-    auto* occ_phi = b.CreatePHI(i32, 2);
-    i_phi->addIncoming(start_i, prev_blk);
-    occ_phi->addIncoming(start_occ, prev_blk);
-    b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
+          b.SetInsertPoint(cond_blk);
+          auto* i_phi = b.CreatePHI(i32, 2);
+          auto* occ_phi = b.CreatePHI(i32, 2);
+          i_phi->addIncoming(start_i, prev_blk);
+          occ_phi->addIncoming(start_occ, prev_blk);
+          b.CreateCondBr(b.CreateICmpULT(i_phi, end_i), body, next_stage);
 
-    b.SetInsertPoint(body);
-    auto* i64_v = b.CreateZExt(i_phi, i64);
-    if (do_pf) {
-      auto* pf_k = b.CreateLoad(
-          i64,
-          b.CreateInBoundsGEP(i64, in_keys, b.CreateAdd(i64_v, b.getInt64(8))));
-      auto* pf_slot = b.CreateAnd(EmitSplitMix64Packed(b, pf_k), ht_mask);
-      EmitPrefetchWrite(b, pf_fn, b.CreateInBoundsGEP(i32, ht_gens, pf_slot));
-      EmitPrefetchWrite(b, pf_fn, b.CreateInBoundsGEP(i64, ht_keys, pf_slot));
-      EmitPrefetchWrite(b, pf_fn, b.CreateInBoundsGEP(f64, ht_sums, pf_slot));
-    }
-    auto* k = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, in_keys, i64_v));
-    auto* init_slot = b.CreateAnd(EmitSplitMix64Packed(b, k), ht_mask);
-    b.CreateBr(probe_hdr);
+          b.SetInsertPoint(body);
+          auto* i64_v = b.CreateZExt(i_phi, i64);
+          if (do_pf) {
+            auto* pf_k = b.CreateLoad(
+                i64, b.CreateInBoundsGEP(i64, in_keys,
+                                         b.CreateAdd(i64_v, b.getInt64(8))));
+            auto* pf_slot = b.CreateAnd(EmitSplitMix64Packed(b, pf_k), ht_mask);
+            EmitPrefetchWrite(b, pf_fn,
+                              b.CreateInBoundsGEP(i32, ht_gens, pf_slot));
+            EmitPrefetchWrite(b, pf_fn,
+                              b.CreateInBoundsGEP(i64, ht_keys, pf_slot));
+            EmitPrefetchWrite(b, pf_fn,
+                              b.CreateInBoundsGEP(f64, ht_sums, pf_slot));
+          }
+          auto* k = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, in_keys, i64_v));
+          auto* init_slot = b.CreateAnd(EmitSplitMix64Packed(b, k), ht_mask);
+          b.CreateBr(probe_hdr);
 
-    b.SetInsertPoint(probe_hdr);
-    auto* slot_phi = b.CreatePHI(i64, 2);
-    slot_phi->addIncoming(init_slot, body);
-    auto* g = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
-    b.CreateCondBr(b.CreateICmpNE(g, cur_gen), ins_chk, probe_key);
+          b.SetInsertPoint(probe_hdr);
+          auto* slot_phi = b.CreatePHI(i64, 2);
+          slot_phi->addIncoming(init_slot, body);
+          auto* g =
+              b.CreateLoad(i32, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
+          b.CreateCondBr(b.CreateICmpNE(g, cur_gen), ins_chk, probe_key);
 
-    b.SetInsertPoint(ins_chk);
-    b.CreateCondBr(b.CreateICmpUGE(occ_phi, max_load), full_exit, ins_do);
-    full_preds.emplace_back(i_phi, ins_chk);
-    full_occ_preds.emplace_back(occ_phi, ins_chk);
+          b.SetInsertPoint(ins_chk);
+          b.CreateCondBr(b.CreateICmpUGE(occ_phi, max_load), full_exit, ins_do);
+          full_preds.emplace_back(i_phi, ins_chk);
+          full_occ_preds.emplace_back(occ_phi, ins_chk);
 
-    b.SetInsertPoint(ins_do);
-    b.CreateStore(k, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
-    b.CreateStore(llvm::ConstantFP::get(f64, 0.0),
-                  b.CreateInBoundsGEP(f64, ht_sums, slot_phi));
-    b.CreateStore(b.getInt64(0), b.CreateInBoundsGEP(i64, ht_counts, slot_phi));
-    b.CreateStore(cur_gen, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
-    if (check_inf) {
-      b.CreateStore(b.getInt8(0), b.CreateInBoundsGEP(i8, ht_inf, slot_phi));
-    }
-    b.CreateStore(
-        b.CreateTrunc(slot_phi, i32),
-        b.CreateInBoundsGEP(i32, occupied, b.CreateZExt(occ_phi, i64)));
-    auto* occ_inc = b.CreateAdd(occ_phi, b.getInt32(1));
-    b.CreateBr(check_valid);
+          b.SetInsertPoint(ins_do);
+          b.CreateStore(k, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
+          b.CreateStore(llvm::ConstantFP::get(f64, 0.0),
+                        b.CreateInBoundsGEP(f64, ht_sums, slot_phi));
+          b.CreateStore(b.getInt64(0),
+                        b.CreateInBoundsGEP(i64, ht_counts, slot_phi));
+          b.CreateStore(cur_gen, b.CreateInBoundsGEP(i32, ht_gens, slot_phi));
+          if (check_inf) {
+            b.CreateStore(b.getInt8(0),
+                          b.CreateInBoundsGEP(i8, ht_inf, slot_phi));
+          }
+          b.CreateStore(
+              b.CreateTrunc(slot_phi, i32),
+              b.CreateInBoundsGEP(i32, occupied, b.CreateZExt(occ_phi, i64)));
+          auto* occ_inc = b.CreateAdd(occ_phi, b.getInt32(1));
+          b.CreateBr(check_valid);
 
-    b.SetInsertPoint(probe_key);
-    auto* hk = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
-    b.CreateCondBr(b.CreateICmpEQ(hk, k), check_valid, next_slot);
+          b.SetInsertPoint(probe_key);
+          auto* hk =
+              b.CreateLoad(i64, b.CreateInBoundsGEP(i64, ht_keys, slot_phi));
+          b.CreateCondBr(b.CreateICmpEQ(hk, k), check_valid, next_slot);
 
-    b.SetInsertPoint(next_slot);
-    // Lean proof:
-    //   lean/TinylambOpt/ResearchProofs/JitFrontiers/BailoutState_All.lean
-    //     (SumValid_FullTableHit, SumValid_BailReason)
-    // Guarantee probe termination even if max_load == ht_mask + 1 while still
-    // allowing existing-key hits at capacity without spurious resize.
-    auto* next_slot_idx =
-        b.CreateAnd(b.CreateAdd(slot_phi, b.getInt64(1)), ht_mask);
-    auto* wrapped = b.CreateICmpEQ(next_slot_idx, init_slot);
-    full_preds.emplace_back(i_phi, next_slot);
-    full_occ_preds.emplace_back(occ_phi, next_slot);
-    slot_phi->addIncoming(next_slot_idx, next_slot);
-    b.CreateCondBr(wrapped, full_exit, probe_hdr);
+          b.SetInsertPoint(next_slot);
+          // Lean proof:
+          //   lean/TinylambOpt/ResearchProofs/JitFrontiers/BailoutState_All.lean
+          //     (SumValid_FullTableHit, SumValid_BailReason)
+          // Guarantee probe termination even if max_load == ht_mask + 1 while
+          // still allowing existing-key hits at capacity without spurious
+          // resize.
+          auto* next_slot_idx =
+              b.CreateAnd(b.CreateAdd(slot_phi, b.getInt64(1)), ht_mask);
+          auto* wrapped = b.CreateICmpEQ(next_slot_idx, init_slot);
+          full_preds.emplace_back(i_phi, next_slot);
+          full_occ_preds.emplace_back(occ_phi, next_slot);
+          slot_phi->addIncoming(next_slot_idx, next_slot);
+          b.CreateCondBr(wrapped, full_exit, probe_hdr);
 
-    b.SetInsertPoint(check_valid);
-    auto* occ_cur = b.CreatePHI(i32, 2);
-    occ_cur->addIncoming(occ_inc, ins_do);
-    occ_cur->addIncoming(occ_phi, probe_key);
-    auto* vld = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, in_valids, i64_v));
-    b.CreateCondBr(b.CreateICmpNE(vld, b.getInt8(0)), do_add, latch);
+          b.SetInsertPoint(check_valid);
+          auto* occ_cur = b.CreatePHI(i32, 2);
+          occ_cur->addIncoming(occ_inc, ins_do);
+          occ_cur->addIncoming(occ_phi, probe_key);
+          auto* vld =
+              b.CreateLoad(i8, b.CreateInBoundsGEP(i8, in_valids, i64_v));
+          b.CreateCondBr(b.CreateICmpNE(vld, b.getInt8(0)), do_add, latch);
 
-    b.SetInsertPoint(do_add);
-    auto* sum_ptr = b.CreateInBoundsGEP(f64, ht_sums, slot_phi);
-    auto* cnt_ptr = b.CreateInBoundsGEP(i64, ht_counts, slot_phi);
-    auto* prev = b.CreateLoad(f64, sum_ptr);
-    auto* dv = b.CreateLoad(f64, b.CreateInBoundsGEP(f64, in_vals, i64_v));
-    auto* next_s = b.CreateFAdd(prev, dv);
-    if (check_inf) {
-      auto* inf_next =
-          b.CreateFCmpOEQ(b.CreateCall(fabs_fn, {next_s}), pos_inf);
-      auto* fin_prev = b.CreateFCmpUNE(b.CreateCall(fabs_fn, {prev}), pos_inf);
-      auto* fin_dv = b.CreateFCmpUNE(b.CreateCall(fabs_fn, {dv}), pos_inf);
-      auto* ovf = b.CreateAnd(inf_next, b.CreateAnd(fin_prev, fin_dv));
-      auto* set_inf = mk(".set_inf");
-      auto* after_inf = mk(".after_inf");
-      auto* br = b.CreateCondBr(ovf, set_inf, after_inf);
-      br->setMetadata(llvm::LLVMContext::MD_prof, unlikely_md);
-      b.SetInsertPoint(set_inf);
-      b.CreateStore(b.getInt8(1), b.CreateInBoundsGEP(i8, ht_inf, slot_phi));
-      b.CreateBr(after_inf);
-      b.SetInsertPoint(after_inf);
-    }
-    b.CreateStore(next_s, sum_ptr);
-    b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cnt_ptr), b.getInt64(1)),
-                  cnt_ptr);
-    auto* add_end = b.GetInsertBlock();
-    b.CreateBr(latch);
+          b.SetInsertPoint(do_add);
+          auto* sum_ptr = b.CreateInBoundsGEP(f64, ht_sums, slot_phi);
+          auto* cnt_ptr = b.CreateInBoundsGEP(i64, ht_counts, slot_phi);
+          auto* prev = b.CreateLoad(f64, sum_ptr);
+          auto* dv =
+              b.CreateLoad(f64, b.CreateInBoundsGEP(f64, in_vals, i64_v));
+          auto* next_s = b.CreateFAdd(prev, dv);
+          if (check_inf) {
+            auto* inf_next =
+                b.CreateFCmpOEQ(b.CreateCall(fabs_fn, {next_s}), pos_inf);
+            auto* fin_prev =
+                b.CreateFCmpUNE(b.CreateCall(fabs_fn, {prev}), pos_inf);
+            auto* fin_dv =
+                b.CreateFCmpUNE(b.CreateCall(fabs_fn, {dv}), pos_inf);
+            auto* ovf = b.CreateAnd(inf_next, b.CreateAnd(fin_prev, fin_dv));
+            auto* set_inf = mk(".set_inf");
+            auto* after_inf = mk(".after_inf");
+            auto* br = b.CreateCondBr(ovf, set_inf, after_inf);
+            br->setMetadata(llvm::LLVMContext::MD_prof, unlikely_md);
+            b.SetInsertPoint(set_inf);
+            b.CreateStore(b.getInt8(1),
+                          b.CreateInBoundsGEP(i8, ht_inf, slot_phi));
+            b.CreateBr(after_inf);
+            b.SetInsertPoint(after_inf);
+          }
+          b.CreateStore(next_s, sum_ptr);
+          b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cnt_ptr), b.getInt64(1)),
+                        cnt_ptr);
+          auto* add_end = b.GetInsertBlock();
+          b.CreateBr(latch);
 
-    b.SetInsertPoint(latch);
-    (void)add_end;
-    auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
-    i_phi->addIncoming(i_next, latch);
-    occ_phi->addIncoming(occ_cur, latch);
-    b.CreateBr(cond_blk);
+          b.SetInsertPoint(latch);
+          (void)add_end;
+          auto* i_next = b.CreateAdd(i_phi, b.getInt32(1));
+          i_phi->addIncoming(i_next, latch);
+          occ_phi->addIncoming(occ_cur, latch);
+          b.CreateBr(cond_blk);
 
-    return std::pair<llvm::Value*, llvm::Value*>{i_phi, occ_phi};
-  };
+          return std::pair<llvm::Value*, llvm::Value*>{i_phi, occ_phi};
+        };
 
-  auto [pf_end_i, pf_end_occ] = build_stage(
-      pf_cond, entry, b.getInt32(0), init_occ, tl_cond, pf_end, true, "pf");
-  auto [tl_end_i, tl_end_occ] = build_stage(
-      tl_cond, pf_cond, pf_end_i, pf_end_occ, done_exit, count, false, "tl");
-  (void)tl_end_i;
+        auto [pf_end_i, pf_end_occ] =
+            build_stage(pf_cond, entry, b.getInt32(0), init_occ, tl_cond,
+                        pf_end, true, "pf");
+        auto [tl_end_i, tl_end_occ] =
+            build_stage(tl_cond, pf_cond, pf_end_i, pf_end_occ, done_exit,
+                        count, false, "tl");
+        (void)tl_end_i;
 
-  b.SetInsertPoint(full_exit);
-  auto* ret_full = b.CreatePHI(i32, static_cast<unsigned>(full_preds.size()));
-  auto* occ_full =
-      b.CreatePHI(i32, static_cast<unsigned>(full_occ_preds.size()));
-  for (const auto& [v, bb] : full_preds) {
-    ret_full->addIncoming(v, bb);
-  }
-  for (const auto& [v, bb] : full_occ_preds) {
-    occ_full->addIncoming(v, bb);
-  }
-  b.CreateStore(occ_full, n_occ_ptr);
-  b.CreateRet(ret_full);
+        b.SetInsertPoint(full_exit);
+        auto* ret_full =
+            b.CreatePHI(i32, static_cast<unsigned>(full_preds.size()));
+        auto* occ_full =
+            b.CreatePHI(i32, static_cast<unsigned>(full_occ_preds.size()));
+        for (const auto& [v, bb] : full_preds) {
+          ret_full->addIncoming(v, bb);
+        }
+        for (const auto& [v, bb] : full_occ_preds) {
+          occ_full->addIncoming(v, bb);
+        }
+        b.CreateStore(occ_full, n_occ_ptr);
+        b.CreateRet(ret_full);
 
-  b.SetInsertPoint(done_exit);
-  b.CreateStore(tl_end_occ, n_occ_ptr);
-  b.CreateRet(count);
+        b.SetInsertPoint(done_exit);
+        b.CreateStore(tl_end_occ, n_occ_ptr);
+        b.CreateRet(count);
 
-  auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
-                                      "radix-key-double-agg");
-  if (!jit) {
+        auto jit = OptimizeAndCompileModule(std::move(module), std::move(ctx),
+                                            "radix-key-double-agg");
+        if (!jit) {
+          return nullptr;
+        }
+        auto compiled = jit->Lookup<AggFn>(kSymbol);
+        if (compiled == nullptr) {
+          return nullptr;
+        }
+        return std::make_shared<CacheEntry>(
+            CacheEntry{.jit = std::move(jit), .fn = compiled});
+      },
+      [](const EntryPtr& p) { return p->jit ? p->jit->ChargedBytes() : 0; });
+  if (!entry_ptr) {
     return std::nullopt;
   }
-  auto symbol = jit->lookup(kSymbol);
-  if (!symbol) {
-    llvm::consumeError(symbol.takeError());
-    return std::nullopt;
-  }
-  auto compiled = symbol->toPtr<AggFn>();
-  cache[key] = CacheEntry{.jit = std::move(jit), .fn = compiled};
-  return JitRadixKeyDoubleAgg(compiled);
+  return JitRadixKeyDoubleAgg(entry_ptr->fn, std::move(entry_ptr));
 #endif
 }
 
