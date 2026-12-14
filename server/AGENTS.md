@@ -21,16 +21,24 @@ the server CMake target is not restricted to Linux.
   read-worker pool (`PostgresServerOptions`: `port 54321`, `max_connections
   1024`, `max_message 16 MiB`, configurable `idle_timeout` defaulting to `3600s`
   via `--idle-timeout SECONDS` with `0` disabling the sweep, `password` via
-  `TINYLAMB_SERVER_PASSWORD`, `allow_unauthenticated_remote` via
-  `--allow-unauthenticated-remote`, `force_recovery` for torn
-  WAL tails). Executes both **`Q` (Simple Query)** and **Extended Query
-  (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`)** with Text and
-  Binary result formats; unsupported frontend message types are rejected with
-  `0A000`. Read-only Query messages may
-  be offloaded to the shared worker pool; ordinary INSERT/UPDATE/DELETE and
-  BEGIN/COMMIT/ROLLBACK messages also use that pool, with one in-flight task
+  `TINYLAMB_SERVER_PASSWORD`, `auth_method` via `--auth-method` /
+  `TINYLAMB_AUTH_METHOD` (`cleartext` or `scram-sha-256`, defaulting to
+  `scram-sha-256` when `password` is non-empty), optional OpenSSL TLS
+  (`SSLRequest` -> `'S'` under `TINYLAMB_HAS_OPENSSL`) via
+  `--ssl-cert`/`--ssl-key` or `TINYLAMB_SSL_CERT_FILE`/`TINYLAMB_SSL_KEY_FILE`,
+  `--require-tls`, `--allow-unauthenticated-remote`, `--allow-insecure-remote`,
+  `force_recovery` for torn WAL tails). Executes both **`Q` (Simple Query)** and
+  **Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`)**
+  with Text and Binary result formats; Extended Query binds `$1..$N` parameters
+  structurally via `SqlEngine::ExecuteParameterized` (`PortalState` without
+  rewriting SQL text). Unsupported frontend message types are rejected with
+  `0A000`. Simple-Query, Extended-Query execute, and DML/BEGIN/COMMIT/ROLLBACK
+  work may be offloaded to the shared worker pool (and streamed via
+  `AppendDataRowsFromChunk`), with one in-flight task
   per session. TransactionContext ownership moves to the task and returns in
   its completion; socket lifetime and input/output buffers stay owned by epoll.
+  `ReplySocket::Cancel()` uses `O(1)` `secret_to_fd_` lookup and triggers
+  lock-free atomic `Transaction::Cancel()` (propagated via `CancelSignal()`).
   A ready reply up to 4 KiB may be sent nonblocking on the completing worker
   when no earlier output was queued. A shared lifetime mutex excludes close /
   descriptor reuse; partial sends return their suffix to epoll, and the
@@ -46,9 +54,10 @@ the server CMake target is not restricted to Linux.
   Disconnect cleanup and
   shutdown drain abort unfinished blocks on workers. The legacy
   `read_worker_threads` / `--read-workers` names configure this shared pool.
-  Sessions that created a TEMP view or SQL
-  UDF stay on the event-loop thread (the frontend registries are
-  thread-local). DoS caps: pre-auth input 10,004 B, queued output 4 MiB,
+  Sessions that created a TEMP view, TEMP table, or SQL UDF via thread-local
+  frontend registries (`RegistersTempObject`) stay inline on the event-loop
+  thread so subsequent queries see those session-local definitions. DoS caps:
+  pre-auth input 10,004 B, queued output 4 MiB,
   there is no hard 1M-row result cap; large results are governed by query memory grants. `StatusCode::kMemoryLimitExceeded`
   maps to PostgreSQL SQLSTATE `53200` (`out_of_memory`), and `kNoSpace` maps to
   `53100` (`disk_full`). An unset `read_worker_threads` uses available CPU
@@ -70,17 +79,24 @@ Simple-Query multi-statement + Extended-Query (`Parse`/`Bind`/`Describe`/
 `Execute`/`Close`/`Sync`/`Flush`) + streaming responses (Text and Binary result
 formats). Do not claim full PostgreSQL wire compatibility — unsupported
 frontend message types are rejected with `0A000`.
-Authentication: when `password` (`TINYLAMB_SERVER_PASSWORD`) is non-empty,
-startup sends `AuthenticationCleartextPassword` and requires a `PasswordMessage`
-(`'p'`) verified in constant time (consecutive failures per client IP trigger
-exponential backoff lockout; invalid credentials or lockout return FATAL `28P01`
-and close, malformed frames return FATAL `08P01` and close). When `password` is empty,
-loopback listeners accept unauthenticated connections while non-loopback
-listeners fail closed at `Listen()` unless `allow_unauthenticated_remote`
-(`--allow-unauthenticated-remote`) is set.
-`Execute`/`Prepare` on `SqlEngine` is the only DB entry; no direct storage
-calls from here. One registered exception: `--force`/`force_recovery` sets
-the process-static `RecoveryManager::SetTornTailTruncationAllowed(true)`.
+Authentication & TLS: when `password` (`TINYLAMB_SERVER_PASSWORD`) is non-empty,
+startup enforces either `AuthenticationCleartextPassword` (`cleartext`) or
+`AuthenticationSASL` (`scram-sha-256`, default when password is set and
+`--auth-method` / `TINYLAMB_AUTH_METHOD` is omitted), verified in constant time
+(consecutive failures per client IP trigger exponential backoff lockout; invalid
+credentials or lockout return FATAL `28P01` and close, malformed frames return
+FATAL `08P01` and close). When `SSLRequest` arrives and TLS credentials
+(`--ssl-cert`/`--ssl-key` or `TINYLAMB_SSL_CERT_FILE`/`TINYLAMB_SSL_KEY_FILE`)
+are configured under `TINYLAMB_HAS_OPENSSL`, startup replies `'S'` and runs
+non-blocking OpenSSL handshake/I/O (`--require-tls` rejects plaintext logins).
+When `password` is empty, loopback listeners accept unauthenticated plaintext
+connections while non-loopback listeners fail closed at `Listen()` unless
+`--allow-unauthenticated-remote` (for empty password) and `--allow-insecure-remote`
+(for missing TLS) are explicitly enabled.
+`Execute`/`Prepare`/`PrepareParameterized`/`ExecuteParameterized` on `SqlEngine`
+are the only DB entry points; no direct storage calls from here. One
+registered exception: `--force`/`force_recovery` sets the process-static
+`RecoveryManager::SetTornTailTruncationAllowed(true)`.
 The recovery/ header is included by `postgres_server.cpp`,
 `postgres_server_main.cpp`, and the CLI entry point `main.cpp` (which also
 sets the flag from its own `--force` option) — that flag cannot travel

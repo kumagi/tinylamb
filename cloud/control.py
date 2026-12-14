@@ -1,6 +1,8 @@
+import math
 import os
 import subprocess
 import tempfile
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -352,7 +354,19 @@ def collect(db, project):
             break
 
 
+def _checkpoint_timeout_seconds():
+    raw = os.environ.get("TINYLAMB_CLOUD_CHECKPOINT_TIMEOUT_SEC", "300")
+    try:
+        timeout = float(raw)
+    except ValueError as exc:
+        raise ValueError("invalid TINYLAMB_CLOUD_CHECKPOINT_TIMEOUT_SEC") from exc
+    if not math.isfinite(timeout) or not (0 < timeout <= threading.TIMEOUT_MAX):
+        raise ValueError("invalid TINYLAMB_CLOUD_CHECKPOINT_TIMEOUT_SEC")
+    return timeout
+
+
 def checkpoint(project, manifest):
+    timeout_sec = _checkpoint_timeout_seconds()
     with tempfile.TemporaryDirectory(dir=os.environ["CLOUD_WORK"]) as tmp:
         path = Path(tmp)
         store.restore(path, manifest)
@@ -360,7 +374,7 @@ def checkpoint(project, manifest):
             [Path(os.environ["CLOUD_STATE"]) / "checkpoint", "data"],
             cwd=path,
             check=True,
-            timeout=60,
+            timeout=timeout_sec,
         )
         candidate = store.upload(path, project)
     # Verify the new base opens from object storage in an empty working directory.

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "cloud/flock/flock_proto_util.hpp"
+#include "cloud/flock/flock_tls.hpp"
 #include "cloud/flock/proto/flock.grpc.pb.h"
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
@@ -42,7 +43,8 @@ struct ExchangeCounters {
 // RowBlock and typed Protobuf streaming over persistent gRPC channels.
 class FlockExchange {
  public:
-  FlockExchange(uint32_t rank, uint32_t world_size);
+  FlockExchange(uint32_t rank, uint32_t world_size,
+                FlockTlsOptions tls_options = {});
   ~FlockExchange();
   FlockExchange(const FlockExchange&) = delete;
   FlockExchange& operator=(const FlockExchange&) = delete;
@@ -155,6 +157,7 @@ class FlockExchange {
 
   uint32_t rank_;
   uint32_t world_size_;
+  FlockTlsOptions tls_options_;
   std::vector<std::unique_ptr<proto::FlockNode::Stub>> stubs_;
   std::mutex boxes_mu_;
   bool shutting_down_{false};

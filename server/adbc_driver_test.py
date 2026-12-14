@@ -73,10 +73,25 @@ FROM UNNEST(GENERATE_ARRAY(1, 2300)) AS id;
 
                 try:
                     cursor.execute("DELETE FROM sample")
-                except dbapi.NotSupportedError:
-                    pass
+                except dbapi.NotSupportedError as exc:
+                    assert getattr(exc, "sqlstate", None) == "0A000", getattr(
+                        exc, "sqlstate", None
+                    )
                 else:
                     raise AssertionError("The read-only driver accepted DELETE")
+
+                cursor.execute(
+                    "SELECT NUMERIC '12.34' AS dec_v, "
+                    "ARRAY[1, 2] AS arr_v, "
+                    "STRUCT(1 AS a, 'x' AS b) AS struct_v"
+                )
+                assert cursor.fetch_arrow_table().to_pylist() == [
+                    {
+                        "dec_v": "12.34",
+                        "arr_v": "ARRAY<INT64>[1, 2]",
+                        "struct_v": '{"a":1,"b":"x"}',
+                    }
+                ]
 
                 cursor.execute("SELECT COUNT(*) AS count FROM sample")
                 assert cursor.fetch_arrow_table().to_pylist() == [{"count": 2300}]

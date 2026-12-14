@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "cloud/flock/flock_exchange.hpp"
+#include "cloud/flock/flock_tls.hpp"
 #include "cloud/flock/proto/flock.grpc.pb.h"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
@@ -25,6 +26,13 @@ namespace tinylamb::flock {
 class FlockNodeService final : public proto::FlockNode::Service {
  public:
   FlockNodeService() = default;
+  explicit FlockNodeService(FlockTlsOptions tls_options)
+      : tls_options_(std::move(tls_options)) {}
+
+  void SetTlsOptions(FlockTlsOptions tls_options) {
+    std::scoped_lock lk(state_mu_);
+    tls_options_ = std::move(tls_options);
+  }
 
   void SetShutdownCallback(std::function<void()> cb) {
     std::scoped_lock lk(state_mu_);
@@ -94,6 +102,7 @@ class FlockNodeService final : public proto::FlockNode::Service {
   std::mutex state_mu_;
   uint32_t rank_{0};
   uint32_t world_size_{1};
+  FlockTlsOptions tls_options_;
   std::shared_ptr<Database> db_;
   std::shared_ptr<FlockExchange> exchange_;
   std::function<void()> shutdown_cb_;
@@ -104,6 +113,7 @@ class FlockNodeService final : public proto::FlockNode::Service {
 class FlockNodeServer {
  public:
   FlockNodeServer();
+  explicit FlockNodeServer(FlockTlsOptions tls_options);
   FlockNodeServer(const FlockNodeServer&) = delete;
   FlockNodeServer& operator=(const FlockNodeServer&) = delete;
   FlockNodeServer(FlockNodeServer&&) = delete;
@@ -117,14 +127,19 @@ class FlockNodeServer {
   void Stop();
 
   [[nodiscard]] std::string Address() const { return bound_addr_; }
+  [[nodiscard]] const std::string& LastError() const noexcept {
+    return last_error_;
+  }
 
  private:
   struct ShutdownWorker;
   void RequestShutdown();
 
+  FlockTlsOptions tls_options_;
   std::unique_ptr<FlockNodeService> service_;
   std::unique_ptr<grpc::Server> server_;
   std::string bound_addr_;
+  std::string last_error_;
   std::atomic<bool> stopped_{false};
   std::mutex shutdown_mu_;
   std::condition_variable shutdown_cv_;

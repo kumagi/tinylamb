@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cloud/flock/flock_planner.hpp"
+#include "cloud/flock/flock_tls.hpp"
 #include "cloud/flock/proto/flock.grpc.pb.h"
 #include "common/status_or.hpp"
 #include "type/row.hpp"
@@ -27,7 +28,8 @@ struct QueryResult {
 // concurrently across all ranks, and verifies shuffle conservation.
 class FlockCoordinator {
  public:
-  explicit FlockCoordinator(std::vector<std::string> endpoints);
+  explicit FlockCoordinator(std::vector<std::string> endpoints,
+                            FlockTlsOptions tls_options = {});
 
   // Load or build sharded databases on all ranks and establish the peer mesh.
   Status PrepareCluster(
@@ -68,6 +70,8 @@ class FlockCoordinator {
   Status ConnectTopology();
 
   std::vector<std::string> endpoints_;
+  FlockTlsOptions tls_options_;
+  Status init_status_{Status::kSuccess};
   std::vector<std::unique_ptr<proto::FlockNode::Stub>> stubs_;
   FlockPlanner::TableMap tables_;
   std::atomic<uint64_t> next_attempt_{1};

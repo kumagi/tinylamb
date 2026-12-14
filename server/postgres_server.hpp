@@ -19,6 +19,11 @@ class QueryResult;
 
 Status DrainCommandResult(QueryResult& result, int64_t* affected_rows);
 
+enum class PostgresAuthMethod {
+  kCleartext,
+  kScramSha256,
+};
+
 struct PostgresServerOptions {
   std::string listen_address{"127.0.0.1"};
   uint16_t port{54321};
@@ -63,11 +68,20 @@ struct PostgresServerOptions {
   // defaulting to 5 seconds per docs/lock_timeout.md).
   std::optional<std::chrono::milliseconds> write_intent_wait_limit{};
   // Optional shared password enforced via PostgreSQL v3
-  // AuthenticationCleartextPassword. When empty, loopback listeners accept
-  // connections without a password; non-loopback listeners fail closed unless
-  // password is set or allow_unauthenticated_remote is true.
+  // AuthenticationCleartextPassword or SCRAM-SHA-256 (`auth_method`). When
+  // empty, loopback listeners accept connections without a password;
+  // non-loopback listeners fail closed unless password is set (or
+  // allow_unauthenticated_remote is true) AND TLS cert/key are configured (or
+  // allow_insecure_remote is true).
   std::string password{};
+  PostgresAuthMethod auth_method{PostgresAuthMethod::kCleartext};
   bool allow_unauthenticated_remote{false};
+  // Optional PEM certificate chain and private key paths for OpenSSL TLS
+  // (`SSLRequest` -> `'S'`, when built with `TINYLAMB_HAS_OPENSSL`).
+  std::string tls_cert_path{};
+  std::string tls_key_path{};
+  bool allow_insecure_remote{false};
+  bool require_tls{false};
 };
 
 // Upper bound on the shared read/DML worker pool regardless of the requested

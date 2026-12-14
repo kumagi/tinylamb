@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "cloud/flock/catalog_worker.hpp"
+#include "common/container_util.hpp"
 #include "common/unwind_guard.hpp"
 #include "type/row_block_codec.hpp"
 
@@ -46,8 +47,11 @@ Status EncodeRowBatches(const std::vector<Row>& rows,
 }
 }  // namespace
 
-FlockExchange::FlockExchange(uint32_t rank, uint32_t world_size)
-    : rank_(rank), world_size_(world_size) {}
+FlockExchange::FlockExchange(uint32_t rank, uint32_t world_size,
+                             FlockTlsOptions tls_options)
+    : rank_(rank),
+      world_size_(world_size),
+      tls_options_(std::move(tls_options)) {}
 
 FlockExchange::~FlockExchange() { Shutdown(); }
 
@@ -55,19 +59,22 @@ Status FlockExchange::SetTopology(const std::vector<std::string>& endpoints) {
   if (endpoints.size() != world_size_) {
     return StatusError(StatusCode::kInvalidArgument, "topology size mismatch");
   }
-  stubs_.clear();
-  stubs_.resize(world_size_);
-  grpc::ChannelArguments args;
-  args.SetMaxReceiveMessageSize(kMaxGrpcMessageBytes);
-  args.SetMaxSendMessageSize(kMaxGrpcMessageBytes);
+  std::vector<std::unique_ptr<proto::FlockNode::Stub>> next_stubs(world_size_);
+  grpc::ChannelArguments base_args;
+  base_args.SetMaxReceiveMessageSize(kMaxGrpcMessageBytes);
+  base_args.SetMaxSendMessageSize(kMaxGrpcMessageBytes);
   for (uint32_t i = 0; i < world_size_; ++i) {
     if (i == rank_) {
       continue;
     }
-    auto channel = grpc::CreateCustomChannel(
-        endpoints[i], grpc::InsecureChannelCredentials(), args);
-    stubs_[i] = proto::FlockNode::NewStub(channel);
+    grpc::ChannelArguments peer_args = base_args;
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<grpc::ChannelCredentials>, creds,
+        BuildFlockChannelCredentials(endpoints[i], tls_options_, &peer_args));
+    auto channel = grpc::CreateCustomChannel(endpoints[i], creds, peer_args);
+    next_stubs[i] = proto::FlockNode::NewStub(channel);
   }
+  stubs_ = std::move(next_stubs);
   return Status::kSuccess;
 }
 
@@ -180,9 +187,9 @@ Status FlockExchange::PopBoxPacket(ChannelBox* box, uint32_t expected_peers,
       return StatusError(StatusCode::kRuntimeError, box->error);
     }
     if (box->failed) {
-      return StatusError(StatusCode::kRuntimeError, box->error.empty()
-                                                        ? "peer exchange failed"
-                                                        : box->error);
+      return StatusError(
+          InferStatusCodeFromMessage(box->error, StatusCode::kRuntimeError),
+          box->error.empty() ? "peer exchange failed" : box->error);
     }
     if (box->queue.empty()) {
       if (box->ended_peers >= expected_peers) {
@@ -495,9 +502,6 @@ StatusOr<ExchangeCounters> FlockExchange::ScatterBlocksByKey(
       uint64_t sent_rows{0};
     };
     std::vector<Buf> bufs(world_size_);
-    for (auto& b : bufs) {
-      b.rows.reserve(kMaxBlockRows);
-    }
     auto flush_dest = [&](uint32_t dest) -> Status {
       auto& b = bufs[dest];
       if (b.rows.empty()) {
@@ -505,20 +509,11 @@ StatusOr<ExchangeCounters> FlockExchange::ScatterBlocksByKey(
       }
       const auto n = static_cast<uint32_t>(b.rows.size());
       counters.mapped_rows += n;
-      if (dest == rank_) {
-        counters.local_rows += n;
-        counters.received_rows += n;
-        std::scoped_lock lk(sink_mu);
-        for (auto& r : b.rows) {
-          RETURN_IF_FAIL(on_row(std::move(r)));
-        }
-      } else {
-        std::string block;
-        RETURN_IF_FAIL(EncodeRowBlock(b.rows, &block));
-        counters.cross_rows += n;
-        b.sent_rows += n;
-        RETURN_IF_FAIL(senders[dest]->SendBlock(dest, block, n));
-      }
+      std::string block;
+      RETURN_IF_FAIL(EncodeRowBlock(b.rows, &block));
+      counters.cross_rows += n;
+      b.sent_rows += n;
+      RETURN_IF_FAIL(senders[dest]->SendBlock(dest, block, n));
       b.rows.clear();
       b.bytes = 0;
       return Status::kSuccess;
@@ -536,13 +531,17 @@ StatusOr<ExchangeCounters> FlockExchange::ScatterBlocksByKey(
       }
       ASSIGN_OR_RETURN(size_t, owner, GroupOwner(row[key_col], world_size_));
       const auto dest = static_cast<uint32_t>(owner);
-      auto& b = bufs[dest];
       if (dest == rank_) {
-        b.rows.push_back(std::move(row));
-        if (b.rows.size() >= kMaxBlockRows) {
-          RETURN_IF_FAIL(flush_dest(dest));
-        }
+        counters.mapped_rows += 1;
+        counters.local_rows += 1;
+        counters.received_rows += 1;
+        std::scoped_lock lk(sink_mu);
+        RETURN_IF_FAIL(on_row(std::move(row)));
       } else {
+        auto& b = bufs[dest];
+        if (b.rows.capacity() == 0) {
+          b.rows.reserve(kMaxBlockRows);
+        }
         b.bytes += EstimateRowMemoryBytes(row);
         b.rows.push_back(std::move(row));
         if (b.bytes >= kMaxBlockBytes || b.rows.size() >= kMaxBlockRows) {
@@ -691,7 +690,9 @@ StatusOr<ExchangeCounters> FlockExchange::BroadcastBlocks(
 StatusOr<std::vector<Row>> FlockExchange::BroadcastRows(
     uint64_t attempt, const std::string& channel,
     const std::vector<Row>& local_rows, ExchangeCounters* counters) {
-  std::vector<Row> all = local_rows;
+  std::vector<Row> all;
+  all.reserve(local_rows.size() * world_size_);
+  all.insert(all.end(), local_rows.begin(), local_rows.end());
   const uint64_t n = local_rows.size();
   if (counters != nullptr) {
     counters->mapped_rows += n * world_size_;
@@ -702,15 +703,15 @@ StatusOr<std::vector<Row>> FlockExchange::BroadcastRows(
   if (world_size_ == 1) {
     return all;
   }
-  std::vector<Row> remote_rows;
   uint64_t remote_bytes = 0;
   uint64_t sent_bytes = 0;
 
   auto on_packet = [&](proto::ExchangePacket&& pkt) -> Status {
     if (pkt.has_row_batch()) {
       remote_bytes += static_cast<uint64_t>(pkt.row_batch().ByteSizeLong());
+      ReserveGeometric(all, static_cast<size_t>(pkt.row_batch().rows_size()));
       for (const auto& r : pkt.row_batch().rows()) {
-        remote_rows.push_back(ProtoToRow(r));
+        all.push_back(ProtoToRow(r));
       }
     }
     return Status::kSuccess;
@@ -738,12 +739,9 @@ StatusOr<std::vector<Row>> FlockExchange::BroadcastRows(
   RETURN_IF_FAIL(
       RunWithReceiver(attempt, channel, world_size_ - 1, on_packet, send_fn));
   if (counters != nullptr) {
-    counters->received_rows += remote_rows.size();
+    counters->received_rows += all.size() - n;
     counters->peer_bytes_sent += sent_bytes;
     counters->peer_bytes_received += remote_bytes;
-  }
-  for (auto& r : remote_rows) {
-    all.push_back(std::move(r));
   }
   return all;
 }
@@ -775,6 +773,7 @@ StatusOr<std::vector<Row>> FlockExchange::GatherRows(
       }
       if (pkt.has_row_batch()) {
         remote_bytes += static_cast<uint64_t>(pkt.row_batch().ByteSizeLong());
+        ReserveGeometric(all, static_cast<size_t>(pkt.row_batch().rows_size()));
         for (const auto& r : pkt.row_batch().rows()) {
           all.push_back(ProtoToRow(r));
         }

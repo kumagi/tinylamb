@@ -24,6 +24,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "protocol.hpp"
@@ -186,8 +188,8 @@ class Coordinator {
   // worker clears its 5-second pre-auth deadline and keeps the slot alive via
   // TCP keepalive until the first real compile job arrives.
   [[nodiscard]] int ConnectAndAuthWarmup() const {
-    int fd = ConnectRemote();
-    if (fd < 0) {
+    distcomp::ScopedFd fd(ConnectRemote());
+    if (fd.fd < 0) {
       return -1;
     }
     std::string ping;
@@ -196,9 +198,8 @@ class Coordinator {
     std::string ack;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    if (!distcomp::SendFrame(fd, ping) ||
-        !distcomp::RecvFrame(fd, ack, deadline, &g_stop_requested)) {
-      ::close(fd);
+    if (!distcomp::SendFrame(fd.fd, ping) ||
+        !distcomp::RecvFrame(fd.fd, ack, deadline, &g_stop_requested)) {
       return -1;
     }
     const auto* p = reinterpret_cast<const uint8_t*>(ack.data());
@@ -206,10 +207,9 @@ class Coordinator {
     uint32_t magic = 0;
     if (!distcomp::ReadU32(p, end, magic) ||
         magic != distcomp::kProtocolAuthPing || p != end) {
-      ::close(fd);
       return -1;
     }
-    return fd;
+    return fd.Release();
   }
 
   void WarmupConnections() {
@@ -327,48 +327,45 @@ class Coordinator {
   }
 
   [[nodiscard]] int ConnectRemote() const {
-    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) {
+    distcomp::ScopedFd fd(
+        ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (fd.fd < 0) {
       return -1;
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(remote_port_);
     if (::inet_pton(AF_INET, remote_ip_.c_str(), &addr.sin_addr) != 1) {
-      ::close(fd);
       return -1;
     }
-    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    int rc = ::connect(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     if (rc != 0) {
       if (errno != EINPROGRESS) {
-        ::close(fd);
         return -1;
       }
       pollfd pfd{};
-      pfd.fd = fd;
+      pfd.fd = fd.fd;
       pfd.events = POLLOUT;
       int prc = 0;
       do {
         prc = ::poll(&pfd, 1, 3000);
       } while (prc < 0 && errno == EINTR);
       if (prc <= 0) {
-        ::close(fd);
         return -1;
       }
       int so_err = 0;
       socklen_t so_len = sizeof(so_err);
-      if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 ||
+      if (::getsockopt(fd.fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 ||
           so_err != 0) {
-        ::close(fd);
         return -1;
       }
     }
-    int flags = ::fcntl(fd, F_GETFL, 0);
+    int flags = ::fcntl(fd.fd, F_GETFL, 0);
     if (flags >= 0) {
-      ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+      ::fcntl(fd.fd, F_SETFL, flags & ~O_NONBLOCK);
     }
-    distcomp::TuneTcpSocket(fd);
-    return fd;
+    distcomp::TuneTcpSocket(fd.fd);
+    return fd.Release();
   }
 
  private:
@@ -397,7 +394,7 @@ class Coordinator {
     const uint64_t t = static_cast<uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
     const auto pid = static_cast<uint64_t>(::getpid());
-    r ^= (t * 0x9E3779B97F4A7C15ULL) ^ (pid << 16);
+    r ^= tinylamb::SplitMix64(t ^ (pid << 16));
     return r == 0 ? 1 : r;
   }
 
@@ -448,17 +445,17 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
   std::string tmpl = path + ".tmp.XXXXXX";
   std::vector<char> name(tmpl.begin(), tmpl.end());
   name.push_back('\0');
-  int fd = ::mkstemp(name.data());
-  if (fd < 0) {
+  distcomp::ScopedFd fd(::mkstemp(name.data()));
+  if (fd.fd < 0) {
     return false;
   }
   const std::string tmp(name.data());
   bool ok =
-      bytes.empty() || distcomp::WriteAllFd(fd, bytes.data(), bytes.size());
-  if (ok && ::fdatasync(fd) != 0) {
+      bytes.empty() || distcomp::WriteAllFd(fd.fd, bytes.data(), bytes.size());
+  if (ok && ::fdatasync(fd.fd) != 0) {
     ok = false;
   }
-  if (::close(fd) != 0) {
+  if (::close(fd.Release()) != 0) {
     ok = false;
   }
   if (!ok) {
@@ -474,10 +471,10 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
   // after a successful rename.
   const fs::path parent = fs::path(path).parent_path();
   const std::string dir_str = parent.empty() ? "." : parent.string();
-  int dir_fd = ::open(dir_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd >= 0) {
-    (void)::fsync(dir_fd);
-    ::close(dir_fd);
+  distcomp::ScopedFd dir_fd(
+      ::open(dir_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (dir_fd.fd >= 0) {
+    (void)::fsync(dir_fd.fd);
   }
   return true;
 }
@@ -542,11 +539,11 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
   return has_c && !o_path.empty();
 }
 
-void HandleLocalClient(Coordinator& coord, int ufd) {
+void HandleLocalClient(Coordinator& coord, distcomp::ScopedFd client_fd) {
+  const int ufd = client_fd.fd;
   const int64_t t_recv_us = NowUs();
   std::string req;
   if (!distcomp::RecvFrame(ufd, req, std::nullopt, &g_stop_requested)) {
-    ::close(ufd);
     return;
   }
   const auto* p = reinterpret_cast<const uint8_t*>(req.data());
@@ -554,20 +551,17 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   std::string cwd;
   uint32_t argc = 0;
   if (!distcomp::ReadStr(p, end, cwd) || !distcomp::ReadU32(p, end, argc)) {
-    ::close(ufd);
     return;
   }
   // The local client supplies argc; cap it before allocating so a corrupt or
   // hostile frame cannot force a GiB-sized allocation.
   constexpr uint32_t kMaxArgv = 100000;
   if (argc > kMaxArgv) {
-    ::close(ufd);
     return;
   }
   std::vector<std::string> argv(argc);
   for (uint32_t i = 0; i < argc; ++i) {
     if (!distcomp::ReadStr(p, end, argv[i])) {
-      ::close(ufd);
       return;
     }
   }
@@ -616,13 +610,11 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     distcomp::SendFrame(ufd, resp);
     wait_client_close();
     trace("plain", "local", -1, t_recv_us, NowUs(), 0, 0, o_path, nullptr);
-    ::close(ufd);
     return;
   }
 
   std::optional<Coordinator::SlotAssign> maybe_slot = coord.AcquireSlot(ufd);
   if (!maybe_slot.has_value()) {
-    ::close(ufd);
     return;
   }
   Coordinator::SlotAssign slot = *maybe_slot;
@@ -667,7 +659,6 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   if (slot.local) {
     if (!IsClientAlive(ufd)) {
       slot_guard.Release();
-      ::close(ufd);
       return;
     }
     std::string resp;
@@ -679,12 +670,10 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     slot_guard.Release();
     trace("compile", "local", slot.idx, t_acq_us, t_end_us, 0, 0, o_path,
           nullptr);
-    ::close(ufd);
     return;
   }
   if (!IsClientAlive(ufd)) {
     slot_guard.Release(slot_guard.remote_fd);
-    ::close(ufd);
     return;
   }
 
@@ -774,19 +763,16 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     distcomp::AppendStr(resp, "");
     distcomp::AppendStr(resp, msg);
     distcomp::SendFrame(ufd, resp);
-    ::close(ufd);
   };
 
   auto fallback_local = [&](const char* note, int exit_code_trace,
                             int64_t o_bytes_trace, const std::string& out_tr) {
     if (!IsClientAlive(ufd)) {
-      ::close(ufd);
       return;
     }
     int lidx = coord.AcquireLocalSlot(ufd);
     if (lidx < 0) {
       if (!IsClientAlive(ufd)) {
-        ::close(ufd);
         return;
       }
       const int64_t t_now = NowUs();
@@ -805,7 +791,6 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     coord.ReleaseLocal(lidx);
     trace("compile", "local", lidx, t_local_acq, t_local_end, exit_code_trace,
           o_bytes_trace, out_tr, note);
-    ::close(ufd);
   };
 
   if (!remote_ok) {
@@ -869,7 +854,6 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     }
   }
   if (client_dead) {
-    ::close(ufd);
     return;
   }
   if (superseded) {
@@ -894,7 +878,6 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   distcomp::AppendStr(resp, out_str);
   distcomp::AppendStr(resp, err_str);
   distcomp::SendFrame(ufd, resp);
-  ::close(ufd);
 }
 
 }  // namespace
@@ -993,22 +976,20 @@ int main(int argc, char** argv) {
 
   // Never unlink a caller-selected socket path: it may belong to a live
   // coordinator or be a regular file. Let bind report EADDRINUSE instead.
-  int srv = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (srv < 0) {
+  distcomp::ScopedFd srv(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (srv.fd < 0) {
     std::perror("socket");
     CloseTrace();
     return 1;
   }
-  if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+  if (::bind(srv.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     std::perror("bind");
-    ::close(srv);
     CloseTrace();
     return 1;
   }
   (void)::chmod(sock_path.c_str(), 0600);
-  if (::listen(srv, 256) != 0) {
+  if (::listen(srv.fd, 256) != 0) {
     std::perror("listen");
-    ::close(srv);
     CloseTrace();
     return 1;
   }
@@ -1051,8 +1032,8 @@ int main(int argc, char** argv) {
 
   int exit_code = 0;
   while (!g_stop_requested.load(std::memory_order_acquire)) {
-    int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
-    if (cfd < 0) {
+    distcomp::ScopedFd cfd(::accept4(srv.fd, nullptr, nullptr, SOCK_CLOEXEC));
+    if (cfd.fd < 0) {
       const int err = errno;
       if (err == EINTR) {
         if (g_stop_requested.load(std::memory_order_acquire)) {
@@ -1079,28 +1060,22 @@ int main(int argc, char** argv) {
     }
     struct ucred cred{};
     socklen_t cred_len = sizeof(cred);
-    if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+    if (::getsockopt(cfd.fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
         cred.uid != ::geteuid()) {
       std::cerr << "distcomp_coord: rejecting unauthorized UNIX peer uid="
                 << cred.uid << "\n";
-      ::close(cfd);
       continue;
     }
     reap_finished();
     try {
-      if (client_threads.size() == client_threads.capacity()) {
-        client_threads.reserve(
-            std::max<size_t>(16, client_threads.capacity() * 2));
-      }
+      tinylamb::ReserveGeometric(client_threads, 1);
       auto done = std::make_shared<std::atomic<bool>>(false);
-      std::thread worker([&coord, cfd, done] {
+      std::thread worker([&coord, fd = std::move(cfd), done]() mutable {
         try {
-          HandleLocalClient(coord, cfd);
+          HandleLocalClient(coord, std::move(fd));
         } catch (const std::exception& error) {
           std::cerr << "distcomp_coord: client error: " << error.what() << "\n";
-          ::close(cfd);
         } catch (...) {
-          ::close(cfd);
         }
         done->store(true, std::memory_order_release);
       });
@@ -1109,10 +1084,9 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
       std::cerr << "distcomp_coord: failed to spawn client thread: "
                 << error.what() << "\n";
-      ::close(cfd);
     }
   }
-  ::close(srv);
+  srv.Reset();
   // HandleLocalClient keeps a reference to coord and may still emit trace
   // events. Join every accepted request before either object leaves scope.
   for (ClientThread& entry : client_threads) {

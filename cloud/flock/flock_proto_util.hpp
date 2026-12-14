@@ -14,6 +14,7 @@
 #include "cloud/flock/catalog_worker.hpp"
 #include "cloud/flock/proto/flock.pb.h"
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "type/row.hpp"
@@ -172,17 +173,9 @@ class FlockDomainFilter {
 
  private:
   static std::pair<uint64_t, uint64_t> HashPair(int64_t key) {
-    auto x = static_cast<uint64_t>(key);
-    // SplitMix64 two independent rounds.
-    uint64_t z1 = x + 0x9e3779b97f4a7c15ULL;
-    z1 = (z1 ^ (z1 >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z1 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebULL;
-    z1 = z1 ^ (z1 >> 31);
-
-    uint64_t z2 = z1 + 0x9e3779b97f4a7c15ULL;
-    z2 = (z2 ^ (z2 >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z2 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111ebULL;
-    z2 = z2 ^ (z2 >> 31);
+    const auto x = static_cast<uint64_t>(key);
+    const uint64_t z1 = SplitMix64(x);
+    const uint64_t z2 = SplitMix64(z1);
     return {z1, z2};
   }
 
@@ -273,6 +266,24 @@ inline StatusOr<Schema> BuildExchangeSchema(
   }
   RETURN_IF_FAIL(ctx.PreCommit());
   return Schema("tlflock_exchange", std::move(cols));
+}
+
+inline StatusCode InferStatusCodeFromMessage(std::string_view message,
+                                             StatusCode fallback) noexcept {
+  for (uint8_t i = 0; i < static_cast<uint8_t>(StatusCode::kStatusCodeCount);
+       ++i) {
+    const auto code = static_cast<StatusCode>(i);
+    if (code == StatusCode::kSuccess || code == StatusCode::kUnknown) {
+      continue;
+    }
+    const std::string_view name = ToString(code);
+    if (message == name ||
+        (message.size() > name.size() + 1 && message.starts_with(name) &&
+         message[name.size()] == ':')) {
+      return code;
+    }
+  }
+  return fallback;
 }
 
 }  // namespace tinylamb::flock

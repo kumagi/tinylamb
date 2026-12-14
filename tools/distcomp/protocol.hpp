@@ -19,9 +19,32 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace distcomp {
+
+struct ScopedFd {
+  int fd = -1;
+  explicit ScopedFd(int f = -1) noexcept : fd(f) {}
+  ~ScopedFd() { Reset(); }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&& other) noexcept : fd(other.Release()) {}
+  ScopedFd& operator=(ScopedFd&& other) noexcept {
+    if (this != &other) {
+      Reset(other.Release());
+    }
+    return *this;
+  }
+  void Reset(int f = -1) noexcept {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+    fd = f;
+  }
+  [[nodiscard]] int Release() noexcept { return std::exchange(fd, -1); }
+};
 
 inline bool WriteAll(int fd, const void* data, size_t len) {
   const auto* p = static_cast<const uint8_t*>(data);
@@ -215,6 +238,10 @@ inline bool SecretEquals(const std::string& a, const std::string& b) {
 }
 
 inline constexpr uint32_t kMaxFrameBytes = 256U * 1024 * 1024;  // 256 MiB
+// Pre-auth connections must never announce huge payloads before proving
+// identity; legitimate initial auth pings or reconnect compile requests fit
+// within 1 MiB.
+inline constexpr uint32_t kMaxPreAuthFrameBytes = 1024U * 1024;  // 1 MiB
 
 inline bool SendFrame(int fd, const std::string& payload,
                       bool is_socket = true) {
@@ -233,13 +260,14 @@ inline bool SendFrame(int fd, const std::string& payload,
 inline bool RecvFrame(int fd, std::string& payload,
                       std::optional<std::chrono::steady_clock::time_point>
                           deadline = std::nullopt,
-                      const std::atomic<bool>* stop_requested = nullptr) {
+                      const std::atomic<bool>* stop_requested = nullptr,
+                      uint32_t max_frame_bytes = kMaxFrameBytes) {
   uint32_t net_len = 0;
   if (!ReadExact(fd, &net_len, sizeof(net_len), deadline, stop_requested)) {
     return false;
   }
   uint32_t len = ntohl(net_len);
-  if (len > kMaxFrameBytes) {
+  if (len > max_frame_bytes) {
     return false;
   }
   // Read the payload incrementally: resizing to the announced length up

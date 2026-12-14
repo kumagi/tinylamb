@@ -4,9 +4,11 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cloud/flock/flock_coordinator.hpp"
+#include "cloud/flock/flock_tls.hpp"
 #include "type/date.hpp"
 
 namespace {
@@ -36,6 +38,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> sqls;
     std::string mode = "catalog";
     tinylamb::flock::PlannerOptions options;
+    tinylamb::flock::FlockTlsOptions tls;
 
     for (int i = 1; i < argc; ++i) {
       std::string arg = argv[i];
@@ -91,6 +94,18 @@ int main(int argc, char** argv) {
                     << " (expected non-negative integer bytes)\n";
           return 2;
         }
+      } else if (arg == "--tls-ca" && i + 1 < argc) {
+        tls.ca_cert_path = argv[++i];
+      } else if (arg == "--tls-cert" && i + 1 < argc) {
+        tls.cert_path = argv[++i];
+      } else if (arg == "--tls-key" && i + 1 < argc) {
+        tls.key_path = argv[++i];
+      } else if (arg == "--tls-server-name" && i + 1 < argc) {
+        tls.server_name_override = argv[++i];
+      } else if (arg == "--tls-require-client-auth") {
+        tls.require_client_auth = true;
+      } else if (arg == "--allow-insecure") {
+        tls.allow_insecure = true;
       } else if (arg == "--help" || arg == "-h") {
         std::cerr << "usage: tinylamb_flock_coord --endpoints H1:P1,H2:P2 "
                      "(--source-db PREFIX --shards t1,t2 | --attach-dbs P1,P2) "
@@ -98,6 +113,9 @@ int main(int argc, char** argv) {
                      "[--group-shuffle|--count-threshold] "
                      "[--transfer-mode off|forward|both] "
                      "[--broadcast-budget BYTES] "
+                     "[--tls-ca PATH] [--tls-cert PATH] [--tls-key PATH] "
+                     "[--tls-require-client-auth] [--tls-server-name HOST] "
+                     "[--allow-insecure] "
                      "--sql 'SELECT ...'\n";
         return 0;
       } else {
@@ -113,7 +131,7 @@ int main(int argc, char** argv) {
       return 2;
     }
 
-    tinylamb::flock::FlockCoordinator coord(endpoints);
+    tinylamb::flock::FlockCoordinator coord(endpoints, std::move(tls));
     tinylamb::Status init_status =
         !attach_dbs.empty()
             ? coord.AttachDatabases(attach_dbs)

@@ -4,16 +4,18 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
-#include <map>
+#include <limits>
 #include <optional>
 #include <thread>
-#include <unordered_map>
 
 #include "cloud/flock/catalog_worker.hpp"
 #include "cloud/flock/flock_planner.hpp"
 #include "cloud/flock/flock_proto_util.hpp"
+#include "cloud/flock/flock_tls.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/log_message.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
 #include "query/sql_engine.hpp"
 
@@ -54,18 +56,73 @@ Status RequireColumns(const Row& row, size_t count) {
   return Status::kSuccess;
 }
 
-std::string ValueKeyString(const Value& v) {
-  if (v.IsNull()) {
-    return "N:";
+struct MemoryChargeTracker {
+  QueryMemoryCharge charge;
+  size_t overhead_charged{0};
+
+  Status ChargePayload(size_t bytes) {
+    if (bytes > 0 && !charge.TryAdd(bytes)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "flock query buffer exceeded QueryMemoryBudget");
+    }
+    return Status::kSuccess;
   }
-  if (v.type == ValueType::kInt64) {
-    return "I:" + std::to_string(v.AsInt64());
+
+  Status SyncOverhead(size_t current_overhead_bytes) {
+    if (current_overhead_bytes > overhead_charged) {
+      const size_t delta = current_overhead_bytes - overhead_charged;
+      if (!charge.TryAdd(delta)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "flock query hash table exceeded QueryMemoryBudget");
+      }
+      overhead_charged = current_overhead_bytes;
+    } else if (current_overhead_bytes < overhead_charged) {
+      charge.Release(overhead_charged - current_overhead_bytes);
+      overhead_charged = current_overhead_bytes;
+    }
+    return Status::kSuccess;
   }
-  if (v.type == ValueType::kVarChar) {
-    return "S:" + std::string(v.AsStringView());
+};
+
+struct FlockBuildHashTable {
+  struct Bucket {
+    int32_t head{-1};
+    int32_t tail{-1};
+    int64_t count{0};
+  };
+
+  FlatHashMap<Value, Bucket> buckets;
+  std::vector<Row> rows;
+  std::vector<int32_t> next;
+  MemoryChargeTracker memory;
+
+  Status Insert(Row&& row) {
+    if (rows.size() >=
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "flock hash join build side exceeded row limit");
+    }
+    const size_t row_bytes = EstimateRowBytesFast(row);
+    auto it = buckets.find(row[0]);
+    const size_t key_bytes =
+        it == buckets.end() ? EstimateValueBytes(row[0]) : 0;
+    RETURN_IF_FAIL(memory.ChargePayload(row_bytes + key_bytes));
+
+    const auto idx = static_cast<int32_t>(rows.size());
+    next.push_back(-1);
+    if (it == buckets.end()) {
+      buckets.emplace(row[0], Bucket{idx, idx, 1});
+    } else {
+      next[static_cast<size_t>(it->second.tail)] = idx;
+      it->second.tail = idx;
+      it->second.count++;
+    }
+    rows.push_back(std::move(row));
+    return memory.SyncOverhead(buckets.MemoryBytes() +
+                               rows.capacity() * sizeof(Row) +
+                               next.capacity() * sizeof(int32_t));
   }
-  return "O:" + std::to_string(static_cast<int>(v.type)) + ":" + v.AsString();
-}
+};
 
 }  // namespace
 
@@ -86,9 +143,11 @@ grpc::Status FlockNodeService::LoadDatabase(
   const Status status = [&]() -> Status {
     const uint32_t rank = request->rank();
     const uint32_t world_size = std::max<uint32_t>(1, request->world_size());
+    FlockTlsOptions tls_options;
     {
       std::scoped_lock lk(state_mu_);
       prev_exchange = std::move(exchange_);
+      tls_options = tls_options_;
       db_.reset();
     }
     if (prev_exchange) {
@@ -110,7 +169,8 @@ grpc::Status FlockNodeService::LoadDatabase(
     ASSIGN_OR_RETURN(std::unique_ptr<Database>, opened,
                      Database::Create(request->db_prefix()));
     std::shared_ptr<Database> shared_db(std::move(opened));
-    auto shared_exchange = std::make_shared<FlockExchange>(rank, world_size);
+    auto shared_exchange = std::make_shared<FlockExchange>(
+        rank, world_size, std::move(tls_options));
 
     ASSIGN_OR_RETURN(std::vector<proto::TableMeta>, metas,
                      InspectDatabaseMeta(*shared_db));
@@ -383,18 +443,21 @@ Status FlockNodeService::ExecuteCountThresholdTopK(
   ASSIGN_OR_RETURN(QueryResult, result, engine.Execute(ctx, plan.map_sql()));
   struct Entry {
     Value key;
-    std::string key_id;
     int64_t count;
   };
+  MemoryChargeTracker topk_mem;
   std::vector<Entry> local_entries;
-  std::unordered_map<std::string, int64_t> local_map;
+  FlatHashMap<Value, int64_t> local_map;
   Row row;
   while (result.Next(&row)) {
     RETURN_IF_FAIL(RequireColumns(row, 2));
     const int64_t cnt = row[1].AsInt64();
-    std::string kid = ValueKeyString(row[0]);
-    local_map[kid] = cnt;
-    local_entries.push_back({row[0], std::move(kid), cnt});
+    RETURN_IF_FAIL(topk_mem.ChargePayload((EstimateValueBytes(row[0]) * 2) +
+                                          sizeof(Entry)));
+    local_map.insert_or_assign(row[0], cnt);
+    local_entries.push_back({row[0], cnt});
+    RETURN_IF_FAIL(topk_mem.SyncOverhead(
+        local_map.MemoryBytes() + local_entries.capacity() * sizeof(Entry)));
   }
   RETURN_IF_FAIL(result.GetStatus());
   RETURN_IF_FAIL(ctx.PreCommit());
@@ -434,11 +497,23 @@ Status FlockNodeService::ExecuteCountThresholdTopK(
                                                  local_cands, &counters));
 
   // Deduplicate candidate keys in identical deterministic order on all ranks.
-  std::map<std::string, Value> unique_cands;
+  FlatHashMap<Value, uint8_t> seen_cands;
+  std::vector<Value> unique_cands;
   for (const auto& r : all_cands) {
     RETURN_IF_FAIL(RequireColumns(r, 1));
-    unique_cands.emplace(ValueKeyString(r[0]), r[0]);
+    auto [_, inserted] = seen_cands.try_emplace(r[0], 1);
+    if (inserted) {
+      RETURN_IF_FAIL(topk_mem.ChargePayload(EstimateValueBytes(r[0]) * 2));
+      unique_cands.push_back(r[0]);
+    }
   }
+  RETURN_IF_FAIL(topk_mem.SyncOverhead(
+      local_map.MemoryBytes() + (local_entries.capacity() * sizeof(Entry)) +
+      seen_cands.MemoryBytes() + (unique_cands.capacity() * sizeof(Value))));
+  std::sort(unique_cands.begin(), unique_cands.end(),
+            [](const Value& a, const Value& b) {
+              return CompareForOrderBy(a, b) < 0;
+            });
 
   if (unique_cands.size() > 2048) {
     // Fallback to full gather when too many candidate keys qualify.
@@ -485,7 +560,7 @@ Status FlockNodeService::ExecuteCountThresholdTopK(
   // Round 3: Gather exact local counts for all candidate keys to rank 0.
   std::vector<Value> exact_vec;
   exact_vec.reserve(unique_cands.size());
-  for (const auto& [kid, _] : unique_cands) {
+  for (const Value& kid : unique_cands) {
     auto it = local_map.find(kid);
     exact_vec.emplace_back(it != local_map.end() ? it->second : int64_t{0});
   }
@@ -499,7 +574,7 @@ Status FlockNodeService::ExecuteCountThresholdTopK(
     std::vector<std::pair<Value, int64_t>> totals;
     totals.reserve(unique_cands.size());
     size_t col = 0;
-    for (const auto& [_, val] : unique_cands) {
+    for (const Value& val : unique_cands) {
       int64_t sum = 0;
       for (const auto& r : gathered) {
         RETURN_IF_FAIL(RequireColumns(r, col + 1));
@@ -542,14 +617,13 @@ Status FlockNodeService::ExecuteShardsJoin(const NodeState& state,
 
   // Phase 1: Exchange build side and construct in-memory hash table on key col
   // 0.
-  std::unordered_map<std::string, std::vector<Row>> build_ht;
+  FlockBuildHashTable build_ht;
   auto ingest_build_row = [&](Row&& r) -> Status {
     RETURN_IF_FAIL(RequireColumns(r, 1));
     if (r[0].IsNull()) {
       return Status::kSuccess;
     }
-    build_ht[ValueKeyString(r[0])].push_back(std::move(r));
-    return Status::kSuccess;
+    return build_ht.Insert(std::move(r));
   };
 
   ExchangeCounters counters;
@@ -576,21 +650,23 @@ Status FlockNodeService::ExecuteShardsJoin(const NodeState& state,
   // Phase 2: Stream probe side and emit matched rows (or accumulate count).
   int64_t match_count = 0;
   std::vector<uint32_t> proj(jp.projection().begin(), jp.projection().end());
+  MemoryChargeTracker output_memory;
   auto probe_row = [&](const Row& probe) -> Status {
     RETURN_IF_FAIL(RequireColumns(probe, 1));
     if (probe[0].IsNull()) {
       return Status::kSuccess;
     }
-    auto it = build_ht.find(ValueKeyString(probe[0]));
-    if (it == build_ht.end()) {
+    auto it = build_ht.buckets.find(probe[0]);
+    if (it == build_ht.buckets.end()) {
       return Status::kSuccess;
     }
     if (jp.count_only()) {
-      return AddCountOrSum(match_count,
-                           static_cast<int64_t>(it->second.size()));
+      return AddCountOrSum(match_count, it->second.count);
     }
     const size_t p_cols = probe.Count();
-    for (const auto& build : it->second) {
+    for (int32_t b_idx = it->second.head; b_idx != -1;
+         b_idx = build_ht.next[static_cast<size_t>(b_idx)]) {
+      const Row& build = build_ht.rows[static_cast<size_t>(b_idx)];
       std::vector<Value> vals;
       vals.reserve(proj.size());
       for (uint32_t slot : proj) {
@@ -600,7 +676,12 @@ Status FlockNodeService::ExecuteShardsJoin(const NodeState& state,
         }
         vals.push_back(slot < p_cols ? probe[slot] : build[slot - p_cols]);
       }
-      out_rows->emplace_back(std::move(vals));
+      Row matched(std::move(vals));
+      RETURN_IF_FAIL(
+          output_memory.ChargePayload(EstimateRowBytesFast(matched)));
+      out_rows->push_back(std::move(matched));
+      RETURN_IF_FAIL(
+          output_memory.SyncOverhead(out_rows->capacity() * sizeof(Row)));
     }
     return Status::kSuccess;
   };
@@ -691,7 +772,11 @@ Status FlockNodeService::ExecuteShardedTransfer(
   };
 
   // Phase 1: Scan each shard table into compact int64 arrays (in-process!).
-  std::unordered_map<std::string, IntRelation> rels;
+  auto int_row_bytes = [](const IntRow& row) noexcept -> size_t {
+    return sizeof(IntRow) + (row.capacity() * sizeof(std::optional<int64_t>));
+  };
+  MemoryChargeTracker rels_mem;
+  FlatHashMap<std::string, IntRelation> rels;
   {
     auto ctx = state.db->BeginReadOnlyContext();
     SqlEngine engine(*state.db);
@@ -709,10 +794,12 @@ Status FlockNodeService::ExecuteShardedTransfer(
       Row row;
       while (res.Next(&row)) {
         ASSIGN_OR_RETURN(IntRow, int_row, read_row(row, rel.cols.size()));
+        RETURN_IF_FAIL(rels_mem.ChargePayload(int_row_bytes(int_row)));
         rel.rows.push_back(std::move(int_row));
       }
       RETURN_IF_FAIL(res.GetStatus());
       rels[alias] = std::move(rel);
+      RETURN_IF_FAIL(rels_mem.SyncOverhead(rels.MemoryBytes()));
     }
     RETURN_IF_FAIL(ctx.PreCommit());
   }
@@ -794,6 +881,7 @@ Status FlockNodeService::ExecuteShardedTransfer(
     return StatusError(StatusCode::kInvalidArgument, "missing root alias");
   }
   IntRelation current = std::move(root_it->second);
+  MemoryChargeTracker current_mem;
   for (int i = 0; i < tp.edges_size(); ++i) {
     const auto& e = tp.edges(i);
     auto child_it = rels.find(e.child_alias());
@@ -808,7 +896,14 @@ Status FlockNodeService::ExecuteShardedTransfer(
                      child.IndexOf(e.child_alias(), e.child_col()));
 
     // Scatter child (build) on c_key.
-    std::unordered_map<int64_t, std::vector<IntRow>> build_ht;
+    struct IntBucket {
+      int32_t head{-1};
+      int32_t tail{-1};
+    };
+    FlatHashMap<int64_t, IntBucket> build_ht;
+    std::vector<IntRow> build_rows;
+    std::vector<int32_t> build_next;
+    MemoryChargeTracker edge_mem;
     {
       size_t idx = 0;
       ASSIGN_OR_RETURN(
@@ -823,9 +918,27 @@ Status FlockNodeService::ExecuteShardedTransfer(
                 if (!row_v[c_key]) {
                   return Status::kSuccess;
                 }
+                if (build_rows.size() >=
+                    static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                  return StatusError(StatusCode::kMemoryLimitExceeded,
+                                     "transfer hash join exceeded row limit");
+                }
+                RETURN_IF_FAIL(edge_mem.ChargePayload(int_row_bytes(row_v)));
                 const int64_t k = *row_v[c_key];
-                build_ht[k].push_back(std::move(row_v));
-                return Status::kSuccess;
+                const auto r_idx = static_cast<int32_t>(build_rows.size());
+                build_next.push_back(-1);
+                auto it = build_ht.find(k);
+                if (it == build_ht.end()) {
+                  build_ht.emplace(k, IntBucket{r_idx, r_idx});
+                } else {
+                  build_next[static_cast<size_t>(it->second.tail)] = r_idx;
+                  it->second.tail = r_idx;
+                }
+                build_rows.push_back(std::move(row_v));
+                return edge_mem.SyncOverhead(
+                    build_ht.MemoryBytes() +
+                    (build_rows.capacity() * sizeof(IntRow)) +
+                    (build_next.capacity() * sizeof(int32_t)));
               }));
       counters.Add(c);
     }
@@ -835,6 +948,7 @@ Status FlockNodeService::ExecuteShardedTransfer(
     next_rel.cols = current.cols;
     next_rel.cols.insert(next_rel.cols.end(), child.cols.begin(),
                          child.cols.end());
+    MemoryChargeTracker probe_mem;
     {
       size_t idx = 0;
       ASSIGN_OR_RETURN(
@@ -854,16 +968,23 @@ Status FlockNodeService::ExecuteShardedTransfer(
                 if (it == build_ht.end()) {
                   return Status::kSuccess;
                 }
-                for (const auto& b_vals : it->second) {
+                for (int32_t b_idx = it->second.head; b_idx != -1;
+                     b_idx = build_next[static_cast<size_t>(b_idx)]) {
+                  const IntRow& b_vals = build_rows[static_cast<size_t>(b_idx)];
                   IntRow combined = p_vals;
                   combined.insert(combined.end(), b_vals.begin(), b_vals.end());
+                  RETURN_IF_FAIL(
+                      probe_mem.ChargePayload(int_row_bytes(combined)));
                   next_rel.rows.push_back(std::move(combined));
+                  RETURN_IF_FAIL(probe_mem.SyncOverhead(
+                      next_rel.rows.capacity() * sizeof(IntRow)));
                 }
                 return Status::kSuccess;
               }));
       counters.Add(c);
     }
     current = std::move(next_rel);
+    current_mem = std::move(probe_mem);
   }
 
   // Phase 4: Local partial aggregates + gather to rank 0.
@@ -984,6 +1105,9 @@ struct FlockNodeServer::ShutdownWorker {
 
 FlockNodeServer::FlockNodeServer() = default;
 
+FlockNodeServer::FlockNodeServer(FlockTlsOptions tls_options)
+    : tls_options_(std::move(tls_options)) {}
+
 FlockNodeServer::~FlockNodeServer() { Stop(); }
 
 void FlockNodeServer::RequestShutdown() {
@@ -996,7 +1120,15 @@ void FlockNodeServer::RequestShutdown() {
 
 std::string FlockNodeServer::Start(const std::string& listen_addr) {
   Stop();
-  service_ = std::make_unique<FlockNodeService>();
+  last_error_.clear();
+  auto creds_or = BuildFlockServerCredentials(listen_addr, tls_options_);
+  if (!creds_or.HasValue()) {
+    last_error_ = ToString(creds_or.GetStatus());
+    LOG(ERROR) << "failed to start FlockNodeServer on " << listen_addr << ": "
+               << last_error_;
+    return {};
+  }
+  service_ = std::make_unique<FlockNodeService>(tls_options_);
   {
     std::scoped_lock lk(shutdown_mu_);
     shutdown_requested_ = false;
@@ -1007,11 +1139,11 @@ std::string FlockNodeServer::Start(const std::string& listen_addr) {
   builder.SetMaxReceiveMessageSize(64 * 1024 * 1024);
   builder.SetMaxSendMessageSize(64 * 1024 * 1024);
   int selected_port = 0;
-  builder.AddListeningPort(listen_addr, grpc::InsecureServerCredentials(),
-                           &selected_port);
+  builder.AddListeningPort(listen_addr, creds_or.MoveValue(), &selected_port);
   builder.RegisterService(service_.get());
   server_ = builder.BuildAndStart();
   if (!server_ || selected_port == 0) {
+    last_error_ = "gRPC BuildAndStart failed on " + listen_addr;
     LOG(ERROR) << "failed to start FlockNodeServer on " << listen_addr;
     return {};
   }

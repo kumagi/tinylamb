@@ -41,6 +41,16 @@
 #include "common/platform/event_poller.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/os.hpp"
+#if defined(TINYLAMB_OS_LINUX) && __has_include(<sys/random.h>)
+#include <sys/random.h>
+#endif
+#ifdef TINYLAMB_OS_POSIX
+#include <unistd.h>
+#endif
+#ifdef TINYLAMB_HAS_OPENSSL
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
 #include "common/platform/process.hpp"
 #include "common/platform/socket.hpp"
 #include "common/query_parallelism.hpp"
@@ -71,6 +81,74 @@
 
 namespace tinylamb {
 namespace {
+
+// Fills `dst[0..len)` from the OS CSPRNG without depending on a userspace
+// Mersenne Twister (`SRV-05`). Returns false only if every OS entropy source
+// fails.
+bool FillCsprngBytes(uint8_t* dst, size_t len) noexcept {
+#if defined(TINYLAMB_OS_MACOS)
+  ::arc4random_buf(dst, len);
+  return true;
+#else
+#if defined(TINYLAMB_OS_LINUX) && __has_include(<sys/random.h>)
+  {
+    size_t filled = 0;
+    bool ok = true;
+    while (filled < len) {
+      const ssize_t n = ::getrandom(dst + filled, len - filled, 0);
+      if (n > 0) {
+        filled += static_cast<size_t>(n);
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      return true;
+    }
+  }
+#endif
+#if defined(TINYLAMB_OS_POSIX)
+  {
+    const int fd = platform::OpenFile("/dev/urandom", {});
+    if (fd >= 0) {
+      size_t filled = 0;
+      bool ok = true;
+      while (filled < len) {
+        const ssize_t n = ::read(fd, dst + filled, len - filled);
+        if (n > 0) {
+          filled += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+          continue;
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      platform::ReleaseFile(fd);
+      if (ok) {
+        return true;
+      }
+    }
+  }
+#endif
+  try {
+    std::random_device entropy;
+    size_t filled = 0;
+    while (filled < len) {
+      const unsigned int word = entropy();
+      const size_t chunk = std::min(sizeof(word), len - filled);
+      std::memcpy(dst + filled, &word, chunk);
+      filled += chunk;
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+#endif
+}
 
 // Chunked outbound buffer size per streaming query result (ooca-v2.md §5.6).
 constexpr size_t kClientStreamChunkBytes = 256U << 10;    // 256 KiB
@@ -1206,8 +1284,7 @@ bool ApplyThreadAffinityIfChanged(const platform::CpuSet& target) {
 class ScopedIoCpuAffinity {
  public:
   ScopedIoCpuAffinity() {
-    if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_IO_AFFINITY") !=
-        nullptr) {
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_IO_AFFINITY")) {
       return;
     }
     const std::optional<platform::CpuSet> available =
@@ -1463,9 +1540,17 @@ bool IsVersionSelect(std::string_view sql) {
   return sql.starts_with(')') && StripLeadingComments(sql.substr(1)).empty();
 }
 
-StatusOr<QueryResult> ExecuteServerSql(SqlEngine& engine,
-                                       TransactionContext& ctx,
-                                       std::string_view sql) {
+StatusOr<QueryResult> ExecuteServerSql(
+    SqlEngine& engine, TransactionContext& ctx, std::string_view sql,
+    const std::vector<Value>* bound_params = nullptr) {
+  if (bound_params != nullptr && !bound_params->empty()) {
+    if (const std::optional<std::string> rewritten =
+            RewritePgCatalogQueries(sql);
+        rewritten.has_value()) {
+      return engine.ExecuteParameterized(ctx, *rewritten, *bound_params);
+    }
+    return engine.ExecuteParameterized(ctx, sql, *bound_params);
+  }
   if (IsVersionSelect(sql)) {
     // PostgreSQL clients use this probe in addition to Startup ParameterStatus.
     const std::string query = "SELECT 'PostgreSQL " +
@@ -1478,6 +1563,19 @@ StatusOr<QueryResult> ExecuteServerSql(SqlEngine& engine,
     return engine.Execute(ctx, *rewritten);
   }
   return engine.Execute(ctx, sql);
+}
+
+std::string ExpandParameterizedMetadataSql(
+    std::string_view sql, const std::vector<Value>* bound_params) {
+  if (bound_params == nullptr || bound_params->empty()) {
+    return std::string(sql);
+  }
+  const StatusOr<ParameterizedTemplatePlan> expanded =
+      ExpandDollarParameters(sql, *bound_params);
+  if (expanded.HasValue() && !expanded.Value().expanded_sql.empty()) {
+    return expanded.Value().expanded_sql;
+  }
+  return std::string(sql);
 }
 
 std::string_view LeadingKeywordSpan(std::string_view sql) {
@@ -1970,27 +2068,47 @@ Status DrainCommandResult(QueryResult& result, int64_t* affected_rows) {
   return result.GetStatus();
 }
 
+#ifdef TINYLAMB_HAS_OPENSSL
+struct SslCtxDeleter {
+  void operator()(SSL_CTX* ctx) const noexcept {
+    if (ctx != nullptr) {
+      ::SSL_CTX_free(ctx);
+    }
+  }
+};
+
+struct SslDeleter {
+  void operator()(SSL* ssl) const noexcept {
+    if (ssl != nullptr) {
+      ::SSL_free(ssl);
+    }
+  }
+};
+
+std::string OpenSslErrorString(int ssl_err) {
+  const unsigned long err_code = ::ERR_get_error();
+  if (err_code != 0UL) {
+    std::array<char, 256> buf{};
+    ::ERR_error_string_n(err_code, buf.data(), buf.size());
+    while (::ERR_get_error() != 0UL) {
+    }
+    return std::string(buf.data());
+  }
+  if (ssl_err == SSL_ERROR_SYSCALL && errno != 0) {
+    return ErrnoMessage("OpenSSL syscall");
+  }
+  return "OpenSSL error code " + std::to_string(ssl_err);
+}
+#endif
+
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding) field order is
 // logical, not size-packed
 class PostgresServer::
     Impl {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
-  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): RNG is entropy-seeded below.
   Impl(std::string database_path, PostgresServerOptions options)
       : database_path_(NormalizeDatabasePrefix(std::move(database_path))),
         options_(std::move(options)) {
-    try {
-      std::random_device entropy;
-      std::seed_seq seed{entropy(), entropy(), entropy(), entropy()};
-      secret_rng_.seed(seed);
-    } catch (...) {
-      // Entropy source unavailable: degrade to a time/address mix rather
-      // than letting the exception escape the constructor.
-      secret_rng_.seed(
-          static_cast<uint64_t>(
-              std::chrono::steady_clock::now().time_since_epoch().count()) ^
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)));
-    }
     if (options_.max_connections >
         std::numeric_limits<size_t>::max() / kClientTxBufferFloorBytes) {
       startup_error_ = "max_connections exceeds the server buffer limit";
@@ -2039,6 +2157,9 @@ class PostgresServer::
     for (auto& [fd, client] : clients_) {
       CleanupActiveStream(client);
       AbortOpenTransaction(client);
+#ifdef TINYLAMB_HAS_OPENSSL
+      client.ssl.reset();
+#endif
       platform::CloseSocket(fd);
     }
     if (platform::IsValidSocketFd(listener_fd_)) {
@@ -2079,9 +2200,31 @@ class PostgresServer::
       *error = std::string("getaddrinfo: ") + gai_strerror(lookup);
       return false;
     }
-    // Fail closed when listening beyond loopback without authentication unless
-    // explicitly opted in — check after address resolution and before binding
-    // or opening (and possibly force-recovering) the database.
+    // Fail closed when listening beyond loopback without authentication or TLS
+    // unless explicitly opted in — check after address resolution and before
+    // binding or opening (and possibly force-recovering) the database.
+    std::string effective_cert_path = options_.tls_cert_path;
+    if (effective_cert_path.empty()) {
+      if (const char* env_cert =
+              ::tinylamb::platform::GetEnv("TINYLAMB_SSL_CERT_FILE");
+          env_cert != nullptr && env_cert[0] != '\0') {
+        effective_cert_path = env_cert;
+      }
+    }
+    std::string effective_key_path = options_.tls_key_path;
+    if (effective_key_path.empty()) {
+      if (const char* env_key =
+              ::tinylamb::platform::GetEnv("TINYLAMB_SSL_KEY_FILE");
+          env_key != nullptr && env_key[0] != '\0') {
+        effective_key_path = env_key;
+      }
+    }
+    if (effective_cert_path.empty() != effective_key_path.empty()) {
+      freeaddrinfo(addresses);
+      *error = "both tls_cert_path and tls_key_path must be specified for TLS";
+      return false;
+    }
+    const bool has_tls = !effective_cert_path.empty();
     if (!IsLoopbackListenAddress(options_.listen_address) &&
         options_.password.empty()) {
       if (!options_.allow_unauthenticated_remote) {
@@ -2095,6 +2238,66 @@ class PostgresServer::
       LOG(WARN) << "tinylamb is listening beyond loopback without "
                    "authentication (--allow-unauthenticated-remote); every "
                    "connecting user is trusted.";
+    }
+    if (!IsLoopbackListenAddress(options_.listen_address) && !has_tls) {
+      if (!options_.allow_insecure_remote) {
+        freeaddrinfo(addresses);
+        *error =
+            "refusing to listen on non-loopback address without TLS "
+            "(set TINYLAMB_SSL_CERT_FILE / TINYLAMB_SSL_KEY_FILE or pass "
+            "--allow-insecure-remote)";
+        return false;
+      }
+      LOG(WARN) << "tinylamb is listening beyond loopback without TLS "
+                   "(--allow-insecure-remote); wire traffic is unencrypted.";
+    }
+    if (has_tls) {
+#ifdef TINYLAMB_HAS_OPENSSL
+      ::OPENSSL_init_ssl(0, nullptr);
+      std::unique_ptr<SSL_CTX, SslCtxDeleter> ctx(
+          ::SSL_CTX_new(::TLS_server_method()));
+      if (!ctx) {
+        freeaddrinfo(addresses);
+        *error = "SSL_CTX_new failed: " + OpenSslErrorString(SSL_ERROR_SSL);
+        return false;
+      }
+      if (::SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION) != 1) {
+        freeaddrinfo(addresses);
+        *error = "SSL_CTX_set_min_proto_version failed: " +
+                 OpenSslErrorString(SSL_ERROR_SSL);
+        return false;
+      }
+      ::SSL_CTX_set_options(ctx.get(), SSL_OP_NO_COMPRESSION);
+      ::SSL_CTX_set_mode(ctx.get(), SSL_MODE_ENABLE_PARTIAL_WRITE |
+                                        SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+      if (::SSL_CTX_use_certificate_chain_file(
+              ctx.get(), effective_cert_path.c_str()) != 1) {
+        freeaddrinfo(addresses);
+        *error = "failed to load TLS certificate chain from " +
+                 effective_cert_path + ": " + OpenSslErrorString(SSL_ERROR_SSL);
+        return false;
+      }
+      if (::SSL_CTX_use_PrivateKey_file(ctx.get(), effective_key_path.c_str(),
+                                        SSL_FILETYPE_PEM) != 1) {
+        freeaddrinfo(addresses);
+        *error = "failed to load TLS private key from " + effective_key_path +
+                 ": " + OpenSslErrorString(SSL_ERROR_SSL);
+        return false;
+      }
+      if (::SSL_CTX_check_private_key(ctx.get()) != 1) {
+        freeaddrinfo(addresses);
+        *error = "TLS certificate and private key do not match: " +
+                 OpenSslErrorString(SSL_ERROR_SSL);
+        return false;
+      }
+      ssl_ctx_ = std::move(ctx);
+#else
+      freeaddrinfo(addresses);
+      *error =
+          "TLS certificate configured, but tinylamb was built without OpenSSL "
+          "support (rebuild with TINYLAMB_HAS_OPENSSL)";
+      return false;
+#endif
     }
 
     for (addrinfo* address = addresses; address != nullptr;
@@ -2183,7 +2386,7 @@ class PostgresServer::
       }
       database_ = created.MoveValue();
       metrics_enabled_ =
-          ::tinylamb::platform::GetEnv("TINYLAMB_SERVER_METRICS") != nullptr;
+          ::tinylamb::platform::EnvTruthy("TINYLAMB_SERVER_METRICS");
       database_->SetTransactionMetricsEnabled(metrics_enabled_);
       if (read_worker_count_ >= 2) {
         database_->SetDeadlockPolicy(Database::DeadlockPolicy::kDeadlockDetect);
@@ -2243,6 +2446,13 @@ class PostgresServer::
         return 1;
       }
       for (int i = 0; i < count; ++i) {
+        if (events[static_cast<size_t>(i)].fd == waker_.ReadFd()) {
+          waker_.Drain();
+          ProcessReadCompletions();
+          break;
+        }
+      }
+      for (int i = 0; i < count; ++i) {
         const platform::SocketFd fd = events[static_cast<size_t>(i)].fd;
         const uint32_t flags = events[static_cast<size_t>(i)].events;
         if (fd == listener_fd_) {
@@ -2250,8 +2460,6 @@ class PostgresServer::
           continue;
         }
         if (fd == waker_.ReadFd()) {
-          waker_.Drain();
-          ProcessReadCompletions();
           continue;
         }
         const auto client_it = clients_.find(fd);
@@ -2262,21 +2470,43 @@ class PostgresServer::
         // A completion can re-enable reads after epoll returned an older
         // RDHUP-only event. Drain the socket before deciding it is closed:
         // that event may still have complete pipelined queries behind it.
-        if ((flags & platform::kPollReadable) != 0U ||
-            ((flags & platform::kPollPeerClosed) != 0U &&
-             !client_it->second.read_query_in_flight)) {
-          try {
-            alive = ReadClient(fd);
-          } catch (const std::bad_alloc&) {
-            alive = false;
+        if (client_it->second.tls_handshake_in_progress) {
+          if ((flags & (platform::kPollReadable | platform::kPollWritable |
+                        platform::kPollPeerClosed)) != 0U) {
+            if (!TryAdvanceTlsHandshake(client_it->second)) {
+              alive = false;
+            } else if (client_it->second.tls_handshake_in_progress) {
+              UpdateClientInterest(client_it->second);
+            } else {
+              try {
+                alive = ReadClient(fd);
+              } catch (const std::bad_alloc&) {
+                alive = false;
+              }
+            }
           }
-        }
-        if (alive && clients_.contains(fd) &&
-            (flags & platform::kPollWritable) != 0U) {
-          try {
-            alive = WriteClient(fd);
-          } catch (const std::bad_alloc&) {
-            alive = false;
+        } else {
+          const bool tls_read_on_write = client_it->second.tls_read_wants_write;
+          const bool tls_write_on_read = client_it->second.tls_write_wants_read;
+          if ((flags & platform::kPollReadable) != 0U ||
+              ((flags & platform::kPollPeerClosed) != 0U &&
+               !client_it->second.read_query_in_flight) ||
+              ((flags & platform::kPollWritable) != 0U && tls_read_on_write)) {
+            try {
+              alive = ReadClient(fd);
+            } catch (const std::bad_alloc&) {
+              alive = false;
+            }
+          }
+          if (alive && clients_.contains(fd) &&
+              ((flags & platform::kPollWritable) != 0U ||
+               ((flags & platform::kPollReadable) != 0U &&
+                tls_write_on_read))) {
+            try {
+              alive = WriteClient(fd);
+            } catch (const std::bad_alloc&) {
+              alive = false;
+            }
           }
         }
         if ((flags & platform::kPollError) != 0U) {
@@ -2401,10 +2631,15 @@ class PostgresServer::
 
  private:
   // Unpredictable BackendKeyData secret matched by incoming CancelRequest
-  // startup packets so the key cannot be guessed from the fd alone. Called
-  // only by AcceptClients on the Run event-loop thread; RequestStop and worker
-  // threads must not access secret_rng_.
-  uint32_t NextSecret() { return static_cast<uint32_t>(secret_rng_()); }
+  // startup packets so the key cannot be guessed from the fd alone. Draws
+  // directly from the OS CSPRNG (`SRV-05`) rather than std::mt19937_64.
+  static std::optional<uint32_t> NextSecret() noexcept {
+    uint32_t secret = 0;
+    if (!FillCsprngBytes(reinterpret_cast<uint8_t*>(&secret), sizeof(secret))) {
+      return std::nullopt;
+    }
+    return secret;
+  }
 
   // Epoll owns socket lifetime. A completed worker may borrow it for one
   // nonblocking send; close and send share this lock so an old completion
@@ -2425,22 +2660,26 @@ class PostgresServer::
       fd = platform::kInvalidSocketFd;
     }
     void Cancel() {
-      std::scoped_lock lock(mutex);
       cancel_in_flight.store(true, std::memory_order_release);
+      std::scoped_lock lock(mutex);
       if (active_txn != nullptr) {
-        active_txn->SetStatementTimeout(std::chrono::milliseconds(1));
+        active_txn->Cancel();
       }
     }
     void CancelAndSendFatal(std::string_view fatal) {
-      std::scoped_lock lock(mutex);
       cancel_in_flight.store(true, std::memory_order_release);
+      std::scoped_lock lock(mutex);
       if (active_txn != nullptr) {
-        active_txn->SetStatementTimeout(std::chrono::milliseconds(1));
+        active_txn->Cancel();
       }
-      if (platform::IsValidSocketFd(fd) && !fatal.empty()) {
+      if (!tls_enabled.load(std::memory_order_acquire) &&
+          platform::IsValidSocketFd(fd) && !fatal.empty()) {
         (void)platform::SendNoSignal(fd, fatal.data(), fatal.size(),
                                      MSG_DONTWAIT);
       }
+    }
+    void MarkTlsEnabled() noexcept {
+      tls_enabled.store(true, std::memory_order_release);
     }
     [[nodiscard]] bool IsCancelled() const noexcept {
       return cancel_in_flight.load(std::memory_order_acquire);
@@ -2449,11 +2688,15 @@ class PostgresServer::
       std::scoped_lock lock(mutex);
       active_txn = txn;
       if (txn != nullptr && cancel_in_flight.load(std::memory_order_acquire)) {
-        txn->SetStatementTimeout(std::chrono::milliseconds(1));
+        txn->Cancel();
       }
     }
     ssize_t Send(std::string_view response, int* failure,
                  const std::atomic<bool>* stopping = nullptr) {
+      if (tls_enabled.load(std::memory_order_acquire)) {
+        *failure = EAGAIN;
+        return -1;
+      }
       std::scoped_lock lock(mutex);
       if (closed ||
           (stopping != nullptr && stopping->load(std::memory_order_acquire))) {
@@ -2479,6 +2722,7 @@ class PostgresServer::
     std::mutex mutex;
     platform::SocketFd fd;
     bool closed{false};
+    std::atomic<bool> tls_enabled{false};
     std::atomic<bool> cancel_in_flight{false};
     Transaction* active_txn{nullptr};
   };
@@ -2633,6 +2877,8 @@ class PostgresServer::
     struct PortalState {
       std::string statement_name;
       std::string query;
+      std::vector<Value> bound_params;
+      bool has_bound_params{false};
       std::vector<uint16_t> result_formats;
       std::optional<std::vector<ValueType>> result_column_types;
       std::vector<uint32_t> select_param_oids;
@@ -2695,10 +2941,28 @@ class PostgresServer::
     std::unordered_map<std::string, PortalState> portals;
     platform::SocketFd fd;
     uint32_t secret;
+    enum class AuthStage : uint8_t {
+      kNone = 0,
+      kCleartextPassword,
+      kScramInitial,
+      kScramFinal,
+    };
+
     uint32_t registered_events{platform::kPollReadable |
                                platform::kPollPeerClosed};
+    AuthStage auth_stage{AuthStage::kNone};
+    std::unique_ptr<pgwire::ScramSha256Session> scram_session;
+#ifdef TINYLAMB_HAS_OPENSSL
+    std::unique_ptr<SSL, SslDeleter> ssl;
+#endif
+    bool tls_upgrade_pending{false};
+    bool tls_handshake_in_progress{false};
+    bool tls_active{false};
+    bool tls_want_read{false};
+    bool tls_want_write{false};
+    bool tls_read_wants_write{false};
+    bool tls_write_wants_read{false};
     bool startup_complete{false};
-    bool awaiting_password{false};
     bool close_after_write{false};
     bool cancel_requested{false};
     // True once this session's open block executed a catalog DDL statement.
@@ -2747,6 +3011,7 @@ class PostgresServer::
     std::vector<ExtendedFrame> extended_frames;
     std::unique_ptr<Client> session;
     std::unique_ptr<ActiveSelectStream> pump_stream;
+    decltype(Client::portals) pump_portals;
     std::unique_ptr<TransactionContext> pump_client_txn;
     std::unique_ptr<TransactionContext> pump_extended_implicit_txn;
     std::unique_ptr<PreparedPlanSessionCache> plan_cache{};
@@ -2772,10 +3037,12 @@ class PostgresServer::
     std::shared_ptr<ReplySocket> reply_socket{};
     bool reply_send_failed{false};
     bool partial_direct_sent{false};
+    bool quiescent_published{false};
     bool extended_ended_with_sync{false};
     bool worker_cancelled{false};
     lsn_t reply_durability_target{0};
     std::unique_ptr<ActiveSelectStream> active_stream;
+    decltype(Client::portals) pump_portals;
     std::unique_ptr<TransactionContext> stream_durability_client_txn{};
     std::unique_ptr<TransactionContext> pump_client_txn{};
     std::unique_ptr<TransactionContext> pump_extended_implicit_txn{};
@@ -2907,11 +3174,31 @@ class PostgresServer::
       // throws, the fd is still ours to close; registered the other way
       // around, an epoll-enrolled fd with no client entry would be ignored
       // by the event loop until shutdown.
+      std::optional<uint32_t> secret;
+      for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::optional<uint32_t> candidate = NextSecret();
+        if (!candidate.has_value()) {
+          break;
+        }
+        if (!secret_to_fd_.contains(*candidate)) {
+          secret = candidate;
+          break;
+        }
+      }
+      if (!secret.has_value()) {
+        LOG(WARN) << "failed to generate cancel key secret from OS CSPRNG";
+        const std::string refuse = pgwire::ErrorResponse(
+            "entropy source unavailable", "53000", "FATAL");
+        platform::SendNoSignal(fd, refuse.data(), refuse.size());
+        platform::CloseSocket(fd);
+        continue;
+      }
       try {
         auto [it, inserted] =
-            clients_.try_emplace(fd, fd, next_client_id_++, NextSecret());
+            clients_.try_emplace(fd, fd, next_client_id_++, *secret);
         if (inserted) {
           it->second.peer_addr = PeerIpKey(fd);
+          secret_to_fd_[*secret] = fd;
         }
       } catch (const std::exception& error) {
         // bad_alloc from the node allocation or the Client ctor's
@@ -2937,6 +3224,66 @@ class PostgresServer::
                                   std::string_view sqlstate) {
     const std::string fatal = pgwire::ErrorResponse(message, sqlstate, "FATAL");
     (void)platform::SendNoSignal(fd, fatal.data(), fatal.size());
+  }
+
+  static void SendBestEffortFatalToClient(Client& client,
+                                          std::string_view message,
+                                          std::string_view sqlstate) {
+    if (!client.tls_active) {
+      if (!client.tls_upgrade_pending) {
+        SendBestEffortFatal(client.fd, message, sqlstate);
+      }
+      return;
+    }
+#ifdef TINYLAMB_HAS_OPENSSL
+    if (client.ssl != nullptr && !client.tls_handshake_in_progress) {
+      const std::string fatal =
+          pgwire::ErrorResponse(message, sqlstate, "FATAL");
+      ::ERR_clear_error();
+      static_cast<void>(::SSL_write(client.ssl.get(), fatal.data(),
+                                    static_cast<int>(fatal.size())));
+    }
+#endif
+  }
+
+  bool HasTlsConfigured() const noexcept {
+#ifdef TINYLAMB_HAS_OPENSSL
+    return ssl_ctx_ != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  static bool TryAdvanceTlsHandshake(Client& client) {
+#ifdef TINYLAMB_HAS_OPENSSL
+    if (client.ssl == nullptr) {
+      return false;
+    }
+    ::ERR_clear_error();
+    const int rc = ::SSL_accept(client.ssl.get());
+    if (rc == 1) {
+      client.tls_handshake_in_progress = false;
+      client.tls_want_read = false;
+      client.tls_want_write = false;
+      return true;
+    }
+    const int err = ::SSL_get_error(client.ssl.get(), rc);
+    if (err == SSL_ERROR_WANT_READ) {
+      client.tls_want_read = true;
+      client.tls_want_write = false;
+      return true;
+    }
+    if (err == SSL_ERROR_WANT_WRITE) {
+      client.tls_want_write = true;
+      client.tls_want_read = false;
+      return true;
+    }
+    LOG(WARN) << "TLS handshake failed: " << OpenSslErrorString(err);
+    return false;
+#else
+    (void)client;
+    return false;
+#endif
   }
 
   static ValueType TypeTagToValueType(TypeTag tag) {
@@ -3027,6 +3374,7 @@ class PostgresServer::
       }
       const std::string qualifier = src.alias.empty() ? src.table : src.alias;
       SqlEngine schema_engine(*database_);
+      schema_engine.SetCapturePipelineExplain(false);
       StatusOr<QueryResult> tbl_res = ExecuteServerSql(
           schema_engine, ctx, "SELECT * FROM `" + src.table + "` LIMIT 0");
       if (!tbl_res.HasValue()) {
@@ -3421,6 +3769,7 @@ class PostgresServer::
               } else if (!src.table.empty() &&
                          src.table.find('`') == std::string::npos) {
                 SqlEngine schema_engine(*database_);
+                schema_engine.SetCapturePipelineExplain(false);
                 StatusOr<QueryResult> tbl_res = ExecuteServerSql(
                     schema_engine, *ctx,
                     "SELECT * FROM `" + src.table + "` LIMIT 0");
@@ -3598,13 +3947,13 @@ class PostgresServer::
     }
     last_idle_sweep_ = now;
     for (auto it = clients_.begin(); it != clients_.end();) {
-      const Client& client = it->second;
+      Client& client = it->second;
       if (check_auth && !client.startup_complete &&
           now - client.connected_at > options_.authentication_timeout) {
         const platform::SocketFd fd = it->first;
         ++it;
-        SendBestEffortFatal(fd, "canceling authentication due to timeout",
-                            "57014");
+        SendBestEffortFatalToClient(
+            client, "canceling authentication due to timeout", "57014");
         CloseClient(fd);
         continue;
       }
@@ -3617,8 +3966,8 @@ class PostgresServer::
           now - client.last_activity > options_.idle_timeout) {
         const platform::SocketFd fd = it->first;
         ++it;
-        SendBestEffortFatal(fd, "terminating connection due to idle timeout",
-                            "57P05");
+        SendBestEffortFatalToClient(
+            client, "terminating connection due to idle timeout", "57P05");
         CloseClient(fd);
       } else {
         ++it;  // NOLINT(cppcoreguidelines-pro-type-member-init)
@@ -3632,6 +3981,19 @@ class PostgresServer::
       return false;
     }
     Client& client = found->second;
+    if (client.tls_upgrade_pending) {
+      return client.output_offset < client.output.size() ? WriteClient(fd)
+                                                         : true;
+    }
+    if (client.tls_handshake_in_progress) {
+      if (!TryAdvanceTlsHandshake(client)) {
+        return false;
+      }
+      if (client.tls_handshake_in_progress) {
+        UpdateClientInterest(client);
+        return true;
+      }
+    }
     // Uninitialized on purpose: RecvSocket returns the number of valid
     // bytes and nothing reads past it, so the 8 KiB zero-fill per call
     // would just be hot-path memset.
@@ -3653,8 +4015,42 @@ class PostgresServer::
       }
       const size_t receive_limit =
           std::min(buffer.size(), input_limit - client.input.size());
-      const ssize_t size =
-          platform::RecvSocket(fd, buffer.data(), receive_limit, 0);
+      ssize_t size = 0;
+      bool has_ssl_pending = false;
+      if (client.tls_active) {
+#ifdef TINYLAMB_HAS_OPENSSL
+        ::ERR_clear_error();
+        const int n = ::SSL_read(client.ssl.get(), buffer.data(),
+                                 static_cast<int>(receive_limit));
+        if (n > 0) {
+          client.tls_read_wants_write = false;
+          size = n;
+          has_ssl_pending = ::SSL_pending(client.ssl.get()) > 0;
+        } else {
+          const int err = ::SSL_get_error(client.ssl.get(), n);
+          if (err == SSL_ERROR_ZERO_RETURN) {
+            client.tls_read_wants_write = false;
+            eof_seen = true;
+            break;
+          }
+          if (err == SSL_ERROR_WANT_READ) {
+            client.tls_read_wants_write = false;
+            read_blocked = true;
+            break;
+          }
+          if (err == SSL_ERROR_WANT_WRITE) {
+            client.tls_read_wants_write = true;
+            break;
+          }
+          LOG(WARN) << "TLS read failed: " << OpenSslErrorString(err);
+          return false;
+        }
+#else
+        return false;
+#endif
+      } else {
+        size = platform::RecvSocket(fd, buffer.data(), receive_limit, 0);
+      }
       if (size > 0) {
         client.last_activity = std::chrono::steady_clock::now();
         if (client.input.empty() &&
@@ -3662,7 +4058,7 @@ class PostgresServer::
                 client,
                 std::string_view(buffer.data(), static_cast<size_t>(size)))) {
           if (client.output_overflow ||
-              static_cast<size_t>(size) < buffer.size() ||
+              (std::cmp_less(size, buffer.size()) && !has_ssl_pending) ||
               ++cached_packets == kMaxCachedPacketsPerRead) {
             break;
           }
@@ -3686,7 +4082,7 @@ class PostgresServer::
         }
         // Level-triggered epoll will report any later bytes again. A short
         // read need not pay for a second recv just to discover EAGAIN.
-        if (std::cmp_less(size, receive_limit)) {
+        if (std::cmp_less(size, receive_limit) && !has_ssl_pending) {
           break;
         }
         continue;
@@ -3731,7 +4127,7 @@ class PostgresServer::
       // Queue() refuses to buffer past the per-connection output cap: send a
       // best-effort FATAL diagnostic and drop the connection instead of
       // propagating into the event loop.
-      SendBestEffortFatal(fd, "output buffer overflow", "53200");
+      SendBestEffortFatalToClient(client, "output buffer overflow", "53200");
       CloseClient(fd);
       return false;
     }
@@ -3757,11 +4153,52 @@ class PostgresServer::
     if (client.output_overflow) {
       return false;
     }
+    if (client.tls_handshake_in_progress) {
+      if (!TryAdvanceTlsHandshake(client)) {
+        return false;
+      }
+      if (client.tls_handshake_in_progress) {
+        UpdateClientInterest(client);
+        return true;
+      }
+    }
     size_t bytes_sent_this_turn = 0;
     while (true) {
       while (client.output_offset < client.output.size()) {
         const char* data = client.output.data() + client.output_offset;
         const size_t remaining = client.output.size() - client.output_offset;
+        if (client.tls_active) {
+#ifdef TINYLAMB_HAS_OPENSSL
+          ::ERR_clear_error();
+          const int chunk = static_cast<int>(std::min<size_t>(
+              remaining, static_cast<size_t>(std::numeric_limits<int>::max())));
+          const int written = ::SSL_write(client.ssl.get(), data, chunk);
+          if (written > 0) {
+            client.tls_write_wants_read = false;
+            const auto sent_bytes = static_cast<size_t>(written);
+            client.output_offset += sent_bytes;
+            bytes_sent_this_turn += sent_bytes;
+            client.last_activity = std::chrono::steady_clock::now();
+            continue;
+          }
+          const int err = ::SSL_get_error(client.ssl.get(), written);
+          if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+            client.tls_write_wants_read = (err == SSL_ERROR_WANT_READ);
+            const size_t remaining_output =
+                client.output.size() - client.output_offset;
+            if (remaining_output <= kClientStreamChunkBytes &&
+                !client.read_query_in_flight && CanOffloadStreamPump(client)) {
+              SchedulePumpStream(client);
+            }
+            UpdateClientInterest(client);
+            return true;
+          }
+          LOG(WARN) << "TLS write failed: " << OpenSslErrorString(err);
+          return false;
+#else
+          return false;
+#endif
+        }
         const ssize_t size = platform::SendNoSignal(fd, data, remaining);
         if (size > 0) {
           const auto sent_bytes = static_cast<size_t>(size);
@@ -3802,6 +4239,32 @@ class PostgresServer::
         // plus copy per chunk.
         if (client.output.capacity() > 4 * retain_cap) {
           client.output.shrink_to_fit();
+        }
+        if (client.tls_upgrade_pending) {
+#ifdef TINYLAMB_HAS_OPENSSL
+          client.tls_upgrade_pending = false;
+          SSL* raw_ssl = ::SSL_new(ssl_ctx_.get());
+          if (raw_ssl == nullptr ||
+              ::SSL_set_fd(raw_ssl, static_cast<int>(fd)) != 1) {
+            if (raw_ssl != nullptr) {
+              ::SSL_free(raw_ssl);
+            }
+            return false;
+          }
+          ::SSL_set_accept_state(raw_ssl);
+          client.ssl.reset(raw_ssl);
+          client.tls_active = true;
+          client.tls_handshake_in_progress = true;
+          if (!TryAdvanceTlsHandshake(client)) {
+            return false;
+          }
+          if (client.tls_handshake_in_progress) {
+            UpdateClientInterest(client);
+            return true;
+          }
+#else
+          return false;
+#endif
         }
       }
       if (client.active_stream != nullptr) {
@@ -3863,14 +4326,30 @@ class PostgresServer::
 
   void UpdateClientInterest(Client& client) const {
     uint32_t interest = 0;
-    if ((!client.read_query_in_flight || client.input.size() < 65536) &&
-        client.active_stream == nullptr && !client.peer_eof_seen &&
-        !client.close_after_write) {
-      interest |= platform::kPollReadable | platform::kPollPeerClosed;
-    }
-    if (client.output_offset < client.output.size() ||
-        client.active_stream != nullptr) {
-      interest |= platform::kPollWritable;
+    if (client.tls_handshake_in_progress) {
+      if (client.tls_want_read) {
+        interest |= platform::kPollReadable | platform::kPollPeerClosed;
+      }
+      if (client.tls_want_write) {
+        interest |= platform::kPollWritable;
+      }
+    } else if (client.tls_upgrade_pending) {
+      interest |= platform::kPollPeerClosed;
+      if (client.output_offset < client.output.size()) {
+        interest |= platform::kPollWritable;
+      }
+    } else {
+      if (client.tls_write_wants_read ||
+          ((!client.read_query_in_flight || client.input.size() < 65536) &&
+           client.active_stream == nullptr && !client.peer_eof_seen &&
+           !client.close_after_write)) {
+        interest |= platform::kPollReadable | platform::kPollPeerClosed;
+      }
+      if (client.tls_read_wants_write ||
+          client.output_offset < client.output.size() ||
+          client.active_stream != nullptr) {
+        interest |= platform::kPollWritable;
+      }
     }
     if (interest == client.registered_events) {
       return;
@@ -4088,6 +4567,14 @@ class PostgresServer::
       return std::nullopt;
     };
 
+    auto portal_has_live_stream = [&](const std::string& portal_name) -> bool {
+      if (batch_portals.contains(portal_name)) {
+        return false;
+      }
+      const auto cit = client.portals.find(portal_name);
+      return cit != client.portals.end() && cit->second.stream != nullptr;
+    };
+
     bool all_read_only = (client.transaction_status == 'I' &&
                           client.extended_implicit_txn == nullptr);
     bool has_read_op = false;
@@ -4122,10 +4609,16 @@ class PostgresServer::
       if (ftype == 'P') {
         auto parsed = pgwire::ParseParseMessage(fpayload);
         if (!parsed.HasValue()) {
+          if (!spans.empty() && has_exec_work) {
+            break;
+          }
           return false;
         }
         const SqlClass sc = classify_sql(parsed.Value().query);
         if (sc.inline_only) {
+          if (!spans.empty() && has_exec_work) {
+            break;
+          }
           return false;
         }
         if (!sc.is_ro_select) {
@@ -4140,13 +4633,18 @@ class PostgresServer::
       } else if (ftype == 'B') {
         auto parsed = pgwire::ParseBindMessage(fpayload);
         if (!parsed.HasValue()) {
+          if (!spans.empty() && has_exec_work) {
+            break;
+          }
           return false;
         }
-        has_exec_work = true;
         const auto stmt_sql = lookup_stmt_sql(parsed.Value().statement_name);
         if (stmt_sql.has_value()) {
           const SqlClass sc = classify_sql(*stmt_sql);
           if (sc.inline_only) {
+            if (!spans.empty() && has_exec_work) {
+              break;
+            }
             return false;
           }
           if (!sc.is_ro_select) {
@@ -4157,18 +4655,24 @@ class PostgresServer::
         } else {
           all_read_only = false;
         }
+        has_exec_work = true;
       } else if (ftype == 'D') {
         auto parsed = pgwire::ParseDescribeMessage(fpayload);
         if (!parsed.HasValue()) {
+          if (!spans.empty() && has_exec_work) {
+            break;
+          }
           return false;
         }
-        has_exec_work = true;
         const auto target_sql = parsed.Value().target == 'S'
                                     ? lookup_stmt_sql(parsed.Value().name)
                                     : lookup_portal_sql(parsed.Value().name);
         if (target_sql.has_value()) {
           const SqlClass sc = classify_sql(*target_sql);
           if (sc.inline_only) {
+            if (!spans.empty() && has_exec_work) {
+              break;
+            }
             return false;
           }
           if (sc.is_ro_select) {
@@ -4179,16 +4683,22 @@ class PostgresServer::
         } else {
           all_read_only = false;
         }
+        has_exec_work = true;
       } else if (ftype == 'E') {
         auto parsed = pgwire::ParseExecuteMessage(fpayload);
         if (!parsed.HasValue()) {
+          if (!spans.empty() && has_exec_work) {
+            break;
+          }
           return false;
         }
-        has_exec_work = true;
         const auto portal_sql = lookup_portal_sql(parsed.Value().portal_name);
         if (portal_sql.has_value()) {
           const SqlClass sc = classify_sql(*portal_sql);
           if (sc.inline_only) {
+            if (!spans.empty() && has_exec_work) {
+              break;
+            }
             return false;
           }
           if (sc.is_ro_select) {
@@ -4205,9 +4715,13 @@ class PostgresServer::
         } else {
           all_read_only = false;
         }
+        has_exec_work = true;
       } else if (ftype == 'C') {
         auto parsed = pgwire::ParseCloseMessage(fpayload);
         if (!parsed.HasValue()) {
+          if (!spans.empty() && has_exec_work) {
+            break;
+          }
           return false;
         }
         if (parsed.Value().target == 'S') {
@@ -4219,13 +4733,24 @@ class PostgresServer::
             }
           }
           for (const auto& [pname, pstate] : client.portals) {
-            if (pstate.statement_name == parsed.Value().name &&
-                !batch_portals.contains(pname)) {
-              batch_portals[pname] = std::nullopt;
+            if (pstate.statement_name == parsed.Value().name) {
+              if (portal_has_live_stream(pname)) {
+                has_exec_work = true;
+              }
+              if (!batch_portals.contains(pname)) {
+                batch_portals[pname] = std::nullopt;
+              }
             }
           }
         } else {
+          if (portal_has_live_stream(parsed.Value().name)) {
+            has_exec_work = true;
+          }
           batch_portals[parsed.Value().name] = std::nullopt;
+        }
+      } else if (ftype == 'S') {
+        if (client.extended_implicit_txn != nullptr) {
+          has_exec_work = true;
         }
       }
       spans.push_back(FrameSpan{.type = ftype, .payload = fpayload});
@@ -4301,11 +4826,11 @@ class PostgresServer::
         break;
       }
       const char type = client.input[consumed];
-      if (!client.extended_query_failed &&
-          (type == 'P' || type == 'B' || type == 'D' || type == 'E') &&
-          !read_workers_.empty() && !client.session_has_temp_objects &&
-          !client.open_block_has_ddl && !client.extended_implicit_has_ddl &&
-          open_block_ddl_sessions_.load(std::memory_order_acquire) == 0) {
+      if ((!client.extended_query_failed ||
+           (type == 'S' && client.extended_implicit_txn != nullptr)) &&
+          (type == 'P' || type == 'B' || type == 'D' || type == 'E' ||
+           type == 'C' || type == 'H' || type == 'S') &&
+          !read_workers_.empty() && !client.session_has_temp_objects) {
         size_t batch_end = consumed;
         if (TryScheduleExtendedQueryBatch(client, consumed, &batch_end)) {
           consumed = batch_end;
@@ -4509,7 +5034,7 @@ class PostgresServer::
   }
 
   bool ProcessStartup(Client& client) {
-    if (client.awaiting_password) {
+    if (client.auth_stage != Client::AuthStage::kNone) {
       if (client.input.size() < 5) {
         return false;
       }
@@ -4520,9 +5045,10 @@ class PostgresServer::
         return false;
       }
       const uint32_t pw_length = pw_length_field.Value();
-      // A PasswordMessage is 1 type byte + pw_length bytes; pre-auth input is
-      // capped at kMaxPreAuthInputBytes, so pw_length must leave room for the
-      // leading type byte or the frame could never be completely buffered.
+      // A PasswordMessage / SASL message is 1 type byte + pw_length bytes;
+      // pre-auth input is capped at kMaxPreAuthInputBytes, so pw_length must
+      // leave room for the leading type byte or the frame could never be
+      // completely buffered.
       if (pw_length < 4 || pw_length > kMaxPreAuthInputBytes - 1) {
         Queue(client, pgwire::ErrorResponse("invalid password message", "08P01",
                                             "FATAL"));
@@ -4534,43 +5060,133 @@ class PostgresServer::
         return false;
       }
       const std::string_view payload(client.input.data() + 5, pw_length - 4);
-      // PasswordMessage carries a single NUL-terminated C string; reject an
-      // embedded NUL as a protocol format error (08P01) rather than counting
-      // it as an authentication failure toward per-IP lockout.
-      const bool valid_format = msg_type == 'p' && !payload.empty() &&
-                                payload.back() == '\0' &&
-                                payload.find('\0') == payload.size() - 1;
-      if (!valid_format) {
+      if (msg_type != 'p') {
         client.input.erase(0, total);
         Queue(client, pgwire::ErrorResponse("invalid password message", "08P01",
                                             "FATAL"));
         client.close_after_write = true;
         return false;
       }
-      const auto now = std::chrono::steady_clock::now();
-      if (IsAuthLockedOut(client.peer_addr, now)) {
+      if (client.auth_stage == Client::AuthStage::kCleartextPassword) {
+        // PasswordMessage carries a single NUL-terminated C string; reject an
+        // embedded NUL as a protocol format error (08P01) rather than counting
+        // it as an authentication failure toward per-IP lockout.
+        const bool valid_format = !payload.empty() && payload.back() == '\0' &&
+                                  payload.find('\0') == payload.size() - 1;
+        if (!valid_format) {
+          client.input.erase(0, total);
+          Queue(client, pgwire::ErrorResponse("invalid password message",
+                                              "08P01", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (IsAuthLockedOut(client.peer_addr, now)) {
+          client.input.erase(0, total);
+          Queue(client,
+                pgwire::ErrorResponse(
+                    "too many failed authentication attempts; retry later",
+                    "28P01", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        const std::string_view submitted =
+            payload.substr(0, payload.size() - 1);
+        const bool ok = ConstantTimeEquals(submitted, options_.password);
         client.input.erase(0, total);
-        Queue(client,
-              pgwire::ErrorResponse(
-                  "too many failed authentication attempts; retry later",
-                  "28P01", "FATAL"));
-        client.close_after_write = true;
-        return false;
+        if (!ok) {
+          RecordAuthFailure(client.peer_addr, now);
+          Queue(client, pgwire::ErrorResponse("password authentication failed",
+                                              "28P01", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        ResetAuthFailures(client.peer_addr);
+        client.auth_stage = Client::AuthStage::kNone;
+        CompleteStartup(client);
+        return true;
       }
-      const std::string_view submitted = payload.substr(0, payload.size() - 1);
-      const bool ok = ConstantTimeEquals(submitted, options_.password);
-      client.input.erase(0, total);
-      if (!ok) {
-        RecordAuthFailure(client.peer_addr, now);
-        Queue(client, pgwire::ErrorResponse("password authentication failed",
-                                            "28P01", "FATAL"));
-        client.close_after_write = true;
-        return false;
+      if (client.auth_stage == Client::AuthStage::kScramInitial) {
+        if (client.scram_session == nullptr) {
+          client.input.erase(0, total);
+          Queue(client, pgwire::ErrorResponse("SCRAM session uninitialized",
+                                              "XX000", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        std::array<uint8_t, 18> nonce_raw{};
+        std::array<uint8_t, 16> salt_raw{};
+        if (!FillCsprngBytes(nonce_raw.data(), nonce_raw.size()) ||
+            !FillCsprngBytes(salt_raw.data(), salt_raw.size())) {
+          client.input.erase(0, total);
+          Queue(client, pgwire::ErrorResponse("entropy source unavailable",
+                                              "53000", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        const std::string server_nonce_b64 = pgwire::Base64Encode(nonce_raw);
+        const StatusOr<std::string> server_first =
+            client.scram_session->HandleClientFirst(payload, server_nonce_b64,
+                                                    salt_raw, 4096);
+        client.input.erase(0, total);
+        if (!server_first.HasValue()) {
+          const std::string_view code =
+              server_first.GetStatus().GetCode() == StatusCode::kNotImplemented
+                  ? "28P01"
+                  : "08P01";
+          Queue(client,
+                pgwire::ErrorResponse(server_first.GetStatus().GetMessage(),
+                                      code, "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        Queue(client, pgwire::AuthenticationSASLContinue(server_first.Value()));
+        client.auth_stage = Client::AuthStage::kScramFinal;
+        return true;
       }
-      ResetAuthFailures(client.peer_addr);
-      client.awaiting_password = false;
-      CompleteStartup(client);
-      return true;
+      if (client.auth_stage == Client::AuthStage::kScramFinal) {
+        if (client.scram_session == nullptr) {
+          client.input.erase(0, total);
+          Queue(client, pgwire::ErrorResponse("SCRAM session uninitialized",
+                                              "XX000", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (IsAuthLockedOut(client.peer_addr, now)) {
+          client.input.erase(0, total);
+          Queue(client,
+                pgwire::ErrorResponse(
+                    "too many failed authentication attempts; retry later",
+                    "28P01", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        const pgwire::ScramSha256Session::VerifyResult verified =
+            client.scram_session->VerifyClientFinal(payload, options_.password);
+        client.input.erase(0, total);
+        client.scram_session.reset();
+        if (verified.status ==
+            pgwire::ScramSha256Session::VerifyStatus::kProtocolError) {
+          Queue(client,
+                pgwire::ErrorResponse(verified.payload, "08P01", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        if (verified.status ==
+            pgwire::ScramSha256Session::VerifyStatus::kAuthFailed) {
+          RecordAuthFailure(client.peer_addr, now);
+          Queue(client,
+                pgwire::ErrorResponse(verified.payload, "28P01", "FATAL"));
+          client.close_after_write = true;
+          return false;
+        }
+        ResetAuthFailures(client.peer_addr);
+        client.auth_stage = Client::AuthStage::kNone;
+        Queue(client, pgwire::AuthenticationSASLFinal(verified.payload));
+        CompleteStartup(client);
+        return true;
+      }
     }
     if (client.input.size() < 4) {
       return false;
@@ -4592,13 +5208,26 @@ class PostgresServer::
     if (client.input.size() >= 8) {
       const StatusOr<uint32_t> early_code = pgwire::ReadUint32(client.input, 4);
       if (early_code.HasValue() &&
-          (early_code.Value() == pgwire::kSSLRequestCode ||
-           early_code.Value() == pgwire::kGSSEncRequestCode)) {
-        // SSLRequest / GSSENCRequest are fixed 8-byte frames: answer from
-        // those 8 bytes alone, and consume only those 8. Waiting on the
-        // claimed length would stall on a driver that lies about the size,
-        // and erasing the claimed length would swallow the following
-        // StartupMessage and desync the stream.
+          early_code.Value() == pgwire::kSSLRequestCode) {
+        client.input.erase(0, 8);
+        if (HasTlsConfigured() && !client.tls_active &&
+            !client.tls_upgrade_pending && !client.tls_handshake_in_progress) {
+          if (client.reply_socket) {
+            client.reply_socket->MarkTlsEnabled();
+          }
+          client.tls_upgrade_pending = true;
+          Queue(client, "S");
+          // Stop parsing until 'S' is flushed and TLS handshake upgrades the
+          // fd.
+          return false;
+        }
+        Queue(client, "N");
+        return true;
+      }
+      if (early_code.HasValue() &&
+          early_code.Value() == pgwire::kGSSEncRequestCode) {
+        // GSSENCRequest is a fixed 8-byte frame: answer from those 8 bytes
+        // alone, and consume only those 8.
         client.input.erase(0, 8);
         Queue(client, "N");
         return true;
@@ -4656,6 +5285,16 @@ class PostgresServer::
     const auto user = startup->parameters.find("user");
     if (user == startup->parameters.end() || user->second.empty()) {
       Queue(client, pgwire::ErrorResponse("startup packet must include a user",
+                                          "28000", "FATAL"));
+      client.close_after_write = true;
+      return false;
+    }
+    const bool enforce_remote_tls =
+        !IsLoopbackListenAddress(options_.listen_address) &&
+        HasTlsConfigured() && !options_.allow_insecure_remote;
+    if (!client.tls_active && (options_.require_tls || enforce_remote_tls)) {
+      Queue(client, pgwire::ErrorResponse("TLS encryption is required for this "
+                                          "connection",
                                           "28000", "FATAL"));
       client.close_after_write = true;
       return false;
@@ -4796,8 +5435,14 @@ class PostgresServer::
         client.close_after_write = true;
         return false;
       }
-      Queue(client, pgwire::AuthenticationCleartextPassword());
-      client.awaiting_password = true;
+      if (options_.auth_method == PostgresAuthMethod::kScramSha256) {
+        client.scram_session = std::make_unique<pgwire::ScramSha256Session>();
+        client.auth_stage = Client::AuthStage::kScramInitial;
+        Queue(client, pgwire::AuthenticationSASL({"SCRAM-SHA-256"}));
+      } else {
+        Queue(client, pgwire::AuthenticationCleartextPassword());
+        client.auth_stage = Client::AuthStage::kCleartextPassword;
+      }
       return true;
     }
     CompleteStartup(client);
@@ -4809,7 +5454,8 @@ class PostgresServer::
     if (client.output_overflow) {
       return;
     }
-    if (!client.output.empty()) {
+    if (client.tls_active || client.tls_upgrade_pending ||
+        client.tls_handshake_in_progress || !client.output.empty()) {
       Queue(client, response);
       return;
     }
@@ -5232,23 +5878,13 @@ class PostgresServer::
           InferPreparedParamTypes(client, stmt_sql, param_count,
                                   &msg.param_types);
         }
-        std::string check_sql = stmt_sql;
         bool has_untyped_param = false;
-        if (param_count > 0) {
-          std::vector<std::optional<std::string>> dummy_params;
-          dummy_params.reserve(param_count);
-          for (size_t i = 0; i < param_count; ++i) {
-            const uint32_t oid = msg.param_types[i];
-            dummy_params.push_back(
-                DummyDescribeParamValue(oid, &has_untyped_param));
-          }
-          auto bound = pgwire::BindSqlParameters(
-              check_sql, msg.param_types, /*param_formats=*/{}, dummy_params,
-              MaxBoundSqlBytes());
-          if (bound.HasValue()) {
-            check_sql = std::move(bound).MoveValue();
-          }
-        }
+        const std::vector<Value> dummy_params =
+            param_count > 0
+                ? DummyDescribeParamValues(msg.param_types, &has_untyped_param)
+                : std::vector<Value>{};
+        const std::string check_sql =
+            ExpandParameterizedMetadataSql(stmt_sql, &dummy_params);
         if (command == "COPY") {
           FailExtendedProtocol(client, "COPY is not supported", "0A000");
           return;
@@ -5268,6 +5904,8 @@ class PostgresServer::
         if (IsSelectStatement(split.Value())) {
           const bool is_read_only = IsReadOnly(split.Value());
           const std::string probe_sql =
+              BuildDescribeProbeSql(stmt_sql, is_read_only);
+          const std::string metadata_sql =
               BuildDescribeProbeSql(check_sql, is_read_only);
           try {
             ScopedSqlCpuAffinity sql_affinity;
@@ -5287,8 +5925,9 @@ class PostgresServer::
             SqlEngine& engine = pooled_engine != nullptr
                                     ? *pooled_engine
                                     : local_engine.emplace(*database_);
+            engine.SetCapturePipelineExplain(false);
             StatusOr<QueryResult> executed =
-                ExecuteServerSql(engine, *ctx, probe_sql);
+                ExecuteServerSql(engine, *ctx, probe_sql, &dummy_params);
             active_txn_guard.Reset();
             if (!executed.HasValue()) {
               if (executed.GetStatus() == Status::kQueryCanceled &&
@@ -5309,8 +5948,8 @@ class PostgresServer::
                     executed.GetStatus(), error, "42601",
                     engine.LastStatementType());
                 std::optional<size_t> position;
-                EnrichUndefinedColumnError(probe_sql, ctx, 0, sqlstate, &error,
-                                           &position);
+                EnrichUndefinedColumnError(metadata_sql, ctx, 0, sqlstate,
+                                           &error, &position);
                 FailExtendedProtocol(client, error, sqlstate,
                                      /*abort_tx_block=*/true, position);
                 return;
@@ -5319,7 +5958,7 @@ class PostgresServer::
                        stmt_type.has_value() &&
                        *stmt_type == StatementType::kSelect) {
               std::vector<ValueType> probed = executed.Value().ColumnTypes();
-              ResolveDescribeMetadata(probe_sql, *ctx,
+              ResolveDescribeMetadata(metadata_sql, *ctx,
                                       /*source_has_params=*/false, nullptr,
                                       &probed);
               result_column_types = std::move(probed);
@@ -5411,17 +6050,18 @@ class PostgresServer::
           "08P01");
       return;
     }
-    auto bound = pgwire::BindSqlParameters(
-        it->second.query, it->second.param_types, msg.param_formats, msg.params,
-        MaxBoundSqlBytes());
-    if (!bound.HasValue()) {
-      const std::string err_msg = StatusMessage(bound.GetStatus());
+    StatusOr<std::vector<Value>> bound_or =
+        pgwire::DecodeAndValidateBoundSqlParameters(
+            it->second.query, it->second.param_types, msg.param_formats,
+            msg.params, MaxBoundSqlBytes());
+    if (!bound_or.HasValue()) {
+      const std::string err_msg = StatusMessage(bound_or.GetStatus());
       FailExtendedProtocol(client, err_msg, BindErrorSqlState(err_msg));
       return;
     }
-    std::string bound_query = std::move(bound).MoveValue();
+    std::vector<Value> bound_params = std::move(bound_or).MoveValue();
     if (msg.result_formats.size() > 1) {
-      auto split = pgwire::SplitSqlStatementsWithPositions(bound_query);
+      auto split = pgwire::SplitSqlStatementsWithPositions(it->second.query);
       if (!split.HasValue()) {
         FailExtendedProtocol(client, StatusMessage(split.GetStatus()), "54000");
         return;
@@ -5430,6 +6070,8 @@ class PostgresServer::
         const std::string& sql = split.Value()[0].text;
         const bool is_read_only = IsReadOnly(split.Value());
         const std::string probe_sql = BuildDescribeProbeSql(sql, is_read_only);
+        const std::string metadata_sql =
+            ExpandParameterizedMetadataSql(probe_sql, &bound_params);
         try {
           ScopedSqlCpuAffinity sql_affinity;
           ScopedUdfSessionScope udf_scope(client.id);
@@ -5446,12 +6088,13 @@ class PostgresServer::
           SqlEngine& engine = pooled_engine != nullptr
                                   ? *pooled_engine
                                   : local_engine.emplace(*database_);
+          engine.SetCapturePipelineExplain(false);
           bool format_mismatch = false;
           bool probe_cancelled = false;
           size_t col_count = 0;
           {
             StatusOr<QueryResult> executed =
-                ExecuteServerSql(engine, *ctx, probe_sql);
+                ExecuteServerSql(engine, *ctx, probe_sql, &bound_params);
             if (!executed.HasValue()) {
               if (executed.GetStatus() == Status::kQueryCanceled &&
                   cancel_socket != nullptr && cancel_socket->IsCancelled()) {
@@ -5462,7 +6105,7 @@ class PostgresServer::
               if (result.Statement() &&
                   *result.Statement() == StatementType::kSelect) {
                 const size_t resolved_cols =
-                    ResolveResultColumnNames(probe_sql, result).size();
+                    ResolveResultColumnNames(metadata_sql, result).size();
                 if (msg.result_formats.size() != resolved_cols) {
                   format_mismatch = true;
                   col_count = resolved_cols;
@@ -5495,7 +6138,9 @@ class PostgresServer::
     }
     Client::PortalState portal;
     portal.statement_name = msg.statement_name;
-    portal.query = std::move(bound_query);
+    portal.query = it->second.query;
+    portal.bound_params = std::move(bound_params);
+    portal.has_bound_params = (expected_params > 0);
     portal.result_formats = std::move(msg.result_formats);
     portal.result_column_types = it->second.result_column_types;
     portal.select_param_oids = ExtractBareParamSelectColumnOids(
@@ -5591,30 +6236,17 @@ class PostgresServer::
         Queue(client, pgwire::NoData());
         return;
       }
-      std::string describe_sql = split.Value()[0].text;
+      const std::string& describe_sql = split.Value()[0].text;
       bool has_untyped_param = false;
-      if (param_count > 0) {
-        std::vector<std::optional<std::string>> dummy_params;
-        dummy_params.reserve(param_count);
-        for (size_t i = 0; i < param_count; ++i) {
-          const uint32_t oid =
-              i < it->second.param_types.size() ? it->second.param_types[i] : 0;
-          dummy_params.push_back(
-              DummyDescribeParamValue(oid, &has_untyped_param));
-        }
-        auto bound = pgwire::BindSqlParameters(
-            describe_sql, it->second.param_types,
-            /*param_formats=*/{}, dummy_params, MaxBoundSqlBytes());
-        if (!bound.HasValue()) {
-          Queue(client, pgwire::ParameterDescription(param_oids));
-          Queue(client, pgwire::NoData());
-          return;
-        }
-        describe_sql = std::move(bound).MoveValue();
-      }
+      const std::vector<Value> dummy_params =
+          param_count > 0 ? DummyDescribeParamValues(it->second.param_types,
+                                                     &has_untyped_param)
+                          : std::vector<Value>{};
       const bool is_read_only = IsReadOnly(split.Value());
       const std::string probe_sql =
           BuildDescribeProbeSql(describe_sql, is_read_only);
+      const std::string metadata_sql =
+          ExpandParameterizedMetadataSql(probe_sql, &dummy_params);
       try {
         ScopedSqlCpuAffinity sql_affinity;
         ScopedUdfSessionScope udf_scope(client.id);
@@ -5633,8 +6265,9 @@ class PostgresServer::
         SqlEngine& engine = pooled_engine != nullptr
                                 ? *pooled_engine
                                 : local_engine.emplace(*database_);
+        engine.SetCapturePipelineExplain(false);
         StatusOr<QueryResult> executed =
-            ExecuteServerSql(engine, *ctx, probe_sql);
+            ExecuteServerSql(engine, *ctx, probe_sql, &dummy_params);
         active_txn_guard.Reset();
         if (!executed.HasValue()) {
           if (executed.GetStatus() == Status::kQueryCanceled &&
@@ -5658,7 +6291,7 @@ class PostgresServer::
           const std::string_view sqlstate = ServerSqlStateForStatus(
               executed.GetStatus(), error, "42601", engine.LastStatementType());
           std::optional<size_t> position;
-          EnrichUndefinedColumnError(probe_sql, ctx, 0, sqlstate, &error,
+          EnrichUndefinedColumnError(metadata_sql, ctx, 0, sqlstate, &error,
                                      &position);
           FailExtendedProtocol(client, error, sqlstate,
                                /*abort_tx_block=*/true, position);
@@ -5674,14 +6307,14 @@ class PostgresServer::
               *result.Statement() == StatementType::kSelect) {
             is_select = true;
             std::vector<std::string> col_names =
-                ResolveResultColumnNames(probe_sql, result);
+                ResolveResultColumnNames(metadata_sql, result);
             col_count = col_names.size();
             probed_types = result.ColumnTypes();
-            ResolveDescribeMetadata(probe_sql, *ctx,
+            ResolveDescribeMetadata(metadata_sql, *ctx,
                                     /*source_has_params=*/param_count > 0,
                                     &col_names, &probed_types);
             std::vector<Column> probed_columns = result.Columns();
-            AnnotateBooleanColumnsFromSql(probe_sql, col_names, probed_types,
+            AnnotateBooleanColumnsFromSql(metadata_sql, col_names, probed_types,
                                           &probed_columns);
             if (col_count <= std::numeric_limits<uint16_t>::max()) {
               const std::vector<uint32_t> param_col_oids =
@@ -5765,6 +6398,10 @@ class PostgresServer::
     }
     const bool is_read_only = IsReadOnly(split.Value());
     const std::string probe_sql = BuildDescribeProbeSql(sql, is_read_only);
+    const std::vector<Value>* exec_params =
+        portal.has_bound_params ? &portal.bound_params : nullptr;
+    const std::string metadata_sql =
+        ExpandParameterizedMetadataSql(probe_sql, exec_params);
     try {
       ScopedSqlCpuAffinity sql_affinity;
       ScopedUdfSessionScope udf_scope(client.id);
@@ -5783,10 +6420,11 @@ class PostgresServer::
       SqlEngine& engine = pooled_engine != nullptr
                               ? *pooled_engine
                               : local_engine.emplace(*database_);
+      engine.SetCapturePipelineExplain(false);
       // Prepare only (never pull rows via NextBatch): PostgreSQL Describe('P')
       // must return metadata without executing the query or acquiring locks.
       StatusOr<QueryResult> executed =
-          ExecuteServerSql(engine, *ctx, probe_sql);
+          ExecuteServerSql(engine, *ctx, probe_sql, exec_params);
       active_txn_guard.Reset();
       if (!executed.HasValue()) {
         if (executed.GetStatus() == Status::kQueryCanceled &&
@@ -5804,7 +6442,7 @@ class PostgresServer::
         const std::string_view sqlstate = ServerSqlStateForStatus(
             executed.GetStatus(), error, "42601", engine.LastStatementType());
         std::optional<size_t> position;
-        EnrichUndefinedColumnError(probe_sql, ctx, 0, sqlstate, &error,
+        EnrichUndefinedColumnError(metadata_sql, ctx, 0, sqlstate, &error,
                                    &position);
         FailExtendedProtocol(client, error, sqlstate, /*abort_tx_block=*/true,
                              position);
@@ -5820,10 +6458,10 @@ class PostgresServer::
             *result.Statement() == StatementType::kSelect) {
           is_select = true;
           std::vector<std::string> col_names =
-              ResolveResultColumnNames(probe_sql, result);
+              ResolveResultColumnNames(metadata_sql, result);
           col_count = col_names.size();
           probed_types = result.ColumnTypes();
-          ResolveDescribeMetadata(probe_sql, *ctx, portal.source_has_params,
+          ResolveDescribeMetadata(metadata_sql, *ctx, portal.source_has_params,
                                   &col_names, &probed_types);
           if (portal.result_column_types.has_value() &&
               portal.result_column_types->size() == probed_types.size()) {
@@ -5837,7 +6475,7 @@ class PostgresServer::
           const bool formats_ok = portal.result_formats.size() <= 1 ||
                                   portal.result_formats.size() == col_count;
           std::vector<Column> probed_columns = result.Columns();
-          AnnotateBooleanColumnsFromSql(probe_sql, col_names, probed_types,
+          AnnotateBooleanColumnsFromSql(metadata_sql, col_names, probed_types,
                                         &probed_columns);
           if (formats_ok && col_count <= std::numeric_limits<uint16_t>::max()) {
             row_desc_wire = pgwire::RowDescription(
@@ -6705,8 +7343,11 @@ class PostgresServer::
       SqlEngine& engine = pooled_engine != nullptr
                               ? *pooled_engine
                               : local_engine.emplace(*database_);
+      engine.SetCapturePipelineExplain(false);
+      const std::vector<Value>* exec_params =
+          portal.has_bound_params ? &portal.bound_params : nullptr;
       StatusOr<QueryResult> executed =
-          ExecuteServerSql(engine, *context, stmt.text);
+          ExecuteServerSql(engine, *context, stmt.text, exec_params);
       if (!executed.HasValue()) {
         active_txn_guard.Reset();
         if (executed.GetStatus() == Status::kQueryCanceled &&
@@ -6722,9 +7363,11 @@ class PostgresServer::
                                 : engine.LastError();
         const std::string_view sqlstate = ServerSqlStateForStatus(
             executed.GetStatus(), error, "42601", engine.LastStatementType());
+        const std::string metadata_sql =
+            ExpandParameterizedMetadataSql(stmt.text, exec_params);
         std::optional<size_t> position =
             StatementErrorPosition(engine, stmt, error);
-        EnrichUndefinedColumnError(stmt.text, context,
+        EnrichUndefinedColumnError(metadata_sql, context,
                                    stmt.position > 0 ? stmt.position - 1 : 0,
                                    sqlstate, &error, &position);
         fail_exec(error, sqlstate, position);
@@ -6755,11 +7398,14 @@ class PostgresServer::
             expected_types = &*stmt_types;
           }
         }
+        const std::string metadata_sql =
+            ExpandParameterizedMetadataSql(stmt.text, exec_params);
         std::vector<std::string> col_names =
-            ResolveResultColumnNames(stmt.text, *result);
+            ResolveResultColumnNames(metadata_sql, *result);
         std::vector<ValueType> col_types = result->ColumnTypes();
-        ResolveDescribeMetadata(stmt.text, *context, portal.source_has_params,
-                                &col_names, &col_types);
+        ResolveDescribeMetadata(metadata_sql, *context,
+                                portal.source_has_params, &col_names,
+                                &col_types);
         if (expected_types != nullptr &&
             !ResultTypesMatch(*expected_types, col_types)) {
           fail_exec("cached plan must not change result type", "XX000");
@@ -6779,7 +7425,7 @@ class PostgresServer::
         stream->column_types = std::move(col_types);
         stream->columns = result->Columns();
         stream->select_param_oids = portal.select_param_oids;
-        AnnotateBooleanColumnsFromSql(stmt.text, stream->column_names,
+        AnnotateBooleanColumnsFromSql(metadata_sql, stream->column_names,
                                       stream->column_types, &stream->columns);
         stream->result_formats = portal.result_formats;
         stream->emit_row_description = !(portal.described && portal.is_select);
@@ -7352,6 +7998,7 @@ class PostgresServer::
       SqlEngine& engine = (pooled_engine != nullptr)
                               ? *pooled_engine
                               : local_engine.emplace(*database_);
+      engine.SetCapturePipelineExplain(false);
       StatusOr<QueryResult> executed = ExecuteServerSql(engine, *context, sql);
       if (!executed.HasValue()) {
         active_txn_guard.Reset();
@@ -7830,8 +8477,7 @@ class PostgresServer::
                          "too many columns for PostgreSQL protocol");
     }
     static const bool disable_chunked_wire =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_CHUNKED_PGWIRE") !=
-        nullptr;
+        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_CHUNKED_PGWIRE");
     if (!disable_chunked_wire) {
       // Lean proof:
       // lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
@@ -8016,28 +8662,34 @@ class PostgresServer::
 
   void HandleCancelRequest(platform::SocketFd sender_fd,
                            uint32_t target_secret) {
-    for (auto& [fd, target] : clients_) {
-      if (fd == sender_fd || !target.startup_complete ||
-          target.secret != target_secret) {
-        continue;
-      }
-      if (target.active_stream != nullptr) {
-        target.cancel_requested = false;
-        CancelActiveStream(target, std::move(target.active_stream));
-        if (target.output_overflow || !WriteClient(fd)) {
-          CloseClient(fd);
-        }
-      } else if (target.read_query_in_flight) {
-        target.cancel_requested = true;
-        if (target.reply_socket) {
-          target.reply_socket->Cancel();
-        }
-      }
-      // Per PostgreSQL §54.2.8, CancelRequest only cancels a currently
-      // executing query; when the backend is idle (including between bounded
-      // Execute fetches on a suspended portal), it has no effect.
+    const auto secret_it = secret_to_fd_.find(target_secret);
+    if (secret_it == secret_to_fd_.end()) {
       return;
     }
+    const platform::SocketFd fd = secret_it->second;
+    if (fd == sender_fd) {
+      return;
+    }
+    const auto client_it = clients_.find(fd);
+    if (client_it == clients_.end() || !client_it->second.startup_complete) {
+      return;
+    }
+    Client& target = client_it->second;
+    if (target.active_stream != nullptr) {
+      target.cancel_requested = false;
+      CancelActiveStream(target, std::move(target.active_stream));
+      if (target.output_overflow || !WriteClient(fd)) {
+        CloseClient(fd);
+      }
+    } else if (target.read_query_in_flight) {
+      target.cancel_requested = true;
+      if (target.reply_socket) {
+        target.reply_socket->Cancel();
+      }
+    }
+    // Per PostgreSQL §54.2.8, CancelRequest only cancels a currently
+    // executing query; when the backend is idle (including between bounded
+    // Execute fetches on a suspended portal), it has no effect.
   }
 
   bool EnqueueStreamDurabilityWait(
@@ -8327,6 +8979,7 @@ class PostgresServer::
       const pgwire::SqlStatement& statement = (*finished->statements)[idx];
       try {
         SqlEngine engine(*database_);
+        engine.SetCapturePipelineExplain(false);
         StatusOr<QueryResult> executed =
             ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
@@ -8785,7 +9438,15 @@ class PostgresServer::
   }
 
   bool HasUnquiescedSessionForCatalogChange(const Client& requester) const {
-    if (pending_worker_tasks_.load(std::memory_order_acquire) != 0) {
+    // Load quiescent first so a concurrent worker entering
+    // PublishReadCompletion cannot shrink `pending` without also appearing in
+    // `quiescent`; `pending` is incremented/decremented only on this event-loop
+    // thread during Run().
+    const size_t quiescent =
+        quiescent_published_tasks_.load(std::memory_order_acquire);
+    const size_t pending =
+        pending_worker_tasks_.load(std::memory_order_acquire);
+    if (pending > quiescent) {
       return true;
     }
     return std::ranges::any_of(clients_, [&](const auto& entry) {
@@ -8868,6 +9529,7 @@ class PostgresServer::
           ctx = owned_txn.get();
         }
         SqlEngine schema_engine(*database_);
+        schema_engine.SetCapturePipelineExplain(false);
         StatusOr<QueryResult> tbl_res = ExecuteServerSql(
             schema_engine, *ctx,
             "SELECT * FROM `" + std::string(table_name) + "` LIMIT 0");
@@ -8892,44 +9554,65 @@ class PostgresServer::
                                    param_types);
   }
 
-  static std::optional<std::string> DummyDescribeParamValue(uint32_t oid,
-                                                            bool* has_untyped) {
-    switch (oid) {
-      case 20:  // int8
-      case 21:  // int2
-      case 23:  // int4
-        return std::string("1");
-      case 700:  // float4
-      case 701:  // float8
-        return std::string("1.0");
-      case 16:  // bool
-        return std::string("false");
-      case 17:  // bytea
-        return std::string("\\x");
-      case 1082:  // date
-        return std::string("1970-01-01");
-      case pgwire::kPgNumericTypeOid:  // numeric
-        return std::string("0");
-      case 25:    // text
-      case 1042:  // bpchar
-      case 1043:  // varchar
-        return std::string();
-      case pgwire::kPgVectorTypeOid:  // vector
-        // The wire OID does not carry vector dimensionality, so the dummy
-        // `[0]` binds as VECTOR(1) and may fail runtime dimension checks
-        // against VECTOR(n!=1) columns during Parse/Describe probes. Mark it
-        // as unresolved so non-schema, non-syntax probe errors do not reject a
-        // valid prepared statement before Bind supplies the real vector.
-        if (has_untyped != nullptr) {
-          *has_untyped = true;
+  static std::vector<Value> DummyDescribeParamValues(
+      const std::vector<uint32_t>& param_types, bool* has_untyped) {
+    std::vector<Value> values;
+    values.reserve(param_types.size());
+    for (const uint32_t oid : param_types) {
+      switch (oid) {
+        case 20:  // int8
+        case 21:  // int2
+        case 23:  // int4
+          values.emplace_back(int64_t{1});
+          break;
+        case 700:  // float4
+        case 701:  // float8
+          values.emplace_back(1.0);
+          break;
+        case 16:  // bool
+          values.emplace_back(int64_t{0});
+          break;
+        case 17:  // bytea
+          values.push_back(Value::Bytes(std::string()));
+          break;
+        case 1082:  // date
+          values.push_back(Value::DateFromDays(0));
+          break;
+        case pgwire::kPgNumericTypeOid:  // numeric
+          values.push_back(Value::Numeric(Numeric128{}));
+          break;
+        case 25:    // text
+        case 1042:  // bpchar
+        case 1043:  // varchar
+          values.emplace_back(std::string());
+          break;
+        case pgwire::kPgVectorTypeOid: {  // vector
+          // The wire OID does not carry vector dimensionality, so the dummy
+          // `[0]` binds as VECTOR(1) and may fail runtime dimension checks
+          // against VECTOR(n!=1) columns during Parse/Describe probes. Mark it
+          // as unresolved so non-schema, non-syntax probe errors do not reject
+          // a valid prepared statement before Bind supplies the real vector.
+          if (has_untyped != nullptr) {
+            *has_untyped = true;
+          }
+          const std::array<float, 1> elem = {0.0F};
+          std::string payload;
+          if (EncodeVectorPayload(elem, &payload) == Status::kSuccess) {
+            values.push_back(Value::VectorFromPayload(payload));
+          } else {
+            values.emplace_back();
+          }
+          break;
         }
-        return std::string("[0]");
-      default:
-        if (has_untyped != nullptr) {
-          *has_untyped = true;
-        }
-        return std::nullopt;
+        default:
+          if (has_untyped != nullptr) {
+            *has_untyped = true;
+          }
+          values.emplace_back();
+          break;
+      }
     }
+    return values;
   }
 
   // Returns the highest $N (1-based) bind parameter index appearing outside
@@ -9231,8 +9914,55 @@ class PostgresServer::
     AbortOpenTransaction(session);
   }
 
+  static void AttachOrphanedStreamState(ReadCompletion& completion) {
+    if (!completion.stream_durability_client_txn &&
+        completion.pump_portals.empty() && !completion.pump_client_txn &&
+        !completion.pump_extended_implicit_txn) {
+      return;
+    }
+    if (!completion.session) {
+      completion.session = std::make_unique<Client>(
+          completion.client_fd, completion.client_id, 0, false);
+    }
+    if (!completion.pump_portals.empty()) {
+      completion.session->portals = std::move(completion.pump_portals);
+    }
+    if (completion.stream_durability_client_txn) {
+      completion.session->transaction =
+          std::move(completion.stream_durability_client_txn);
+    }
+    if (completion.pump_client_txn) {
+      completion.session->transaction = std::move(completion.pump_client_txn);
+    }
+    if (completion.pump_extended_implicit_txn) {
+      completion.session->extended_implicit_txn =
+          std::move(completion.pump_extended_implicit_txn);
+    }
+  }
+
+  static void CleanupOrphanedPortals(decltype(Client::portals)& portals) {
+    for (auto& [name, portal] : portals) {
+      (void)name;
+      if (portal.stream == nullptr) {
+        continue;
+      }
+      portal.stream->result.reset();
+      if (portal.stream->owned_txn) {
+        AbortContextLoggingOnly(*portal.stream->owned_txn);
+        portal.stream->owned_txn.reset();
+      }
+      if (portal.stream->implicit_txn) {
+        AbortContextLoggingOnly(*portal.stream->implicit_txn);
+        portal.stream->implicit_txn.reset();
+      }
+      portal.stream.reset();
+    }
+    portals.clear();
+  }
+
   void CleanupOrphanedTask(ReadTask& task) {
     task.pump_stream.reset();
+    CleanupOrphanedPortals(task.pump_portals);
     if (task.pump_client_txn) {
       AbortContextLoggingOnly(*task.pump_client_txn);
       task.pump_client_txn.reset();
@@ -9247,7 +9977,12 @@ class PostgresServer::
   }
 
   void CleanupOrphanedCompletion(ReadCompletion& completion) {
+    if (completion.quiescent_published) {
+      quiescent_published_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+      completion.quiescent_published = false;
+    }
     completion.active_stream.reset();
+    CleanupOrphanedPortals(completion.pump_portals);
     if (completion.stream_durability_client_txn) {
       AbortContextLoggingOnly(*completion.stream_durability_client_txn);
       completion.stream_durability_client_txn.reset();
@@ -9382,18 +10117,10 @@ class PostgresServer::
   }
 
   bool CanOffloadStreamPump(const Client& client) const {
-    if (read_workers_.empty() || client.session_has_temp_objects ||
-        client.open_block_has_ddl || client.extended_implicit_has_ddl ||
-        client.active_stream == nullptr || client.active_stream->eof_sent ||
-        !client.active_stream->pending_wire.empty()) {
-      return false;
-    }
-    // Never move client.transaction / extended_implicit_txn off the epoll
-    // thread while another suspended portal still retains a live QueryResult
-    // executor that may reference that transaction on CloseClient().
-    return std::ranges::none_of(client.portals, [](const auto& kv) {
-      return kv.second.stream != nullptr && kv.second.stream->result != nullptr;
-    });
+    return !read_workers_.empty() && !client.session_has_temp_objects &&
+           !client.open_block_has_ddl && !client.extended_implicit_has_ddl &&
+           client.active_stream != nullptr && !client.active_stream->eof_sent &&
+           client.active_stream->pending_wire.empty();
   }
 
   void SchedulePumpStream(Client& client) {
@@ -9403,6 +10130,7 @@ class PostgresServer::
     task.client_id = client.id;
     task.counts_as_read_query = !client.active_stream->in_statement_block;
     task.pump_stream = std::move(client.active_stream);
+    task.pump_portals = std::move(client.portals);
     task.pump_client_txn = std::move(client.transaction);
     task.pump_extended_implicit_txn = std::move(client.extended_implicit_txn);
     task.plan_cache = std::move(client.plan_cache);
@@ -9808,27 +10536,13 @@ class PostgresServer::
       completions.swap(read_completions_);
     }
     for (ReadCompletion& completion : completions) {
+      if (completion.quiescent_published) {
+        quiescent_published_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+        completion.quiescent_published = false;
+      }
       pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
       completion.active_stream.reset();
-      if (completion.stream_durability_client_txn ||
-          completion.pump_client_txn || completion.pump_extended_implicit_txn) {
-        if (!completion.session) {
-          completion.session = std::make_unique<Client>(
-              completion.client_fd, completion.client_id, 0, false);
-        }
-        if (completion.stream_durability_client_txn) {
-          completion.session->transaction =
-              std::move(completion.stream_durability_client_txn);
-        }
-        if (completion.pump_client_txn) {
-          completion.session->transaction =
-              std::move(completion.pump_client_txn);
-        }
-        if (completion.pump_extended_implicit_txn) {
-          completion.session->extended_implicit_txn =
-              std::move(completion.pump_extended_implicit_txn);
-        }
-      }
+      AttachOrphanedStreamState(completion);
       if (completion.session) {
         CleanupActiveStream(*completion.session);
       }
@@ -9878,6 +10592,7 @@ class PostgresServer::
     // persisted view catalog for every statement on a quiet connection.
     // This engine stays on its worker; mutable plans stay session-owned.
     SqlEngine pooled_engine(*database_);
+    pooled_engine.SetCapturePipelineExplain(false);
     ReadWorkerSlot& own_slot = *read_worker_slots_[worker];
     const size_t slot_count = read_worker_slots_.size();
     auto try_steal = [&](ReadTask* out) -> bool {
@@ -9969,7 +10684,14 @@ class PostgresServer::
         if (task.session) {
           try {
             TeardownOrphanSession(*task.session);
+          } catch (const std::exception& error) {
+            LOG(WARN) << "orphan session cleanup failed: " << error.what();
+            task.session->portals.clear();
+            task.session->transaction.reset();
+            task.session->extended_implicit_txn.reset();
+            task.session->transaction_status = 'I';
           } catch (...) {
+            LOG(WARN) << "orphan session cleanup failed with unknown exception";
             task.session->portals.clear();
             task.session->transaction.reset();
             task.session->extended_implicit_txn.reset();
@@ -10308,6 +11030,7 @@ class PostgresServer::
         completion.session = std::move(task.session);
         completion.reply_durability_target = read_target;
         completion.active_stream = std::move(active_stream);
+        completion.pump_portals = std::move(task.pump_portals);
         completion.pump_client_txn = std::move(task.pump_client_txn);
         completion.pump_extended_implicit_txn =
             std::move(task.pump_extended_implicit_txn);
@@ -10348,44 +11071,80 @@ class PostgresServer::
           PublishReadCompletion(std::move(completion));
         }
       } catch (const std::exception& error) {
-        commit_guard.Release();
-        active_stream.reset();
-        CleanupOrphanedTask(task);
-        try {
-          ReadCompletion err_completion;
-          err_completion.kind = task.kind;
-          err_completion.client_fd = task.client_fd;
-          err_completion.client_id = task.client_id;
-          if (task.kind == TaskKind::kPumpStream) {
-            err_completion.pump_status = StatusError(
-                StatusCode::kRuntimeError,
-                std::string("read worker completion failed: ") + error.what());
-          } else {
-            err_completion.response = pgwire::ErrorResponse(
-                std::string("read worker completion failed: ") + error.what(),
-                "53200");
-            if (task.kind != TaskKind::kExtendedBatch ||
-                extended_ended_with_sync) {
-              err_completion.response += pgwire::ReadyForQuery('I');
-              err_completion.extended_ended_with_sync =
-                  extended_ended_with_sync;
-            } else if (task.session) {
-              task.session->extended_query_failed = true;
-            }
-          }
-          err_completion.session = std::move(task.session);
-          err_completion.plan_cache = std::move(task.plan_cache);
-          PublishReadCompletion(std::move(err_completion));
-        } catch (...) {
-          pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
-        }
+        HandleReadWorkerFailure(
+            task, active_stream, commit_guard, extended_ended_with_sync,
+            std::string("read worker completion failed: ") + error.what());
       } catch (...) {
-        commit_guard.Release();
-        active_stream.reset();
-        CleanupOrphanedTask(task);
-        pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+        const Status failure =
+            StatusFromCurrentException("read worker completion failed");
+        LOG(ERROR) << "read worker threw non-std::exception: "
+                   << failure.GetMessage();
+        HandleReadWorkerFailure(task, active_stream, commit_guard,
+                                extended_ended_with_sync,
+                                std::string("read worker completion failed: ") +
+                                    failure.GetMessage());
       }
     }
+  }
+
+  template <typename CommitGuard>
+  void HandleReadWorkerFailure(
+      ReadTask& task, std::unique_ptr<ActiveSelectStream>& active_stream,
+      CommitGuard& commit_guard, bool extended_ended_with_sync,
+      const std::string& message) {
+    commit_guard.Release();
+    active_stream.reset();
+    CleanupOrphanedTask(task);
+    try {
+      ReadCompletion err_completion;
+      err_completion.kind = task.kind;
+      err_completion.client_fd = task.client_fd;
+      err_completion.client_id = task.client_id;
+      if (task.kind == TaskKind::kPumpStream) {
+        err_completion.pump_status =
+            StatusError(StatusCode::kRuntimeError, message);
+      } else {
+        err_completion.response = pgwire::ErrorResponse(message, "53200");
+        if (task.kind != TaskKind::kExtendedBatch || extended_ended_with_sync) {
+          err_completion.response += pgwire::ReadyForQuery('I');
+          err_completion.extended_ended_with_sync = extended_ended_with_sync;
+        } else if (task.session) {
+          task.session->extended_query_failed = true;
+        }
+      }
+      err_completion.session = std::move(task.session);
+      err_completion.plan_cache = std::move(task.plan_cache);
+      PublishReadCompletion(std::move(err_completion));
+    } catch (const std::exception& nested) {
+      LOG(ERROR) << "failed to publish read worker error completion: "
+                 << nested.what();
+      pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+    } catch (...) {
+      LOG(ERROR) << "failed to publish read worker error completion (unknown)";
+      pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+  }
+
+  static bool IsQuiescentCompletion(const ReadCompletion& completion) {
+    if (completion.kind == TaskKind::kSessionCleanup ||
+        completion.active_stream != nullptr ||
+        !completion.pump_portals.empty() ||
+        completion.stream_durability_client_txn != nullptr ||
+        completion.pump_client_txn != nullptr ||
+        completion.pump_extended_implicit_txn != nullptr) {
+      return false;
+    }
+    if (!completion.session) {
+      return completion.kind == TaskKind::kSimpleRead;
+    }
+    const Client& s = *completion.session;
+    if (s.transaction != nullptr || s.transaction_status != 'I' ||
+        s.extended_implicit_txn != nullptr || s.active_stream != nullptr ||
+        s.open_block_has_ddl || s.extended_implicit_has_ddl) {
+      return false;
+    }
+    return std::ranges::none_of(
+        s.portals, [](const auto& kv) { return kv.second.stream != nullptr; });
   }
 
   void PublishReadCompletion(ReadCompletion completion) {
@@ -10397,6 +11156,36 @@ class PostgresServer::
     // Direct Send runs completely outside read_completion_mutex_ (serialized
     // only by ReplySocket::mutex against Close/CancelAndSendFatal) so a slow
     // socket syscall never blocks peer workers or epoll completion draining.
+    //
+    // Publish quiescence BEFORE direct Send writes ReadyForQuery('I') to the
+    // peer socket: a peer that immediately sends DDL on another connection
+    // after receiving 'Z' must not race ahead of waker_/ProcessReadCompletions
+    // and get spuriously rejected with 55006.
+    struct QuiescentGuard {
+      QuiescentGuard(std::atomic<size_t>* cnt, ReadCompletion* tgt, bool arm)
+          : counter(cnt), target(tgt), armed(arm) {}
+      QuiescentGuard(const QuiescentGuard&) = delete;
+      QuiescentGuard& operator=(const QuiescentGuard&) = delete;
+      ~QuiescentGuard() {
+        if (armed && counter != nullptr) {
+          counter->fetch_sub(1, std::memory_order_acq_rel);
+          if (target != nullptr) {
+            target->quiescent_published = false;
+          }
+        }
+      }
+      void Disarm() noexcept { armed = false; }
+      std::atomic<size_t>* counter;
+      ReadCompletion* target;
+      bool armed;
+    };
+    const bool mark_quiescent = IsQuiescentCompletion(completion);
+    if (mark_quiescent) {
+      completion.quiescent_published = true;
+      quiescent_published_tasks_.fetch_add(1, std::memory_order_release);
+    }
+    QuiescentGuard quiescent_guard(&quiescent_published_tasks_, &completion,
+                                   mark_quiescent);
     if (!stopping_.load(std::memory_order_acquire) && completion.reply_socket &&
         !completion.active_stream && completion.unconsumed_input.empty() &&
         !completion.response.empty() && completion.response.size() <= 4096 &&
@@ -10426,10 +11215,12 @@ class PostgresServer::
         // whether to notify share this mutex, so no completion loses a wake.
         wake_loop = read_completions_.empty();
         read_completions_.push_back(std::move(completion));
+        quiescent_guard.Disarm();
         completed_on_loop = true;
       }
     }
     if (!completed_on_loop) {
+      quiescent_guard.Disarm();
       CleanupOrphanedCompletion(completion);
       pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
     }
@@ -10626,7 +11417,14 @@ class PostgresServer::
           completion.ready_at = ready;
           completion.session->reply_durability_target = 0;
           PublishReadCompletion(std::move(completion));
+        } catch (const std::exception& error) {
+          LOG(ERROR) << "durability worker completion delivery failed: "
+                     << error.what();
+          CleanupOrphanedCompletion(completion);
+          pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
         } catch (...) {
+          LOG(ERROR) << "durability worker completion delivery failed "
+                        "(unknown exception)";
           CleanupOrphanedCompletion(completion);
           pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
         }
@@ -10665,6 +11463,7 @@ class PostgresServer::
         SqlEngine& engine = (pooled_engine != nullptr)
                                 ? *pooled_engine
                                 : local_engine.emplace(*database_);
+        engine.SetCapturePipelineExplain(false);
         StatusOr<QueryResult> executed =
             ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
@@ -10848,30 +11647,15 @@ class PostgresServer::
                     .count()),
             std::memory_order_relaxed);
       }
+      if (completion.quiescent_published) {
+        quiescent_published_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+        completion.quiescent_published = false;
+      }
       pending_worker_tasks_.fetch_sub(1, std::memory_order_acq_rel);
       const auto found = clients_.find(completion.client_fd);
       if (found == clients_.end() || found->second.id != completion.client_id) {
         completion.active_stream.reset();
-        if (completion.stream_durability_client_txn ||
-            completion.pump_client_txn ||
-            completion.pump_extended_implicit_txn) {
-          if (!completion.session) {
-            completion.session = std::make_unique<Client>(
-                completion.client_fd, completion.client_id, 0, false);
-          }
-          if (completion.stream_durability_client_txn) {
-            completion.session->transaction =
-                std::move(completion.stream_durability_client_txn);
-          }
-          if (completion.pump_client_txn) {
-            completion.session->transaction =
-                std::move(completion.pump_client_txn);
-          }
-          if (completion.pump_extended_implicit_txn) {
-            completion.session->extended_implicit_txn =
-                std::move(completion.pump_extended_implicit_txn);
-          }
-        }
+        AttachOrphanedStreamState(completion);
         if (completion.session) {
           CleanupActiveStream(*completion.session);
         }
@@ -10884,26 +11668,7 @@ class PostgresServer::
       }
       if (completion.reply_send_failed) {
         completion.active_stream.reset();
-        if (completion.stream_durability_client_txn ||
-            completion.pump_client_txn ||
-            completion.pump_extended_implicit_txn) {
-          if (!completion.session) {
-            completion.session = std::make_unique<Client>(
-                completion.client_fd, completion.client_id, 0, false);
-          }
-          if (completion.stream_durability_client_txn) {
-            completion.session->transaction =
-                std::move(completion.stream_durability_client_txn);
-          }
-          if (completion.pump_client_txn) {
-            completion.session->transaction =
-                std::move(completion.pump_client_txn);
-          }
-          if (completion.pump_extended_implicit_txn) {
-            completion.session->extended_implicit_txn =
-                std::move(completion.pump_extended_implicit_txn);
-          }
-        }
+        AttachOrphanedStreamState(completion);
         if (completion.session) {
           CleanupActiveStream(*completion.session);
         }
@@ -11013,6 +11778,9 @@ class PostgresServer::
       }
       if (completion.stream_durability_client_txn) {
         client.transaction = std::move(completion.stream_durability_client_txn);
+      }
+      if (!completion.pump_portals.empty()) {
+        client.portals = std::move(completion.pump_portals);
       }
       if (completion.pump_client_txn) {
         client.transaction = std::move(completion.pump_client_txn);
@@ -11266,15 +12034,13 @@ class PostgresServer::
         // output cap and was dropped.  Send a best-effort FATAL diagnostic and
         // close the connection so the client does not idle waiting for an
         // answer that will never arrive.
-        SendBestEffortFatal(completion.client_fd, "output buffer overflow",
-                            "53200");
+        SendBestEffortFatalToClient(client, "output buffer overflow", "53200");
         CloseClient(completion.client_fd);
         continue;
       }
       ProcessInput(client);
       if (client.output_overflow) {
-        SendBestEffortFatal(completion.client_fd, "output buffer overflow",
-                            "53200");
+        SendBestEffortFatalToClient(client, "output buffer overflow", "53200");
         CloseClient(completion.client_fd);
         continue;
       }
@@ -11502,6 +12268,10 @@ class PostgresServer::
     if (!poller_.Remove(fd)) {
       LOG(WARN) << ErrnoMessage("poller.Remove on client close");
     }
+    secret_to_fd_.erase(found->second.secret);
+#ifdef TINYLAMB_HAS_OPENSSL
+    found->second.ssl.reset();
+#endif
     if (found->second.reply_socket) {
       found->second.reply_socket->Close();
     } else if (platform::IsValidSocketFd(fd)) {
@@ -11542,6 +12312,7 @@ class PostgresServer::
   size_t read_worker_count_{1};
   alignas(64) std::atomic<size_t> active_read_queries_{0};
   alignas(64) std::atomic<size_t> pending_worker_tasks_{0};
+  alignas(64) std::atomic<size_t> quiescent_published_tasks_{0};
   // Number of sessions with an open block that has executed a catalog DDL
   // statement. While nonzero, other sessions' catalog reads/writes must be
   // refused (55006): an uncommitted DDL change is visible in the physical
@@ -11577,14 +12348,14 @@ class PostgresServer::
   alignas(64) std::mutex read_completion_mutex_;
   std::condition_variable durability_ready_;
   std::unordered_map<platform::SocketFd, Client> clients_;
+  std::unordered_map<uint32_t, platform::SocketFd> secret_to_fd_;
+#ifdef TINYLAMB_HAS_OPENSSL
+  std::unique_ptr<SSL_CTX, SslCtxDeleter> ssl_ctx_;
+#endif
   std::deque<ReadCompletion> durability_tasks_;
   PostgresServerOptions options_;
   std::deque<ReadCompletion> read_completions_;
   std::vector<std::unique_ptr<ReadWorkerSlot>> read_worker_slots_;
-  // Seeded in the Impl ctor body: std::random_device can throw (entropy
-  // exhaustion), and a member initializer would let that escape the ctor —
-  // bypassing the startup_error_ reporting contract every other failure uses.
-  std::mt19937_64 secret_rng_;  // Event-loop owned.
   int io_cpu_{-1};
   platform::SocketFd listener_fd_{platform::kInvalidSocketFd};
   // Registration is logically const for the event loop's bookkeeping.

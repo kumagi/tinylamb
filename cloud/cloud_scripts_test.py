@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,187 @@ class InstallShSyntaxTest(unittest.TestCase):
         text = (CLOUD_DIR / "install.sh").read_text(encoding="utf-8")
         self.assertNotIn("-Wl,--end-group -lzstd -lre2", text)
         self.assertIn("optional_libs", text)
+
+
+class ControlCheckpointTimeoutTest(unittest.TestCase):
+    def _import_control(self):
+        sys.path.insert(0, str(CLOUD_DIR))
+        try:
+            fake_psycopg = types.ModuleType("psycopg")
+            fake_psycopg_rows = types.ModuleType("psycopg.rows")
+            fake_psycopg_rows.dict_row = object()
+            fake_store = types.ModuleType("store")
+            fake_engine = types.ModuleType("engine")
+            fake_engine.Engine = mock.MagicMock()
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "psycopg": fake_psycopg,
+                    "psycopg.rows": fake_psycopg_rows,
+                    "store": fake_store,
+                    "engine": fake_engine,
+                },
+            ):
+                if "control" in sys.modules:
+                    del sys.modules["control"]
+                import control  # type: ignore[import-not-found]
+                return control
+        finally:
+            if sys.path and sys.path[0] == str(CLOUD_DIR):
+                sys.path.pop(0)
+
+    def test_checkpoint_timeout_env_default_and_override(self):
+        control_mod = self._import_control()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "CLOUD_WORK": tmp,
+                "CLOUD_STATE": tmp,
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("TINYLAMB_CLOUD_CHECKPOINT_TIMEOUT_SEC", None)
+                with mock.patch.object(control_mod, "store") as mock_store, mock.patch.object(
+                    control_mod.subprocess, "run"
+                ) as mock_run, mock.patch.object(control_mod, "Engine") as mock_engine:
+                    mock_store.upload.return_value = "manifest-v2"
+                    self.assertEqual(control_mod.checkpoint("proj", "manifest-v1"), "manifest-v2")
+                    self.assertEqual(mock_run.call_args.kwargs["timeout"], 300.0)
+                    mock_engine.return_value.close.assert_called_once()
+
+                os.environ["TINYLAMB_CLOUD_CHECKPOINT_TIMEOUT_SEC"] = "180"
+                with mock.patch.object(control_mod, "store") as mock_store, mock.patch.object(
+                    control_mod.subprocess, "run"
+                ) as mock_run, mock.patch.object(control_mod, "Engine"):
+                    mock_store.upload.return_value = "manifest-v3"
+                    self.assertEqual(control_mod.checkpoint("proj", "manifest-v1"), "manifest-v3")
+                    self.assertEqual(mock_run.call_args.kwargs["timeout"], 180.0)
+
+                for bad_value in ("0", "-10", "nan", "inf", "abc"):
+                    with self.subTest(value=bad_value):
+                        os.environ["TINYLAMB_CLOUD_CHECKPOINT_TIMEOUT_SEC"] = bad_value
+                        with self.assertRaises(ValueError):
+                            control_mod.checkpoint("proj", "manifest-v1")
+
+
+class _FakeSocket:
+    def __init__(self, stream: bytes):
+        self._buf = memoryview(stream)
+        self._pos = 0
+        self.sent = bytearray()
+        self.closed = False
+
+    def settimeout(self, _timeout):
+        return None
+
+    def recv(self, size: int) -> bytes:
+        if self._pos >= len(self._buf):
+            return b""
+        end = min(len(self._buf), self._pos + size)
+        chunk = bytes(self._buf[self._pos : end])
+        self._pos = end
+        return chunk
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.extend(data)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _pg_startup(params: dict[bytes, bytes]) -> bytes:
+    body = bytearray(struct.pack("!I", 196608))
+    for k, v in params.items():
+        body.extend(k + b"\0" + v + b"\0")
+    body.append(0)
+    return struct.pack("!I", 4 + len(body)) + bytes(body)
+
+
+def _pg_password_frame(password: bytes) -> bytes:
+    payload = password + b"\0"
+    return b"p" + struct.pack("!I", 4 + len(payload)) + payload
+
+
+class SqlGatewayStartupValidationTest(unittest.TestCase):
+    def _import_sql_gateway(self):
+        sys.path.insert(0, str(CLOUD_DIR))
+        try:
+            fake_control = types.ModuleType("control")
+            fake_control.connect = lambda: None
+            fake_control.one = lambda *_args: None
+            fake_pglast = types.ModuleType("pglast")
+            fake_pglast.ast = types.SimpleNamespace(SelectStmt=type("SelectStmt", (), {}))
+            fake_pglast.parse_sql = lambda _sql: ()
+            fake_psycopg = types.ModuleType("psycopg")
+            fake_psycopg.pq = types.SimpleNamespace(ExecStatus=types.SimpleNamespace(), DiagnosticField=types.SimpleNamespace())
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "control": fake_control,
+                    "pglast": fake_pglast,
+                    "psycopg": fake_psycopg,
+                },
+            ):
+                if "sql_gateway" in sys.modules:
+                    del sys.modules["sql_gateway"]
+                import sql_gateway  # type: ignore[import-not-found]
+                return sql_gateway
+        finally:
+            if sys.path and sys.path[0] == str(CLOUD_DIR):
+                sys.path.pop(0)
+
+    def _run_startup(self, gw_mod, startup_attrs: dict[bytes, bytes], db_row=None):
+        ssl_req = struct.pack("!II", 8, 80877103)
+        stream = ssl_req + _pg_startup(startup_attrs) + _pg_password_frame(b"secret")
+        sock = _FakeSocket(stream)
+
+        class FakeTls:
+            def wrap_socket(self, inner, server_side=True):
+                return inner
+
+        fake_server = types.SimpleNamespace(tls=FakeTls(), password=b"secret")
+
+        def fake_one(_db, _sql, _args):
+            if db_row is None:
+                raise ValueError("missing branch")
+            return db_row
+
+        with mock.patch.object(
+            gw_mod.control, "connect", return_value=mock.MagicMock()
+        ), mock.patch.object(gw_mod.control, "one", side_effect=fake_one):
+            handler = gw_mod.Handler.__new__(gw_mod.Handler)
+            handler.request = sock
+            handler.server = fake_server
+            handler.handle()
+        return bytes(sock.sent)
+
+    def test_database_attribute_and_uuid_errors_return_sqlstates(self):
+        gw = self._import_sql_gateway()
+
+        missing_db = self._run_startup(gw, {b"user": b"cloud"})
+        self.assertIn(b"C08P01\0", missing_db)
+        self.assertNotIn(b"CXX000\0", missing_db)
+
+        bad_utf8 = self._run_startup(gw, {b"user": b"cloud", b"database": b"\xff\xfe"})
+        self.assertIn(b"C08P01\0", bad_utf8)
+        self.assertNotIn(b"CXX000\0", bad_utf8)
+
+        bad_uuid = self._run_startup(gw, {b"user": b"cloud", b"database": b"not-a-uuid"})
+        self.assertIn(b"C3D000\0", bad_uuid)
+        self.assertNotIn(b"CXX000\0", bad_uuid)
+
+        unknown_route = self._run_startup(
+            gw,
+            {b"user": b"cloud", b"database": b"12345678-1234-5678-1234-567812345678"},
+            db_row=None,
+        )
+        self.assertIn(b"C3D000\0", unknown_route)
+
+        stopped_route = self._run_startup(
+            gw,
+            {b"user": b"cloud", b"database": b"12345678-1234-5678-1234-567812345678"},
+            db_row={"id": "b1", "host": None},
+        )
+        self.assertIn(b"C08P01\0", stopped_route)
+        self.assertNotIn(b"CXX000\0", stopped_route)
 
 
 if __name__ == "__main__":

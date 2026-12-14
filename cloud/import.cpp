@@ -8,7 +8,6 @@
 #include <iostream>
 #include <sstream>
 
-#include "common/fused_csv_parser.hpp"
 #include "database/database.hpp"
 #include "table/tlcs_import.hpp"
 #include "type/date.hpp"
@@ -103,36 +102,49 @@ Status ReadBlock(const InputRange& range, const Schema& schema,
   }
   // ImportOfflineTable already schedules complete record ranges in parallel.
   // Consume directly into each worker's TLCS columns, without a nested pool.
-  const CsvParseOptions options{.delimiter = '|',
-                                .raw_fields = true,
-                                .max_fields = block.columns.size() + 1};
   uint32_t r = 0;
-  Status status = Status::kSuccess;
-  FusedCsvParser::ParseSequential(
-      range.text, options, [&](const CsvRowView& row) {
-        if (!status.ok()) {
-          return;
+  size_t start = 0;
+  const std::string_view data(range.text);
+  while (start < data.size()) {
+    const size_t lf = data.find('\n', start);
+    std::string_view remaining =
+        data.substr(start, lf == std::string_view::npos ? std::string_view::npos
+                                                        : lf - start);
+    bool has_field = true;
+    for (size_t c = 0; c < block.columns.size(); ++c) {
+      const bool last = c + 1 == block.columns.size();
+      Status status = Status::kSuccess;
+      if (!has_field) {
+        status = Status::kInvalidArgument;
+      } else {
+        const size_t sep = remaining.find('|');
+        const std::string_view field = remaining.substr(0, sep);
+        if (last && sep != std::string_view::npos) {
+          status = Status::kInvalidArgument;
+        } else {
+          status =
+              AppendField(field, schema.GetColumn(c).Type(), block.columns[c]);
         }
-        for (size_t c = 0; c < block.columns.size(); ++c) {
-          const bool last = c + 1 == block.columns.size();
-          if (c >= row.Size() || (last && row.Size() != block.columns.size())) {
-            status = Status::kInvalidArgument;
-          } else {
-            status = AppendField(row[c], schema.GetColumn(c).Type(),
-                                 block.columns[c]);
-          }
-          if (!status.ok()) {
-            status = StatusError(status.GetCode(),
-                                 "invalid field in " +
-                                     std::string(schema.Name()) + " at row " +
-                                     std::to_string(range.first_row + r + 1) +
-                                     ", column " + std::to_string(c + 1));
-            return;
-          }
+        if (sep == std::string_view::npos) {
+          has_field = false;
+        } else {
+          remaining.remove_prefix(sep + 1);
         }
-        ++r;
-      });
-  RETURN_IF_FAIL(status);
+      }
+      if (!status.ok()) {
+        return StatusError(status.GetCode(),
+                           "invalid field in " + std::string(schema.Name()) +
+                               " at row " +
+                               std::to_string(range.first_row + r + 1) +
+                               ", column " + std::to_string(c + 1));
+      }
+    }
+    ++r;
+    if (lf == std::string_view::npos) {
+      break;
+    }
+    start = lf + 1;
+  }
   return r == range.rows ? Status::kSuccess : Status::kInvalidArgument;
 }
 
@@ -209,11 +221,10 @@ Status LoadParallel(Database& db, const fs::path& input, const Schema& schema,
   };
   TlcsImportSource chunks{.blocks = UINT32_MAX,
                           .workers = jobs,
-                          .read =
-                              [&](size_t i, ImportBlock& block) {
-                                return ReadBlock(ranges[i - wave_first], schema,
-                                                 block);
-                              },
+                          .read = [&](size_t i, ImportBlock& block) {
+                            return ReadBlock(ranges[i - wave_first], schema,
+                                             block);
+                          },
                           .prepare = prepare};
   auto ctx = db.BeginContext();
   RETURN_IF_FAIL(db.ImportOfflineTable(ctx, schema.Name(), chunks));

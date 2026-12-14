@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -43,29 +44,65 @@ void StopServer(int /*signal*/) {
 #endif
 
 void Usage(std::ostream& output) {
-  output << "usage: tinylamb_server <database-file> [--host ADDRESS] "
-            "[--port PORT] [--read-workers COUNT] "
-            "[--max-connections COUNT] [--idle-timeout SECONDS] "
-            "[--allow-unauthenticated-remote] [--force] [-h|--help]\n"
-         << "  --host ADDRESS                 listen address (default "
-            "127.0.0.1)\n"
-         << "  --port PORT                    TCP port (0..65535; 0 = "
-            "OS-assigned ephemeral)\n"
-         << "  --read-workers COUNT           reader threads (0..1024; 0 = "
-            "inline on event loop, capped at "
-         << tinylamb::kMaxReadWorkers << ")\n"
-         << "  --max-connections COUNT        max clients (1..65536; overrides "
-            "and ignores env TINYLAMB_MAX_CONNECTIONS)\n"
-         << "  --idle-timeout SECONDS         disconnect idle clients after N "
-            "seconds (0..2592000; 0 = disabled, default 3600)\n"
-         << "  --allow-unauthenticated-remote allow listening beyond loopback "
-            "without TINYLAMB_SERVER_PASSWORD\n"
-         << "  --force                        truncate a torn WAL tail before "
-            "opening (destructive)\n"
-         << "  -h, --help                     show this help message and "
-            "exit\n"
-         << "  env TINYLAMB_SERVER_PASSWORD   require password authentication "
-            "for all clients\n";
+  output
+      << "usage: tinylamb_server <database-file> [--host ADDRESS] "
+         "[--port PORT] [--read-workers COUNT] "
+         "[--max-connections COUNT] [--idle-timeout SECONDS] "
+         "[--auth-method METHOD] [--ssl-cert PATH] [--ssl-key PATH] "
+         "[--allow-unauthenticated-remote] [--allow-insecure-remote] "
+         "[--require-tls] [--force] [-h|--help]\n"
+      << "  --host ADDRESS                 listen address (default "
+         "127.0.0.1)\n"
+      << "  --port PORT                    TCP port (0..65535; 0 = "
+         "OS-assigned ephemeral)\n"
+      << "  --read-workers COUNT           reader threads (0..1024; 0 = "
+         "inline on event loop, capped at "
+      << tinylamb::kMaxReadWorkers << ")\n"
+      << "  --max-connections COUNT        max clients (1..65536; overrides "
+         "and ignores env TINYLAMB_MAX_CONNECTIONS)\n"
+      << "  --idle-timeout SECONDS         disconnect idle clients after N "
+         "seconds (0..2592000; 0 = disabled, default 3600)\n"
+      << "  --auth-method METHOD           password auth: cleartext or "
+         "scram-sha-256\n"
+      << "  --ssl-cert PATH                PEM certificate chain for TLS "
+         "(env TINYLAMB_SSL_CERT_FILE)\n"
+      << "  --ssl-key PATH                 PEM private key for TLS "
+         "(env TINYLAMB_SSL_KEY_FILE)\n"
+      << "  --allow-unauthenticated-remote allow listening beyond loopback "
+         "without TINYLAMB_SERVER_PASSWORD\n"
+      << "  --allow-insecure-remote        allow listening beyond loopback "
+         "without TLS\n"
+      << "  --require-tls                  reject plaintext startup when TLS "
+         "is configured\n"
+      << "  --force                        truncate a torn WAL tail before "
+         "opening (destructive)\n"
+      << "  -h, --help                     show this help message and "
+         "exit\n"
+      << "  env TINYLAMB_SERVER_PASSWORD   require password authentication "
+         "for all clients\n"
+      << "  env TINYLAMB_AUTH_METHOD       password auth method "
+         "(cleartext|scram-sha-256)\n"
+      << "  env TINYLAMB_SSL_CERT_FILE     PEM certificate chain for TLS\n"
+      << "  env TINYLAMB_SSL_KEY_FILE      PEM private key for TLS\n";
+}
+
+bool ParseAuthMethodValue(std::string_view raw,
+                          tinylamb::PostgresAuthMethod* out) {
+  std::string lower;
+  lower.reserve(raw.size());
+  for (const char ch : raw) {
+    lower.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  if (lower == "cleartext") {
+    *out = tinylamb::PostgresAuthMethod::kCleartext;
+    return true;
+  }
+  if (lower == "scram-sha-256" || lower == "scram_sha_256") {
+    *out = tinylamb::PostgresAuthMethod::kScramSha256;
+    return true;
+  }
+  return false;
 }
 
 bool ParseUnsigned(std::string_view input, unsigned long* result) {
@@ -129,6 +166,27 @@ int main(int argc, char** argv) {
           ::tinylamb::platform::GetEnv("TINYLAMB_SERVER_PASSWORD");
       env_password != nullptr && env_password[0] != '\0') {
     options.password = env_password;
+  }
+  if (const char* env_auth =
+          ::tinylamb::platform::GetEnv("TINYLAMB_AUTH_METHOD");
+      env_auth != nullptr && env_auth[0] != '\0') {
+    if (!ParseAuthMethodValue(env_auth, &options.auth_method)) {
+      std::cerr << "invalid TINYLAMB_AUTH_METHOD (expected cleartext or "
+                   "scram-sha-256)\n";
+      return 2;
+    }
+  } else if (!options.password.empty()) {
+    options.auth_method = tinylamb::PostgresAuthMethod::kScramSha256;
+  }
+  if (const char* env_cert =
+          ::tinylamb::platform::GetEnv("TINYLAMB_SSL_CERT_FILE");
+      env_cert != nullptr && env_cert[0] != '\0') {
+    options.tls_cert_path = env_cert;
+  }
+  if (const char* env_key =
+          ::tinylamb::platform::GetEnv("TINYLAMB_SSL_KEY_FILE");
+      env_key != nullptr && env_key[0] != '\0') {
+    options.tls_key_path = env_key;
   }
   bool end_of_options = false;
   for (int i = 1; i < argc; ++i) {
@@ -226,9 +284,43 @@ int main(int argc, char** argv) {
         return 2;
       }
       options.idle_timeout = std::chrono::seconds(seconds);
+    } else if (!end_of_options && opt_name == "--auth-method") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
+      if (!ParseAuthMethodValue(value, &options.auth_method)) {
+        std::cerr << "invalid auth method (expected cleartext or "
+                     "scram-sha-256)\n";
+        return 2;
+      }
+    } else if (!end_of_options && opt_name == "--ssl-cert") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
+      if (value.empty()) {
+        std::cerr << "invalid empty --ssl-cert path\n";
+        return 2;
+      }
+      options.tls_cert_path = std::string(value);
+    } else if (!end_of_options && opt_name == "--ssl-key") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
+      if (value.empty()) {
+        std::cerr << "invalid empty --ssl-key path\n";
+        return 2;
+      }
+      options.tls_key_path = std::string(value);
     } else if (!end_of_options &&
                argument == "--allow-unauthenticated-remote") {
       options.allow_unauthenticated_remote = true;
+    } else if (!end_of_options && argument == "--allow-insecure-remote") {
+      options.allow_insecure_remote = true;
+    } else if (!end_of_options && argument == "--require-tls") {
+      options.require_tls = true;
     } else if (!end_of_options && argument == "--force") {
       // Truncate a torn/unparsable WAL tail to its intact prefix instead of
       // treating the corruption as fatal (the default). Applied inside

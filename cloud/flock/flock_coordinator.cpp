@@ -3,12 +3,15 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
-#include <future>
 
 #include "cloud/flock/flock_proto_util.hpp"
 #include "common/constants.hpp"
+#include "common/log_message.hpp"
+#include "common/parallel_work.hpp"
 
 namespace tinylamb::flock {
 
@@ -20,25 +23,81 @@ constexpr std::chrono::seconds kCoordRpcTimeout{300};
 void SetRpcDeadline(grpc::ClientContext* ctx) {
   ctx->set_deadline(std::chrono::system_clock::now() + kCoordRpcTimeout);
 }
+
+StatusCode MapGrpcErrorCode(const grpc::Status& st, StatusCode fallback) {
+  switch (st.error_code()) {
+    case grpc::StatusCode::INVALID_ARGUMENT:
+    case grpc::StatusCode::OUT_OF_RANGE:
+      return StatusCode::kInvalidArgument;
+    case grpc::StatusCode::NOT_FOUND:
+      return StatusCode::kNotExists;
+    case grpc::StatusCode::ALREADY_EXISTS:
+      return StatusCode::kAlreadyExists;
+    case grpc::StatusCode::UNIMPLEMENTED:
+      return StatusCode::kNotImplemented;
+    case grpc::StatusCode::RESOURCE_EXHAUSTED:
+      return StatusCode::kMemoryLimitExceeded;
+    case grpc::StatusCode::ABORTED:
+    case grpc::StatusCode::FAILED_PRECONDITION:
+      return StatusCode::kConflicts;
+    case grpc::StatusCode::CANCELLED:
+    case grpc::StatusCode::DEADLINE_EXCEEDED:
+      return StatusCode::kQueryCanceled;
+    case grpc::StatusCode::DATA_LOSS:
+      return StatusCode::kCorrupt;
+    case grpc::StatusCode::UNAVAILABLE:
+      return StatusCode::kIOError;
+    default:
+      return fallback;
+  }
+}
+
+Status MakeFlockRpcError(std::string_view op, uint32_t rank,
+                         const grpc::Status& st, std::string_view app_err,
+                         StatusCode fallback) {
+  const StatusCode code = !st.ok()
+                              ? MapGrpcErrorCode(st, fallback)
+                              : InferStatusCodeFromMessage(app_err, fallback);
+  std::string msg = std::string(op) + " failed on rank " + std::to_string(rank);
+  if (!st.error_message().empty()) {
+    msg += ": ";
+    msg += st.error_message();
+  }
+  if (!app_err.empty()) {
+    msg += st.error_message().empty() ? ": " : " ";
+    msg += app_err;
+  }
+  return StatusError(code, std::move(msg));
+}
 }  // namespace
 
-FlockCoordinator::FlockCoordinator(std::vector<std::string> endpoints)
-    : endpoints_(std::move(endpoints)) {
+FlockCoordinator::FlockCoordinator(std::vector<std::string> endpoints,
+                                   FlockTlsOptions tls_options)
+    : endpoints_(std::move(endpoints)), tls_options_(std::move(tls_options)) {
   if (endpoints_.empty() || endpoints_.size() > 64) {
+    init_status_ = StatusError(StatusCode::kInvalidArgument,
+                               "cluster size must be between 1 and 64");
     return;
   }
-  grpc::ChannelArguments args;
-  args.SetMaxReceiveMessageSize(kMaxGrpcMessageBytes);
-  args.SetMaxSendMessageSize(kMaxGrpcMessageBytes);
+  grpc::ChannelArguments base_args;
+  base_args.SetMaxReceiveMessageSize(kMaxGrpcMessageBytes);
+  base_args.SetMaxSendMessageSize(kMaxGrpcMessageBytes);
   stubs_.reserve(endpoints_.size());
   for (const auto& ep : endpoints_) {
-    auto ch =
-        grpc::CreateCustomChannel(ep, grpc::InsecureChannelCredentials(), args);
+    grpc::ChannelArguments ep_args = base_args;
+    auto creds_or = BuildFlockChannelCredentials(ep, tls_options_, &ep_args);
+    if (!creds_or.HasValue()) {
+      init_status_ = creds_or.GetStatus();
+      stubs_.clear();
+      return;
+    }
+    auto ch = grpc::CreateCustomChannel(ep, creds_or.MoveValue(), ep_args);
     stubs_.push_back(proto::FlockNode::NewStub(ch));
   }
 }
 
 Status FlockCoordinator::ValidateCluster() const {
+  RETURN_IF_FAIL(init_status_);
   if (endpoints_.empty() || endpoints_.size() > 64 ||
       stubs_.size() != endpoints_.size()) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -50,29 +109,25 @@ Status FlockCoordinator::ValidateCluster() const {
 Status FlockCoordinator::ConnectTopology() {
   RETURN_IF_FAIL(ValidateCluster());
   const uint32_t n = WorldSize();
-  std::vector<std::future<Status>> futs;
-  futs.reserve(n);
-  for (uint32_t r = 0; r < n; ++r) {
-    futs.push_back(std::async(std::launch::async, [this, r]() -> Status {
-      grpc::ClientContext ctx;
-      SetRpcDeadline(&ctx);
-      proto::SetTopologyRequest req;
-      req.set_rank(r);
-      for (const auto& ep : endpoints_) {
-        req.add_endpoints(ep);
-      }
-      proto::SetTopologyResponse resp;
-      grpc::Status st = stubs_[r]->SetTopology(&ctx, req, &resp);
-      if (!st.ok() || !resp.ok()) {
-        return StatusError(StatusCode::kIOError,
-                           "SetTopology failed on rank " + std::to_string(r) +
-                               ": " + st.error_message() + " " + resp.error());
-      }
-      return Status::kSuccess;
-    }));
-  }
-  for (auto& f : futs) {
-    RETURN_IF_FAIL(f.get());
+  std::vector<Status> statuses(n, Status::kSuccess);
+  RETURN_IF_FAIL(RunParallelTasks(n, [&](size_t idx) {
+    const auto r = static_cast<uint32_t>(idx);
+    grpc::ClientContext ctx;
+    SetRpcDeadline(&ctx);
+    proto::SetTopologyRequest req;
+    req.set_rank(r);
+    for (const auto& ep : endpoints_) {
+      req.add_endpoints(ep);
+    }
+    proto::SetTopologyResponse resp;
+    grpc::Status st = stubs_[r]->SetTopology(&ctx, req, &resp);
+    if (!st.ok() || !resp.ok()) {
+      statuses[r] = MakeFlockRpcError("SetTopology", r, st, resp.error(),
+                                      StatusCode::kIOError);
+    }
+  }));
+  for (const Status& st : statuses) {
+    RETURN_IF_FAIL(st);
   }
   return Status::kSuccess;
 }
@@ -104,9 +159,8 @@ Status FlockCoordinator::PrepareCluster(
     proto::LoadDatabaseResponse resp;
     grpc::Status st = stubs_[r]->LoadDatabase(&ctx, req, &resp);
     if (!st.ok() || !resp.ok()) {
-      return StatusError(StatusCode::kIOError,
-                         "LoadDatabase failed on rank " + std::to_string(r) +
-                             ": " + st.error_message() + " " + resp.error());
+      return MakeFlockRpcError("LoadDatabase", r, st, resp.error(),
+                               StatusCode::kIOError);
     }
     return std::vector<proto::TableMeta>{resp.tables().begin(),
                                          resp.tables().end()};
@@ -123,15 +177,20 @@ Status FlockCoordinator::PrepareCluster(
       }
     }
   } else {
-    std::vector<std::future<StatusOr<std::vector<proto::TableMeta>>>> futs;
-    futs.reserve(n);
+    std::vector<StatusOr<std::vector<proto::TableMeta>>> results;
+    results.reserve(n);
     for (uint32_t r = 0; r < n; ++r) {
-      futs.push_back(std::async(std::launch::async, load_rank, r));
+      results.emplace_back(Status::kUnknown);
     }
+    RETURN_IF_FAIL(RunParallelTasks(n, [&](size_t idx) {
+      results[idx] = load_rank(static_cast<uint32_t>(idx));
+    }));
     for (uint32_t r = 0; r < n; ++r) {
-      ASSIGN_OR_RETURN(std::vector<proto::TableMeta>, m, futs[r].get());
+      if (!results[r].HasValue()) {
+        return results[r].GetStatus();
+      }
       if (r == 0) {
-        metas = std::move(m);
+        metas = std::move(results[r]).MoveValue();
       }
     }
   }
@@ -147,35 +206,36 @@ Status FlockCoordinator::AttachDatabases(
     return StatusError(StatusCode::kInvalidArgument,
                        "rank_db_prefixes size must match cluster size");
   }
-  std::vector<std::future<StatusOr<std::vector<proto::TableMeta>>>> futs;
-  futs.reserve(n);
+  std::vector<StatusOr<std::vector<proto::TableMeta>>> results;
+  results.reserve(n);
   for (uint32_t r = 0; r < n; ++r) {
-    futs.push_back(std::async(
-        std::launch::async,
-        [&, r]() -> StatusOr<std::vector<proto::TableMeta>> {
-          grpc::ClientContext ctx;
-          SetRpcDeadline(&ctx);
-          proto::LoadDatabaseRequest req;
-          req.set_rank(r);
-          req.set_world_size(n);
-          req.set_db_prefix(rank_db_prefixes[r]);
-          proto::LoadDatabaseResponse resp;
-          grpc::Status st = stubs_[r]->LoadDatabase(&ctx, req, &resp);
-          if (!st.ok() || !resp.ok()) {
-            return StatusError(StatusCode::kIOError,
-                               "AttachDatabases failed on rank " +
-                                   std::to_string(r) + ": " +
-                                   st.error_message() + " " + resp.error());
-          }
-          return std::vector<proto::TableMeta>{resp.tables().begin(),
-                                               resp.tables().end()};
-        }));
+    results.emplace_back(Status::kUnknown);
   }
+  RETURN_IF_FAIL(RunParallelTasks(n, [&](size_t idx) {
+    const auto r = static_cast<uint32_t>(idx);
+    grpc::ClientContext ctx;
+    SetRpcDeadline(&ctx);
+    proto::LoadDatabaseRequest req;
+    req.set_rank(r);
+    req.set_world_size(n);
+    req.set_db_prefix(rank_db_prefixes[r]);
+    proto::LoadDatabaseResponse resp;
+    grpc::Status st = stubs_[r]->LoadDatabase(&ctx, req, &resp);
+    if (!st.ok() || !resp.ok()) {
+      results[r] = MakeFlockRpcError("AttachDatabases", r, st, resp.error(),
+                                     StatusCode::kIOError);
+      return;
+    }
+    results[r] = std::vector<proto::TableMeta>{resp.tables().begin(),
+                                               resp.tables().end()};
+  }));
   std::vector<proto::TableMeta> metas;
   for (uint32_t r = 0; r < n; ++r) {
-    ASSIGN_OR_RETURN(std::vector<proto::TableMeta>, m, futs[r].get());
+    if (!results[r].HasValue()) {
+      return results[r].GetStatus();
+    }
     if (r == 0) {
-      metas = std::move(m);
+      metas = std::move(results[r]).MoveValue();
     }
   }
   tables_ = FlockPlanner::BuildTableMap(metas);
@@ -190,30 +250,64 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
       next_attempt_.fetch_add(1, std::memory_order_relaxed);
   const uint32_t n = WorldSize();
 
-  std::vector<std::future<StatusOr<proto::ExecuteQueryResponse>>> futs;
-  futs.reserve(n);
+  // All ranks participate in collective FlockExchange barriers concurrently, so
+  // dispatch every ExecuteQuery RPC asynchronously on one CompletionQueue
+  // instead of a bounded thread pool (which can deadlock if pool < world_size).
+  struct PendingExecuteRpc {
+    grpc::ClientContext ctx;
+    proto::ExecuteQueryRequest req;
+    proto::ExecuteQueryResponse resp;
+    grpc::Status grpc_status;
+    std::unique_ptr<
+        grpc::ClientAsyncResponseReader<proto::ExecuteQueryResponse>>
+        reader;
+    std::atomic<bool> done{false};
+  };
+  grpc::CompletionQueue cq;
+  std::vector<PendingExecuteRpc> rpcs(n);
   for (uint32_t r = 0; r < n; ++r) {
-    futs.push_back(std::async(
-        std::launch::async, [&, r]() -> StatusOr<proto::ExecuteQueryResponse> {
-          grpc::ClientContext ctx;
-          SetRpcDeadline(&ctx);
-          proto::ExecuteQueryRequest req;
-          req.set_attempt(attempt);
-          *req.mutable_plan() = plan;
-          if (!transfer_mode_override.empty()) {
-            req.set_transfer_mode_override(transfer_mode_override);
-          }
-          proto::ExecuteQueryResponse resp;
-          grpc::Status st = stubs_[r]->ExecuteQuery(&ctx, req, &resp);
-          if (!st.ok() || !resp.ok()) {
-            return StatusError(StatusCode::kRuntimeError,
-                               "ExecuteQuery failed on rank " +
-                                   std::to_string(r) + ": " +
-                                   st.error_message() + " " + resp.error());
-          }
-          return resp;
-        }));
+    SetRpcDeadline(&rpcs[r].ctx);
+    rpcs[r].req.set_attempt(attempt);
+    *rpcs[r].req.mutable_plan() = plan;
+    if (!transfer_mode_override.empty()) {
+      rpcs[r].req.set_transfer_mode_override(transfer_mode_override);
+    }
+    rpcs[r].reader =
+        stubs_[r]->PrepareAsyncExecuteQuery(&rpcs[r].ctx, rpcs[r].req, &cq);
+    rpcs[r].reader->StartCall();
+    rpcs[r].reader->Finish(
+        &rpcs[r].resp, &rpcs[r].grpc_status,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(r) + 1));
   }
+
+  Status first_failure = Status::kSuccess;
+  uint32_t completed = 0;
+  void* tag = nullptr;
+  bool cq_ok = false;
+  while (completed < n && cq.Next(&tag, &cq_ok)) {
+    const auto idx =
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tag) - 1);
+    ++completed;
+    if (idx < n) {
+      rpcs[idx].done.store(true, std::memory_order_release);
+      if (first_failure.ok() &&
+          (!rpcs[idx].grpc_status.ok() || !rpcs[idx].resp.ok())) {
+        first_failure = MakeFlockRpcError(
+            "ExecuteQuery", idx, rpcs[idx].grpc_status, rpcs[idx].resp.error(),
+            StatusCode::kRuntimeError);
+        for (uint32_t other = 0; other < n; ++other) {
+          if (other != idx &&
+              !rpcs[other].done.load(std::memory_order_acquire)) {
+            rpcs[other].ctx.TryCancel();
+          }
+        }
+      }
+    }
+  }
+  cq.Shutdown();
+  while (cq.Next(&tag, &cq_ok)) {
+  }
+  RETURN_IF_FAIL(first_failure);
 
   QueryResult out;
   int64_t total_mapped = 0;
@@ -224,8 +318,17 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
   const bool join_count_only =
       (plan.strategy() == "shards-join" && plan.join_plan().count_only());
 
+  if (!join_count_only) {
+    size_t total_rows = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      total_rows += static_cast<size_t>(rpcs[r].resp.rows_size());
+    }
+    out.rows.reserve(total_rows);
+  }
+  out.worker_stats.reserve(n);
+
   for (uint32_t r = 0; r < n; ++r) {
-    ASSIGN_OR_RETURN(proto::ExecuteQueryResponse, resp, futs[r].get());
+    const auto& resp = rpcs[r].resp;
     const auto& st = resp.stats();
     if (st.mapped_rows() != st.cross_rows() + st.local_rows()) {
       return StatusError(
@@ -277,6 +380,7 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
 
 StatusOr<QueryResult> FlockCoordinator::ExecuteSql(
     const std::string& sql, const PlannerOptions& options) {
+  RETURN_IF_FAIL(ValidateCluster());
   PlannerOptions opt = options;
   opt.world_size = WorldSize();
   ASSIGN_OR_RETURN(proto::QueryPlan, plan,
@@ -286,6 +390,7 @@ StatusOr<QueryResult> FlockCoordinator::ExecuteSql(
 
 StatusOr<QueryResult> FlockCoordinator::ExecuteJoinSql(
     const std::string& sql, const PlannerOptions& options) {
+  RETURN_IF_FAIL(ValidateCluster());
   PlannerOptions opt = options;
   opt.world_size = WorldSize();
   ASSIGN_OR_RETURN(proto::QueryPlan, plan,
@@ -295,6 +400,7 @@ StatusOr<QueryResult> FlockCoordinator::ExecuteJoinSql(
 
 StatusOr<QueryResult> FlockCoordinator::ExecuteTransferSql(
     const std::string& sql, const PlannerOptions& options) {
+  RETURN_IF_FAIL(ValidateCluster());
   PlannerOptions opt = options;
   opt.world_size = WorldSize();
   ASSIGN_OR_RETURN(proto::QueryPlan, plan,
@@ -303,12 +409,16 @@ StatusOr<QueryResult> FlockCoordinator::ExecuteTransferSql(
 }
 
 void FlockCoordinator::ShutdownAll() {
-  for (const auto& stub : stubs_) {
+  for (size_t r = 0; r < stubs_.size(); ++r) {
     grpc::ClientContext ctx;
     SetRpcDeadline(&ctx);
     proto::ShutdownRequest req;
     proto::ShutdownResponse resp;
-    stub->Shutdown(&ctx, req, &resp);
+    const grpc::Status st = stubs_[r]->Shutdown(&ctx, req, &resp);
+    if (!st.ok() || !resp.ok()) {
+      LOG(WARN) << "FlockCoordinator::ShutdownAll failed on rank " << r << ": "
+                << st.error_message();
+    }
   }
 }
 

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -234,6 +235,48 @@ namespace {
 
 constexpr int64_t kPgDateEpochOffsetDays = 10957;  // 2000-01-01 - 1970-01-01.
 
+inline StatusOr<int32_t> ToPgDateDays(int64_t unix_days) {
+  // Subtract in int64_t without signed overflow/underflow and reject values
+  // outside finite PostgreSQL 32-bit DATE bounds (INT32_MIN/MAX = +-infinity).
+  constexpr int64_t kMinFiniteUnixDays =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::min()) + 1 +
+      kPgDateEpochOffsetDays;
+  constexpr int64_t kMaxFiniteUnixDays =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) - 1 +
+      kPgDateEpochOffsetDays;
+  if (unix_days < kMinFiniteUnixDays || unix_days > kMaxFiniteUnixDays) {
+    return StatusError(StatusCode::kIsInfinity,
+                       "date exceeds PostgreSQL binary date range");
+  }
+  return static_cast<int32_t>(unix_days - kPgDateEpochOffsetDays);
+}
+
+inline bool NullBitmapRangeHasNull(const std::vector<uint64_t>& nulls,
+                                   size_t row_begin, size_t row_end) noexcept {
+  if (nulls.empty() || row_begin >= row_end) {
+    return false;
+  }
+  const size_t first_word = row_begin / 64;
+  if (first_word >= nulls.size()) {
+    return false;
+  }
+  const size_t last_word = (row_end - 1) / 64;
+  const size_t word_limit = std::min(last_word + 1, nulls.size());
+  for (size_t w = first_word; w < word_limit; ++w) {
+    uint64_t mask = ~uint64_t{0};
+    if (w == first_word) {
+      mask &= (~uint64_t{0} << (row_begin % 64));
+    }
+    if (w == last_word && (row_end % 64) != 0) {
+      mask &= ((uint64_t{1} << (row_end % 64)) - uint64_t{1});
+    }
+    if ((nulls[w] & mask) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline void WriteBe16(char* dst, uint16_t value) noexcept {
   dst[0] = static_cast<char>((value >> 8U) & 0xffU);
   dst[1] = static_cast<char>(value & 0xffU);
@@ -402,11 +445,17 @@ StatusOr<std::string> DecodePgByteaText(std::string_view input) {
 
 }  // namespace
 
-StatusOr<std::string> RenderParamAsSqlLiteral(
-    uint32_t param_oid, uint16_t format_code,
-    const std::optional<std::string>& raw) {
+StatusOr<Value> DecodePgParamInternal(uint32_t param_oid, uint16_t format_code,
+                                      const std::optional<std::string>& raw,
+                                      std::string* sql_literal_out) {
+  auto finish = [&](Value v, auto&& render_sql) -> Value {
+    if (sql_literal_out != nullptr) {
+      *sql_literal_out = render_sql();
+    }
+    return v;
+  };
   if (!raw.has_value()) {
-    return std::string("NULL");
+    return finish(Value(), [] { return std::string("NULL"); });
   }
   const std::string& bytes = *raw;
   if (format_code == 1) {
@@ -421,20 +470,25 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
                          (static_cast<uint64_t>(p[5]) << 16U) |
                          (static_cast<uint64_t>(p[6]) << 8U) |
                          static_cast<uint64_t>(p[7]);
-      return std::to_string(std::bit_cast<int64_t>(u));
+      const int64_t val = std::bit_cast<int64_t>(u);
+      return finish(Value(val), [val] { return std::to_string(val); });
     }
     if (param_oid == 23 && bytes.size() == 4) {  // int4
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
-      return std::to_string(std::bit_cast<int32_t>(u));
+      const int32_t val = std::bit_cast<int32_t>(u);
+      return finish(Value(static_cast<int64_t>(val)),
+                    [val] { return std::to_string(val); });
     }
     if (param_oid == 21 && bytes.size() == 2) {  // int2
       ASSIGN_OR_RETURN(uint16_t, u, ReadUint16(bytes, 0));
-      return std::to_string(std::bit_cast<int16_t>(u));
+      const int16_t val = std::bit_cast<int16_t>(u);
+      return finish(Value(static_cast<int64_t>(val)),
+                    [val] { return std::to_string(val); });
     }
     if (param_oid == 700 && bytes.size() == 4) {  // float4
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
-      return FormatFloat64SqlLiteral(
-          static_cast<double>(std::bit_cast<float>(u)));
+      const double d = static_cast<double>(std::bit_cast<float>(u));
+      return finish(Value(d), [d] { return FormatFloat64SqlLiteral(d); });
     }
     if (param_oid == 701 && bytes.size() == 8) {  // float8
       const auto* p = reinterpret_cast<const unsigned char*>(bytes.data());
@@ -446,7 +500,8 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
                          (static_cast<uint64_t>(p[5]) << 16U) |
                          (static_cast<uint64_t>(p[6]) << 8U) |
                          static_cast<uint64_t>(p[7]);
-      return FormatFloat64SqlLiteral(std::bit_cast<double>(u));
+      const double d = std::bit_cast<double>(u);
+      return finish(Value(d), [d] { return FormatFloat64SqlLiteral(d); });
     }
     if (param_oid == 1082 && bytes.size() == 4) {  // date
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
@@ -462,40 +517,48 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
         return StatusError(StatusCode::kInvalidArgument,
                            "DATE binary parameter out of range");
       }
-      const std::string formatted = Value::DateFromDays(unix_days).AsString();
+      Value date_val = Value::DateFromDays(unix_days);
+      const std::string formatted = date_val.AsString();
       if (!TryParseDateDays(formatted).HasValue()) {
         return StatusError(StatusCode::kInvalidArgument,
                            "DATE binary parameter out of range");
       }
-      return "DATE '" + formatted + "'";
+      return finish(std::move(date_val),
+                    [&] { return "DATE '" + formatted + "'"; });
     }
     if (param_oid == 16 && bytes.size() == 1) {  // bool
       const auto raw_byte = static_cast<unsigned char>(bytes[0]);
       if (raw_byte == 0U) {
-        return std::string("FALSE");
+        return finish(Value(int64_t{0}), [] { return std::string("FALSE"); });
       }
       if (raw_byte == 1U) {
-        return std::string("TRUE");
+        return finish(Value(int64_t{1}), [] { return std::string("TRUE"); });
       }
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid binary boolean parameter value");
     }
     if (param_oid == 17) {  // bytea
-      return FormatBytesSqlLiteral(bytes);
+      return finish(Value::Bytes(bytes),
+                    [&] { return FormatBytesSqlLiteral(bytes); });
     }
     if (param_oid == kPgNumericTypeOid) {  // numeric
       ASSIGN_OR_RETURN(Numeric128, num, Numeric128::FromPgBinary(bytes));
-      return "NUMERIC '" + num.ToString() + "'";
+      return finish(Value::Numeric(num),
+                    [&] { return "NUMERIC '" + num.ToString() + "'"; });
     }
     if (param_oid == kPgVectorTypeOid) {  // vector
       std::string payload;
       RETURN_IF_FAIL(DecodeVectorPgBinary(bytes, std::nullopt, &payload));
-      const Value vec = Value::VectorFromPayload(payload);
+      Value vec = Value::VectorFromPayload(payload);
       uint16_t dim = 0;
       RETURN_IF_FAIL(PeekVectorDimension(vec.value.varchar_value, &dim));
-      ASSIGN_OR_RETURN(std::string, formatted,
-                       FormatVectorText(vec.value.varchar_value));
-      return "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
+      if (sql_literal_out != nullptr) {
+        ASSIGN_OR_RETURN(std::string, formatted,
+                         FormatVectorText(vec.value.varchar_value));
+        *sql_literal_out =
+            "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
+      }
+      return vec;
     }
     if ((param_oid == 1114 || param_oid == 1184) &&
         bytes.size() == 8) {  // timestamp / timestamptz
@@ -550,13 +613,15 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
         return StatusError(StatusCode::kInvalidArgument,
                            "Could not format TIMESTAMP binary parameter");
       }
-      std::string literal = "'" + date_str;
-      literal.append(time_buf.data(), static_cast<size_t>(time_size));
+      std::string ts_value = date_str;
+      ts_value.append(time_buf.data(), static_cast<size_t>(time_size));
       if (param_oid == 1184) {
-        literal += "+00";
+        ts_value += "+00";
       }
-      literal.push_back('\'');
-      return literal;
+      if (sql_literal_out != nullptr) {
+        *sql_literal_out = "'" + ts_value + "'";
+      }
+      return Value(std::move(ts_value));
     }
     if (param_oid == 3802) {  // jsonb: 1-byte version (0x01) + UTF-8 JSON text
       if (bytes.empty() || static_cast<unsigned char>(bytes[0]) != 1U) {
@@ -573,17 +638,20 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
         return StatusError(StatusCode::kInvalidArgument,
                            "invalid byte sequence for encoding \"UTF8\"");
       }
-      std::string out;
-      out.reserve(json_text.size() + 2);
-      out.push_back('\'');
-      for (const char ch : json_text) {
-        if (ch == '\'' || ch == '\\') {
-          out.push_back('\\');
+      if (sql_literal_out != nullptr) {
+        std::string out;
+        out.reserve(json_text.size() + 2);
+        out.push_back('\'');
+        for (const char ch : json_text) {
+          if (ch == '\'' || ch == '\\') {
+            out.push_back('\\');
+          }
+          out.push_back(ch);
         }
-        out.push_back(ch);
+        out.push_back('\'');
+        *sql_literal_out = std::move(out);
       }
-      out.push_back('\'');
-      return out;
+      return Value(std::string(json_text));
     }
     if (param_oid != 0 && param_oid != 25 && param_oid != 114 &&
         param_oid != 1042 && param_oid != 1043) {
@@ -619,7 +687,7 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
             StatusCode::kInvalidArgument,
             "value \"" + bytes + "\" is out of range for type integer");
       }
-      return std::string(sv);
+      return finish(Value(parsed), [&] { return std::string(sv); });
     }
     const char* type_name = param_oid == 21   ? "smallint"
                             : param_oid == 23 ? "integer"
@@ -643,14 +711,17 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
           static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
     if (lower == "nan" || lower == "+nan" || lower == "-nan") {
-      return std::string("CAST('NaN' AS FLOAT64)");
+      return finish(Value(std::numeric_limits<double>::quiet_NaN()),
+                    [] { return std::string("CAST('NaN' AS FLOAT64)"); });
     }
     if (lower == "infinity" || lower == "+infinity" || lower == "inf" ||
         lower == "+inf") {
-      return std::string("CAST('Infinity' AS FLOAT64)");
+      return finish(Value(std::numeric_limits<double>::infinity()),
+                    [] { return std::string("CAST('Infinity' AS FLOAT64)"); });
     }
     if (lower == "-infinity" || lower == "-inf") {
-      return std::string("CAST('-Infinity' AS FLOAT64)");
+      return finish(Value(-std::numeric_limits<double>::infinity()),
+                    [] { return std::string("CAST('-Infinity' AS FLOAT64)"); });
     }
     std::string_view sv = trimmed;
     if (sv.size() >= 2 && sv[0] == '+' &&
@@ -671,11 +742,14 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
             StatusCode::kInvalidArgument,
             "value \"" + bytes + "\" is out of range for type real");
       }
-      std::string literal(sv);
-      if (literal.find_first_of(".eE") == std::string::npos) {
-        literal.append(".0");
+      if (sql_literal_out != nullptr) {
+        std::string literal(sv);
+        if (literal.find_first_of(".eE") == std::string::npos) {
+          literal.append(".0");
+        }
+        *sql_literal_out = std::move(literal);
       }
-      return literal;
+      return Value(parsed);
     }
     if (res.ec == std::errc::result_out_of_range &&
         res.ptr == sv.data() + sv.size()) {
@@ -703,11 +777,11 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     };
     if (is_prefix_of("true") || is_prefix_of("yes") || lower == "on" ||
         lower == "1") {
-      return std::string("TRUE");
+      return finish(Value(int64_t{1}), [] { return std::string("TRUE"); });
     }
     if (is_prefix_of("false") || is_prefix_of("no") || lower == "of" ||
         lower == "off" || lower == "0") {
-      return std::string("FALSE");
+      return finish(Value(int64_t{0}), [] { return std::string("FALSE"); });
     }
     return StatusError(
         StatusCode::kInvalidArgument,
@@ -720,26 +794,37 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
           StatusCode::kInvalidArgument,
           "invalid input syntax for type date: \"" + bytes + "\"");
     }
-    return "DATE '" + Value::DateFromDays(days.Value()).AsString() + "'";
+    Value date_val = Value::DateFromDays(days.Value());
+    const std::string formatted = date_val.AsString();
+    return finish(std::move(date_val),
+                  [&] { return "DATE '" + formatted + "'"; });
   }
   if (format_code == 0 && param_oid == 17) {  // bytea
     ASSIGN_OR_RETURN(std::string, decoded, DecodePgByteaText(bytes));
-    return FormatBytesSqlLiteral(decoded);
+    if (sql_literal_out != nullptr) {
+      *sql_literal_out = FormatBytesSqlLiteral(decoded);
+    }
+    return Value::Bytes(std::move(decoded));
   }
   if (format_code == 0 && param_oid == kPgNumericTypeOid) {  // numeric
     ASSIGN_OR_RETURN(Numeric128, num,
                      Numeric128::Parse(TrimAsciiWhitespace(bytes)));
-    return "NUMERIC '" + num.ToString() + "'";
+    return finish(Value::Numeric(num),
+                  [&] { return "NUMERIC '" + num.ToString() + "'"; });
   }
   if (format_code == 0 && param_oid == kPgVectorTypeOid) {  // vector
     std::string payload;
     RETURN_IF_FAIL(ParseVectorText(bytes, std::nullopt, &payload));
-    const Value vec = Value::VectorFromPayload(payload);
+    Value vec = Value::VectorFromPayload(payload);
     uint16_t dim = 0;
     RETURN_IF_FAIL(PeekVectorDimension(vec.value.varchar_value, &dim));
-    ASSIGN_OR_RETURN(std::string, formatted,
-                     FormatVectorText(vec.value.varchar_value));
-    return "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
+    if (sql_literal_out != nullptr) {
+      ASSIGN_OR_RETURN(std::string, formatted,
+                       FormatVectorText(vec.value.varchar_value));
+      *sql_literal_out =
+          "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
+    }
+    return vec;
   }
   // Default: single-quoted SQL string literal (escaping quotes and backslashes
   // because GoogleSQL interprets backslash escapes). PostgreSQL text cannot
@@ -752,17 +837,20 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid byte sequence for encoding \"UTF8\"");
   }
-  std::string out;
-  out.reserve(bytes.size() + 2);
-  out.push_back('\'');
-  for (const char ch : bytes) {
-    if (ch == '\'' || ch == '\\') {
-      out.push_back('\\');
+  if (sql_literal_out != nullptr) {
+    std::string out;
+    out.reserve(bytes.size() + 2);
+    out.push_back('\'');
+    for (const char ch : bytes) {
+      if (ch == '\'' || ch == '\\') {
+        out.push_back('\\');
+      }
+      out.push_back(ch);
     }
-    out.push_back(ch);
+    out.push_back('\'');
+    *sql_literal_out = std::move(out);
   }
-  out.push_back('\'');
-  return out;
+  return Value(std::string(bytes));
 }
 
 Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
@@ -878,8 +966,7 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
       return Status::kSuccess;
     }
     case ValueType::kDate: {
-      const auto pg_days =
-          static_cast<int32_t>(value.DateDays() - kPgDateEpochOffsetDays);
+      ASSIGN_OR_RETURN(int32_t, pg_days, ToPgDateDays(value.DateDays()));
       AppendUint32(wire_out, 4);
       AppendUint32(wire_out, std::bit_cast<uint32_t>(pg_days));
       return Status::kSuccess;
@@ -937,6 +1024,26 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
 }
 
 }  // namespace
+
+StatusOr<Value> DecodePgParamValue(uint32_t param_oid, uint16_t format_code,
+                                   const std::optional<std::string>& raw) {
+  return DecodePgParamInternal(param_oid, format_code, raw, nullptr);
+}
+
+StatusOr<std::vector<Value>> DecodeSqlParameters(
+    const std::vector<uint32_t>& param_types,
+    const std::vector<uint16_t>& param_formats,
+    const std::vector<std::optional<std::string>>& params) {
+  std::vector<Value> decoded;
+  decoded.reserve(params.size());
+  for (size_t i = 0; i < params.size(); ++i) {
+    const uint32_t oid = i < param_types.size() ? param_types[i] : 0U;
+    const uint16_t fmt = ResolveColumnFormat(param_formats, i);
+    ASSIGN_OR_RETURN(Value, val, DecodePgParamValue(oid, fmt, params[i]));
+    decoded.push_back(std::move(val));
+  }
+  return decoded;
+}
 
 StatusOr<ParseMessage> ParseParseMessage(std::string_view payload) {
   size_t cursor = 0;
@@ -1081,11 +1188,14 @@ StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload) {
   return CloseMessage{.target = target, .name = std::move(name)};
 }
 
-StatusOr<std::string> BindSqlParameters(
+namespace {
+
+Status ProcessBoundSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,
     const std::vector<uint16_t>& param_formats,
     const std::vector<std::optional<std::string>>& params,
-    size_t max_output_bytes) {
+    size_t max_output_bytes, std::string* out_sql,
+    std::vector<Value>* out_values) {
   auto exceeded_limit = []() {
     return StatusError(StatusCode::kInvalidArgument,
                        "bound SQL statement exceeds maximum size");
@@ -1093,36 +1203,63 @@ StatusOr<std::string> BindSqlParameters(
   if (max_output_bytes > 0 && sql.size() > max_output_bytes) {
     return exceeded_limit();
   }
+  if (out_values != nullptr) {
+    out_values->clear();
+    out_values->reserve(params.size());
+  }
   if (params.empty()) {
-    return std::string(sql);
+    if (out_sql != nullptr) {
+      *out_sql = std::string(sql);
+    }
+    return Status::kSuccess;
   }
   std::vector<std::string> rendered;
   rendered.reserve(params.size());
   for (size_t i = 0; i < params.size(); ++i) {
-    const uint32_t oid = i < param_types.size() ? param_types[i] : 0;
+    const uint32_t oid = i < param_types.size() ? param_types[i] : 0U;
     const uint16_t fmt = ResolveColumnFormat(param_formats, i);
-    ASSIGN_OR_RETURN(std::string, lit,
-                     RenderParamAsSqlLiteral(oid, fmt, params[i]));
+    std::string lit;
+    ASSIGN_OR_RETURN(Value, decoded_val,
+                     DecodePgParamInternal(oid, fmt, params[i], &lit));
+    if (out_values != nullptr) {
+      out_values->push_back(std::move(decoded_val));
+    }
     rendered.push_back(std::move(lit));
   }
-  std::string out;
-  const size_t reserve_hint =
-      sql.size() + std::min<size_t>(params.size() * 8, 65536);
-  out.reserve(max_output_bytes > 0 ? std::min(reserve_hint, max_output_bytes)
-                                   : reserve_hint);
+  size_t total_bytes = 0;
+  char last_char = '\0';
+  if (out_sql != nullptr) {
+    out_sql->clear();
+    const size_t reserve_hint =
+        sql.size() + std::min<size_t>(params.size() * 8, 65536);
+    out_sql->reserve(max_output_bytes > 0
+                         ? std::min(reserve_hint, max_output_bytes)
+                         : reserve_hint);
+  }
   auto append_char = [&](char c) -> bool {
-    if (max_output_bytes > 0 && out.size() >= max_output_bytes) {
+    if (max_output_bytes > 0 && total_bytes >= max_output_bytes) {
       return false;
     }
-    out.push_back(c);
+    ++total_bytes;
+    last_char = c;
+    if (out_sql != nullptr) {
+      out_sql->push_back(c);
+    }
     return true;
   };
   auto append_str = [&](std::string_view s) -> bool {
+    if (s.empty()) {
+      return true;
+    }
     if (max_output_bytes > 0 && (s.size() > max_output_bytes ||
-                                 out.size() > max_output_bytes - s.size())) {
+                                 total_bytes > max_output_bytes - s.size())) {
       return false;
     }
-    out.append(s);
+    total_bytes += s.size();
+    last_char = s.back();
+    if (out_sql != nullptr) {
+      out_sql->append(s);
+    }
     return true;
   };
   bool single_quote = false;
@@ -1361,7 +1498,7 @@ StatusOr<std::string> BindSqlParameters(
                              "bind parameter index out of range");
         }
         const std::string& param_sql = rendered[idx - 1];
-        if (!out.empty() && out.back() == '-' && !param_sql.empty() &&
+        if (total_bytes > 0 && last_char == '-' && !param_sql.empty() &&
             param_sql.front() == '-') {
           // Break `-` + `-5` so parameter substitution never forms a `--`
           // SQL line comment delimiter.
@@ -1382,7 +1519,33 @@ StatusOr<std::string> BindSqlParameters(
       return exceeded_limit();
     }
   }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+StatusOr<std::string> BindSqlParameters(
+    std::string_view sql, const std::vector<uint32_t>& param_types,
+    const std::vector<uint16_t>& param_formats,
+    const std::vector<std::optional<std::string>>& params,
+    size_t max_output_bytes) {
+  std::string out;
+  RETURN_IF_FAIL(ProcessBoundSqlParameters(sql, param_types, param_formats,
+                                           params, max_output_bytes, &out,
+                                           nullptr));
   return out;
+}
+
+StatusOr<std::vector<Value>> DecodeAndValidateBoundSqlParameters(
+    std::string_view sql, const std::vector<uint32_t>& param_types,
+    const std::vector<uint16_t>& param_formats,
+    const std::vector<std::optional<std::string>>& params,
+    size_t max_output_bytes) {
+  std::vector<Value> values;
+  RETURN_IF_FAIL(ProcessBoundSqlParameters(sql, param_types, param_formats,
+                                           params, max_output_bytes, nullptr,
+                                           &values));
+  return values;
 }
 
 bool IsSupportedPgTypeOid(uint32_t oid) {
@@ -2536,6 +2699,32 @@ std::string AuthenticationCleartextPassword() {
   return Message('R', payload);
 }
 
+std::string AuthenticationSASL(const std::vector<std::string>& mechanisms) {
+  std::string payload;
+  AppendUint32(&payload, 10);
+  for (const std::string& mech : mechanisms) {
+    AppendSanitizedCString(&payload, mech);
+  }
+  payload.push_back('\0');
+  return Message('R', payload);
+}
+
+std::string AuthenticationSASLContinue(std::string_view data) {
+  std::string payload;
+  payload.reserve(4 + data.size());
+  AppendUint32(&payload, 11);
+  payload.append(data);
+  return Message('R', payload);
+}
+
+std::string AuthenticationSASLFinal(std::string_view data) {
+  std::string payload;
+  payload.reserve(4 + data.size());
+  AppendUint32(&payload, 12);
+  payload.append(data);
+  return Message('R', payload);
+}
+
 std::string ParameterStatus(std::string_view name, std::string_view value) {
   std::string payload;
   AppendSanitizedCString(&payload, name);
@@ -3000,11 +3189,16 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
             continue;
           }
           case ValueType::kDate: {
-            const auto pg_days = static_cast<int32_t>(
-                col.IntegerData()[row_idx] - kPgDateEpochOffsetDays);
+            const StatusOr<int32_t> pg_days =
+                ToPgDateDays(col.IntegerData()[row_idx]);
+            if (!pg_days.HasValue()) {
+              wire_out->resize(frame_start);
+              return pg_days.GetStatus();
+            }
             std::array<char, 8> cell{};
             WriteBe32(cell.data(), 4);
-            WriteBe32(cell.data() + 4, std::bit_cast<uint32_t>(pg_days));
+            WriteBe32(cell.data() + 4,
+                      std::bit_cast<uint32_t>(pg_days.Value()));
             wire_out->append(cell.data(), cell.size());
             continue;
           }
@@ -3234,17 +3428,9 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
       break;
     }
     const ColumnVector& col = chunk.ColumnAt(c);
-    if (col.IsHeterogeneous()) {
+    if (col.IsHeterogeneous() ||
+        NullBitmapRangeHasNull(col.NullBitmap(), row_begin, row_end)) {
       all_fixed_binary = false;
-      break;
-    }
-    for (const uint64_t word : col.NullBitmap()) {
-      if (word != 0) {
-        all_fixed_binary = false;
-        break;
-      }
-    }
-    if (!all_fixed_binary) {
       break;
     }
     switch (col.Type()) {
@@ -3252,7 +3438,7 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
         // Unsigned 64-bit integers can exceed signed int8 (>= 2^63) and must
         // go through AppendDataRowFromChunk's per-row range validation.
         // BOOL columns encode as 1-byte values rather than 8-byte int8.
-        if (col.IsUnsigned() ||
+        if (col.IntegerData().size() < row_end || col.IsUnsigned() ||
             (c < columns.size() &&
              (columns[c].pg_type_oid == kPgBoolTypeOid ||
               columns[c].pg_type_oid == kPgNumericTypeOid ||
@@ -3263,15 +3449,20 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
         fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
         break;
       case ValueType::kDouble:
-        if (c < columns.size() &&
-            (columns[c].pg_type_oid == 700 ||
-             columns[c].pg_type_oid == kPgNumericTypeOid)) {
+        if (col.DoubleData().size() < row_end ||
+            (c < columns.size() &&
+             (columns[c].pg_type_oid == 700 ||
+              columns[c].pg_type_oid == kPgNumericTypeOid))) {
           all_fixed_binary = false;
           break;
         }
         fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
         break;
       case ValueType::kDate:
+        if (col.IntegerData().size() < row_end) {
+          all_fixed_binary = false;
+          break;
+        }
         fixed_row_bytes += 8;  // uint32(4) + 4 bytes.
         break;
       default:
@@ -3285,9 +3476,19 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
     if (max_bytes > 0) {
       const size_t rem_bytes =
           wire_out->size() < max_bytes ? (max_bytes - wire_out->size()) : 0;
-      const size_t budget_rows = std::max<size_t>(
-          1, (rem_bytes + fixed_row_bytes - 1) / fixed_row_bytes);
+      const size_t budget_rows =
+          std::max<size_t>(1, rem_bytes / fixed_row_bytes);
       count = std::min(avail, budget_rows);
+    }
+    for (size_t c = 0; c < col_count; ++c) {
+      const ColumnVector& col = chunk.ColumnAt(c);
+      if (col.Type() != ValueType::kDate) {
+        continue;
+      }
+      const auto& days = col.IntegerData();
+      for (size_t r = row_begin; r < row_begin + count; ++r) {
+        RETURN_IF_FAIL(ToPgDateDays(days[r]).GetStatus());
+      }
     }
     const size_t base = wire_out->size();
     wire_out->resize(base + (count * fixed_row_bytes));
@@ -3334,8 +3535,13 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
     if (*rows_written > 0 && max_bytes > 0 && wire_out->size() >= max_bytes) {
       break;
     }
+    const size_t row_start = wire_out->size();
     RETURN_IF_FAIL(
         AppendDataRowFromChunk(wire_out, chunk, r, result_formats, columns));
+    if (*rows_written > 0 && max_bytes > 0 && wire_out->size() > max_bytes) {
+      wire_out->resize(row_start);
+      break;
+    }
     ++(*rows_written);
   }
   return Status::kSuccess;
@@ -3614,6 +3820,602 @@ StatusOr<std::vector<std::string>> SplitSqlStatements(std::string_view sql,
     statements.push_back(std::move(statement.text));
   }
   return statements;
+}
+
+namespace {
+
+void SecureZeroBytes(void* ptr, size_t len) noexcept {
+  auto* volatile p = static_cast<volatile uint8_t*>(ptr);
+  for (size_t i = 0; i < len; ++i) {
+    p[i] = 0;
+  }
+}
+
+class Sha256State {
+ public:
+  Sha256State() noexcept { Reset(); }
+
+  void Reset() noexcept {
+    h_ = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+          0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+    total_bytes_ = 0;
+    buf_used_ = 0;
+  }
+
+  void Update(const uint8_t* data, size_t len) noexcept {
+    if (len == 0) {
+      return;
+    }
+    total_bytes_ += static_cast<uint64_t>(len);
+    size_t offset = 0;
+    if (buf_used_ > 0) {
+      const size_t take = std::min(len, size_t{64} - buf_used_);
+      std::memcpy(buf_.data() + buf_used_, data, take);
+      buf_used_ += take;
+      offset += take;
+      if (buf_used_ == 64) {
+        Compress(buf_.data());
+        buf_used_ = 0;
+      }
+    }
+    while (offset + 64 <= len) {
+      Compress(data + offset);
+      offset += 64;
+    }
+    if (offset < len) {
+      const size_t rem = len - offset;
+      std::memcpy(buf_.data(), data + offset, rem);
+      buf_used_ = rem;
+    }
+  }
+
+  void Update(std::string_view sv) noexcept {
+    Update(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+  }
+
+  void Update(std::span<const uint8_t> sp) noexcept {
+    Update(sp.data(), sp.size());
+  }
+
+  std::array<uint8_t, 32> Final() noexcept {
+    const uint64_t bit_len = total_bytes_ << 3U;
+    buf_[buf_used_++] = 0x80U;
+    if (buf_used_ > 56) {
+      while (buf_used_ < 64) {
+        buf_[buf_used_++] = 0;
+      }
+      Compress(buf_.data());
+      buf_used_ = 0;
+    }
+    while (buf_used_ < 56) {
+      buf_[buf_used_++] = 0;
+    }
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      buf_[buf_used_++] = static_cast<uint8_t>((bit_len >> shift) & 0xffU);
+    }
+    Compress(buf_.data());
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0; i < 8; ++i) {
+      out[i * 4 + 0] = static_cast<uint8_t>((h_[i] >> 24U) & 0xffU);
+      out[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16U) & 0xffU);
+      out[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8U) & 0xffU);
+      out[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xffU);
+    }
+    SecureZeroBytes(buf_.data(), buf_.size());
+    return out;
+  }
+
+ private:
+  void Compress(const uint8_t block[64]) noexcept {
+    static constexpr std::array<uint32_t, 64> kK = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU,
+        0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U,
+        0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U,
+        0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U,
+        0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U,
+        0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
+        0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U,
+        0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U, 0x1e376c08U,
+        0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU,
+        0x682e6ff3U, 0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U};
+    std::array<uint32_t, 64> w{};
+    for (size_t i = 0; i < 16; ++i) {
+      w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24U) |
+             (static_cast<uint32_t>(block[i * 4 + 1]) << 16U) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8U) |
+             static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (size_t i = 16; i < 64; ++i) {
+      const uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^
+                          (w[i - 15] >> 3U);
+      const uint32_t s1 =
+          std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10U);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h_[0];
+    uint32_t b = h_[1];
+    uint32_t c = h_[2];
+    uint32_t d = h_[3];
+    uint32_t e = h_[4];
+    uint32_t f = h_[5];
+    uint32_t g = h_[6];
+    uint32_t h = h_[7];
+    for (size_t i = 0; i < 64; ++i) {
+      const uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t temp1 = h + s1 + ch + kK[i] + w[i];
+      const uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t temp2 = s0 + maj;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    }
+    h_[0] += a;
+    h_[1] += b;
+    h_[2] += c;
+    h_[3] += d;
+    h_[4] += e;
+    h_[5] += f;
+    h_[6] += g;
+    h_[7] += h;
+    SecureZeroBytes(w.data(), sizeof(w));
+  }
+
+  std::array<uint32_t, 8> h_{};
+  std::array<uint8_t, 64> buf_{};
+  uint64_t total_bytes_{0};
+  size_t buf_used_{0};
+};
+
+class HmacSha256Midstate {
+ public:
+  explicit HmacSha256Midstate(std::span<const uint8_t> key) noexcept {
+    std::array<uint8_t, 64> padded{};
+    if (key.size() > padded.size()) {
+      Sha256State key_hash;
+      key_hash.Update(key);
+      const std::array<uint8_t, 32> digest = key_hash.Final();
+      std::memcpy(padded.data(), digest.data(), digest.size());
+    } else if (!key.empty()) {
+      std::memcpy(padded.data(), key.data(), key.size());
+    }
+    std::array<uint8_t, 64> ipad{};
+    std::array<uint8_t, 64> opad{};
+    for (size_t i = 0; i < 64; ++i) {
+      ipad[i] = padded[i] ^ 0x36U;
+      opad[i] = padded[i] ^ 0x5cU;
+    }
+    ipad_base_.Update(ipad);
+    opad_base_.Update(opad);
+    SecureZeroBytes(padded.data(), padded.size());
+    SecureZeroBytes(ipad.data(), ipad.size());
+    SecureZeroBytes(opad.data(), opad.size());
+  }
+
+  ~HmacSha256Midstate() noexcept {
+    SecureZeroBytes(&ipad_base_, sizeof(ipad_base_));
+    SecureZeroBytes(&opad_base_, sizeof(opad_base_));
+  }
+
+  std::array<uint8_t, 32> Compute(std::span<const uint8_t> msg) const noexcept {
+    Sha256State inner = ipad_base_;
+    inner.Update(msg);
+    std::array<uint8_t, 32> inner_hash = inner.Final();
+    Sha256State outer = opad_base_;
+    outer.Update(inner_hash);
+    SecureZeroBytes(inner_hash.data(), inner_hash.size());
+    return outer.Final();
+  }
+
+  std::array<uint8_t, 32> ComputeWithCounter1(
+      std::span<const uint8_t> salt) const noexcept {
+    static constexpr std::array<uint8_t, 4> kCounter1 = {0, 0, 0, 1};
+    Sha256State inner = ipad_base_;
+    inner.Update(salt);
+    inner.Update(kCounter1);
+    std::array<uint8_t, 32> inner_hash = inner.Final();
+    Sha256State outer = opad_base_;
+    outer.Update(inner_hash);
+    SecureZeroBytes(inner_hash.data(), inner_hash.size());
+    return outer.Final();
+  }
+
+ private:
+  Sha256State ipad_base_;
+  Sha256State opad_base_;
+};
+
+std::string_view BytesView(std::span<const uint8_t> bytes) noexcept {
+  return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::span<const uint8_t> AsByteSpan(std::string_view sv) noexcept {
+  return {reinterpret_cast<const uint8_t*>(sv.data()), sv.size()};
+}
+
+bool IsValidScramNonce(std::string_view nonce) noexcept {
+  if (nonce.empty() || nonce.size() > 256) {
+    return false;
+  }
+  for (const unsigned char ch : nonce) {
+    if (ch < 0x21U || ch > 0x7eU || ch == ',') {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+std::array<uint8_t, 32> Sha256(std::string_view data) noexcept {
+  Sha256State state;
+  state.Update(data);
+  return state.Final();
+}
+
+std::array<uint8_t, 32> HmacSha256(std::string_view key,
+                                   std::string_view data) noexcept {
+  const HmacSha256Midstate mac(AsByteSpan(key));
+  return mac.Compute(AsByteSpan(data));
+}
+
+std::array<uint8_t, 32> Pbkdf2HmacSha256(std::string_view password,
+                                         std::span<const uint8_t> salt,
+                                         uint32_t iterations) noexcept {
+  if (iterations == 0) {
+    return {};
+  }
+  const HmacSha256Midstate prf(AsByteSpan(password));
+  std::array<uint8_t, 32> u = prf.ComputeWithCounter1(salt);
+  std::array<uint8_t, 32> acc = u;
+  for (uint32_t i = 1; i < iterations; ++i) {
+    u = prf.Compute(u);
+    for (size_t j = 0; j < acc.size(); ++j) {
+      acc[j] ^= u[j];
+    }
+  }
+  SecureZeroBytes(u.data(), u.size());
+  return acc;
+}
+
+std::string Base64Encode(std::span<const uint8_t> data) {
+  static constexpr char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2U) / 3U) * 4U);
+  for (size_t i = 0; i < data.size(); i += 3) {
+    const uint32_t b0 = data[i];
+    const uint32_t b1 = (i + 1 < data.size()) ? data[i + 1] : 0U;
+    const uint32_t b2 = (i + 2 < data.size()) ? data[i + 2] : 0U;
+    const uint32_t triple = (b0 << 16U) | (b1 << 8U) | b2;
+    out.push_back(kAlphabet[(triple >> 18U) & 0x3fU]);
+    out.push_back(kAlphabet[(triple >> 12U) & 0x3fU]);
+    out.push_back((i + 1 < data.size()) ? kAlphabet[(triple >> 6U) & 0x3fU]
+                                        : '=');
+    out.push_back((i + 2 < data.size()) ? kAlphabet[triple & 0x3fU] : '=');
+  }
+  return out;
+}
+
+std::optional<std::vector<uint8_t>> Base64Decode(std::string_view encoded) {
+  if (encoded.empty()) {
+    return std::vector<uint8_t>{};
+  }
+  if ((encoded.size() % 4U) != 0U) {
+    return std::nullopt;
+  }
+  auto decode_char = [](unsigned char ch) noexcept -> int {
+    if (ch >= 'A' && ch <= 'Z') {
+      return ch - 'A';
+    }
+    if (ch >= 'a' && ch <= 'z') {
+      return ch - 'a' + 26;
+    }
+    if (ch >= '0' && ch <= '9') {
+      return ch - '0' + 52;
+    }
+    if (ch == '+') {
+      return 62;
+    }
+    if (ch == '/') {
+      return 63;
+    }
+    return -1;
+  };
+  size_t pad = 0;
+  if (encoded.back() == '=') {
+    ++pad;
+    if (encoded[encoded.size() - 2] == '=') {
+      ++pad;
+    }
+  }
+  std::vector<uint8_t> out;
+  out.reserve((encoded.size() / 4U) * 3U - pad);
+  for (size_t i = 0; i < encoded.size(); i += 4) {
+    const int v0 = decode_char(static_cast<unsigned char>(encoded[i]));
+    const int v1 = decode_char(static_cast<unsigned char>(encoded[i + 1]));
+    if (v0 < 0 || v1 < 0) {
+      return std::nullopt;
+    }
+    const bool last_block = (i + 4 == encoded.size());
+    const unsigned char c2 = static_cast<unsigned char>(encoded[i + 2]);
+    const unsigned char c3 = static_cast<unsigned char>(encoded[i + 3]);
+    if (c2 == '=') {
+      if (!last_block || c3 != '=' || (v1 & 0x0f) != 0) {
+        return std::nullopt;
+      }
+      out.push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
+      break;
+    }
+    const int v2 = decode_char(c2);
+    if (v2 < 0) {
+      return std::nullopt;
+    }
+    if (c3 == '=') {
+      if (!last_block || (v2 & 0x03) != 0) {
+        return std::nullopt;
+      }
+      const uint32_t triple = (static_cast<uint32_t>(v0) << 18U) |
+                              (static_cast<uint32_t>(v1) << 12U) |
+                              (static_cast<uint32_t>(v2) << 6U);
+      out.push_back(static_cast<uint8_t>((triple >> 16U) & 0xffU));
+      out.push_back(static_cast<uint8_t>((triple >> 8U) & 0xffU));
+      break;
+    }
+    const int v3 = decode_char(c3);
+    if (v3 < 0) {
+      return std::nullopt;
+    }
+    const uint32_t triple = (static_cast<uint32_t>(v0) << 18U) |
+                            (static_cast<uint32_t>(v1) << 12U) |
+                            (static_cast<uint32_t>(v2) << 6U) |
+                            static_cast<uint32_t>(v3);
+    out.push_back(static_cast<uint8_t>((triple >> 16U) & 0xffU));
+    out.push_back(static_cast<uint8_t>((triple >> 8U) & 0xffU));
+    out.push_back(static_cast<uint8_t>(triple & 0xffU));
+  }
+  return out;
+}
+
+bool ConstantTimeBytesEqual(std::string_view a, std::string_view b) noexcept {
+  volatile uint8_t diff = (a.size() == b.size()) ? 0U : 1U;
+  const size_t min_len = std::min(a.size(), b.size());
+  for (size_t i = 0; i < min_len; ++i) {
+    diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(a[i] ^ b[i]));
+  }
+  return diff == 0U && a.size() == b.size();
+}
+
+StatusOr<std::string> ScramSha256Session::HandleClientFirst(
+    std::string_view sasl_initial_payload, std::string_view server_nonce_b64,
+    std::span<const uint8_t> salt, uint32_t iterations) {
+  initialized_ = false;
+  if (iterations == 0 || salt.empty() || !IsValidScramNonce(server_nonce_b64)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid SCRAM server parameters");
+  }
+  const size_t nul = sasl_initial_payload.find('\0');
+  if (nul == std::string_view::npos || nul + 5 > sasl_initial_payload.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid SASLInitialResponse message");
+  }
+  const std::string_view mechanism = sasl_initial_payload.substr(0, nul);
+  if (mechanism != "SCRAM-SHA-256") {
+    return StatusError(StatusCode::kNotImplemented,
+                       "unsupported SASL mechanism");
+  }
+  ASSIGN_OR_RETURN(uint32_t, client_len_raw,
+                   ReadUint32(sasl_initial_payload, nul + 1));
+  const auto client_len = std::bit_cast<int32_t>(client_len_raw);
+  if (client_len < 0 || sasl_initial_payload.size() !=
+                            nul + 5 + static_cast<size_t>(client_len)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid SASLInitialResponse client data length");
+  }
+  const std::string_view client_first =
+      sasl_initial_payload.substr(nul + 5, static_cast<size_t>(client_len));
+  if (client_first.find('\0') != std::string_view::npos) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid NUL in SCRAM client-first-message");
+  }
+  if (!client_first.starts_with("n,,") && !client_first.starts_with("y,,")) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "unsupported SCRAM GS2 header or channel binding");
+  }
+  const std::string_view gs2 = client_first.substr(0, 3);
+  const std::string_view bare = client_first.substr(3);
+  if (bare.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "empty SCRAM client-first-message-bare");
+  }
+  bool seen_n = false;
+  bool seen_r = false;
+  std::string_view client_nonce;
+  size_t pos = 0;
+  while (pos <= bare.size()) {
+    const size_t comma = bare.find(',', pos);
+    const std::string_view attr = comma == std::string_view::npos
+                                      ? bare.substr(pos)
+                                      : bare.substr(pos, comma - pos);
+    if (attr.size() < 2 || attr[1] != '=') {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "malformed SCRAM attribute");
+    }
+    const char key = attr[0];
+    const std::string_view val = attr.substr(2);
+    if (key == 'm') {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported mandatory SCRAM extension");
+    }
+    if (key == 'n') {
+      if (seen_n || seen_r) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid SCRAM attribute ordering");
+      }
+      seen_n = true;
+    } else if (key == 'r') {
+      if (!seen_n || seen_r || !IsValidScramNonce(val)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid SCRAM client nonce");
+      }
+      seen_r = true;
+      client_nonce = val;
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  if (!seen_n || !seen_r) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "missing required SCRAM client-first attributes");
+  }
+  gs2_header_ = std::string(gs2);
+  client_first_bare_ = std::string(bare);
+  combined_nonce_ = std::string(client_nonce);
+  combined_nonce_.append(server_nonce_b64);
+  salt_.assign(salt.begin(), salt.end());
+  iterations_ = iterations;
+  server_first_message_ = "r=" + combined_nonce_ + ",s=" + Base64Encode(salt_) +
+                          ",i=" + std::to_string(iterations_);
+  initialized_ = true;
+  return server_first_message_;
+}
+
+ScramSha256Session::VerifyResult ScramSha256Session::VerifyClientFinal(
+    std::string_view client_final_message, std::string_view expected_password) {
+  if (!initialized_) {
+    return {VerifyStatus::kProtocolError,
+            "SCRAM session is not awaiting final message"};
+  }
+  initialized_ = false;
+  if (client_final_message.empty() ||
+      client_final_message.find('\0') != std::string_view::npos) {
+    return {VerifyStatus::kProtocolError, "invalid SCRAM client-final-message"};
+  }
+  const size_t proof_sep = client_final_message.rfind(",p=");
+  if (proof_sep == std::string_view::npos || proof_sep == 0) {
+    return {VerifyStatus::kProtocolError, "missing SCRAM client proof"};
+  }
+  const std::string_view without_proof =
+      client_final_message.substr(0, proof_sep);
+  const std::string_view proof_b64 = client_final_message.substr(proof_sep + 3);
+  if (proof_b64.empty() || proof_b64.find(',') != std::string_view::npos) {
+    return {VerifyStatus::kProtocolError, "malformed SCRAM client proof"};
+  }
+  bool seen_c = false;
+  bool seen_r = false;
+  std::string_view cb_b64;
+  std::string_view nonce;
+  size_t pos = 0;
+  while (pos <= without_proof.size()) {
+    const size_t comma = without_proof.find(',', pos);
+    const std::string_view attr = comma == std::string_view::npos
+                                      ? without_proof.substr(pos)
+                                      : without_proof.substr(pos, comma - pos);
+    if (attr.size() < 2 || attr[1] != '=') {
+      return {VerifyStatus::kProtocolError,
+              "malformed SCRAM client-final attribute"};
+    }
+    const char key = attr[0];
+    const std::string_view val = attr.substr(2);
+    if (key == 'm') {
+      return {VerifyStatus::kProtocolError,
+              "unsupported mandatory SCRAM extension"};
+    }
+    if (key == 'c') {
+      if (seen_c || seen_r) {
+        return {VerifyStatus::kProtocolError,
+                "invalid SCRAM client-final ordering"};
+      }
+      seen_c = true;
+      cb_b64 = val;
+    } else if (key == 'r') {
+      if (!seen_c || seen_r) {
+        return {VerifyStatus::kProtocolError,
+                "invalid SCRAM client-final ordering"};
+      }
+      seen_r = true;
+      nonce = val;
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  if (!seen_c || !seen_r) {
+    return {VerifyStatus::kProtocolError,
+            "missing SCRAM channel-binding or nonce"};
+  }
+  const std::optional<std::vector<uint8_t>> decoded_cb = Base64Decode(cb_b64);
+  if (!decoded_cb.has_value()) {
+    return {VerifyStatus::kProtocolError,
+            "invalid SCRAM channel-binding base64"};
+  }
+  const std::optional<std::vector<uint8_t>> decoded_proof =
+      Base64Decode(proof_b64);
+  if (!decoded_proof.has_value()) {
+    return {VerifyStatus::kProtocolError, "invalid SCRAM proof base64"};
+  }
+  if (!ConstantTimeBytesEqual(BytesView(*decoded_cb), gs2_header_) ||
+      !ConstantTimeBytesEqual(nonce, combined_nonce_) ||
+      decoded_proof->size() != 32U) {
+    return {VerifyStatus::kAuthFailed, "password authentication failed"};
+  }
+  std::array<uint8_t, 32> salted_password =
+      Pbkdf2HmacSha256(expected_password, salt_, iterations_);
+  std::array<uint8_t, 32> client_key =
+      HmacSha256(BytesView(salted_password), "Client Key");
+  std::array<uint8_t, 32> stored_key = Sha256(BytesView(client_key));
+  std::string auth_message;
+  auth_message.reserve(client_first_bare_.size() +
+                       server_first_message_.size() + without_proof.size() + 2);
+  auth_message.append(client_first_bare_);
+  auth_message.push_back(',');
+  auth_message.append(server_first_message_);
+  auth_message.push_back(',');
+  auth_message.append(without_proof);
+  std::array<uint8_t, 32> client_signature =
+      HmacSha256(BytesView(stored_key), auth_message);
+  std::array<uint8_t, 32> recovered_client_key{};
+  for (size_t i = 0; i < 32; ++i) {
+    recovered_client_key[i] = (*decoded_proof)[i] ^ client_signature[i];
+  }
+  std::array<uint8_t, 32> recovered_stored_key =
+      Sha256(BytesView(recovered_client_key));
+  const bool proof_ok = ConstantTimeBytesEqual(BytesView(recovered_stored_key),
+                                               BytesView(stored_key));
+  std::string server_final;
+  if (proof_ok) {
+    std::array<uint8_t, 32> server_key =
+        HmacSha256(BytesView(salted_password), "Server Key");
+    const std::array<uint8_t, 32> server_signature =
+        HmacSha256(BytesView(server_key), auth_message);
+    server_final = "v=" + Base64Encode(server_signature);
+    SecureZeroBytes(server_key.data(), server_key.size());
+  }
+  SecureZeroBytes(salted_password.data(), salted_password.size());
+  SecureZeroBytes(client_key.data(), client_key.size());
+  SecureZeroBytes(stored_key.data(), stored_key.size());
+  SecureZeroBytes(client_signature.data(), client_signature.size());
+  SecureZeroBytes(recovered_client_key.data(), recovered_client_key.size());
+  SecureZeroBytes(recovered_stored_key.data(), recovered_stored_key.size());
+  if (!auth_message.empty()) {
+    SecureZeroBytes(auth_message.data(), auth_message.size());
+  }
+  if (!proof_ok) {
+    return {VerifyStatus::kAuthFailed, "password authentication failed"};
+  }
+  return {VerifyStatus::kOk, std::move(server_final)};
 }
 
 }  // namespace tinylamb::pgwire

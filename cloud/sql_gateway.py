@@ -310,13 +310,35 @@ class Handler(socketserver.BaseRequestHandler):
             ):
                 sock.sendall(error("authentication failed", "28P01"))
                 return
-            route = uuid.UUID(attrs[b"database"].decode())
-            with control.connect() as db:
-                branch = control.one(
-                    db, "select id,host from branch where route=%s", (route,)
+            raw_database = attrs.get(b"database")
+            if not raw_database:
+                sock.sendall(error("missing database startup parameter", "08P01"))
+                return
+            try:
+                route_text = raw_database.decode("utf-8")
+            except UnicodeDecodeError:
+                sock.sendall(error("invalid database name encoding", "08P01"))
+                return
+            try:
+                route = uuid.UUID(route_text)
+            except ValueError:
+                sock.sendall(
+                    error(f'database "{route_text}" does not exist', "3D000")
                 )
+                return
+            with control.connect() as db:
+                try:
+                    branch = control.one(
+                        db, "select id,host from branch where route=%s", (route,)
+                    )
+                except ValueError:
+                    sock.sendall(
+                        error(f'database "{route}" does not exist', "3D000")
+                    )
+                    return
                 if not branch["host"]:
-                    raise ValueError("endpoint is stopped")
+                    sock.sendall(error("endpoint is stopped", "08P01"))
+                    return
             sock.sendall(
                 frame(b"R", INT.pack(0))
                 + frame(b"S", b"server_version\x0015.0\x00")

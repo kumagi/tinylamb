@@ -2,12 +2,14 @@
 
 #include "server/postgres_protocol.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1878,6 +1880,217 @@ TEST(PostgresProtocolTest, RejectsFloat4TextOverflow) {
             std::string::npos);
   ASSERT_TRUE(ok_f4.HasValue()) << ok_f4.GetStatus();
   ASSERT_TRUE(ok_f8.HasValue()) << ok_f8.GetStatus();
+}
+
+TEST(PostgresProtocolTest,
+     AppendDataRowsFromChunkRespectsBudgetRoundingNullSlicesAndDateRange) {
+  DataChunk fixed_chunk;
+  fixed_chunk.Initialize({ValueType::kInt64});
+  for (int64_t i = 0; i < 5; ++i) {
+    fixed_chunk.Append(Row({Value(i)}));
+  }
+  const size_t single_row_bytes = DataRow(fixed_chunk.RowAt(0), {1}).size();
+  std::string wire = "HDR";
+  size_t written = 0;
+  ASSERT_EQ(AppendDataRowsFromChunk(&wire, fixed_chunk, 0, fixed_chunk.Size(),
+                                    wire.size() + single_row_bytes + 5, {1},
+                                    &written),
+            Status::kSuccess);
+  EXPECT_EQ(written, 1U);
+  EXPECT_LE(wire.size(), 3 + single_row_bytes + 5);
+
+  std::string generic_wire = "HDR";
+  size_t generic_written = 0;
+  ASSERT_EQ(
+      AppendDataRowsFromChunk(
+          &generic_wire, fixed_chunk, 0, fixed_chunk.Size(),
+          generic_wire.size() + DataRow(fixed_chunk.RowAt(0), {0}).size() + 1,
+          {0}, &generic_written),
+      Status::kSuccess);
+  EXPECT_EQ(generic_written, 1U);
+
+  DataChunk sliced_null_chunk;
+  sliced_null_chunk.Initialize({ValueType::kInt64});
+  sliced_null_chunk.Append(Row({Value()}));
+  sliced_null_chunk.Append(Row({Value(int64_t{10})}));
+  sliced_null_chunk.Append(Row({Value(int64_t{20})}));
+  sliced_null_chunk.Append(Row({Value()}));
+  std::string slice_wire;
+  size_t slice_written = 0;
+  ASSERT_EQ(AppendDataRowsFromChunk(&slice_wire, sliced_null_chunk, 1, 3, 0,
+                                    {1}, &slice_written),
+            Status::kSuccess);
+  EXPECT_EQ(slice_written, 2U);
+  EXPECT_EQ(slice_wire, DataRow(sliced_null_chunk.RowAt(1), {1}) +
+                            DataRow(sliced_null_chunk.RowAt(2), {1}));
+
+  DataChunk bad_date_chunk;
+  bad_date_chunk.Initialize({ValueType::kDate});
+  const int64_t huge_date_days = std::numeric_limits<int64_t>::max() - 10;
+  bad_date_chunk.ColumnAt(0).AppendIntBatch(ValueType::kDate, false,
+                                            &huge_date_days, nullptr, 1);
+  bad_date_chunk.CommitBatchAppend(1);
+  std::string date_wire = "prefix";
+  size_t date_written = 0;
+  const Status date_st = AppendDataRowsFromChunk(&date_wire, bad_date_chunk, 0,
+                                                 1, 0, {1}, &date_written);
+  EXPECT_EQ(date_st.GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(date_wire, "prefix");
+  EXPECT_EQ(date_written, 0U);
+
+  DataChunk low_date_chunk;
+  low_date_chunk.Initialize({ValueType::kDate});
+  const int64_t low_date_days = std::numeric_limits<int64_t>::min() + 10;
+  low_date_chunk.ColumnAt(0).AppendIntBatch(ValueType::kDate, false,
+                                            &low_date_days, nullptr, 1);
+  low_date_chunk.CommitBatchAppend(1);
+  std::string low_wire = "prefix";
+  size_t low_written = 0;
+  const Status low_st = AppendDataRowsFromChunk(&low_wire, low_date_chunk, 0, 1,
+                                                0, {1}, &low_written);
+  EXPECT_EQ(low_st.GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(low_wire, "prefix");
+  EXPECT_EQ(low_written, 0U);
+}
+
+std::string ToHex(std::span<const uint8_t> bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4U) & 0x0fU]);
+    out.push_back(kHex[b & 0x0fU]);
+  }
+  return out;
+}
+
+TEST(PostgresProtocolTest, CryptoPrimitivesMatchNistAndRfcVectors) {
+  const auto sha_empty = Sha256("");
+  const auto sha_abc = Sha256("abc");
+  const auto sha_56 =
+      Sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+  const auto hmac_rfc4231_1 = HmacSha256(std::string(20, '\x0b'), "Hi There");
+  const std::string long_key(131, '\xaa');
+  const auto hmac_rfc4231_6 = HmacSha256(
+      long_key, "Test Using Larger Than Block-Size Key - Hash Key First");
+  const std::vector<uint8_t> salt = {'s', 'a', 'l', 't'};
+  const auto pbkdf2_vec = Pbkdf2HmacSha256("password", salt, 4096);
+
+  EXPECT_EQ(ToHex(sha_empty),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(ToHex(sha_abc),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EXPECT_EQ(ToHex(sha_56),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  EXPECT_EQ(ToHex(hmac_rfc4231_1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+  EXPECT_EQ(ToHex(hmac_rfc4231_6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+  EXPECT_EQ(ToHex(pbkdf2_vec),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+}
+
+TEST(PostgresProtocolTest, Base64AndScramSha256MatchRfc7677Vector) {
+  const std::optional<std::vector<uint8_t>> salt =
+      Base64Decode("W22ZaJ0SNY7soEsUEjb6gQ==");
+  ASSERT_TRUE(salt.has_value());
+  const std::string client_first = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+  std::string initial_payload = "SCRAM-SHA-256";
+  initial_payload.push_back('\0');
+  AppendUint32(&initial_payload, static_cast<uint32_t>(client_first.size()));
+  initial_payload.append(client_first);
+
+  ScramSha256Session scram;
+  const StatusOr<std::string> server_first = scram.HandleClientFirst(
+      initial_payload, "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0", *salt, 4096);
+  ASSERT_TRUE(server_first.HasValue()) << server_first.GetStatus().GetMessage();
+  EXPECT_EQ(server_first.Value(),
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+            "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+
+  const std::string client_final =
+      "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+      "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+  const ScramSha256Session::VerifyResult server_final =
+      scram.VerifyClientFinal(client_final, "pencil");
+
+  ASSERT_EQ(server_final.status, ScramSha256Session::VerifyStatus::kOk)
+      << server_final.payload;
+  EXPECT_EQ(server_final.payload,
+            "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+}
+
+TEST(PostgresProtocolTest, ScramSha256RejectsBadProofAndUnsupportedFrames) {
+  const std::optional<std::vector<uint8_t>> salt =
+      Base64Decode("W22ZaJ0SNY7soEsUEjb6gQ==");
+  ASSERT_TRUE(salt.has_value());
+  const std::string sasl_msg = AuthenticationSASL({"SCRAM-SHA-256"});
+  EXPECT_EQ(sasl_msg[0], 'R');
+  EXPECT_NE(sasl_msg.find("SCRAM-SHA-256"), std::string::npos);
+
+  const std::string client_first = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+  std::string bad_mech = "SCRAM-SHA-1";
+  bad_mech.push_back('\0');
+  AppendUint32(&bad_mech, static_cast<uint32_t>(client_first.size()));
+  bad_mech.append(client_first);
+  ScramSha256Session scram;
+  EXPECT_EQ(scram.HandleClientFirst(bad_mech, "srvnonce", *salt, 4096)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kNotImplemented);
+
+  std::string initial_payload = "SCRAM-SHA-256";
+  initial_payload.push_back('\0');
+  AppendUint32(&initial_payload, static_cast<uint32_t>(client_first.size()));
+  initial_payload.append(client_first);
+  ASSERT_TRUE(scram
+                  .HandleClientFirst(initial_payload,
+                                     "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0", *salt,
+                                     4096)
+                  .HasValue());
+
+  const std::string wrong_pw_final =
+      "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+      "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+  EXPECT_EQ(scram.VerifyClientFinal(wrong_pw_final, "wrong-password").status,
+            ScramSha256Session::VerifyStatus::kAuthFailed);
+
+  EXPECT_FALSE(Base64Decode("ab==").has_value());
+  EXPECT_FALSE(Base64Decode("ab!").has_value());
+  EXPECT_FALSE(ConstantTimeBytesEqual("abc", "abd"));
+  EXPECT_TRUE(ConstantTimeBytesEqual("abc", "abc"));
+}
+
+TEST(PostgresProtocolTest, DecodeSqlParametersProducesTypedValuesCleanly) {
+  const std::vector<uint32_t> oids = {20U, 701U, 16U, 1082U, 25U, 17U, 0U};
+  const std::vector<uint16_t> fmts = {0U, 0U, 0U, 0U, 0U, 0U, 0U};
+  const std::vector<std::optional<std::string>> params = {
+      "42", "3.5", "true", "2026-04-12", "hello", "\\xdead", std::nullopt};
+
+  const StatusOr<std::vector<Value>> decoded =
+      DecodeSqlParameters(oids, fmts, params);
+
+  ASSERT_TRUE(decoded.HasValue()) << ToString(decoded.GetStatus());
+  ASSERT_EQ(decoded.Value().size(), 7U);
+  EXPECT_EQ(decoded.Value()[0].value.int_value, 42);
+  EXPECT_DOUBLE_EQ(decoded.Value()[1].value.double_value, 3.5);
+  EXPECT_EQ(decoded.Value()[2].value.int_value, 1);
+  EXPECT_EQ(decoded.Value()[3].AsString(), "2026-04-12");
+  EXPECT_EQ(decoded.Value()[4].AsStringView(), "hello");
+  EXPECT_EQ(decoded.Value()[5].value.varchar_value, std::string("\xde\xad", 2));
+  EXPECT_TRUE(decoded.Value()[6].IsNull());
+  const StatusOr<std::vector<Value>> validated =
+      DecodeAndValidateBoundSqlParameters("SELECT $1, $2;", {1082U, 20U},
+                                          {0U, 0U}, {"2026-04-12", "7"}, 64U);
+  ASSERT_TRUE(validated.HasValue()) << ToString(validated.GetStatus());
+  EXPECT_EQ(validated.Value()[0].AsString(), "2026-04-12");
+  EXPECT_EQ(validated.Value()[1].value.int_value, 7);
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT $1,$1,$1;", {25U},
+                                                   {0U}, {"abcdefgh"}, 16U)
+                   .HasValue());
+  EXPECT_EQ(
+      BindSqlParameters("SELECT $1;", {1082U}, {0U}, {"2026-04-12"}).Value(),
+      "SELECT DATE '2026-04-12';");
 }
 
 }  // namespace tinylamb::pgwire

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/container_util.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "job_cache.hpp"
@@ -41,31 +42,7 @@ void OnShutdownSignal(int /*sig*/) {
   g_stop_requested.store(true, std::memory_order_release);
 }
 
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(int f = -1) : fd(f) {}
-  ~ScopedFd() { Reset(); }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-  ScopedFd(ScopedFd&& other) noexcept : fd(other.Release()) {}
-  ScopedFd& operator=(ScopedFd&& other) noexcept {
-    if (this != &other) {
-      Reset(other.Release());
-    }
-    return *this;
-  }
-  void Reset(int f = -1) {
-    if (fd >= 0) {
-      ::close(fd);
-    }
-    fd = f;
-  }
-  int Release() {
-    int f = fd;
-    fd = -1;
-    return f;
-  }
-};
+using distcomp::ScopedFd;
 
 struct ChildProcessGuard {
   pid_t pid = -1;
@@ -632,9 +609,10 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
   return distcomp::JobResult{.response = std::move(resp), .cacheable = true};
 }
 
-void HandleClient(int client_fd, const std::string& expected_token,
+void HandleClient(ScopedFd raw_client_fd, const std::string& expected_token,
                   const std::string& shm_root, uint32_t job_timeout_sec,
                   distcomp::JobDedupCache& job_cache) {
+  const int client_fd = raw_client_fd.fd;
   distcomp::TuneTcpSocket(client_fd);
   // Bound idle unauthenticated connections so they cannot pin slots forever;
   // cleared once the first frame authenticates.
@@ -691,8 +669,11 @@ void HandleClient(int client_fd, const std::string& expected_token,
         authenticated ? std::optional<std::chrono::steady_clock::time_point>{}
                       : std::optional<std::chrono::steady_clock::time_point>{
                             auth_deadline};
-    if (!distcomp::RecvFrame(client_fd, req, frame_deadline,
-                             &g_stop_requested)) {
+    const uint32_t max_frame_bytes = authenticated
+                                         ? distcomp::kMaxFrameBytes
+                                         : distcomp::kMaxPreAuthFrameBytes;
+    if (!distcomp::RecvFrame(client_fd, req, frame_deadline, &g_stop_requested,
+                             max_frame_bytes)) {
       break;
     }
     const auto* p = reinterpret_cast<const uint8_t*>(req.data());
@@ -778,7 +759,6 @@ void HandleClient(int client_fd, const std::string& expected_token,
       break;
     }
   }
-  ::close(client_fd);
 }
 
 }  // namespace
@@ -865,30 +845,27 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(shm_root, ec);
   });
 
-  int srv = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (srv < 0) {
+  ScopedFd srv(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (srv.fd < 0) {
     std::perror("socket");
     return 1;
   }
   int one = 1;
-  ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  ::setsockopt(srv.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   if (::inet_pton(AF_INET, bind_ip.c_str(), &addr.sin_addr) != 1) {
     std::cerr << "Invalid bind IP: " << bind_ip << "\n";
-    ::close(srv);
     return 1;
   }
-  if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+  if (::bind(srv.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     std::perror("bind");
-    ::close(srv);
     return 1;
   }
-  if (::listen(srv, static_cast<int>(kMaxConnections)) != 0) {
+  if (::listen(srv.fd, static_cast<int>(kMaxConnections)) != 0) {
     std::perror("listen");
-    ::close(srv);
     return 1;
   }
 
@@ -926,8 +903,8 @@ int main(int argc, char** argv) {
 
   int exit_code = 0;
   while (!g_stop_requested.load(std::memory_order_acquire)) {
-    int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
-    if (cfd < 0) {
+    ScopedFd cfd(::accept4(srv.fd, nullptr, nullptr, SOCK_CLOEXEC));
+    if (cfd.fd < 0) {
       const int err = errno;
       if (err == EINTR) {
         if (g_stop_requested.load(std::memory_order_acquire)) {
@@ -956,24 +933,19 @@ int main(int argc, char** argv) {
     // Account for connections before authentication, including idle ones.
     if (g_active_connections.fetch_add(1) >= kMaxConnections) {
       g_active_connections.fetch_sub(1);
-      ::close(cfd);
       continue;
     }
     try {
-      if (client_threads.size() == client_threads.capacity()) {
-        client_threads.reserve(
-            std::max<size_t>(16, client_threads.capacity() * 2));
-      }
+      tinylamb::ReserveGeometric(client_threads, 1);
       auto done = std::make_shared<std::atomic<bool>>(false);
-      std::thread worker([cfd, token = expected_token, shm_root,
-                          job_timeout_sec, &job_cache, done] {
+      std::thread worker([fd = std::move(cfd), token = expected_token, shm_root,
+                          job_timeout_sec, &job_cache, done]() mutable {
         try {
-          HandleClient(cfd, token, shm_root, job_timeout_sec, job_cache);
+          HandleClient(std::move(fd), token, shm_root, job_timeout_sec,
+                       job_cache);
         } catch (const std::exception& error) {
           std::cerr << "distcomp worker: " << error.what() << '\n';
-          ::close(cfd);
         } catch (...) {
-          ::close(cfd);
         }
         g_active_connections.fetch_sub(1);
         done->store(true, std::memory_order_release);
@@ -982,12 +954,11 @@ int main(int argc, char** argv) {
           ClientThread{.done = std::move(done), .thread = std::move(worker)});
     } catch (const std::exception& error) {
       g_active_connections.fetch_sub(1);
-      ::close(cfd);
       std::cerr << "distcomp worker: cannot start client handler: "
                 << error.what() << '\n';
     }
   }
-  ::close(srv);
+  srv.Reset();
   // Join active compile handlers before ShmDirGuard removes shm_root.
   for (ClientThread& entry : client_threads) {
     if (entry.thread.joinable()) {

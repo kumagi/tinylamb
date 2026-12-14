@@ -80,6 +80,11 @@ TEST(PostgresServerMainTest, RejectsInvalidFlagsAndHandlesHelp) {
   EXPECT_EQ(RunServerCommand(exe, {db, "--idle-timeout=9999999"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {"--force", "--port", "0"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {"--forse"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--auth-method", "bogus"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--ssl-cert="}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--ssl-key"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--ssl-cert", "/tmp/missing_cert.pem"}),
+            1);
   EXPECT_EQ(RunServerCommand(exe, {"", "--port", "0"}), 2);
   EXPECT_EQ(
       RunServerCommand(exe, {"/nonexistent_tinylamb_dir_xyz/bad_db", "--host",
@@ -108,6 +113,25 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     if (pid == 0) {
       // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
       ::setenv("TINYLAMB_MAX_CONNECTIONS", "0", 1);
+      std::array<char*, 3> argv = {const_cast<char*>(exe.c_str()),
+                                   const_cast<char*>(db.c_str()), nullptr};
+      ::execv(exe.c_str(), argv.data());
+      ::_exit(127);
+    }
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    ASSERT_TRUE(WIFEXITED(st));
+    EXPECT_EQ(WEXITSTATUS(st), 2);
+  }
+
+  // Invalid TINYLAMB_AUTH_METHOD exits with status 2.
+  {
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
+      ::setenv("TINYLAMB_AUTH_METHOD", "invalid-mech", 1);
       std::array<char*, 3> argv = {const_cast<char*>(exe.c_str()),
                                    const_cast<char*>(db.c_str()), nullptr};
       ::execv(exe.c_str(), argv.data());

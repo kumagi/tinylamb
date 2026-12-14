@@ -49,10 +49,10 @@
 
 namespace {
 // T2799 / CLI-02: install SIGINT/SIGTERM handlers that both set an interrupt
-// flag and cancel any in-flight Transaction via its lock-free statement
-// deadline so Ctrl-C stops long queries promptly and still runs
-// context.Abort(). A SECOND interrupt restores the default disposition and
-// re-raises.
+// flag and cancel any in-flight Transaction via its lock-free atomic
+// cancellation flag so Ctrl-C stops long queries immediately without timer
+// indirection and still runs context.Abort(). A SECOND interrupt restores the
+// default disposition and re-raises.
 std::atomic<bool> g_interrupted{false};
 std::atomic<int> g_interrupt_signal{SIGINT};
 std::atomic<tinylamb::Transaction*> g_active_txn{nullptr};
@@ -69,7 +69,7 @@ void HandleInterrupt(int signo) {
   g_in_signal_handler.fetch_add(1, std::memory_order_acq_rel);
   if (tinylamb::Transaction* txn = g_active_txn.load(std::memory_order_acquire);
       txn != nullptr) {
-    txn->SetStatementTimeout(std::chrono::milliseconds(1));
+    txn->Cancel();
   }
   g_in_signal_handler.fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -80,7 +80,7 @@ class ActiveTxnGuard {
     g_active_txn.store(txn, std::memory_order_release);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     if (g_interrupted.load(std::memory_order_acquire) && txn != nullptr) {
-      txn->SetStatementTimeout(std::chrono::milliseconds(1));
+      txn->Cancel();
     }
   }
   ActiveTxnGuard(const ActiveTxnGuard&) = delete;
