@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,6 +23,8 @@
 
 namespace tinylamb {
 
+struct CompiledInConstantSet;
+
 enum class BytecodeOp : uint8_t {
   kLoadColumn,
   kLoadConstant,
@@ -29,8 +32,10 @@ enum class BytecodeOp : uint8_t {
   kBinaryDouble,
   kBinaryVarchar,
   kBinaryDate,
+  kBinaryNumeric,
   kUnaryInt64,
   kUnaryDouble,
+  kUnaryNumeric,
   // D7 (docs/design.md): short-circuit control flow.  The jump target is a
   // relative offset from the jump instruction itself (0 would re-execute the
   // jump, i.e. an infinite loop; the compiler must always patch it).  These
@@ -74,6 +79,9 @@ enum class BytecodeOp : uint8_t {
   // membership (TRUE/FALSE/NULL) against StringSetSpec string_sets_[operand] in
   // O(1) flat hash lookup.
   kInStringSet,
+  // Pops one signed INT64 value and pushes 3VL membership against shared
+  // CompiledInConstantSet int_sets_[operand] (bitset or flat hash table).
+  kInInt64Set,
   // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
   //   (ascii_substr_1based_slice_sound)
   // Pops `operand` (2 or 3) slots (str, start [, length]) and pushes SUBSTR.
@@ -92,6 +100,11 @@ enum class BytecodeOp : uint8_t {
   // Pops `row_in_masks_[operand].num_fields` values and pushes 3VL composite
   // tuple membership evaluated via two 64-bit masks per chunk of candidates.
   kRowInMask,
+  // Pops one signed INT64 or DOUBLE (or NULL) value and applies ROUND / TRUNC /
+  // TRUNCATE using `rounds_[operand]`, matching AST FunctionCallExpression
+  // semantics (ScaleRoundDouble for DOUBLE, exact signed integer rounding /
+  // truncation for INT64).
+  kRound,
 };
 
 // Lean proof: lean/TinylambOpt/ResearchProofs/RowInMask.lean (sound)
@@ -201,6 +214,12 @@ struct CastSpec {
   std::string target_type_name;
   ValueType target_value_type{ValueType::kNull};
   bool return_null_on_error{false};
+};
+
+struct RoundSpec {
+  enum class Mode : uint8_t { kRound, kTrunc, kTruncate };
+  int64_t digits{0};
+  Mode mode{Mode::kRound};
 };
 
 struct BytecodeInstruction {
@@ -413,10 +432,10 @@ class BytecodeProgram {
     if (constants_.size() >= std::numeric_limits<uint16_t>::max()) {
       return false;
     }
-    // Only VARCHAR constants can contribute borrowed string views; tracking
-    // this avoids copying every row's column strings when a program merely
-    // contains a numeric constant.
-    if (value.type == ValueType::kVarChar) {
+    // Only VARCHAR/BYTES constants can contribute borrowed string views;
+    // tracking this avoids copying every row's column strings when a program
+    // merely contains a numeric constant.
+    if (value.type == ValueType::kVarChar || value.type == ValueType::kBytes) {
       has_varchar_constant_ = true;
     }
     constants_.push_back(std::move(value));
@@ -442,6 +461,19 @@ class BytecodeProgram {
   }
   [[nodiscard]] const std::vector<StringSetSpec>& StringSets() const {
     return string_sets_;
+  }
+  bool AddIntSet(std::shared_ptr<const CompiledInConstantSet> spec,
+                 uint16_t* offset) {
+    if (!spec || int_sets_.size() >= std::numeric_limits<uint16_t>::max()) {
+      return false;
+    }
+    int_sets_.push_back(std::move(spec));
+    *offset = static_cast<uint16_t>(int_sets_.size() - 1);
+    return true;
+  }
+  [[nodiscard]] const std::vector<std::shared_ptr<const CompiledInConstantSet>>&
+  IntSets() const {
+    return int_sets_;
   }
   void MarkHasSubstr() { has_substr_ = true; }
   [[nodiscard]] bool HasSubstr() const { return has_substr_; }
@@ -478,6 +510,15 @@ class BytecodeProgram {
   [[nodiscard]] const std::vector<RowInMaskSpec>& RowInMasks() const {
     return row_in_masks_;
   }
+  bool AddRound(RoundSpec spec, uint16_t* offset) {
+    if (rounds_.size() >= std::numeric_limits<uint16_t>::max()) {
+      return false;
+    }
+    rounds_.push_back(spec);
+    *offset = static_cast<uint16_t>(rounds_.size() - 1);
+    return true;
+  }
+  [[nodiscard]] const std::vector<RoundSpec>& Rounds() const { return rounds_; }
   void SetResultType(ValueType type) { result_type_ = type; }
   // Compile-time shape scan: marks whether TryEvaluateRowFast can take this
   // program.  Only the compiler may call it (hand-built programs stay
@@ -493,9 +534,11 @@ class BytecodeProgram {
   bool has_varchar_constant_{false};
   std::vector<CastSpec> casts_;
   std::vector<StringSetSpec> string_sets_;
+  std::vector<std::shared_ptr<const CompiledInConstantSet>> int_sets_;
   std::vector<Int64RangeSpec> int64_ranges_;
   std::vector<ReciprocalDivModSpec> reciprocals_;
   std::vector<RowInMaskSpec> row_in_masks_;
+  std::vector<RoundSpec> rounds_;
   ValueType result_type_{ValueType::kNull};
   bool fast_interpretable_{false};
   bool has_substr_{false};

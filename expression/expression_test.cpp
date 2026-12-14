@@ -990,14 +990,18 @@ TEST(ExpressionTest, InExpression_WithNullValues_FollowsThreeValuedLogic) {
           ->Evaluate(&row, schema, &row, schema),
       Value(true));
 
-  const Value struct_probe(std::string(R"json({"f1":1,"f2":null})json"));
+  const Value struct_probe =
+      Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value()}});
   const Expression struct_miss = InExpressionExp(
       ConstantValueExp(struct_probe),
-      {ConstantValueExp(Value(std::string(R"json({"f1":1,"f2":1})json"))),
-       ConstantValueExp(Value(std::string(R"json({"f1":2,"f2":1})json")))});
+      {ConstantValueExp(Value::Struct(
+           {{"f1", Value(int64_t{1})}, {"f2", Value(int64_t{1})}})),
+       ConstantValueExp(Value::Struct(
+           {{"f1", Value(int64_t{2})}, {"f2", Value(int64_t{1})}}))});
   const Expression struct_match = InExpressionExp(
       ConstantValueExp(struct_probe),
-      {ConstantValueExp(Value(std::string(R"json({"f1":1,"f2":null})json")))});
+      {ConstantValueExp(
+          Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value()}}))});
   EXPECT_TRUE(struct_miss->Evaluate(row, schema).IsNull());
   EXPECT_TRUE(struct_match->Evaluate(row, schema).IsNull());
   EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
@@ -2154,11 +2158,13 @@ TEST(ExpressionTest, QueryExpression_EvaluateWithContext_ExecutesSubquery) {
   EXPECT_EQ(miss_subquery->Evaluate(row, schema, plain_miss_ctx), Value(false));
   const Expression struct_in_subquery = QueryExpressionExp(
       statement,
-      ConstantValueExp(Value(std::string(R"json({"f1":1,"f2":null})json"))),
+      ConstantValueExp(
+          Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value()}})),
       false, false);
   FakeEvaluationContext struct_miss_ctx(
-      {{Value(std::string(R"json({"f1":1,"f2":1})json"))},
-       {Value(std::string(R"json({"f1":2,"f2":1})json"))}});
+      {{Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value(int64_t{1})}})},
+       {Value::Struct(
+           {{"f1", Value(int64_t{2})}, {"f2", Value(int64_t{1})}})}});
   EXPECT_TRUE(
       struct_in_subquery->Evaluate(row, schema, struct_miss_ctx).IsNull());
   const Expression null_test_subquery =

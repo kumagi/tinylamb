@@ -2431,13 +2431,24 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
   EXPECT_EQ(schemaless_rewriter.Rewrite(no_schema_call)->ToString(),
             no_schema_call->ToString());
 
-  // Brace-wrapped struct-shaped strings compare field-wise (ignoring
-  // whitespace) under `=` via StructJsonCompare, whereas REGEXP_MATCH /
-  // REGEXP_CONTAINS compare raw bytes.
-  assert_untouched(FunctionCallExp(
-      "regexp_match", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}));
-  assert_untouched(FunctionCallExp(
-      "regexp_contains", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}));
+  // Plain brace-wrapped strings compare as raw bytes under `=`, matching
+  // REGEXP_MATCH / REGEXP_CONTAINS.
+  EXPECT_EQ(
+      rewriter
+          .Rewrite(FunctionCallExp(
+              "regexp_match", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}))
+          ->ToString(),
+      BinaryExpressionExp(str, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(R"({"a":1})")))
+          ->ToString());
+  EXPECT_EQ(rewriter
+                .Rewrite(FunctionCallExp(
+                    "regexp_contains",
+                    {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}))
+                ->ToString(),
+            BinaryExpressionExp(str, BinaryOperation::kEquals,
+                                ConstantValueExp(Value(R"({"a":1})")))
+                ->ToString());
 
   // '%' is literal in the regex but a wildcard in LIKE: '50%' + '%' would
   // match "50abc" where ^50%.* does not.
@@ -4312,6 +4323,21 @@ TEST(ExpressionRewriteTest, CanonicalizeNegativeConstantSkipsConstantLeft) {
             BinaryOperation::kSubtract);
   ASSERT_EQ(rewritten_add->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(rewritten_add->AsBinaryExpression().Op(), BinaryOperation::kAdd);
+}
+
+TEST(ExpressionRewriteTest, FoldedConstantPreservesBytesNullType) {
+  const Expression expr =
+      FunctionCallExp("nullif", {ConstantValueExp(Value::Bytes("abc")),
+                                 ConstantValueExp(Value::Bytes("abc"))});
+
+  const Expression rewritten =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expr);
+
+  EXPECT_EQ(rewritten->ResultType(Schema()).GetType(), TypeTag::kBytes);
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(Row(), Schema()));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(Row(), Schema()));
+  EXPECT_TRUE(actual.IsNull());
+  EXPECT_EQ(actual, expected);
 }
 
 }  // namespace tinylamb

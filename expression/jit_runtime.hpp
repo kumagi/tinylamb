@@ -232,7 +232,6 @@ class SingleflightJitCache {
     const size_t entry_bytes = compiled ? bytes_fn(compiled) : 0;
 
     std::vector<ValuePtr> evicted;
-    size_t evicted_bytes = 0;
     size_t added_bytes = 0;
     {
       std::scoped_lock lk(mu_);
@@ -252,6 +251,10 @@ class SingleflightJitCache {
           map_.emplace(key, lru_.begin());
           cached_bytes_ += entry_bytes;
           added_bytes = entry_bytes;
+          if (added_bytes > 0) {
+            JitCacheRegistry::Global().AddCachedBytes(added_bytes);
+          }
+          size_t evicted_bytes = 0;
           while ((map_.size() > max_entries_ ||
                   (cached_bytes_ > max_bytes_ && map_.size() > 1)) &&
                  !lru_.empty()) {
@@ -263,6 +266,9 @@ class SingleflightJitCache {
             evicted_bytes += victim.bytes;
             evicted.push_back(std::move(victim.value));
             lru_.pop_back();
+          }
+          if (evicted_bytes > 0) {
+            JitCacheRegistry::Global().SubCachedBytes(evicted_bytes);
           }
         }
       }
@@ -276,12 +282,6 @@ class SingleflightJitCache {
     published = true;
     my_slot->cv.notify_all();
 
-    if (added_bytes > 0) {
-      JitCacheRegistry::Global().AddCachedBytes(added_bytes);
-    }
-    if (evicted_bytes > 0) {
-      JitCacheRegistry::Global().SubCachedBytes(evicted_bytes);
-    }
     if (!evicted.empty()) {
       BumpJitEvictionEpoch();
       evicted.clear();
@@ -290,6 +290,52 @@ class SingleflightJitCache {
       JitCacheRegistry::Global().MaybeEnforceGlobalBudget();
     }
     return compiled;
+  }
+
+  // Accounts for bytes added lazily to an existing cached entry (such as
+  // on-demand compiled variants). Matches `expected_ptr` under `mu_` so an
+  // entry that was already evicted or replaced is never double-counted or
+  // leaked. Must be called without holding any entry-local mutex.
+  bool AddEntryBytes(const Key& key,
+                     const typename ValuePtr::element_type* expected_ptr,
+                     size_t delta_bytes) {
+    if (delta_bytes == 0 || expected_ptr == nullptr) {
+      return false;
+    }
+    bool updated = false;
+    std::vector<ValuePtr> evicted;
+    {
+      std::scoped_lock lk(mu_);
+      const auto it = map_.find(key);
+      if (it != map_.end() && it->second->value.get() == expected_ptr) {
+        it->second->bytes += delta_bytes;
+        cached_bytes_ += delta_bytes;
+        JitCacheRegistry::Global().AddCachedBytes(delta_bytes);
+        lru_.splice(lru_.begin(), lru_, it->second);
+        updated = true;
+        size_t evicted_bytes = 0;
+        while (cached_bytes_ > max_bytes_ && map_.size() > 1 && !lru_.empty()) {
+          LruNode& victim = lru_.back();
+          map_.erase(victim.key);
+          cached_bytes_ =
+              cached_bytes_ >= victim.bytes ? cached_bytes_ - victim.bytes : 0;
+          evicted_bytes += victim.bytes;
+          evicted.push_back(std::move(victim.value));
+          lru_.pop_back();
+        }
+        if (evicted_bytes > 0) {
+          JitCacheRegistry::Global().SubCachedBytes(evicted_bytes);
+        }
+      }
+    }
+    if (!evicted.empty()) {
+      BumpJitEvictionEpoch();
+      evicted.clear();
+    }
+    if (updated) {
+      JitCacheRegistry::Global().MaybeEnforceGlobalBudget();
+    }
+    return updated;
   }
 
   size_t ReclaimTryLock(size_t target_bytes) noexcept {
@@ -309,9 +355,9 @@ class SingleflightJitCache {
         evicted.push_back(std::move(victim.value));
         lru_.pop_back();
       }
-    }
-    if (freed > 0) {
-      JitCacheRegistry::Global().SubCachedBytes(freed);
+      if (freed > 0) {
+        JitCacheRegistry::Global().SubCachedBytes(freed);
+      }
     }
     if (!evicted.empty()) {
       BumpJitEvictionEpoch();

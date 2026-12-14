@@ -3029,5 +3029,33 @@ TEST(FunctionCallTest, FunctionRegistryO1LookupAndAliasDispatch) {
   EXPECT_FALSE(unk.HasValue());
 }
 
+TEST(FunctionCallTest, FunctionCallExpressionCachesScalarFunctionId) {
+  const FunctionCallExpression power_expr(
+      "POWER", {ConstantValueExp(Value(int64_t{2})),
+                ConstantValueExp(Value(int64_t{5}))});
+  const FunctionCallExpression extract_week_expr(
+      "EXTRACT_WEEK(MONDAY)", {ConstantValueExp(Value::DateFromDays(19723))});
+  const FunctionCallExpression extract_other_expr("EXTRACT_CUSTOM_PART", {});
+  const FunctionCallExpression unknown_expr("definitely_not_a_builtin", {});
+  const Schema empty_schema("empty", {});
+  const Row empty_row;
+
+  const auto power_val = power_expr.TryEvaluate(empty_row, empty_schema);
+  const auto extract_val =
+      extract_week_expr.TryEvaluate(empty_row, empty_schema);
+  const auto unknown_val = unknown_expr.TryEvaluate(empty_row, empty_schema);
+
+  EXPECT_EQ(power_expr.FuncId(), ScalarFunctionId::kPower);
+  EXPECT_EQ(extract_week_expr.FuncId(),
+            ScalarFunctionId::kExtractWeekWithParam);
+  EXPECT_EQ(extract_other_expr.FuncId(), ScalarFunctionId::kExtractOther);
+  EXPECT_EQ(unknown_expr.FuncId(), ScalarFunctionId::kUnknown);
+  ASSERT_TRUE(power_val.HasValue());
+  EXPECT_EQ(power_val.Value(), Value(32.0));
+  ASSERT_TRUE(extract_val.HasValue());
+  EXPECT_EQ(extract_val.Value(), Value(int64_t{1}));
+  EXPECT_FALSE(unknown_val.HasValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

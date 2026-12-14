@@ -3,7 +3,9 @@
 #define TINYLAMB_EXPRESSION_SQL_UDF_HPP
 
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "expression/expression.hpp"
@@ -62,6 +64,13 @@ struct SqlUdfBinding {
 
 [[nodiscard]] StatusOr<SqlUdfBinding> BindSqlUdfArguments(
     const SqlScalarFunction& function, std::vector<Value> arguments,
+    EvaluationContext* context = nullptr);
+
+// Looks up and evaluates a registered SQL scalar UDF without copying the
+// function descriptor or re-acquiring the registry lock on repeated lookups
+// within a thread.  Returns std::nullopt when no UDF matches `lower_name`.
+[[nodiscard]] std::optional<StatusOr<Value>> TryEvaluateSqlScalarFunction(
+    std::string_view lower_name, std::span<const Value> arguments,
     EvaluationContext* context = nullptr);
 
 // RAII invocation-depth accounting shared by every evaluation path so a

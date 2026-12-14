@@ -221,22 +221,6 @@ struct PaxNativeGrid {
   const PaxNativeColBlockRef* cols{nullptr};
 };
 
-// Result of a compressed-domain filter + count/sum scan over a single INT64
-// column.
-struct PaxJitColumnAggResult {
-  uint64_t count{0};
-  __extension__ __int128 sum{0};
-  PaxJitStats stats;
-};
-
-// Result of a compressed-domain multi-column filter + monomial SUM scan
-// (e.g. TPC-H Q6, Q12, Q14).
-struct PaxJitAggResult {
-  uint64_t count{0};
-  __extension__ __int128 sum{0};
-  PaxJitStats stats;
-};
-
 // Result row for TPC-H Q1 compressed-domain fused GROUP BY aggregation.
 struct PaxJitQ1Group {
   std::string returnflag;
@@ -281,22 +265,10 @@ class PaxCompressedJit {
   // Returns true if LLVM ORC JIT is compiled in and available.
   [[nodiscard]] static bool IsAvailable() noexcept;
 
-  // Single-column compressed-domain range filter + COUNT + SUM.
-  // Evaluates `pred` directly on the compressed encoding of `pred.col`.
-  [[nodiscard]] static PaxJitColumnAggResult FilterCountSumColumn(
-      const PaxChunk& chunk, const PaxIntRangePred& pred);
-
-  // Single-column compressed-domain VARCHAR IN/EQ filter COUNT.
-  [[nodiscard]] static PaxJitColumnAggResult FilterCountVarcharIn(
-      const PaxChunk& chunk, const PaxVarcharInPred& pred);
-
-  // Multi-column compressed-domain filter (INT64 ranges + VARCHAR IN) fused
-  // with monomial SUM (`terms`: sum_t coeff_t * prod_{c in cols_t} val(c)).
-  // Covers TPC-H Q6, Q12-scan, Q14-scan, etc.
-  [[nodiscard]] static PaxJitAggResult FusedFilterAggregate(
-      const PaxChunk& chunk, std::span<const PaxIntRangePred> int_preds,
-      std::span<const PaxVarcharInPred> str_preds,
-      std::span<const AggTerm> terms);
+  // Returns true if PaxCompressedJit supports accelerated compressed-domain
+  // execution on columns of `type` (`kInt64`, `kDate`, `kDouble`, `kVarChar`,
+  // `kBytes`); `kStruct`, `kArray`, `kNumeric`, and `kNull` safely fall back.
+  [[nodiscard]] static bool SupportsColumnType(ValueType type) noexcept;
 
   // TPC-H Q1 compressed-domain fused filter + OpDict code-domain GROUP BY
   // + 6-aggregate accumulation in a single pass per row group.
@@ -331,30 +303,6 @@ class PaxCompressedJit {
       std::span<const PaxDoubleRangePred> dbl_preds,
       std::span<const PaxVarcharInPred> str_preds, int threads = 1);
 
-  // --- Direct PaxNativeBlock compressed-domain LLVM ORC JIT entry points ---
-  // Works on ALL 68 PaxChunk::Scheme encodings (INT64/DATE, DOUBLE, VARCHAR)
-  // directly from LSTableStore / TlcsFile PaxNativeBlock compressed buffers.
-  [[nodiscard]] static PaxJitColumnAggResult FilterCountSumBlock(
-      const PaxNativeBlock& block, const PaxIntRangePred& pred);
-
-  [[nodiscard]] static PaxJitDoubleAggResult FilterCountSumDoubleBlock(
-      const PaxNativeBlock& block, const PaxDoubleRangePred& pred);
-
-  [[nodiscard]] static PaxJitColumnAggResult FilterCountVarcharInBlock(
-      const PaxNativeBlock& block, const PaxVarcharInPred& pred);
-
-  [[nodiscard]] static uint32_t FilterMaskSubRegion(
-      const PaxNativeSubRegion& sub, const PaxIntRangePred& pred, bool and_mode,
-      uint64_t* mask_words, PaxJitStats* stats = nullptr);
-
-  [[nodiscard]] static uint32_t FilterMaskDoubleSubRegion(
-      const PaxNativeSubRegion& sub, const PaxDoubleRangePred& pred,
-      bool and_mode, uint64_t* mask_words, PaxJitStats* stats = nullptr);
-
-  [[nodiscard]] static uint32_t FilterMaskVarcharSubRegion(
-      const PaxNativeSubRegion& sub, const PaxVarcharInPred& pred,
-      bool and_mode, uint64_t* mask_words, PaxJitStats* stats = nullptr);
-
   // Direct multi-column compressed-domain JIT over `.tlcs` mmap / in-memory
   // `PaxNativeGrid` blocks (zero `PaxChunk` rebuild, zero full decompression).
   [[nodiscard]] static PaxJitDoubleAggResult
@@ -381,6 +329,15 @@ class PaxCompressedJit {
   [[nodiscard]] static bool FilterRangeNativeBlock(
       std::span<const uint8_t> raw_bytes, uint32_t row_count,
       const PaxIntRangePred& pred, bool and_mode, uint64_t* mask_words,
+      uint32_t* alive_out, PaxJitStats* stats = nullptr);
+
+  // Evaluates a byte-exact IN/EQ membership predicate over a serialized
+  // `kBytes` or `kVarChar` native block, failing closed (`false`) on
+  // unsupported types
+  // (`kStruct`, `kArray`, integers, doubles) or malformed inputs.
+  [[nodiscard]] static bool FilterBytesInNativeBlock(
+      std::span<const uint8_t> raw_bytes, uint32_t row_count,
+      const PaxVarcharInPred& pred, bool and_mode, uint64_t* mask_words,
       uint32_t* alive_out, PaxJitStats* stats = nullptr);
 
   // Zero-copy reference to a single compressed numeric column block
@@ -848,15 +805,8 @@ class PaxCompressedJit {
     uint8_t* out_overflow{nullptr};
   };
 
-  using CollapsedProbeAggFn = void (*)(const CollapsedProbeAggArgs*);
-
-  // Compiles (or returns cached) LLVM ORC JIT kernel for fused collapsed
-  // probe-side weight lookup (`dict_weights[join_code]`), low-cardinality
-  // GROUP BY direct-array indexing, and exact i128 SUM/COUNT accumulation.
-  [[nodiscard]] static CollapsedProbeAggFn GetCollapsedProbeAggKernel(
-      const CollapsedProbeAggSpec& spec);
-
-  // Validates `args` against `spec` and executes `GetCollapsedProbeAggKernel`.
+  // Validates `args` against `spec`, acquires a lifetime-pinned kernel lease,
+  // and executes the fused collapsed probe-side aggregation kernel.
   [[nodiscard]] static bool CollapsedProbeAggChunk(
       const CollapsedProbeAggSpec& spec, const CollapsedProbeAggArgs& args);
 

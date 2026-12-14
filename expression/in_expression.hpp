@@ -78,6 +78,10 @@ struct CompiledInConstantSet {
   [[nodiscard]] bool ValidForSize(size_t list_size) const noexcept {
     return kind != Kind::kNone && compiled_list_size == list_size;
   }
+  [[nodiscard]] int8_t ProbeInt64(int64_t v) const noexcept;
+  [[nodiscard]] StatusOr<Value> LinearFallbackForIntSet(
+      const Value& test) const;
+  [[nodiscard]] size_t EstimatedBytes() const noexcept;
   [[nodiscard]] std::optional<Value> Probe(const Value& test) const noexcept;
 };
 
@@ -120,14 +124,23 @@ class InExpression : public ExpressionBase {
   [[nodiscard]] std::optional<Value> TryFastProbe(
       const Value& test) const noexcept;
 
-  // Test/benchmark toggle (also honors TINYLAMB_DISABLE_FAST_IN=1).
+  [[nodiscard]] const std::vector<Expression>& List() const noexcept {
+    return list_;
+  }
+  [[nodiscard]] const std::shared_ptr<const CompiledInConstantSet>&
+  CompiledSetPtr() const noexcept {
+    return compiled_;
+  }
+
+  // Test/benchmark toggle (also honors truthy TINYLAMB_DISABLE_FAST_IN).
+  [[nodiscard]] static bool FastInDisabled() noexcept;
   static void SetFastInDisabledForTest(bool disabled) noexcept;
 
   Expression child_;
   std::vector<Expression> list_;
 
  private:
-  CompiledInConstantSet compiled_;
+  std::shared_ptr<const CompiledInConstantSet> compiled_;
 };
 
 }  // namespace tinylamb

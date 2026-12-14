@@ -1949,7 +1949,7 @@ bool RequiredProtoField(const std::string& type_name,
       kRequired = {
           {"googlesql_test.kitchensinkpb", {"int64_key_1", "int64_key_2"}},
           {"googlesql_test.kitchensinkpb.optionalgroup", {"int64_val"}},
-      };
+  };
   std::string lower = ToLowerCopy(type_name);
   const auto it = kRequired.find(lower);
   if (it == kRequired.end()) {
@@ -2155,7 +2155,7 @@ WireFieldMaps() {
            {{1, {.name = "int64_val", .repeated = false}}}},
           {"googlesql_test.packedrepeatablepb",
            {{7, {.name = "repeated_bool_packed", .repeated = true}}}},
-      };
+  };
   return kMap;
 }
 
@@ -2415,8 +2415,14 @@ std::optional<std::string> DecodeProtoWireBytesImpl(
     }
     std::string token;
     if (proto2) {
-      token = enum_value == -1 ? std::string("TESTENUMNEGATIVE")
-                               : "TESTENUM" + IntegerToString(enum_value);
+      std::optional<std::string> member =
+          EnumMemberForValue("TestEnum", enum_value);
+      if (!member.has_value()) {
+        entries.emplace_back(IntegerToString(field_number),
+                             IntegerToString(static_cast<int64_t>(value)));
+        continue;
+      }
+      token = std::move(*member);
     } else if (name == "test_enum" && enum_value >= 0 && enum_value <= 2) {
       token = "ENUM" + IntegerToString(enum_value);
     } else {

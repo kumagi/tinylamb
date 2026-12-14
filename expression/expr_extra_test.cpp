@@ -1281,4 +1281,106 @@ TEST(ExprExtraTest, LocaleIndependentProtoTextCastAndUnsignedRewrite) {
   EXPECT_EQ(upper_rewritten->Type(), TypeTag::kBinaryExp);
 }
 
+TEST(ExprExtraTest, PlainBraceStringsCompareByBytesAndRejectStructMismatch) {
+  const Value a1(R"({"a":1})");
+  const Value b1(R"({"b":1})");
+  const Value a1_spaced(R"({"a": 1})");
+  const Value a2(R"({"a":2})");
+  const Value null_brace("{null}");
+  const Value hello_brace("{hello}");
+  const Value world_brace("{world}");
+  const Value json_a1 = Value(R"({"a":1})").WithJson();
+  const Value json_b1 = Value(R"({"b":1})").WithJson();
+  const Value st = Value::Struct({{"f1", Value(int64_t{7})}, {"f2", Value()}});
+  const Value st_one = Value::Struct({{"a", Value(int64_t{1})}});
+
+  const auto eq_ab = TryEvaluateBinary(BinaryOperation::kEquals, a1, b1);
+  const auto ne_ab = TryEvaluateBinary(BinaryOperation::kNotEquals, a1, b1);
+  const auto eq_ws = TryEvaluateBinary(BinaryOperation::kEquals, a1, a1_spaced);
+  const auto ind_ab =
+      TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, a1, b1);
+  const auto id_ab =
+      TryEvaluateBinary(BinaryOperation::kIsDistinctFrom, a1, b1);
+  const auto eq_null =
+      TryEvaluateBinary(BinaryOperation::kEquals, null_brace, null_brace);
+  const auto lt_a2_b1 = TryEvaluateBinary(BinaryOperation::kLessThan, a2, b1);
+  const auto eq_hw =
+      TryEvaluateBinary(BinaryOperation::kEquals, hello_brace, world_brace);
+  const auto eq_hh =
+      TryEvaluateBinary(BinaryOperation::kEquals, hello_brace, hello_brace);
+  const auto eq_json =
+      TryEvaluateBinary(BinaryOperation::kEquals, json_a1, json_b1);
+  const auto lt_json =
+      TryEvaluateBinary(BinaryOperation::kLessThan, json_a1, json_b1);
+  const auto st_eq_text = TryEvaluateBinary(BinaryOperation::kEquals, st,
+                                            Value(R"({"f1":7,"f2":3})"));
+  const auto st_ind_text = TryEvaluateBinary(
+      BinaryOperation::kIsNotDistinctFrom, st, Value(R"({"f1":7,"f2":null})"));
+  const auto st_lt_text = TryEvaluateBinary(BinaryOperation::kLessThan, st_one,
+                                            Value(R"({"f1":2})"));
+  const auto st_bad_brace =
+      TryEvaluateBinary(BinaryOperation::kEquals, st_one, Value("{1}"));
+  const auto st_like =
+      TryEvaluateBinary(BinaryOperation::kLike, st_one, Value(R"({"f1":1})"));
+
+  ASSERT_TRUE(eq_ab.HasValue());
+  EXPECT_EQ(eq_ab.Value(), Value(false));
+  ASSERT_TRUE(ne_ab.HasValue());
+  EXPECT_EQ(ne_ab.Value(), Value(true));
+  ASSERT_TRUE(eq_ws.HasValue());
+  EXPECT_EQ(eq_ws.Value(), Value(false));
+  ASSERT_TRUE(ind_ab.HasValue());
+  EXPECT_EQ(ind_ab.Value(), Value(false));
+  ASSERT_TRUE(id_ab.HasValue());
+  EXPECT_EQ(id_ab.Value(), Value(true));
+  ASSERT_TRUE(eq_null.HasValue());
+  EXPECT_EQ(eq_null.Value(), Value(true));
+  ASSERT_TRUE(lt_a2_b1.HasValue());
+  EXPECT_EQ(lt_a2_b1.Value(), Value(true));
+  ASSERT_TRUE(eq_hw.HasValue());
+  EXPECT_EQ(eq_hw.Value(), Value(false));
+  ASSERT_TRUE(eq_hh.HasValue());
+  EXPECT_EQ(eq_hh.Value(), Value(true));
+  ASSERT_TRUE(eq_json.HasValue());
+  EXPECT_EQ(eq_json.Value(), Value(false));
+  ASSERT_TRUE(lt_json.HasValue());
+  EXPECT_EQ(lt_json.Value(), Value(true));
+  EXPECT_TRUE(PlainStringComparable(R"({"a":1})"));
+  EXPECT_FALSE(st_eq_text.HasValue());
+  EXPECT_FALSE(st_ind_text.HasValue());
+  EXPECT_FALSE(st_lt_text.HasValue());
+  EXPECT_FALSE(st_bad_brace.HasValue());
+  EXPECT_FALSE(st_like.HasValue());
+}
+
+TEST(ExprExtraTest, SqlScalarUdfReusesSchemaCacheAndHandlesReplace) {
+  SqlScalarFunction v1;
+  v1.name = "cached_add_one_test";
+  v1.params = {"x"};
+  v1.body = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                                ConstantValueExp(Value(int64_t{1})));
+  RegisterSqlScalarFunction(v1);
+
+  const FunctionCallExpression call("cached_add_one_test",
+                                    {ColumnValueExp("v")});
+  const Schema schema("t", {Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Value, r1,
+                        call.TryEvaluate(Row({Value(int64_t{41})}), schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, r2,
+                        call.TryEvaluate(Row({Value(int64_t{99})}), schema));
+  EXPECT_EQ(r1, Value(int64_t{42}));
+  EXPECT_EQ(r2, Value(int64_t{100}));
+
+  SqlScalarFunction v2;
+  v2.name = "cached_add_one_test";
+  v2.params = {"x"};
+  v2.body = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                                ConstantValueExp(Value(int64_t{2})));
+  RegisterSqlScalarFunction(v2);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, r3,
+                        call.TryEvaluate(Row({Value(int64_t{41})}), schema));
+  EXPECT_EQ(r3, Value(int64_t{43}));
+}
+
 }  // namespace tinylamb

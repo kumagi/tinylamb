@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "expression/expression.hpp"
 
@@ -152,6 +153,38 @@ class JitStringFingerprint {
                                 std::shared_ptr<const void> owner = {})
       : hash_(hash), owner_(std::move(owner)) {}
   HashFn hash_;
+  std::shared_ptr<const void> owner_;
+};
+
+// LLVM ORC JIT kernels for variable-length `BYTES` / binary column slices
+// (`bytes[starts[i] .. ends[i])` with optional `0/1` `nulls`). Out-of-bounds
+// or inverted spans (`start > end || end > byte_count`) fail closed without
+// reading past `bytes`.
+class JitBytesKernels {
+ public:
+  [[nodiscard]] static std::optional<JitBytesKernels> CompileEqualsConst();
+  [[nodiscard]] static std::optional<JitBytesKernels> CompileByteLength();
+
+  void FilterEquals(const char* bytes, size_t byte_count,
+                    const uint32_t* starts, const uint32_t* ends,
+                    const uint8_t* nulls, const char* needle, size_t needle_len,
+                    size_t count, uint8_t* out_keep) const noexcept;
+  void ComputeByteLength(size_t byte_count, const uint32_t* starts,
+                         const uint32_t* ends, const uint8_t* nulls,
+                         size_t count, int64_t* out_lengths,
+                         uint8_t* out_nulls) const noexcept;
+
+ private:
+  using FilterEqFn = void (*)(const char*, uint64_t, const uint32_t*,
+                              const uint32_t*, const uint8_t*, const char*,
+                              uint64_t, uint64_t, uint8_t*);
+  using ByteLenFn = void (*)(uint64_t, const uint32_t*, const uint32_t*,
+                             const uint8_t*, uint64_t, int64_t*, uint8_t*);
+  JitBytesKernels(FilterEqFn filter_eq, ByteLenFn byte_len,
+                  std::shared_ptr<const void> owner = {}) noexcept
+      : filter_eq_(filter_eq), byte_len_(byte_len), owner_(std::move(owner)) {}
+  FilterEqFn filter_eq_{nullptr};
+  ByteLenFn byte_len_{nullptr};
   std::shared_ptr<const void> owner_;
 };
 
@@ -486,9 +519,7 @@ class JitStageProgram {
 // Shared SplitMix64 finalizer for packed 2x32 keys so C++ hash-table/radix
 // builders and LLVM ORC JIT kernels always agree on slot and bloom bits.
 [[nodiscard]] inline uint64_t HashPacked2x32Key(uint64_t k) noexcept {
-  uint64_t h = (k ^ (k >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-  h = (h ^ (h >> 27U)) * 0x94d049bb133111ebULL;
-  return h ^ (h >> 31U);
+  return SplitMix64Finalizer(k);
 }
 
 // Lean proof:

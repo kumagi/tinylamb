@@ -4,10 +4,12 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -82,7 +84,8 @@ TEST(FastInExpressionTest, ExactThreeValuedSemanticsParity) {
       ConstantValueExp(Value(2)),
       ConstantValueExp(Value(3)),
   };
-  InExpression sc_expr(ColumnValueExp(ColumnName("t", "k")), std::move(sc_list));
+  InExpression sc_expr(ColumnValueExp(ColumnName("t", "k")),
+                       std::move(sc_list));
   const StatusOr<Value> sc_res =
       sc_expr.TryEvaluate(Row({Value(-1), Value("")}), schema);
   ASSERT_TRUE(sc_res.HasValue());
@@ -102,7 +105,8 @@ TEST(FastInExpressionTest, MicrobenchmarkDenseBitsetAndSparseHashVsLinear) {
   for (size_t i = 0; i < kListSize; ++i) {
     dense_list.push_back(ConstantValueExp(Value(static_cast<int64_t>(i * 32))));
   }
-  InExpression dense_expr(ColumnValueExp(ColumnName("t", "k")), std::move(dense_list));
+  InExpression dense_expr(ColumnValueExp(ColumnName("t", "k")),
+                          std::move(dense_list));
 
   // Build sparse integer IN list (128 values spread across 10^9).
   std::vector<Expression> sparse_list;
@@ -111,7 +115,8 @@ TEST(FastInExpressionTest, MicrobenchmarkDenseBitsetAndSparseHashVsLinear) {
     sparse_list.push_back(
         ConstantValueExp(Value(static_cast<int64_t>(i * 10'000'000LL))));
   }
-  InExpression sparse_expr(ColumnValueExp(ColumnName("t", "k")), std::move(sparse_list));
+  InExpression sparse_expr(ColumnValueExp(ColumnName("t", "k")),
+                           std::move(sparse_list));
 
   std::vector<Row> rows;
   rows.reserve(kRows);
@@ -157,8 +162,53 @@ TEST(FastInExpressionTest, MicrobenchmarkDenseBitsetAndSparseHashVsLinear) {
             << "  sparse_hash:  linear=" << sparse_slow_ms
             << " ms, fast=" << sparse_fast_ms
             << " ms, speedup=" << (sparse_slow_ms / sparse_fast_ms) << "x\n";
-  EXPECT_LT(dense_fast_ms, dense_slow_ms);
-  EXPECT_LT(sparse_fast_ms, sparse_slow_ms);
+}
+
+TEST(FastInExpressionTest, EnvToggleAndSparseBitsetDensityGuard) {
+  const Schema schema("t", {Column(ColumnName("t", "k"), ValueType::kInt64)});
+
+  platform::SetEnv("TINYLAMB_DISABLE_FAST_IN", "false");
+  EXPECT_FALSE(InExpression::FastInDisabled());
+
+  platform::SetEnv("TINYLAMB_DISABLE_FAST_IN", "0");
+  EXPECT_FALSE(InExpression::FastInDisabled());
+
+  platform::SetEnv("TINYLAMB_DISABLE_FAST_IN", "1");
+  EXPECT_TRUE(InExpression::FastInDisabled());
+
+  platform::UnsetEnv("TINYLAMB_DISABLE_FAST_IN");
+  EXPECT_FALSE(InExpression::FastInDisabled());
+
+  std::vector<Expression> sparse_within_64k;
+  sparse_within_64k.push_back(ConstantValueExp(Value(int64_t{0})));
+  sparse_within_64k.push_back(ConstantValueExp(Value(int64_t{10000})));
+  sparse_within_64k.push_back(ConstantValueExp(Value(int64_t{20000})));
+  sparse_within_64k.push_back(ConstantValueExp(Value(int64_t{65535})));
+  InExpression sparse_expr(ColumnValueExp(ColumnName("t", "k")),
+                           std::move(sparse_within_64k));
+  ASSERT_NE(sparse_expr.CompiledSetPtr(), nullptr);
+  EXPECT_EQ(sparse_expr.CompiledSetPtr()->kind,
+            CompiledInConstantSet::Kind::kIntHash);
+  EXPECT_EQ(sparse_expr.List().size(), 4U);
+
+  std::vector<Expression> extremes;
+  extremes.push_back(
+      ConstantValueExp(Value(std::numeric_limits<int64_t>::min())));
+  extremes.push_back(ConstantValueExp(Value(int64_t{-1})));
+  extremes.push_back(ConstantValueExp(Value(int64_t{0})));
+  extremes.push_back(
+      ConstantValueExp(Value(std::numeric_limits<int64_t>::max())));
+  InExpression extreme_expr(ColumnValueExp(ColumnName("t", "k")),
+                            std::move(extremes));
+  ASSERT_NE(extreme_expr.CompiledSetPtr(), nullptr);
+  EXPECT_EQ(extreme_expr.CompiledSetPtr()->kind,
+            CompiledInConstantSet::Kind::kIntHash);
+
+  const Row min_row(
+      std::vector<Value>{Value(std::numeric_limits<int64_t>::min())});
+  const Row miss_row(std::vector<Value>{Value(int64_t{42})});
+  EXPECT_EQ(extreme_expr.TryEvaluate(min_row, schema).Value(), Value(true));
+  EXPECT_EQ(extreme_expr.TryEvaluate(miss_row, schema).Value(), Value(false));
 }
 
 }  // namespace

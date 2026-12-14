@@ -24,6 +24,7 @@
 #include <unicode/casemap.h>
 #include <unicode/normalizer2.h>
 #include <unicode/stringpiece.h>
+#include <unicode/uchar.h>
 #include <unicode/unistr.h>
 
 #include <algorithm>
@@ -36,13 +37,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <functional>
 #include <iomanip>
 #include <limits>
 #include <list>
-#include <locale>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -190,6 +191,30 @@ std::optional<size_t> Utf8ByteOffsetOfCodePoint(std::string_view s,
   return std::nullopt;
 }
 
+// Returns the next character span in `s` starting at or after `*pos` using the
+// same non-continuation-byte boundary rule (`(byte & 0xC0) != 0x80`) as
+// LENGTH/CHAR_LENGTH, skipping any leading continuation bytes and folding
+// internal/trailing continuation bytes into the preceding span. Returns `{}`
+// when no non-continuation bytes remain.
+std::string_view NextUtf8Span(std::string_view s, size_t* pos) noexcept {
+  size_t start = *pos;
+  while (start < s.size() &&
+         (static_cast<unsigned char>(s[start]) & 0xC0U) == 0x80U) {
+    ++start;
+  }
+  if (start >= s.size()) {
+    *pos = s.size();
+    return {};
+  }
+  size_t end = start + 1;
+  while (end < s.size() &&
+         (static_cast<unsigned char>(s[end]) & 0xC0U) == 0x80U) {
+    ++end;
+  }
+  *pos = end;
+  return s.substr(start, end - start);
+}
+
 std::string TruncateUtf8CodePoints(std::string_view s, size_t max_cps) {
   size_t cps = 0;
   for (size_t i = 0; i < s.size(); ++i) {
@@ -248,14 +273,26 @@ Type GetFieldResultType(const std::vector<Expression>& args) {
 // static type. Builtin names here (e.g. `split`) take precedence during
 // execution, so a same-named UDF cannot shadow a builtin. ResultType uses its
 // own static builtin mapping and falls back to VARCHAR for unknown functions.
-bool IsArrayReturningFunction(std::string_view name) {
-  return name == "split" || name == "regexp_extract_all" ||
-         name == "byte_regexp_extract_all" || name == "regexp_extract_groups" ||
-         name == "json_keys" || name == "to_code_points" ||
-         name == "generate_series" || name == "generate_array" ||
-         name == "generate_date_array" || name == "generate_timestamp_array" ||
-         name == "json_extract_array" || name == "json_extract_string_array" ||
-         name == "json_query_array" || name == "json_value_array";
+bool IsArrayReturningFunction(ScalarFunctionId id) noexcept {
+  switch (id) {
+    case ScalarFunctionId::kSplit:
+    case ScalarFunctionId::kRegexpExtractAll:
+    case ScalarFunctionId::kByteRegexpExtractAll:
+    case ScalarFunctionId::kRegexpExtractGroups:
+    case ScalarFunctionId::kJsonKeys:
+    case ScalarFunctionId::kToCodePoints:
+    case ScalarFunctionId::kGenerateSeries:
+    case ScalarFunctionId::kGenerateArray:
+    case ScalarFunctionId::kGenerateDateArray:
+    case ScalarFunctionId::kGenerateTimestampArray:
+    case ScalarFunctionId::kJsonExtractArray:
+    case ScalarFunctionId::kJsonExtractStringArray:
+    case ScalarFunctionId::kJsonQueryArray:
+    case ScalarFunctionId::kJsonValueArray:
+      return true;
+    default:
+      return false;
+  }
 }
 
 struct CivilTime {
@@ -379,8 +416,20 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
       const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
       if (s[pos] == 'Z' || s[pos] == 'z') {
         ++pos;
+        // Tolerate explicit zero UTC suffix after 'Z' (e.g. "...Z+00") while
+        // still rejecting non-zero offsets or trailing garbage like "Zextra".
+        if (pos + 3 <= s.size() && (s[pos] == '+' || s[pos] == '-') &&
+            s[pos + 1] == '0' && s[pos + 2] == '0') {
+          if (pos + 3 == s.size()) {
+            pos += 3;
+          } else if (pos + 6 <= s.size() && s[pos + 3] == ':' &&
+                     s[pos + 4] == '0' && s[pos + 5] == '0') {
+            pos += 6;
+          }
+        }
       } else if (pos + 3 <= s.size() &&
-                 (s.substr(pos, 3) == "UTC" || s.substr(pos, 3) == "utc")) {
+                 (s.substr(pos, 3) == "UTC" || s.substr(pos, 3) == "utc" ||
+                  s.substr(pos, 3) == "GMT" || s.substr(pos, 3) == "gmt")) {
         pos += 3;
       } else if ((s[pos] == '+' || s[pos] == '-') && pos + 3 <= s.size() &&
                  is_digit(s[pos + 1]) && is_digit(s[pos + 2])) {
@@ -640,6 +689,302 @@ StatusOr<CivilTime> TryValueToCivilTime(const Value& val) {
     return ShiftCivilTimeSeconds(ct, -int64_t{offset});
   }
   return ct;
+}
+
+StatusOr<CivilTime> ExplicitZoneTextToUtcCivil(std::string_view text,
+                                               CivilTime ct) {
+  const std::string_view zone = ExplicitZoneSuffix(text);
+  if (zone.empty()) {
+    return ct;
+  }
+  ASSIGN_OR_RETURN(int, offset, (ParseTimeZoneOffset(zone, &ct)));
+  return ShiftCivilTimeSeconds(ct, -int64_t{offset});
+}
+
+platform::Int128 CivilTimeToNanos(const CivilTime& ct) {
+  std::chrono::year_month_day ymd{
+      std::chrono::year{ct.year},
+      std::chrono::month{static_cast<unsigned>(ct.month)},
+      std::chrono::day{static_cast<unsigned>(ct.day)}};
+  int64_t days = std::chrono::sys_days{ymd}.time_since_epoch().count();
+  platform::Int128 secs = (static_cast<platform::Int128>(days) * 86400) +
+                          (static_cast<platform::Int128>(ct.hour) * 3600) +
+                          (static_cast<platform::Int128>(ct.minute) * 60) +
+                          ct.second;
+  return (secs * 1000000000) + ct.subsecond_nanos;
+}
+
+CivilTime NanosToCivilTime(platform::Int128 nanos) {
+  auto floor_div = [](platform::Int128 a,
+                      platform::Int128 b) -> platform::Int128 {
+    const platform::Int128 q = a / b;
+    return ((a % b) != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+  };
+  platform::Int128 secs = floor_div(nanos, 1000000000);
+  auto sub_ns = static_cast<int64_t>(nanos - (secs * 1000000000));
+  auto days = static_cast<int64_t>(floor_div(secs, 86400));
+  auto day_secs = static_cast<int64_t>(
+      secs - (static_cast<platform::Int128>(days) * 86400));
+
+  std::chrono::sys_days sys_d{std::chrono::days{days}};
+  std::chrono::year_month_day ymd{sys_d};
+
+  CivilTime ct;
+  ct.year = int(ymd.year());
+  ct.month = static_cast<int>(static_cast<unsigned>(ymd.month()));
+  ct.day = static_cast<int>(static_cast<unsigned>(ymd.day()));
+  ct.hour = static_cast<int>(day_secs / 3600);
+  ct.minute = static_cast<int>((day_secs % 3600) / 60);
+  ct.second = static_cast<int>(day_secs % 60);
+  ct.subsecond_nanos = sub_ns;
+  return ct;
+}
+
+StatusOr<CivilTime> ExplicitZoneTextToDefaultCivil(std::string_view text,
+                                                   CivilTime utc_ct) {
+  if (ExplicitZoneSuffix(text).empty()) {
+    return utc_ct;
+  }
+  ASSIGN_OR_RETURN(int, default_sec,
+                   (ParseTimeZoneOffset(GetDefaultTimeZone(), &utc_ct,
+                                        /*at_utc=*/true)));
+  return ShiftCivilTimeSeconds(utc_ct, default_sec);
+}
+
+bool ParseStrictCivilTimeWithZone(std::string_view s, CivilTime* ct,
+                                  std::string_view* zone,
+                                  bool allow_time_only) {
+  const auto trim_ws = [](std::string_view text) {
+    while (!text.empty() &&
+           (std::isspace(static_cast<unsigned char>(text.front())) != 0)) {
+      text.remove_prefix(1);
+    }
+    while (!text.empty() &&
+           (std::isspace(static_cast<unsigned char>(text.back())) != 0)) {
+      text.remove_suffix(1);
+    }
+    return text;
+  };
+  s = trim_ws(s);
+  *ct = CivilTime{};
+  *zone = {};
+  const auto number = [&s](int* out, size_t max_digits) {
+    size_t digits = 0;
+    int result = 0;
+    while (digits < s.size() && digits < max_digits && s[digits] >= '0' &&
+           s[digits] <= '9') {
+      result = (result * 10) + (s[digits++] - '0');
+    }
+    s.remove_prefix(digits);
+    *out = result;
+    return digits != 0;
+  };
+  const auto take = [&s](char ch) {
+    if (s.empty() || s.front() != ch) {
+      return false;
+    }
+    s.remove_prefix(1);
+    return true;
+  };
+
+  int first = 0;
+  const size_t before_year = s.size();
+  if (!number(&first, 5)) {
+    return false;
+  }
+  const size_t year_digits = before_year - s.size();
+  bool has_clock = false;
+  if (take('-')) {
+    if ((year_digits < 4 || year_digits > 5) || s.size() < 5 || s[2] != '-' ||
+        (std::isdigit(static_cast<unsigned char>(s[0])) == 0) ||
+        (std::isdigit(static_cast<unsigned char>(s[1])) == 0) ||
+        (std::isdigit(static_cast<unsigned char>(s[3])) == 0) ||
+        (std::isdigit(static_cast<unsigned char>(s[4])) == 0)) {
+      return false;
+    }
+    int month = 0;
+    int day = 0;
+    if (first < 1 || first > static_cast<int>(std::chrono::year::max()) ||
+        !number(&month, 2) || !take('-') || !number(&day, 2) || month < 1 ||
+        month > 12 || day < 1 || day > 31) {
+      return false;
+    }
+    ct->year = first;
+    ct->month = month;
+    ct->day = day;
+    if (!s.empty()) {
+      if (!take('T') && !take('t') && !take(' ')) {
+        return false;
+      }
+      s = trim_ws(s);
+      if (!number(&ct->hour, 2) || !take(':')) {
+        return false;
+      }
+      has_clock = true;
+    }
+  } else {
+    if (!allow_time_only || !take(':')) {
+      return false;
+    }
+    ct->hour = first;
+    has_clock = true;
+  }
+
+  if (has_clock) {
+    if (!number(&ct->minute, 2) || !take(':') || !number(&ct->second, 2)) {
+      return false;
+    }
+    if (take('.')) {
+      size_t digits = 0;
+      while (!s.empty() && s.front() >= '0' && s.front() <= '9') {
+        if (digits < 9) {
+          ct->subsecond_nanos = (ct->subsecond_nanos * 10) + (s.front() - '0');
+        }
+        ++digits;
+        s.remove_prefix(1);
+      }
+      if (digits == 0) {
+        return false;
+      }
+      while (digits++ < 9) {
+        ct->subsecond_nanos *= 10;
+      }
+    }
+    if (!s.empty()) {
+      const bool zulu = (s == "Z" || s == "z");
+      const bool numeric_offset = s.front() == '+' || s.front() == '-';
+      if (!zulu && !numeric_offset &&
+          (std::isspace(static_cast<unsigned char>(s.front())) == 0)) {
+        return false;
+      }
+      if (numeric_offset) {
+        for (size_t i = 1; i < s.size(); ++i) {
+          const char ch = s[i];
+          if ((std::isdigit(static_cast<unsigned char>(ch)) == 0) &&
+              ch != ':' &&
+              (std::isspace(static_cast<unsigned char>(ch)) == 0)) {
+            return false;
+          }
+        }
+        if (s.find_first_of("0123456789") == std::string_view::npos) {
+          return false;
+        }
+      }
+    }
+    *zone = trim_ws(s);
+  }
+
+  const std::chrono::year_month_day ymd{
+      std::chrono::year{ct->year},
+      std::chrono::month{static_cast<unsigned>(ct->month)},
+      std::chrono::day{static_cast<unsigned>(ct->day)}};
+  if (!ymd.ok() || ct->hour > 23 || ct->minute > 59 || ct->second > 60) {
+    return false;
+  }
+  if (ct->second == 60) {
+    ct->second = 0;
+    if (++ct->minute == 60) {
+      ct->minute = 0;
+      if (++ct->hour == 24) {
+        ct->hour = 0;
+        const std::chrono::year_month_day next{std::chrono::sys_days{ymd} +
+                                               std::chrono::days{1}};
+        ct->year = int(next.year());
+        ct->month = static_cast<int>(unsigned(next.month()));
+        ct->day = static_cast<int>(unsigned(next.day()));
+      }
+    }
+  }
+  return ct->year >= 1 &&
+         ct->year <= static_cast<int>(std::chrono::year::max());
+}
+
+StatusOr<int64_t> ParseI64Strict(const std::string& text) {
+  const char* begin = text.data();
+  const char* end = begin + text.size();
+  int64_t out = 0;
+  const auto [parse_end, ec] = std::from_chars(begin, end, out);
+  if (ec != std::errc() || parse_end != end) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid integer literal '" + text + "'");
+  }
+  return out;
+}
+
+StatusOr<double> ParseDoubleStrict(const std::string& text) {
+  const char* begin = text.data();
+  const char* end = begin + text.size();
+  double out = 0;
+  const auto [parse_end, ec] = std::from_chars(begin, end, out);
+  if (ec != std::errc() || parse_end != end) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid numeric literal '" + text + "'");
+  }
+  return out;
+}
+
+StatusOr<int> ThreeValuedEqualsBuiltin(const Value& left, const Value& right) {
+  if (left.IsNull() || right.IsNull()) {
+    return -1;
+  }
+  if (left.type == ValueType::kArray && right.type == ValueType::kArray) {
+    const auto& le = left.ArrayElements();
+    const auto& re = right.ArrayElements();
+    if (le.size() != re.size()) {
+      return 0;
+    }
+    bool saw_unknown = false;
+    for (size_t i = 0; i < le.size(); ++i) {
+      ASSIGN_OR_RETURN(int, element, ThreeValuedEqualsBuiltin(le[i], re[i]));
+      if (element == 0) {
+        return 0;
+      }
+      if (element < 0) {
+        saw_unknown = true;
+      }
+    }
+    return saw_unknown ? -1 : 1;
+  }
+  if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
+    const auto& lf = left.StructFields();
+    const auto& rf = right.StructFields();
+    if (lf.size() != rf.size()) {
+      return 0;
+    }
+    bool saw_unknown = false;
+    for (size_t i = 0; i < lf.size(); ++i) {
+      ASSIGN_OR_RETURN(int, field,
+                       ThreeValuedEqualsBuiltin(lf[i].second, rf[i].second));
+      if (field == 0) {
+        return 0;
+      }
+      if (field < 0) {
+        saw_unknown = true;
+      }
+    }
+    return saw_unknown ? -1 : 1;
+  }
+  ASSIGN_OR_RETURN(Value, eq,
+                   TryEvaluateBinary(BinaryOperation::kEquals, left, right));
+  if (eq.IsNull()) {
+    return -1;
+  }
+  return eq.Truthy() ? 1 : 0;
+}
+
+std::string AsciiToLower(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+std::string ValueRawStr(const Value& val) {
+  if (val.type == ValueType::kVarChar || val.type == ValueType::kBytes) {
+    return std::string(val.value.varchar_value);
+  }
+  return val.AsString();
 }
 
 std::string FormatCivilTime(const CivilTime& ct) {
@@ -1166,6 +1511,412 @@ StatusOr<Value> AddOrSubInterval(const std::string& func_name,
   return Value(std::move(text));
 }
 
+StatusOr<Value> AddOrSubDatetimeOrTimestampInterval(
+    ScalarFunctionId fn_id, const std::string& func_name, const Value& base,
+    const IntervalExpression& interval) {
+  const bool is_sub = (fn_id == ScalarFunctionId::kDatetimeSub ||
+                       fn_id == ScalarFunctionId::kTimestampSub);
+  int64_t raw_amount = interval.Amount();
+  std::string unit = AsciiToLower(interval.Unit());
+  if (!interval.RawAmount().empty()) {
+    const IntervalValue& iv = interval.GetIntervalValue();
+    if (unit == "year" || unit == "years" || unit == "quarter" ||
+        unit == "quarters" || unit == "month" || unit == "months") {
+      raw_amount = iv.months;
+      unit = "month";
+    } else if (unit == "week" || unit == "weeks" || unit == "day" ||
+               unit == "days") {
+      raw_amount = iv.days;
+      unit = "day";
+    } else if (unit == "hour" || unit == "hours" || unit == "minute" ||
+               unit == "minutes" || unit == "second" || unit == "seconds" ||
+               unit == "millisecond" || unit == "milliseconds" ||
+               unit == "microsecond" || unit == "microseconds" ||
+               unit == "nanosecond" || unit == "nanoseconds") {
+      raw_amount = iv.nanos;
+      unit = "nanosecond";
+    }
+  }
+
+  ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(base)));
+  const std::string base_s = ValueRawStr(base);
+  const bool is_timestamp = (base_s.find('+') != std::string::npos ||
+                             base_s.find('Z') != std::string::npos ||
+                             base_s.find('z') != std::string::npos);
+  int timestamp_offset_sec = 0;
+  if (is_timestamp) {
+    ASSIGN_OR_RETURN(
+        int, parsed_offset,
+        (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct, /*at_utc=*/true)));
+    timestamp_offset_sec = parsed_offset;
+    platform::Int128 ns =
+        CivilTimeToNanos(ct) +
+        (static_cast<platform::Int128>(timestamp_offset_sec) * 1000000000);
+    ct = NanosToCivilTime(ns);
+  }
+
+  if (unit == "year" || unit == "years" || unit == "quarter" ||
+      unit == "quarters" || unit == "month" || unit == "months") {
+    const platform::Int128 amount =
+        is_sub ? -static_cast<platform::Int128>(raw_amount) : raw_amount;
+    platform::Int128 add_m = amount;
+    if (unit.starts_with("year")) {
+      add_m = amount * 12;
+    } else if (unit.starts_with("quarter")) {
+      add_m = amount * 3;
+    }
+    const platform::Int128 total_m =
+        ((static_cast<platform::Int128>(ct.year) * 12) + (ct.month - 1)) +
+        add_m;
+    if (total_m < 12 || total_m >= 120000) {
+      return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
+    }
+    int target_y = static_cast<int>(total_m / 12);
+    int target_m = static_cast<int>((total_m % 12) + 1);
+    if (target_m <= 0) {
+      target_m += 12;
+      target_y -= 1;
+    }
+    using std::chrono::month;
+    using std::chrono::month_day_last;
+    using std::chrono::year;
+    using std::chrono::year_month_day_last;
+    year_month_day_last last_of_target{
+        year{target_y}, month_day_last{month{static_cast<unsigned>(target_m)}}};
+    auto target_d = static_cast<unsigned>(ct.day);
+    target_d = std::min(target_d, static_cast<unsigned>(last_of_target.day()));
+    ct.year = target_y;
+    ct.month = target_m;
+    ct.day = static_cast<int>(target_d);
+    if (ct.year < 1 || ct.year > 9999) {
+      return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
+    }
+    if (is_timestamp) {
+      ASSIGN_OR_RETURN(int, tz_offset_sec,
+                       (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
+      platform::Int128 ns =
+          CivilTimeToNanos(ct) -
+          (static_cast<platform::Int128>(tz_offset_sec) * 1000000000);
+      CivilTime utc_ct = NanosToCivilTime(ns);
+      return Value(FormatCivilTime(utc_ct) + "+00");
+    }
+    return Value(FormatCivilTime(ct));
+  }
+
+  int64_t delta_days = 0;
+  int64_t delta_sub_ns = 0;
+  if (raw_amount == std::numeric_limits<int64_t>::min()) {
+    uint64_t uamount = 9223372036854775808ULL;
+    if (unit == "nanosecond" || unit == "nanoseconds") {
+      delta_days = static_cast<int64_t>(uamount / (86400ULL * 1000000000ULL));
+      delta_sub_ns = static_cast<int64_t>(uamount % (86400ULL * 1000000000ULL));
+    } else {
+      return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
+    }
+    if (!is_sub) {
+      delta_days = -delta_days;
+      delta_sub_ns = -delta_sub_ns;
+    }
+  } else {
+    int64_t amount = is_sub ? -raw_amount : raw_amount;
+    if (unit == "day" || unit == "days") {
+      delta_days = amount;
+    } else if (unit == "week" || unit == "weeks") {
+      if (__builtin_mul_overflow(amount, int64_t{7}, &delta_days)) {
+        return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
+      }
+    } else if (unit == "hour" || unit == "hours") {
+      delta_days = amount / 24;
+      delta_sub_ns = (amount % 24) * 3600LL * 1000000000LL;
+    } else if (unit == "minute" || unit == "minutes") {
+      delta_days = amount / (24LL * 60LL);
+      delta_sub_ns = (amount % (24LL * 60LL)) * 60LL * 1000000000LL;
+    } else if (unit == "second" || unit == "seconds") {
+      delta_days = amount / 86400LL;
+      delta_sub_ns = (amount % 86400LL) * 1000000000LL;
+    } else if (unit == "millisecond" || unit == "milliseconds") {
+      delta_days = amount / (86400LL * 1000LL);
+      delta_sub_ns = (amount % (86400LL * 1000LL)) * 1000000LL;
+    } else if (unit == "microsecond" || unit == "microseconds") {
+      delta_days = amount / (86400LL * 1000000LL);
+      delta_sub_ns = (amount % (86400LL * 1000000LL)) * 1000LL;
+    } else if (unit == "nanosecond" || unit == "nanoseconds") {
+      delta_days = amount / (86400LL * 1000000000LL);
+      delta_sub_ns = amount % (86400LL * 1000000000LL);
+    } else {
+      (void)func_name;
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported interval unit " + unit);
+    }
+  }
+
+  int64_t day_nanos =
+      ((ct.hour * 3600LL + ct.minute * 60LL + ct.second) * 1000000000LL) +
+      ct.subsecond_nanos + delta_sub_ns;
+  int64_t total_day_nanos = 86400LL * 1000000000LL;
+  auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+    const int64_t q = a / b;
+    return ((a % b) != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+  };
+  int64_t extra_days = floor_div(day_nanos, total_day_nanos);
+  int64_t rem_day_nanos = day_nanos - (extra_days * total_day_nanos);
+
+  std::chrono::year_month_day cur_ymd{
+      std::chrono::year{ct.year},
+      std::chrono::month{static_cast<unsigned>(ct.month)},
+      std::chrono::day{static_cast<unsigned>(ct.day)}};
+  int64_t cur_days = std::chrono::sys_days{cur_ymd}.time_since_epoch().count();
+  const platform::Int128 target_days =
+      static_cast<platform::Int128>(cur_days) + delta_days + extra_days;
+  const auto min_days = std::chrono::sys_days{std::chrono::year{1} / 1 / 1}
+                            .time_since_epoch()
+                            .count();
+  const auto max_days = std::chrono::sys_days{std::chrono::year{9999} / 12 / 31}
+                            .time_since_epoch()
+                            .count();
+  if (target_days < min_days || target_days > max_days) {
+    return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
+  }
+  std::chrono::sys_days target_sys_days{
+      std::chrono::days{static_cast<int64_t>(target_days)}};
+  std::chrono::year_month_day target_ymd{target_sys_days};
+
+  CivilTime res_ct;
+  res_ct.year = int(target_ymd.year());
+  res_ct.month = static_cast<int>(static_cast<unsigned>(target_ymd.month()));
+  res_ct.day = static_cast<int>(static_cast<unsigned>(target_ymd.day()));
+  int64_t rem_secs = rem_day_nanos / 1000000000LL;
+  res_ct.subsecond_nanos = rem_day_nanos % 1000000000LL;
+  res_ct.hour = static_cast<int>(rem_secs / 3600);
+  res_ct.minute = static_cast<int>((rem_secs % 3600) / 60);
+  res_ct.second = static_cast<int>(rem_secs % 60);
+
+  if (res_ct.year < 1 || res_ct.year > 9999) {
+    return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
+  }
+  if (is_timestamp) {
+    platform::Int128 ns =
+        CivilTimeToNanos(res_ct) -
+        (static_cast<platform::Int128>(timestamp_offset_sec) * 1000000000);
+    CivilTime utc_ct = NanosToCivilTime(ns);
+    return Value(FormatCivilTime(utc_ct) + "+00");
+  }
+  return Value(FormatCivilTime(res_ct));
+}
+
+StatusOr<Value> EvaluateTemporalBucket(ScalarFunctionId fn_id,
+                                       const std::string& name,
+                                       const std::vector<Expression>& args,
+                                       void* eval_ctx, ExprEvalFn eval_fn) {
+  if (args.size() < 2 || args.size() > 3) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       name + " takes 2 or 3 arguments");
+  }
+  ASSIGN_OR_RETURN(Value, d, eval_fn(eval_ctx, args[0]));
+  if (d.IsNull()) {
+    return Value();
+  }
+  ASSIGN_OR_RETURN(CivilTime, d_ct, (TryValueToCivilTime(d)));
+  const bool d_has_tz = !ExplicitZoneSuffix(ValueRawStr(d)).empty();
+  bool is_ts = (fn_id == ScalarFunctionId::kTimestampBucket || d_has_tz);
+
+  CivilTime orig_ct{.year = 1970,
+                    .month = 1,
+                    .day = 1,
+                    .hour = 0,
+                    .minute = 0,
+                    .second = 0,
+                    .subsecond_nanos = 0};
+  bool has_origin = false;
+  bool orig_has_tz = false;
+  if (args.size() == 3) {
+    ASSIGN_OR_RETURN(Value, orig, eval_fn(eval_ctx, args[2]));
+    if (orig.IsNull()) {
+      return Value();
+    }
+    ASSIGN_OR_RETURN(CivilTime, orig_ct_next, (TryValueToCivilTime(orig)));
+    orig_ct = orig_ct_next;
+    orig_has_tz = !ExplicitZoneSuffix(ValueRawStr(orig)).empty();
+    if (orig_has_tz) {
+      is_ts = true;
+    }
+    has_origin = true;
+  }
+  if (args[1] == nullptr || args[1]->Type() != TypeTag::kIntervalExp) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       name + " requires an INTERVAL width");
+  }
+  const auto& interval = args[1]->AsIntervalExpression();
+  int64_t amount = interval.Amount();
+  std::string unit = AsciiToLower(interval.Unit());
+  if (!interval.RawAmount().empty()) {
+    const IntervalValue& iv = interval.GetIntervalValue();
+    if (unit == "year" || unit == "years" || unit == "quarter" ||
+        unit == "quarters" || unit == "month" || unit == "months") {
+      amount = iv.months;
+      unit = "month";
+    } else if (unit == "week" || unit == "weeks" || unit == "day" ||
+               unit == "days") {
+      amount = iv.days;
+      unit = "day";
+    }
+  }
+  double sec_amount = 0.0;
+  bool is_fractional_second = false;
+  if (unit == "second" || unit == "seconds") {
+    std::string raw_amount = interval.RawAmount();
+    if (!raw_amount.empty() && raw_amount.find('.') != std::string::npos) {
+      ASSIGN_OR_RETURN(double, parsed_amount, ParseDoubleStrict(raw_amount));
+      sec_amount = parsed_amount;
+      is_fractional_second = true;
+    }
+  }
+  auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+    const int64_t q = a / b;
+    return ((a % b) != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+  };
+  if (amount == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       name + ": interval must not be zero");
+  }
+  if (unit == "month" || unit == "months" || unit == "quarter" ||
+      unit == "quarters" || unit == "year" || unit == "years") {
+    const int64_t month_scale =
+        unit.starts_with("year") ? 12 : (unit.starts_with("quarter") ? 3 : 1);
+    int64_t step_m = 0;
+    if (__builtin_mul_overflow(amount, month_scale, &step_m)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+    const int64_t origin_month =
+        (static_cast<int64_t>(orig_ct.year) * 12) + orig_ct.month - 1;
+    const int64_t m_diff =
+        (static_cast<int64_t>(d_ct.year) * 12) + d_ct.month - 1 - origin_month;
+    const auto total_m =
+        origin_month +
+        (static_cast<platform::Int128>(floor_div(m_diff, step_m)) * step_m);
+    if (total_m < 12 || total_m >= static_cast<platform::Int128>(10000 * 12)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": bucket start out of range");
+    }
+    const auto month_index = static_cast<int>(total_m);
+    CivilTime res_ct = orig_ct;
+    res_ct.year = month_index / 12;
+    res_ct.month = (month_index % 12) + 1;
+    if (d.type == ValueType::kDate && fn_id == ScalarFunctionId::kDateBucket) {
+      std::chrono::year_month_day ymd{
+          std::chrono::year{res_ct.year},
+          std::chrono::month{static_cast<unsigned>(res_ct.month)},
+          std::chrono::day{static_cast<unsigned>(res_ct.day)}};
+      return Value::DateFromDays(
+          std::chrono::sys_days{ymd}.time_since_epoch().count());
+    }
+    if (is_ts) {
+      return Value(FormatCivilTime(res_ct) + "+00");
+    }
+    return Value(FormatCivilTime(res_ct));
+  }
+
+  int64_t step_ns = 0;
+  if (is_fractional_second) {
+    const double rounded = std::round(sec_amount * 1000000000.0);
+    if (!std::isfinite(rounded) || rounded < -0x1p63 || rounded >= 0x1p63) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+    step_ns = static_cast<int64_t>(rounded);
+  } else if (unit == "nanosecond" || unit == "nanoseconds") {
+    step_ns = amount;
+  } else if (unit == "microsecond" || unit == "microseconds") {
+    if (__builtin_mul_overflow(amount, 1000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+  } else if (unit == "millisecond" || unit == "milliseconds") {
+    if (__builtin_mul_overflow(amount, 1000000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+  } else if (unit == "second" || unit == "seconds") {
+    if (__builtin_mul_overflow(amount, 1000000000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+  } else if (unit == "minute" || unit == "minutes") {
+    if (__builtin_mul_overflow(amount, 60000000000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+  } else if (unit == "hour" || unit == "hours") {
+    if (__builtin_mul_overflow(amount, 3600000000000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+  } else if (unit == "day" || unit == "days") {
+    if (__builtin_mul_overflow(amount, 86400000000000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+    if (!has_origin && amount % 7 == 0) {
+      orig_ct.year = 1970;
+      orig_ct.month = 1;
+      orig_ct.day = 4;  // Sunday
+    }
+  } else if (unit == "week" || unit == "weeks") {
+    if (__builtin_mul_overflow(amount, 604800000000000LL, &step_ns)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + ": interval width out of range");
+    }
+    if (!has_origin) {
+      orig_ct.year = 1970;
+      orig_ct.month = 1;
+      orig_ct.day = 4;  // Sunday
+    }
+  } else {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "unsupported interval unit in " + name + ": " + unit);
+  }
+
+  if (step_ns == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       name + ": interval must not be zero");
+  }
+  platform::Int128 d_ns = CivilTimeToNanos(d_ct);
+  if (is_ts && !d_has_tz) {
+    ASSIGN_OR_RETURN(int, tz_sec,
+                     (ParseTimeZoneOffset(GetDefaultTimeZone(), &d_ct)));
+    d_ns -= static_cast<platform::Int128>(tz_sec) * 1000000000;
+  }
+  platform::Int128 orig_ns = CivilTimeToNanos(orig_ct);
+  if (is_ts && (!has_origin || !orig_has_tz)) {
+    ASSIGN_OR_RETURN(int, tz_sec,
+                     (ParseTimeZoneOffset(GetDefaultTimeZone(), &orig_ct)));
+    orig_ns -= static_cast<platform::Int128>(tz_sec) * 1000000000;
+  }
+  platform::Int128 diff_ns = d_ns - orig_ns;
+  auto floor_div_128 = [](platform::Int128 a,
+                          platform::Int128 b) -> platform::Int128 {
+    const platform::Int128 q = a / b;
+    return ((a % b) != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+  };
+  platform::Int128 bucket_ns =
+      orig_ns + (floor_div_128(diff_ns, step_ns) * step_ns);
+  CivilTime res_ct = NanosToCivilTime(bucket_ns);
+
+  if (d.type == ValueType::kDate && fn_id == ScalarFunctionId::kDateBucket) {
+    std::chrono::year_month_day ymd{
+        std::chrono::year{res_ct.year},
+        std::chrono::month{static_cast<unsigned>(res_ct.month)},
+        std::chrono::day{static_cast<unsigned>(res_ct.day)}};
+    return Value::DateFromDays(
+        std::chrono::sys_days{ymd}.time_since_epoch().count());
+  }
+  if (is_ts) {
+    return Value(FormatCivilTime(res_ct) + "+00");
+  }
+  return Value(FormatCivilTime(res_ct));
+}
+
 // Decodes one proto-text scalar token (`5`, `1.5`, `true`, `"str"`).
 StatusOr<Value> TryProtoTextScalar(std::string_view raw) {
   // Delegate to the interpreter-side decoder: quote/escape handling,
@@ -1465,31 +2216,12 @@ int64_t LevenshteinCodePoints(std::string_view left, std::string_view right) {
   return prev[b.size()];
 }
 
-const std::locale& UnicodeLocale() {
-  static const std::locale locale = [] {
-    for (const char* name : {"C.UTF-8", "C.utf8", "en_US.UTF-8"}) {
-      try {
-        return std::locale(name);
-      } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
-        // Fall through to the next candidate locale name.
-      }
-    }
-    return std::locale::classic();
-  }();
-  return locale;
-}
-
 uint32_t UnicodeCaseCodePoint(uint32_t code_point, bool upper) {
-  if constexpr (sizeof(wchar_t) < 4) {
-    if (code_point >
-        static_cast<uint32_t>(std::numeric_limits<wchar_t>::max())) {
-      return code_point;
-    }
+  if (code_point > 0x10FFFFU) {
+    return code_point;
   }
-  const auto& facet = std::use_facet<std::ctype<wchar_t>>(UnicodeLocale());
-  const wchar_t converted =
-      upper ? facet.toupper(static_cast<wchar_t>(code_point))
-            : facet.tolower(static_cast<wchar_t>(code_point));
+  const auto cp = static_cast<UChar32>(code_point);
+  const UChar32 converted = upper ? u_toupper(cp) : u_tolower(cp);
   return static_cast<uint32_t>(converted);
 }
 
@@ -1505,15 +2237,11 @@ bool IsDefaultInitcapDelimiter(uint32_t code_point) {
     return kDefaultPunct.find(static_cast<char>(code_point)) !=
            std::string_view::npos;
   }
-  if constexpr (sizeof(wchar_t) < 4) {
-    if (code_point >
-        static_cast<uint32_t>(std::numeric_limits<wchar_t>::max())) {
-      return false;
-    }
+  if (code_point > 0x10FFFFU) {
+    return false;
   }
-  const auto& facet = std::use_facet<std::ctype<wchar_t>>(UnicodeLocale());
-  return facet.is(std::ctype_base::space | std::ctype_base::punct,
-                  static_cast<wchar_t>(code_point));
+  const auto cp = static_cast<UChar32>(code_point);
+  return u_isUWhiteSpace(cp) != 0 || u_isspace(cp) != 0 || u_ispunct(cp) != 0;
 }
 
 enum class UnicodeCaseMode { kUpper, kLower, kInitcap };
@@ -2134,6 +2862,7 @@ Status MergeCoalesceType(TypeTag candidate, TypeTag* common) {
 
 StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                const std::vector<Value>& values,
+                               ScalarFunctionId fn_id,
                                EvaluationContext* context = nullptr) {
   // A length-bearing view keeps builtin dispatch from repeatedly measuring
   // literal names through the out-of-line std::string comparison overload.
@@ -2185,20 +2914,6 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
     }
     return def;
-  };
-  auto utf8_offsets = [](std::string_view s) -> std::vector<size_t> {
-    std::vector<size_t> offsets;
-    offsets.reserve(s.size() + 1);
-    for (size_t i = 0; i < s.size(); ++i) {
-      const auto c = static_cast<unsigned char>(s[i]);
-      if ((c & 0xC0) != 0x80) {
-        // Every non-continuation byte starts a character, matching
-        // LENGTH/CHAR_LENGTH even for truncated/malformed UTF-8 sequences.
-        offsets.push_back(i);
-      }
-    }
-    offsets.push_back(s.size());
-    return offsets;
   };
   auto utf8_len = [](std::string_view s) noexcept -> size_t {
     size_t count = 0;
@@ -2349,7 +3064,6 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
 
   // SQL scalar UDFs registered by CREATE FUNCTION: evaluate the body against
   // a synthetic single-row scope holding the argument values.
-  const ScalarFunctionId fn_id = LookupScalarFunctionId(name_view);
   switch (fn_id) {
     case ScalarFunctionId::kRound: {
       if (values.empty() || values.size() > 2) {
@@ -2878,8 +3592,25 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           return fields.front().second;
         }
         if (has_named) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "field not found: " + field);
+          // Anonymous positional tuples (`(20, NULL)` -> `f1..fN` or
+          // `f0..fN-1`) use synthetic positional keys rather than user-declared
+          // field names; keep NULL-tolerant lookup for them (e.g. DML WHERE
+          // predicates over UNION ALL tables mixing named structs and anonymous
+          // tuples).
+          bool is_positional_1 = !fields.empty();
+          bool is_positional_0 = !fields.empty();
+          for (size_t idx = 0; idx < fields.size(); ++idx) {
+            if (fields[idx].first != "f" + std::to_string(idx + 1)) {
+              is_positional_1 = false;
+            }
+            if (fields[idx].first != "f" + std::to_string(idx)) {
+              is_positional_0 = false;
+            }
+          }
+          if (!is_positional_1 && !is_positional_0) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "field not found: " + field);
+          }
         }
         return Value();
       }
@@ -4369,8 +5100,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           (values.size() == 4 && values[3].IsNull())) {
         return Value();
       }
-      const std::string source = raw_str(values[0]);
-      const std::string target = raw_str(values[1]);
+      std::string source_storage;
+      std::string target_storage;
+      const std::string_view source = raw_view(values[0], source_storage);
+      const std::string_view target = raw_view(values[1], target_storage);
       const int64_t position = values.size() >= 3 ? to_i64(values[2], 1) : 1;
       const int64_t occurrence = values.size() == 4 ? to_i64(values[3], 1) : 1;
       // A zero position or a non-positive occurrence is an invalid argument,
@@ -4381,41 +5114,84 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             StatusCode::kInvalidArgument,
             "position must be non-zero and occurrence must be positive");
       }
-      const auto s_offsets = utf8_offsets(source);
-      const size_t s_cps = s_offsets.size() > 1 ? s_offsets.size() - 1 : 0;
-      const auto t_offsets = utf8_offsets(target);
-      const size_t t_cps = t_offsets.size() > 1 ? t_offsets.size() - 1 : 0;
+      const size_t t_cps = static_cast<size_t>(Utf8CodePointCountSwar(target));
       if (t_cps == 0) {
+        const size_t s_cps =
+            static_cast<size_t>(Utf8CodePointCountSwar(source));
         return Value(InstrEmptyTargetPosition(s_cps, position, occurrence));
+      }
+      // Every non-empty match starts at a non-continuation byte of `source`,
+      // so a target beginning with a continuation byte can never match.
+      if ((static_cast<unsigned char>(target.front()) & 0xC0U) == 0x80U) {
+        return Value(int64_t{0});
       }
       size_t match_count = 0;
       if (position > 0) {
-        auto start_cp = static_cast<size_t>(position - 1);
-        for (size_t cp = start_cp; cp + t_cps <= s_cps; ++cp) {
-          const size_t b_start = s_offsets[cp];
-          const size_t b_end = s_offsets[cp + t_cps];
-          if (source.compare(b_start, b_end - b_start, target) == 0) {
+        const auto start_cp = static_cast<size_t>(position - 1);
+        const std::optional<size_t> start_byte_opt =
+            Utf8ByteOffsetOfCodePoint(source, start_cp);
+        if (!start_byte_opt.has_value() || *start_byte_opt >= source.size()) {
+          return Value(int64_t{0});
+        }
+        size_t prev_byte = *start_byte_opt;
+        size_t prev_cp = start_cp;
+        size_t search_pos = prev_byte;
+        while (search_pos <= source.size() &&
+               target.size() <= source.size() - search_pos) {
+          const size_t pos = source.find(target, search_pos);
+          if (pos == std::string_view::npos) {
+            break;
+          }
+          const size_t match_end = pos + target.size();
+          if (match_end == source.size() ||
+              (static_cast<unsigned char>(source[match_end]) & 0xC0U) !=
+                  0x80U) {
+            prev_cp += static_cast<size_t>(Utf8CodePointCountSwar(
+                source.substr(prev_byte, pos - prev_byte)));
+            prev_byte = pos;
             ++match_count;
             if (std::cmp_equal(match_count, occurrence)) {
-              return Value(static_cast<int64_t>(cp + 1));
+              return Value(static_cast<int64_t>(prev_cp + 1));
             }
           }
+          search_pos = pos + 1;
         }
       } else {
+        const size_t s_cps =
+            static_cast<size_t>(Utf8CodePointCountSwar(source));
         const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(position);
-        if (neg_mag <= s_cps) {
-          const auto target_cp = static_cast<int64_t>(s_cps - neg_mag);
-          for (int64_t cp = target_cp; cp >= 0; --cp) {
-            if (static_cast<size_t>(cp) + t_cps <= s_cps) {
-              const size_t b_start = s_offsets[static_cast<size_t>(cp)];
-              const size_t b_end = s_offsets[static_cast<size_t>(cp) + t_cps];
-              if (source.compare(b_start, b_end - b_start, target) == 0) {
-                ++match_count;
-                if (std::cmp_equal(match_count, occurrence)) {
-                  return Value(static_cast<int64_t>(cp + 1));
-                }
+        if (neg_mag <= s_cps && t_cps <= s_cps) {
+          const size_t target_cp = s_cps - static_cast<size_t>(neg_mag);
+          const size_t max_start_cp = std::min(target_cp, s_cps - t_cps);
+          const std::optional<size_t> max_byte_opt =
+              Utf8ByteOffsetOfCodePoint(source, max_start_cp);
+          if (!max_byte_opt.has_value() || *max_byte_opt >= source.size()) {
+            return Value(int64_t{0});
+          }
+          size_t prev_byte = *max_byte_opt;
+          size_t prev_cp = max_start_cp;
+          size_t search_pos = prev_byte;
+          while (true) {
+            const size_t pos = source.rfind(target, search_pos);
+            if (pos == std::string_view::npos) {
+              break;
+            }
+            const size_t match_end = pos + target.size();
+            if (match_end == source.size() ||
+                (static_cast<unsigned char>(source[match_end]) & 0xC0U) !=
+                    0x80U) {
+              prev_cp -= static_cast<size_t>(
+                  Utf8CodePointCountSwar(source.substr(pos, prev_byte - pos)));
+              prev_byte = pos;
+              ++match_count;
+              if (std::cmp_equal(match_count, occurrence)) {
+                return Value(static_cast<int64_t>(prev_cp + 1));
               }
             }
+            if (pos == 0) {
+              break;
+            }
+            search_pos = pos - 1;
           }
         }
       }
@@ -4791,15 +5567,16 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         std::reverse(s.begin(), s.end());
         return Value::Bytes(std::move(s));
       }
-      const std::string s = raw_str(values[0]);
-      const auto offsets = utf8_offsets(s);
-      const size_t total_cps = offsets.size() - 1;
+      const std::string_view s = values[0].value.varchar_value;
       std::string res;
       res.reserve(s.size());
-      for (size_t i = total_cps; i > 0; --i) {
-        const size_t start = offsets[i - 1];
-        const size_t len = offsets[i] - start;
-        res.append(s, start, len);
+      size_t end = s.size();
+      for (size_t i = s.size(); i > 0; --i) {
+        if ((static_cast<unsigned char>(s[i - 1]) & 0xC0U) != 0x80U) {
+          const size_t start = i - 1;
+          res.append(s.data() + start, end - start);
+          end = start;
+        }
       }
       return Value(std::move(res));
     }
@@ -5367,26 +6144,48 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull() || values[2].IsNull()) {
         return Value();
       }
-      const std::string s = raw_str(values[0]);
-      const std::string src = raw_str(values[1]);
-      const std::string dst = raw_str(values[2]);
-      const auto s_offsets = utf8_offsets(s);
-      const auto src_offsets = utf8_offsets(src);
-      const auto dst_offsets = utf8_offsets(dst);
-      const size_t s_len = s_offsets.size() - 1;
-      const size_t src_len = src_offsets.size() - 1;
-      const size_t dst_len = dst_offsets.size() - 1;
+      std::string s_storage;
+      std::string src_storage;
+      std::string dst_storage;
+      const std::string_view s = raw_view(values[0], s_storage);
+      const std::string_view src = raw_view(values[1], src_storage);
+      const std::string_view dst = raw_view(values[2], dst_storage);
 
-      std::unordered_map<std::string_view, std::string_view> mapping;
-      mapping.reserve(src_len);
-      for (size_t i = 0; i < src_len; ++i) {
-        const std::string_view source_char(src.data() + src_offsets[i],
-                                           src_offsets[i + 1] - src_offsets[i]);
-        const std::string_view dst_char =
-            i < dst_len ? std::string_view(dst.data() + dst_offsets[i],
-                                           dst_offsets[i + 1] - dst_offsets[i])
-                        : std::string_view{};
-        if (!mapping.emplace(source_char, dst_char).second) {
+      // Avoid heap allocations for the common small-mapping case; spill into an
+      // unordered_map only when `src` exceeds inline capacity.
+      constexpr size_t kInlineMapCap = 16;
+      std::array<std::pair<std::string_view, std::string_view>, kInlineMapCap>
+          inline_map;
+      size_t inline_count = 0;
+      std::unordered_map<std::string_view, std::string_view> overflow_map;
+      bool use_overflow = false;
+      size_t src_pos = 0;
+      size_t dst_pos = 0;
+      while (true) {
+        const std::string_view source_char = NextUtf8Span(src, &src_pos);
+        if (source_char.empty()) {
+          break;
+        }
+        const std::string_view dst_char = NextUtf8Span(dst, &dst_pos);
+        if (!use_overflow) {
+          for (size_t i = 0; i < inline_count; ++i) {
+            if (inline_map[i].first == source_char) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "TRANSLATE source contains duplicate characters");
+            }
+          }
+          if (inline_count < kInlineMapCap) {
+            inline_map[inline_count++] = {source_char, dst_char};
+            continue;
+          }
+          overflow_map.reserve(kInlineMapCap * 2);
+          for (size_t i = 0; i < inline_count; ++i) {
+            overflow_map.emplace(inline_map[i].first, inline_map[i].second);
+          }
+          use_overflow = true;
+        }
+        if (!overflow_map.emplace(source_char, dst_char).second) {
           return StatusError(StatusCode::kInvalidArgument,
                              "TRANSLATE source contains duplicate characters");
         }
@@ -5394,10 +6193,26 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
 
       std::string res;
       res.reserve(s.size());
-      for (size_t i = 0; i < s_len; ++i) {
-        const std::string_view ch(s.data() + s_offsets[i],
-                                  s_offsets[i + 1] - s_offsets[i]);
-        if (const auto it = mapping.find(ch); it != mapping.end()) {
+      size_t s_pos = 0;
+      while (true) {
+        const std::string_view ch = NextUtf8Span(s, &s_pos);
+        if (ch.empty()) {
+          break;
+        }
+        if (!use_overflow) {
+          bool replaced = false;
+          for (size_t i = 0; i < inline_count; ++i) {
+            if (inline_map[i].first == ch) {
+              res.append(inline_map[i].second);
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced) {
+            res.append(ch);
+          }
+        } else if (const auto it = overflow_map.find(ch);
+                   it != overflow_map.end()) {
           res.append(it->second);
         } else {
           res.append(ch);
@@ -7153,6 +7968,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull()) {
         return Value();
       }
+      // Only DATE or bare YYYY-MM-DD (10 chars) bypasses TIMESTAMP parsing;
+      // timestamps with time/zone can shift the UTC day under a timezone.
+      if (fn_id == ScalarFunctionId::kUnixDate) {
+        if (values[0].type == ValueType::kDate) {
+          return Value(values[0].DateDays());
+        }
+        if (values[0].type == ValueType::kVarChar) {
+          const std::string_view sv = values[0].value.varchar_value;
+          if (sv.size() == 10 && sv[4] == '-' && sv[7] == '-') {
+            ASSIGN_OR_RETURN(int64_t, days, TryParseDateDays(sv));
+            return Value(days);
+          }
+        }
+      }
       const std::optional<platform::Int128> nanos =
           ParseTimestampTextNanos(raw_str(values[0]));
       if (!nanos.has_value()) {
@@ -8388,19 +9217,2070 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "unsupported EXTRACT field: " + field);
       }
     }
+    case ScalarFunctionId::kDateFromUnixDate: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE_FROM_UNIX_DATE requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      int64_t days = 0;
+      if (values[0].type == ValueType::kDate) {
+        days = values[0].DateDays();
+      } else if (values[0].type == ValueType::kInt64) {
+        days = values[0].value.int_value;
+      } else if (values[0].type == ValueType::kVarChar) {
+        ASSIGN_OR_RETURN(int64_t, parsed,
+                         TryParseDateDays(values[0].value.varchar_value));
+        days = parsed;
+      } else {
+        return StatusError(StatusCode::kInvalidArgument, "requires DATE");
+      }
+      if (days < -11000000 || days > 11000000) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE_FROM_UNIX_DATE: day count out of range");
+      }
+      return Value::DateFromDays(days);
+    }
+    case ScalarFunctionId::kCurrentTime: {
+      if (values.size() > 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "CURRENT_TIME takes at most 1 argument");
+      }
+      if (values.size() == 1 && values[0].IsNull()) {
+        return Value();
+      }
+      const time_t utc_now = time(nullptr);
+      struct tm utc_tm = {};
+      platform::GmTime(static_cast<int64_t>(utc_now), &utc_tm);
+      const CivilTime utc_ct{.year = utc_tm.tm_year + 1900,
+                             .month = utc_tm.tm_mon + 1,
+                             .day = utc_tm.tm_mday,
+                             .hour = utc_tm.tm_hour,
+                             .minute = utc_tm.tm_min,
+                             .second = utc_tm.tm_sec,
+                             .subsecond_nanos = 0};
+      int tz_offset_sec = 0;
+      if (values.size() == 1 && !values[0].IsNull()) {
+        ASSIGN_OR_RETURN(int, parsed_offset,
+                         (ParseTimeZoneOffset(raw_str(values[0]), &utc_ct,
+                                              /*at_utc=*/true)));
+        tz_offset_sec = parsed_offset;
+      } else {
+        ASSIGN_OR_RETURN(int, parsed_offset,
+                         (ParseTimeZoneOffset(GetDefaultTimeZone(), &utc_ct,
+                                              /*at_utc=*/true)));
+        tz_offset_sec = parsed_offset;
+      }
+      time_t now = utc_now + tz_offset_sec;
+      struct tm t = {};
+      platform::GmTime(static_cast<int64_t>(now), &t);
+      std::array<char, 32> buf{};
+      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", t.tm_hour,
+                     t.tm_min, t.tm_sec);
+      return Value(std::string(buf.data()));
+    }
+    case ScalarFunctionId::kDate: {
+      if (values.empty() || values.size() > 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE takes 1 or 2 arguments");
+      }
+      if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
+        return Value();
+      }
+      if (values[0].type == ValueType::kDate && values.size() == 1) {
+        return values[0];
+      }
+      std::string s = raw_str(values[0]);
+      if (s.size() >= 10 && s[4] == '-' && s[7] == '-') {
+        if (s.size() > 10 || values.size() == 2) {
+          int Y = 0, M = 0, D = 0, h = 0, m = 0;
+          double sec = 0;
+          const int fields =
+              s.size() > 10
+                  ? sscanf(  // NOLINT(cert-err34-c) - conversion count is
+                             // checked.
+                        s.c_str(), "%d-%d-%d %d:%d:%lf", &Y, &M, &D, &h, &m,
+                        &sec)
+                  : sscanf(  // NOLINT(cert-err34-c) - conversion count is
+                             // checked.
+                        s.c_str(), "%d-%d-%d", &Y, &M, &D);
+          if (fields >= (s.size() > 10 ? 5 : 3)) {
+            const CivilTime ct_parsed{.year = Y,
+                                      .month = M,
+                                      .day = D,
+                                      .hour = h,
+                                      .minute = m,
+                                      .second = static_cast<int>(sec)};
+            const std::string_view zone = ExplicitZoneSuffix(s);
+            const bool has_tz = !zone.empty();
+            int tz_offset_sec = 0;
+            if (has_tz) {
+              ASSIGN_OR_RETURN(int, parsed_tz,
+                               (ParseTimeZoneOffset(zone, &ct_parsed)));
+              tz_offset_sec = parsed_tz;
+            }
+            if (values.size() == 2) {
+              std::string tz2 = raw_str(values[1]);
+              ASSIGN_OR_RETURN(int, tz2_sec,
+                               (ParseTimeZoneOffset(tz2, &ct_parsed)));
+              struct tm t = {};
+              t.tm_year = Y - 1900;
+              t.tm_mon = M - 1;
+              t.tm_mday = D;
+              t.tm_hour = h;
+              t.tm_min = m;
+              t.tm_sec = static_cast<int>(sec);
+              const int64_t epoch =
+                  platform::TimeGm(&t) - tz_offset_sec + tz2_sec;
+              struct tm target = {};
+              platform::GmTime(epoch, &target);
+              std::chrono::year_month_day ymd{
+                  std::chrono::year{target.tm_year + 1900},
+                  std::chrono::month{static_cast<unsigned>(target.tm_mon + 1)},
+                  std::chrono::day{static_cast<unsigned>(target.tm_mday)}};
+              return Value::DateFromDays(
+                  std::chrono::sys_days{ymd}.time_since_epoch().count());
+            }
+            if (has_tz) {
+              ASSIGN_OR_RETURN(
+                  int, default_tz_sec,
+                  (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct_parsed)));
+              struct tm t = {};
+              t.tm_year = Y - 1900;
+              t.tm_mon = M - 1;
+              t.tm_mday = D;
+              t.tm_hour = h;
+              t.tm_min = m;
+              t.tm_sec = static_cast<int>(sec);
+              const int64_t epoch =
+                  platform::TimeGm(&t) - tz_offset_sec + default_tz_sec;
+              struct tm target = {};
+              platform::GmTime(epoch, &target);
+              std::chrono::year_month_day ymd{
+                  std::chrono::year{target.tm_year + 1900},
+                  std::chrono::month{static_cast<unsigned>(target.tm_mon + 1)},
+                  std::chrono::day{static_cast<unsigned>(target.tm_mday)}};
+              return Value::DateFromDays(
+                  std::chrono::sys_days{ymd}.time_since_epoch().count());
+            }
+          }
+        }
+        return Value::TryDate(s.substr(0, 10));
+      }
+      return Value::TryDate(s);
+    }
+    case ScalarFunctionId::kDatetime: {
+      if (values.empty() || values.size() > 7) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATETIME takes 1 to 7 arguments");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      if (values.size() == 1) {
+        if (values[0].type == ValueType::kDate) {
+          return Value(FormatDateDays(values[0].DateDays()) + " 00:00:00");
+        }
+        ASSIGN_OR_RETURN(CivilTime, parsed, (TryValueToCivilTime(values[0])));
+        ASSIGN_OR_RETURN(
+            CivilTime, ct,
+            (ExplicitZoneTextToDefaultCivil(raw_str(values[0]), parsed)));
+        return Value(FormatCivilTime(ct));
+      }
+      if (values.size() == 2) {
+        std::string arg1_str = raw_str(values[1]);
+        if (arg1_str.find(':') != std::string::npos && arg1_str.size() <= 8 &&
+            arg1_str[0] != '+' && arg1_str[0] != '-') {
+          std::string d = raw_str(values[0]);
+          if (d.size() > 10) {
+            d = d.substr(0, 10);
+          }
+          return Value(d + " " + arg1_str);
+        }
+        ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
+        ASSIGN_OR_RETURN(int, tz_offset_sec,
+                         (ParseTimeZoneOffset(arg1_str, &ct, /*at_utc=*/true)));
+        if (tz_offset_sec != 0) {
+          platform::Int128 ns =
+              CivilTimeToNanos(ct) +
+              (static_cast<platform::Int128>(tz_offset_sec) * 1000000000);
+          ct = NanosToCivilTime(ns);
+        }
+        return Value(FormatCivilTime(ct));
+      }
+      if (values.size() == 3) {
+        std::string components = raw_str(values[0]);
+        components.resize(std::min<size_t>(components.size(), 10));
+        components.push_back(' ');
+        components.append(raw_str(values[1]));
+        CivilTime ct;
+        if (!ParseCivilTime(components, &ct)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "invalid DATETIME components: " + components);
+        }
+        return Value(FormatCivilTime(ct));
+      }
+      if (values.size() >= 6) {
+        const auto int_arg = [&](const Value& argument) -> StatusOr<int64_t> {
+          if (argument.type == ValueType::kInt64) {
+            return argument.value.int_value;
+          }
+          return ParseI64Strict(raw_str(argument));
+        };
+        ASSIGN_OR_RETURN(int64_t, year_val, int_arg(values[0]));
+        ASSIGN_OR_RETURN(int64_t, month_val, int_arg(values[1]));
+        ASSIGN_OR_RETURN(int64_t, day_val, int_arg(values[2]));
+        ASSIGN_OR_RETURN(int64_t, hour_val, int_arg(values[3]));
+        ASSIGN_OR_RETURN(int64_t, minute_val, int_arg(values[4]));
+        ASSIGN_OR_RETURN(int64_t, second_val, int_arg(values[5]));
+        if (year_val < 1 || year_val > 9999 || month_val < 1 ||
+            month_val > 12 || day_val < 1 || day_val > 31 || hour_val < 0 ||
+            hour_val > 23 || minute_val < 0 || minute_val > 59 ||
+            second_val < 0 || second_val > 59) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "DATETIME field out of range");
+        }
+        CivilTime ct;
+        ct.year = static_cast<int>(year_val);
+        ct.month = static_cast<int>(month_val);
+        ct.day = static_cast<int>(day_val);
+        ct.hour = static_cast<int>(hour_val);
+        ct.minute = static_cast<int>(minute_val);
+        ct.second = static_cast<int>(second_val);
+        if (values.size() == 7) {
+          if (values[6].type == ValueType::kInt64) {
+            ct.subsecond_nanos = values[6].value.int_value;
+          } else {
+            ASSIGN_OR_RETURN(int64_t, sub, ParseI64Strict(raw_str(values[6])));
+            ct.subsecond_nanos = sub;
+          }
+          if (ct.subsecond_nanos < 0 || ct.subsecond_nanos >= 1000000000LL) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "DATETIME subsecond field out of range");
+          }
+        }
+        std::string formatted = FormatCivilTime(ct);
+        CivilTime validated;
+        if (!ParseCivilTime(formatted, &validated)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "invalid DATETIME: " + formatted);
+        }
+        return Value(std::move(formatted));
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "DATETIME takes 1, 2, 3, 6, or 7 arguments");
+    }
+    case ScalarFunctionId::kTimestamp: {
+      if (values.empty() || values.size() > 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIMESTAMP takes 1 or 2 arguments");
+      }
+      if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
+        return Value();
+      }
+      CivilTime ct;
+      CivilTime utc_ct;
+      if (values[0].type == ValueType::kDate) {
+        ASSIGN_OR_RETURN(CivilTime, date_ct, (TryValueToCivilTime(values[0])));
+        ct = date_ct;
+        const std::string tz_str =
+            (values.size() == 2) ? raw_str(values[1]) : GetDefaultTimeZone();
+        ASSIGN_OR_RETURN(int, offset, (ParseTimeZoneOffset(tz_str, &ct)));
+        utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{offset});
+      } else if (values[0].type == ValueType::kVarChar) {
+        std::string_view zone;
+        if (!ParseStrictCivilTimeWithZone(values[0].value.varchar_value, &ct,
+                                          &zone, /*allow_time_only=*/true)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "invalid TIMESTAMP string: " +
+                                 std::string(values[0].value.varchar_value));
+        }
+        if (!zone.empty()) {
+          ASSIGN_OR_RETURN(int, input_offset, (ParseTimeZoneOffset(zone, &ct)));
+          utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{input_offset});
+          if (values.size() == 2) {
+            ASSIGN_OR_RETURN(int, unused_offset,
+                             (ParseTimeZoneOffset(raw_str(values[1]), &ct)));
+            (void)unused_offset;
+          }
+        } else {
+          const std::string tz_str =
+              (values.size() == 2) ? raw_str(values[1]) : GetDefaultTimeZone();
+          ASSIGN_OR_RETURN(int, offset, (ParseTimeZoneOffset(tz_str, &ct)));
+          utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{offset});
+        }
+      } else {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "requires DATE, DATETIME or TIMESTAMP");
+      }
+      if (utc_ct.year < 1 || utc_ct.year > 9999) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIMESTAMP result is outside the valid year range");
+      }
+      return Value(FormatCivilTime(utc_ct) + "+00");
+    }
+    case ScalarFunctionId::kTime: {
+      if (values.empty() || values.size() > 4) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIME takes 1 to 4 arguments");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      if (values.size() == 1) {
+        std::string s = raw_str(values[0]);
+        CivilTime ct;
+        if (ParseCivilTime(s, &ct)) {
+          ASSIGN_OR_RETURN(CivilTime, utc_ct,
+                           (ExplicitZoneTextToUtcCivil(s, ct)));
+          ASSIGN_OR_RETURN(CivilTime, local_ct,
+                           (ExplicitZoneTextToDefaultCivil(s, utc_ct)));
+          return Value(FormatCivilTimeOfDay(local_ct));
+        }
+        size_t space = s.find(' ');
+        if (space == std::string::npos) {
+          space = s.find('T');
+        }
+        if (space != std::string::npos) {
+          s.erase(0, space + 1);
+        }
+        const size_t tz_pos = s.find_first_of("+-Zz");
+        if (tz_pos != std::string::npos) {
+          s.resize(tz_pos);
+        }
+        return Value(std::move(s));
+      }
+      if (values.size() == 2) {
+        ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
+        std::string tz_str = raw_str(values[1]);
+        ASSIGN_OR_RETURN(int, tz_offset_sec,
+                         (ParseTimeZoneOffset(tz_str, &ct, /*at_utc=*/true)));
+        if (tz_offset_sec != 0) {
+          platform::Int128 ns =
+              CivilTimeToNanos(ct) +
+              (static_cast<platform::Int128>(tz_offset_sec) * 1000000000);
+          ct = NanosToCivilTime(ns);
+        }
+        return Value(FormatCivilTimeOfDay(ct));
+      }
+      const auto int_arg = [&](const Value& argument) -> StatusOr<int64_t> {
+        if (argument.type == ValueType::kInt64) {
+          return argument.value.int_value;
+        }
+        return ParseI64Strict(raw_str(argument));
+      };
+      ASSIGN_OR_RETURN(int64_t, hour_val, int_arg(values[0]));
+      ASSIGN_OR_RETURN(int64_t, minute_val, int_arg(values[1]));
+      ASSIGN_OR_RETURN(int64_t, second_val, int_arg(values[2]));
+      if (hour_val < 0 || hour_val > 23 || minute_val < 0 || minute_val > 59 ||
+          second_val < 0 || second_val > 59) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIME field out of range");
+      }
+      const int h = static_cast<int>(hour_val);
+      const int m = static_cast<int>(minute_val);
+      const int s = static_cast<int>(second_val);
+      std::array<char, 64> buf{};
+      if (values.size() == 4) {
+        int64_t sub_val = 0;
+        if (values[3].type == ValueType::kInt64) {
+          sub_val = values[3].value.int_value;
+        } else {
+          ASSIGN_OR_RETURN(int64_t, parsed_sub,
+                           ParseI64Strict(raw_str(values[3])));
+          sub_val = parsed_sub;
+        }
+        if (sub_val < 0 || sub_val >= 1000000000LL) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TIME subsecond field out of range");
+        }
+        const int sub = static_cast<int>(sub_val);
+        (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09d", h, m, s,
+                       sub);
+      } else {
+        (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", h, m, s);
+      }
+      return Value(std::string(buf.data()));
+    }
+    case ScalarFunctionId::kInternalQuantified: {
+      if (values.size() != 4) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "quantified comparison requires 4 arguments");
+      }
+      const Value& lhs = values[0];
+      Value arr = values[1];
+      const std::string op = raw_str(values[2]);
+      const std::string mode = raw_str(values[3]);
+      if (arr.IsNull()) {
+        if (mode == "ANY" || mode == "SOME") {
+          return Value(int64_t{0});
+        }
+        return Value(int64_t{1});
+      }
+      if (!arr.IsArray()) {
+        const std::string element_type(ElementSqlTypeName(arr.type));
+        arr = Value::Array({std::move(arr)},
+                           element_type.empty() ? "INT64" : element_type);
+      }
+      struct OpEntry {
+        const char* text;
+        BinaryOperation op;
+      };
+      static constexpr std::array<OpEntry, 7> kOps = {{
+          {.text = "=", .op = BinaryOperation::kEquals},
+          {.text = "!=", .op = BinaryOperation::kNotEquals},
+          {.text = "<>", .op = BinaryOperation::kNotEquals},
+          {.text = "<", .op = BinaryOperation::kLessThan},
+          {.text = "<=", .op = BinaryOperation::kLessThanEquals},
+          {.text = ">", .op = BinaryOperation::kGreaterThan},
+          {.text = ">=", .op = BinaryOperation::kGreaterThanEquals},
+      }};
+      BinaryOperation operation = BinaryOperation::kEquals;
+      bool found = false;
+      for (const auto& entry : kOps) {
+        if (op == entry.text) {
+          operation = entry.op;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "quantified comparison: unsupported operator " + op);
+      }
+      const bool is_any = mode == "ANY" || mode == "SOME";
+      bool any_ci = lhs.IsCaseInsensitive();
+      for (const Value& element : arr.ArrayElements()) {
+        any_ci = any_ci || element.IsCaseInsensitive();
+      }
+      Value test_value = lhs;
+      if (any_ci && lhs.type == ValueType::kVarChar) {
+        std::vector<Value> folded;
+        folded.reserve(arr.ArrayElements().size());
+        for (const Value& element : arr.ArrayElements()) {
+          if (element.type == ValueType::kVarChar) {
+            folded.push_back(Value(FoldCase(element.value.varchar_value))
+                                 .WithCollation(element.Collation()));
+          } else {
+            folded.push_back(element);
+          }
+        }
+        arr = Value::Array(std::move(folded), arr.ArrayElementSqlType());
+        test_value = Value(FoldCase(lhs.value.varchar_value))
+                         .WithCollation(lhs.Collation());
+      }
+      bool saw_true = false;
+      bool saw_null = false;
+      for (const Value& element : arr.ArrayElements()) {
+        if (operation == BinaryOperation::kEquals ||
+            operation == BinaryOperation::kNotEquals) {
+          ASSIGN_OR_RETURN(int, tri,
+                           ThreeValuedEqualsBuiltin(test_value, element));
+          const bool is_null = tri < 0;
+          const bool equal =
+              operation == BinaryOperation::kEquals ? tri == 1 : tri == 0;
+          if (is_null) {
+            saw_null = true;
+            continue;
+          }
+          if (equal) {
+            saw_true = true;
+            if (is_any) {
+              return Value(int64_t{1});
+            }
+          } else if (!is_any) {
+            return Value(int64_t{0});
+          }
+          continue;
+        }
+        StatusOr<Value> result =
+            TryEvaluateBinary(operation, test_value, element);
+        if (!result.HasValue()) {
+          const std::string what = ToString(result.GetStatus());
+          if (what.find("Cannot do ") != std::string::npos) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "unsupported binary operation");
+          }
+          return result.GetStatus();
+        }
+        if (result.Value().IsNull()) {
+          saw_null = true;
+          continue;
+        }
+        if (result.Value().Truthy()) {
+          saw_true = true;
+          if (is_any) {
+            return Value(int64_t{1});
+          }
+        } else if (!is_any) {
+          return Value(int64_t{0});
+        }
+      }
+      if (is_any) {
+        if (saw_true) {
+          return Value(int64_t{1});
+        }
+        return saw_null ? Value() : Value(int64_t{0});
+      }
+      if (saw_null) {
+        return Value();
+      }
+      return Value(int64_t{1});
+    }
+    case ScalarFunctionId::kArrayElementOffset:
+    case ScalarFunctionId::kArrayElementOrdinal:
+    case ScalarFunctionId::kArrayElementSafeOffset:
+    case ScalarFunctionId::kArrayElementSafeOrdinal: {
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "array element access requires 2 arguments");
+      }
+      const bool safe = fn_id == ScalarFunctionId::kArrayElementSafeOffset ||
+                        fn_id == ScalarFunctionId::kArrayElementSafeOrdinal;
+      const bool is_ordinal =
+          fn_id == ScalarFunctionId::kArrayElementOrdinal ||
+          fn_id == ScalarFunctionId::kArrayElementSafeOrdinal;
+      const Value& arr = values[0];
+      if (arr.IsNull()) {
+        return Value();
+      }
+      if (!arr.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "array element access requires an array");
+      }
+      if (values[1].IsNull()) {
+        return Value();
+      }
+      if (values[1].type != ValueType::kInt64 || values[1].IsUnsigned()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "array index requires INT64");
+      }
+      const auto& elements = arr.ArrayElements();
+      const int64_t requested_index = values[1].value.int_value;
+      int64_t index = requested_index;
+      if (is_ordinal && index > 0) {
+        --index;
+      } else if (is_ordinal) {
+        index = -1;
+      }
+      if (index < 0 || std::cmp_greater_equal(index, elements.size())) {
+        if (!safe) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Array index " + std::to_string(requested_index) +
+                                 " is out of bounds");
+        }
+        return Value();
+      }
+      return elements[static_cast<size_t>(index)];
+    }
+    case ScalarFunctionId::kDateDiff:
+    case ScalarFunctionId::kDatetimeDiff:
+    case ScalarFunctionId::kTimestampDiff: {
+      if (values.size() != 3) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires 3 arguments");
+      }
+      const Value& d1 = values[0];
+      const Value& d2 = values[1];
+      if (d1.IsNull() || d2.IsNull()) {
+        return Value();
+      }
+      const std::string unit =
+          values[2].IsNull() ? "day" : AsciiToLower(raw_str(values[2]));
+      ASSIGN_OR_RETURN(CivilTime, parsed1, (TryValueToCivilTime(d1)));
+      ASSIGN_OR_RETURN(CivilTime, parsed2, (TryValueToCivilTime(d2)));
+      ASSIGN_OR_RETURN(CivilTime, ct1,
+                       (ExplicitZoneTextToDefaultCivil(raw_str(d1), parsed1)));
+      ASSIGN_OR_RETURN(CivilTime, ct2,
+                       (ExplicitZoneTextToDefaultCivil(raw_str(d2), parsed2)));
+      if (unit == "year" || unit == "years") {
+        return Value(static_cast<int64_t>(ct1.year - ct2.year));
+      }
+      if (unit == "quarter" || unit == "quarters") {
+        return Value(
+            static_cast<int64_t>(((ct1.year - ct2.year) * 4) +
+                                 ((ct1.month - 1) / 3 - (ct2.month - 1) / 3)));
+      }
+      if (unit == "month" || unit == "months") {
+        return Value(static_cast<int64_t>(((ct1.year - ct2.year) * 12) +
+                                          (ct1.month - ct2.month)));
+      }
+      if (unit == "isoyear" || unit == "isoyears") {
+        const auto iso_year_of = [](const CivilTime& ct) {
+          std::chrono::year_month_day ymd{
+              std::chrono::year{ct.year},
+              std::chrono::month{static_cast<unsigned>(ct.month)},
+              std::chrono::day{static_cast<unsigned>(ct.day)}};
+          const std::chrono::sys_days sd{ymd};
+          const int wd =
+              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+          const std::chrono::sys_days thu = sd + std::chrono::days{4 - wd};
+          return static_cast<int>(std::chrono::year_month_day{thu}.year());
+        };
+        return Value(static_cast<int64_t>(iso_year_of(ct1) - iso_year_of(ct2)));
+      }
+      auto trunc_to_unit = [](CivilTime ct, std::string_view u) -> CivilTime {
+        if (u == "week" || u == "weeks") {
+          std::chrono::year_month_day ymd{
+              std::chrono::year{ct.year},
+              std::chrono::month{static_cast<unsigned>(ct.month)},
+              std::chrono::day{static_cast<unsigned>(ct.day)}};
+          std::chrono::sys_days sd{ymd};
+          int wd = static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+          int days_back = (wd == 7) ? 0 : wd;
+          std::chrono::sys_days week_start = sd - std::chrono::days{days_back};
+          std::chrono::year_month_day res_ymd{week_start};
+          ct.year = int(res_ymd.year());
+          ct.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
+          ct.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
+          ct.hour = 0;
+          ct.minute = 0;
+          ct.second = 0;
+          ct.subsecond_nanos = 0;
+        } else if (u == "isoweek" || u == "isoweeks" ||
+                   (u.starts_with("week(") && u.ends_with(")"))) {
+          int start_iso = 7;
+          if (u == "isoweek" || u == "isoweeks" || u == "week(monday)") {
+            start_iso = 1;
+          } else if (u == "week(tuesday)") {
+            start_iso = 2;
+          } else if (u == "week(wednesday)") {
+            start_iso = 3;
+          } else if (u == "week(thursday)") {
+            start_iso = 4;
+          } else if (u == "week(friday)") {
+            start_iso = 5;
+          } else if (u == "week(saturday)") {
+            start_iso = 6;
+          }
+          std::chrono::year_month_day ymd{
+              std::chrono::year{ct.year},
+              std::chrono::month{static_cast<unsigned>(ct.month)},
+              std::chrono::day{static_cast<unsigned>(ct.day)}};
+          const std::chrono::sys_days sd{ymd};
+          const int cur_iso =
+              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+          const int days_back = (cur_iso - start_iso + 7) % 7;
+          const std::chrono::sys_days week_start =
+              sd - std::chrono::days{days_back};
+          const std::chrono::year_month_day res_ymd{week_start};
+          ct.year = int(res_ymd.year());
+          ct.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
+          ct.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
+          ct.hour = 0;
+          ct.minute = 0;
+          ct.second = 0;
+          ct.subsecond_nanos = 0;
+        } else if (u == "day" || u == "days") {
+          ct.hour = 0;
+          ct.minute = 0;
+          ct.second = 0;
+          ct.subsecond_nanos = 0;
+        } else if (u == "hour" || u == "hours") {
+          ct.minute = 0;
+          ct.second = 0;
+          ct.subsecond_nanos = 0;
+        } else if (u == "minute" || u == "minutes") {
+          ct.second = 0;
+          ct.subsecond_nanos = 0;
+        } else if (u == "second" || u == "seconds") {
+          ct.subsecond_nanos = 0;
+        } else if (u == "millisecond" || u == "milliseconds") {
+          ct.subsecond_nanos = (ct.subsecond_nanos / 1000000LL) * 1000000LL;
+        } else if (u == "microsecond" || u == "microseconds") {
+          ct.subsecond_nanos = (ct.subsecond_nanos / 1000LL) * 1000LL;
+        }
+        return ct;
+      };
+      CivilTime t1 = trunc_to_unit(ct1, unit);
+      CivilTime t2 = trunc_to_unit(ct2, unit);
+      platform::Int128 diff_ns = CivilTimeToNanos(t1) - CivilTimeToNanos(t2);
+      if (unit == "week" || unit == "weeks" || unit == "isoweek" ||
+          unit == "isoweeks" ||
+          (unit.starts_with("week(") && unit.ends_with(")"))) {
+        return Value(
+            static_cast<int64_t>(diff_ns / (static_cast<platform::Int128>(7) *
+                                            86400LL * 1000000000LL)));
+      }
+      if (unit == "day" || unit == "days") {
+        return Value(static_cast<int64_t>(
+            diff_ns / (static_cast<platform::Int128>(86400) * 1000000000LL)));
+      }
+      if (unit == "hour" || unit == "hours") {
+        return Value(static_cast<int64_t>(
+            diff_ns / (static_cast<platform::Int128>(3600) * 1000000000LL)));
+      }
+      if (unit == "minute" || unit == "minutes") {
+        return Value(static_cast<int64_t>(
+            diff_ns / (static_cast<platform::Int128>(60) * 1000000000LL)));
+      }
+      if (unit == "second" || unit == "seconds") {
+        return Value(static_cast<int64_t>(diff_ns / 1000000000LL));
+      }
+      if (unit == "millisecond" || unit == "milliseconds") {
+        return Value(static_cast<int64_t>(diff_ns / 1000000LL));
+      }
+      if (unit == "microsecond" || unit == "microseconds") {
+        return Value(static_cast<int64_t>(diff_ns / 1000LL));
+      }
+      if (unit == "nanosecond" || unit == "nanoseconds") {
+        if (diff_ns < std::numeric_limits<int64_t>::min() ||
+            diff_ns > std::numeric_limits<int64_t>::max()) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "nanosecond diff out of int64 range");
+        }
+        return Value(static_cast<int64_t>(diff_ns));
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported unit in " + name + ": " + unit);
+    }
+    case ScalarFunctionId::kDateTrunc:
+    case ScalarFunctionId::kDatetimeTrunc:
+    case ScalarFunctionId::kTimestampTrunc: {
+      if (values.size() < 2 || values.size() > 3) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires 2 or 3 arguments");
+      }
+      const Value& d = values[0];
+      if (d.IsNull()) {
+        return Value();
+      }
+      std::string unit = "day";
+      if (!values[1].IsNull()) {
+        unit = AsciiToLower(raw_str(values[1]));
+      }
+      const bool has_explicit_tz = !ExplicitZoneSuffix(raw_str(d)).empty();
+      const bool is_timestamp =
+          (fn_id == ScalarFunctionId::kTimestampTrunc || has_explicit_tz);
+      std::string trunc_tz = GetDefaultTimeZone();
+      if (values.size() == 3) {
+        if (values[2].IsNull()) {
+          return Value();
+        }
+        trunc_tz = raw_str(values[2]);
+      }
+      auto apply_trunc = [&](CivilTime& target) -> Status {
+        if (unit == "year" || unit == "years") {
+          target.month = 1;
+          target.day = 1;
+          target.hour = 0;
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "isoyear") {
+          std::chrono::year_month_day ymd{
+              std::chrono::year{target.year},
+              std::chrono::month{static_cast<unsigned>(target.month)},
+              std::chrono::day{static_cast<unsigned>(target.day)}};
+          std::chrono::sys_days sd{ymd};
+          const int wd =
+              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+          const std::chrono::sys_days thu = sd + std::chrono::days{4 - wd};
+          const std::chrono::year_month_day thu_ymd{thu};
+          const std::chrono::year_month_day jan4{
+              thu_ymd.year(), std::chrono::month{1}, std::chrono::day{4}};
+          const std::chrono::sys_days jan4_sd{jan4};
+          const int jan4_wd =
+              static_cast<int>(std::chrono::weekday{jan4_sd}.iso_encoding());
+          const std::chrono::sys_days iso_year_start =
+              jan4_sd - std::chrono::days{jan4_wd - 1};
+          const std::chrono::year_month_day res_ymd{iso_year_start};
+          target.year = int(res_ymd.year());
+          target.month =
+              static_cast<int>(static_cast<unsigned>(res_ymd.month()));
+          target.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
+          target.hour = 0;
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "quarter" || unit == "quarters") {
+          target.month = (((target.month - 1) / 3) * 3) + 1;
+          target.day = 1;
+          target.hour = 0;
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "month" || unit == "months") {
+          target.day = 1;
+          target.hour = 0;
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        int week_start_iso = 0;
+        if (unit == "week" || unit == "weeks" || unit == "week(sunday)") {
+          week_start_iso = 7;
+        } else if (unit == "isoweek" || unit == "week(monday)") {
+          week_start_iso = 1;
+        } else if (unit == "week(tuesday)") {
+          week_start_iso = 2;
+        } else if (unit == "week(wednesday)") {
+          week_start_iso = 3;
+        } else if (unit == "week(thursday)") {
+          week_start_iso = 4;
+        } else if (unit == "week(friday)") {
+          week_start_iso = 5;
+        } else if (unit == "week(saturday)") {
+          week_start_iso = 6;
+        }
+        if (week_start_iso > 0) {
+          std::chrono::year_month_day ymd{
+              std::chrono::year{target.year},
+              std::chrono::month{static_cast<unsigned>(target.month)},
+              std::chrono::day{static_cast<unsigned>(target.day)}};
+          std::chrono::sys_days sd{ymd};
+          const int wd =
+              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+          const int days_back = (wd - week_start_iso + 7) % 7;
+          const std::chrono::sys_days week_start =
+              sd - std::chrono::days{days_back};
+          const std::chrono::year_month_day res_ymd{week_start};
+          target.year = int(res_ymd.year());
+          target.month =
+              static_cast<int>(static_cast<unsigned>(res_ymd.month()));
+          target.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
+          target.hour = 0;
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "day" || unit == "days") {
+          target.hour = 0;
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "hour" || unit == "hours") {
+          target.minute = 0;
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "minute" || unit == "minutes") {
+          target.second = 0;
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "second" || unit == "seconds") {
+          target.subsecond_nanos = 0;
+          return Status::kSuccess;
+        }
+        if (unit == "millisecond" || unit == "milliseconds") {
+          target.subsecond_nanos =
+              (target.subsecond_nanos / 1000000LL) * 1000000LL;
+          return Status::kSuccess;
+        }
+        if (unit == "microsecond" || unit == "microseconds") {
+          target.subsecond_nanos = (target.subsecond_nanos / 1000LL) * 1000LL;
+          return Status::kSuccess;
+        }
+        if (unit == "nanosecond" || unit == "nanoseconds") {
+          return Status::kSuccess;
+        }
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported unit in " + name + ": " + unit);
+      };
+      ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(d)));
+      if (is_timestamp) {
+        CivilTime utc_ct = ct;
+        if (!has_explicit_tz) {
+          ASSIGN_OR_RETURN(int, parse_tz_sec,
+                           (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
+          if (parse_tz_sec != 0) {
+            utc_ct = NanosToCivilTime(
+                CivilTimeToNanos(ct) -
+                (static_cast<platform::Int128>(parse_tz_sec) * 1000000000));
+          }
+        }
+        ASSIGN_OR_RETURN(
+            int, trunc_tz_sec,
+            (ParseTimeZoneOffset(trunc_tz, &utc_ct, /*at_utc=*/true)));
+        CivilTime trunc_local_ct = utc_ct;
+        if (trunc_tz_sec != 0) {
+          trunc_local_ct = NanosToCivilTime(
+              CivilTimeToNanos(utc_ct) +
+              (static_cast<platform::Int128>(trunc_tz_sec) * 1000000000));
+        }
+        RETURN_IF_FAIL(apply_trunc(trunc_local_ct));
+        ASSIGN_OR_RETURN(int, new_trunc_tz_sec,
+                         (ParseTimeZoneOffset(trunc_tz, &trunc_local_ct)));
+        CivilTime res_utc_ct = trunc_local_ct;
+        if (new_trunc_tz_sec != 0) {
+          const platform::Int128 res_utc_ns =
+              CivilTimeToNanos(trunc_local_ct) -
+              (static_cast<platform::Int128>(new_trunc_tz_sec) * 1000000000);
+          res_utc_ct = NanosToCivilTime(res_utc_ns);
+        }
+        return Value(FormatCivilTime(res_utc_ct) + "+00");
+      }
+      RETURN_IF_FAIL(apply_trunc(ct));
+      if (d.type == ValueType::kDate && fn_id == ScalarFunctionId::kDateTrunc) {
+        std::chrono::year_month_day ymd{
+            std::chrono::year{ct.year},
+            std::chrono::month{static_cast<unsigned>(ct.month)},
+            std::chrono::day{static_cast<unsigned>(ct.day)}};
+        return Value::DateFromDays(
+            std::chrono::sys_days{ymd}.time_since_epoch().count());
+      }
+      return Value(FormatCivilTime(ct));
+    }
+    case ScalarFunctionId::kParseDate: {
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "PARSE_DATE requires 2 arguments");
+      }
+      if (values[0].IsNull() || values[1].IsNull()) {
+        return Value();
+      }
+      std::string fmt = raw_str(values[0]);
+      std::string val = raw_str(values[1]);
+      for (char c : val) {
+        if (c == '\r' || c == '\n' || c == '\0') {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "invalid character in PARSE_DATE: " + val);
+        }
+      }
+      if (fmt.find(' ') == std::string::npos &&
+          val.find(' ') != std::string::npos) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unexpected whitespace in PARSE_DATE: " + val);
+      }
+      for (size_t i = 0; i + 1 < fmt.size(); ++i) {
+        if (fmt[i] != '%') {
+          continue;
+        }
+        char spec = fmt[++i];
+        if (spec == '%') {
+          continue;
+        }
+        if ((spec == 'E' || spec == 'O') && i + 1 < fmt.size()) {
+          ++i;
+          while (i + 1 < fmt.size() &&
+                 (fmt[i] == '*' || (fmt[i] >= '0' && fmt[i] <= '9'))) {
+            ++i;
+          }
+          spec = fmt[i];
+        }
+        if (spec == 'C' || spec == 'g') {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "incomplete date format in PARSE_DATE");
+        }
+        if (spec == 'H' || spec == 'I' || spec == 'k' || spec == 'l' ||
+            spec == 'M' || spec == 'S' || spec == 'p' || spec == 'P' ||
+            spec == 'R' || spec == 'T' || spec == 'r' || spec == 'X' ||
+            spec == 's' || spec == 'z' || spec == 'Z' || spec == 'c' ||
+            spec == 'f') {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "time format element not allowed in PARSE_DATE");
+        }
+      }
+      if (fmt == "%W%y") {
+        if (val.size() < 3 || val.size() > 4 ||
+            !std::ranges::all_of(val,
+                                 [](char c) { return c >= '0' && c <= '9'; })) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Failed to parse input string " +
+                                 Value(std::move(val)).AsString());
+        }
+        const int w = (10 * (val[0] - '0')) + (val[1] - '0');
+        const int y = val.size() == 3 ? val[2] - '0'
+                                      : (10 * (val[2] - '0')) + (val[3] - '0');
+        if (w > 53) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "week out of range in PARSE_DATE: " + val);
+        }
+        int full_year = y < 69 ? 2000 + y : 1900 + y;
+        std::chrono::year_month_day jan1{std::chrono::year{full_year},
+                                         std::chrono::month{1},
+                                         std::chrono::day{1}};
+        std::chrono::sys_days jan1_days{jan1};
+        std::chrono::weekday wd{jan1_days};
+        int jan1_wd = static_cast<int>(wd.iso_encoding());
+        int days_to_first_monday = (jan1_wd == 1) ? 0 : (8 - jan1_wd);
+        std::chrono::sys_days target_days =
+            jan1_days + std::chrono::days{days_to_first_monday + ((w - 1) * 7)};
+        return Value::DateFromDays(target_days.time_since_epoch().count());
+      }
+      struct tm tm = {};
+      tm.tm_year = 70;
+      tm.tm_mday = 1;
+      const char* res =
+          ParseTimeWithUtcEpoch(val.c_str(), fmt.c_str(), &tm, nullptr);
+      if (res == nullptr || *res != '\0') {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "failed to parse date: " + val);
+      }
+      std::array<char, 32> buf{};
+      (void)snprintf(buf.data(), buf.size(), "%04d-%02d-%02d",
+                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+      return Value::TryDate(std::string(buf.data()));
+    }
+    case ScalarFunctionId::kLastDay:
+    case ScalarFunctionId::kAddMonths:
+    case ScalarFunctionId::kNextDay:
+    case ScalarFunctionId::kMonthsBetween: {
+      auto parse_date_val = [](const Value& val) -> StatusOr<int64_t> {
+        if (val.type == ValueType::kDate) {
+          return val.DateDays();
+        }
+        if (val.type == ValueType::kInt64) {
+          return val.value.int_value;
+        }
+        if (val.type == ValueType::kVarChar) {
+          std::string_view s = val.value.varchar_value;
+          if (s.size() == 10 && s[4] == '-' && s[7] == '-') {
+            return TryParseDateDays(s.substr(0, 10));
+          }
+          return TryParseDateDays(s);
+        }
+        return StatusError(StatusCode::kInvalidArgument, "requires DATE");
+      };
+      if (fn_id == ScalarFunctionId::kLastDay) {
+        if (values.empty() || values.size() > 2) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "LAST_DAY takes 1 or 2 arguments");
+        }
+        if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
+          return Value();
+        }
+        ASSIGN_OR_RETURN(int64_t, days, (parse_date_val(values[0])));
+        std::string part = "month";
+        if (values.size() == 2) {
+          part = AsciiToLower(raw_str(values[1]));
+        }
+        using std::chrono::day;
+        using std::chrono::month;
+        using std::chrono::month_day_last;
+        using std::chrono::sys_days;
+        using std::chrono::year;
+        using std::chrono::year_month_day;
+        using std::chrono::year_month_day_last;
+        year_month_day ymd{sys_days{std::chrono::days{days}}};
+        int y = int(ymd.year());
+        unsigned m = unsigned(ymd.month());
+        if (part == "year" || part == "years") {
+          year_month_day last_ymd{year{y}, month{12}, day{31}};
+          return Value::DateFromDays(
+              sys_days{last_ymd}.time_since_epoch().count());
+        }
+        if (part == "month" || part == "months") {
+          year_month_day last_ymd{
+              year_month_day_last{year{y}, month_day_last{month{m}}}};
+          return Value::DateFromDays(
+              sys_days{last_ymd}.time_since_epoch().count());
+        }
+        if (part == "quarter" || part == "quarters") {
+          unsigned q_last_month = ((m - 1) / 3 + 1) * 3;
+          year_month_day last_ymd{year_month_day_last{
+              year{y}, month_day_last{month{q_last_month}}}};
+          return Value::DateFromDays(
+              sys_days{last_ymd}.time_since_epoch().count());
+        }
+        if (part == "week" || part == "weeks" || part == "isoweek" ||
+            part.starts_with("week(")) {
+          int last_day_iso = -1;
+          if (part == "week" || part == "weeks" || part == "week(sunday)") {
+            last_day_iso = 6;
+          } else if (part == "week(monday)" || part == "isoweek") {
+            last_day_iso = 7;
+          } else if (part == "week(tuesday)") {
+            last_day_iso = 1;
+          } else if (part == "week(wednesday)") {
+            last_day_iso = 2;
+          } else if (part == "week(thursday)") {
+            last_day_iso = 3;
+          } else if (part == "week(friday)") {
+            last_day_iso = 4;
+          } else if (part == "week(saturday)") {
+            last_day_iso = 5;
+          }
+          if (last_day_iso >= 0) {
+            std::chrono::sys_days cur_days{std::chrono::days{days}};
+            int cur_iso =
+                static_cast<int>(std::chrono::weekday{cur_days}.iso_encoding());
+            int add_days = (last_day_iso >= cur_iso)
+                               ? (last_day_iso - cur_iso)
+                               : (7 + last_day_iso - cur_iso);
+            return Value::DateFromDays(days + add_days);
+          }
+        }
+        if (part == "isoyear") {
+          year_month_day dec31{year{y}, month{12}, day{31}};
+          sys_days dec31_days{dec31};
+          int iso_wd =
+              static_cast<int>(std::chrono::weekday{dec31_days}.iso_encoding());
+          int days_to_sun =
+              (iso_wd == 7) ? 0 : ((iso_wd >= 4) ? (7 - iso_wd) : -(iso_wd));
+          return Value::DateFromDays(
+              (dec31_days + std::chrono::days{days_to_sun})
+                  .time_since_epoch()
+                  .count());
+        }
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported LAST_DAY date_part " + part);
+      }
+      if (fn_id == ScalarFunctionId::kAddMonths) {
+        if (values.size() != 2) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "ADD_MONTHS requires 2 arguments");
+        }
+        if (values[0].IsNull() || values[1].IsNull()) {
+          return Value();
+        }
+        ASSIGN_OR_RETURN(int64_t, days, (parse_date_val(values[0])));
+        int64_t n = 0;
+        if (values[1].type == ValueType::kInt64) {
+          n = values[1].value.int_value;
+        } else {
+          ASSIGN_OR_RETURN(int64_t, parsed_n,
+                           ParseI64Strict(raw_str(values[1])));
+          n = parsed_n;
+        }
+        using std::chrono::day;
+        using std::chrono::month;
+        using std::chrono::month_day_last;
+        using std::chrono::sys_days;
+        using std::chrono::year;
+        using std::chrono::year_month_day;
+        using std::chrono::year_month_day_last;
+        year_month_day ymd{sys_days{std::chrono::days{days}}};
+        year_month_day_last last_of_orig_month{ymd.year(),
+                                               month_day_last{ymd.month()}};
+        bool is_last_day_of_month = (ymd.day() == last_of_orig_month.day());
+        const auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+          const int64_t q = a / b;
+          return ((a % b) != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+        };
+        int64_t total_m = (static_cast<int64_t>(int(ymd.year())) * 12) +
+                          unsigned(ymd.month()) - 1 + n;
+        const int64_t target_y_64 = floor_div(total_m, 12);
+        if (target_y_64 < 1 || target_y_64 > 9999) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "DATE value out of range");
+        }
+        const int target_y = static_cast<int>(target_y_64);
+        int target_m = static_cast<int>(
+            total_m - (static_cast<int64_t>(target_y) * 12) + 1);
+        year_month_day_last last_of_target{
+            year{target_y},
+            month_day_last{month{static_cast<unsigned>(target_m)}}};
+        unsigned target_day = unsigned(ymd.day());
+        if (is_last_day_of_month ||
+            target_day > unsigned(last_of_target.day())) {
+          target_day = unsigned(last_of_target.day());
+        }
+        year_month_day target_ymd{year{target_y},
+                                  month{static_cast<unsigned>(target_m)},
+                                  day{target_day}};
+        int64_t res_days = sys_days{target_ymd}.time_since_epoch().count();
+        if (res_days < -719162 || res_days > 2932896) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "DATE value out of range");
+        }
+        if (values[0].type == ValueType::kDate) {
+          return Value::DateFromDays(res_days);
+        }
+        std::string s0 = raw_str(values[0]);
+        if (s0.size() > 10) {
+          return Value(FormatDateDays(res_days) + s0.substr(10));
+        }
+        return Value::DateFromDays(res_days);
+      }
+      if (fn_id == ScalarFunctionId::kNextDay) {
+        if (values.size() != 2) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "NEXT_DAY requires 2 arguments");
+        }
+        if (values[0].IsNull() || values[1].IsNull()) {
+          return Value();
+        }
+        ASSIGN_OR_RETURN(int64_t, days, (parse_date_val(values[0])));
+        std::string target_day_str = AsciiToLower(raw_str(values[1]));
+        int target_iso = 0;
+        static const std::unordered_map<std::string, int> kWeekdays = {
+            {"monday", 1}, {"tuesday", 2},  {"wednesday", 3}, {"thursday", 4},
+            {"friday", 5}, {"saturday", 6}, {"sunday", 7},    {"mon", 1},
+            {"tue", 2},    {"wed", 3},      {"thu", 4},       {"fri", 5},
+            {"sat", 6},    {"sun", 7}};
+        const auto wd = kWeekdays.find(target_day_str);
+        if (wd != kWeekdays.end()) {
+          target_iso = wd->second;
+        } else {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "invalid day name in NEXT_DAY: " + target_day_str);
+        }
+        std::chrono::sys_days cur_days{std::chrono::days{days}};
+        int cur_iso =
+            static_cast<int>(std::chrono::weekday{cur_days}.iso_encoding());
+        int diff = target_iso - cur_iso;
+        int add_days = (diff > 0) ? diff : (diff + 7);
+        int64_t res_days = days + add_days;
+        if (res_days < -719162 || res_days > 2932896) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "DATE value out of range");
+        }
+        return Value::DateFromDays(res_days);
+      }
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "MONTHS_BETWEEN requires 2 arguments");
+      }
+      if (values[0].IsNull() || values[1].IsNull()) {
+        return Value();
+      }
+      ASSIGN_OR_RETURN(int64_t, days1, (parse_date_val(values[0])));
+      ASSIGN_OR_RETURN(int64_t, days2, (parse_date_val(values[1])));
+      using std::chrono::month_day_last;
+      using std::chrono::sys_days;
+      using std::chrono::year_month_day;
+      using std::chrono::year_month_day_last;
+      year_month_day ymd1{sys_days{std::chrono::days{days1}}};
+      year_month_day ymd2{sys_days{std::chrono::days{days2}}};
+      year_month_day_last last1{ymd1.year(), month_day_last{ymd1.month()}};
+      year_month_day_last last2{ymd2.year(), month_day_last{ymd2.month()}};
+      int y1 = int(ymd1.year()), y2 = int(ymd2.year());
+      int m1 = static_cast<int>(unsigned(ymd1.month()));
+      int m2 = static_cast<int>(unsigned(ymd2.month()));
+      int d1 = static_cast<int>(unsigned(ymd1.day()));
+      int d2 = static_cast<int>(unsigned(ymd2.day()));
+      auto full_months = static_cast<double>(((y1 - y2) * 12) + (m1 - m2));
+      bool is_last1 = (std::cmp_equal(d1, unsigned(last1.day())));
+      bool is_last2 = (std::cmp_equal(d2, unsigned(last2.day())));
+      if ((d1 == d2) || (is_last1 && is_last2)) {
+        return Value(full_months);
+      }
+      std::string s1 = raw_str(values[0]);
+      std::string s2 = raw_str(values[1]);
+      double time_frac1 = 0.0;
+      double time_frac2 = 0.0;
+      int h1 = 0;
+      int min1 = 0;
+      int s1_sec = 0;
+      if (s1.size() > 11 &&
+          sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
+              s1.c_str() + 11, "%d:%d:%d", &h1, &min1, &s1_sec) >= 2) {
+        time_frac1 = (h1 * 3600 + min1 * 60 + s1_sec) / 86400.0;
+      }
+      int h2 = 0;
+      int min2 = 0;
+      int s2_sec = 0;
+      if (s2.size() > 11 &&
+          sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
+              s2.c_str() + 11, "%d:%d:%d", &h2, &min2, &s2_sec) >= 2) {
+        time_frac2 = (h2 * 3600 + min2 * 60 + s2_sec) / 86400.0;
+      }
+      double day_diff = (d1 + time_frac1) - (d2 + time_frac2);
+      return Value(full_months + (day_diff / 31.0));
+    }
+    case ScalarFunctionId::kWeek: {
+      if (values.size() == 1) {
+        if (values[0].IsNull()) {
+          return Value();
+        }
+        return Value("week(" + AsciiToLower(raw_str(values[0])) + ")");
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Function calls are not yet executable: " + name);
+    }
+    case ScalarFunctionId::kJustifyHours:
+    case ScalarFunctionId::kJustifyDays:
+    case ScalarFunctionId::kJustifyInterval: {
+      if (values.size() != 1) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            fn_id == ScalarFunctionId::kJustifyHours
+                ? "JUSTIFY_HOURS requires 1 argument"
+                : (fn_id == ScalarFunctionId::kJustifyDays
+                       ? "JUSTIFY_DAYS requires 1 argument"
+                       : "JUSTIFY_INTERVAL requires 1 argument"));
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      ASSIGN_OR_RETURN(IntervalValue, iv,
+                       IntervalValue::TryParse(raw_str(values[0])));
+      ASSIGN_OR_RETURN(IntervalValue, justified,
+                       fn_id == ScalarFunctionId::kJustifyHours
+                           ? iv.TryJustifyHours()
+                           : (fn_id == ScalarFunctionId::kJustifyDays
+                                  ? iv.TryJustifyDays()
+                                  : iv.TryJustifyInterval()));
+      ASSIGN_OR_RETURN(std::string, text, justified.TryToString());
+      return Value(std::move(text)).WithInterval();
+    }
+    case ScalarFunctionId::kArrayLength: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_LENGTH requires 1 argument");
+      }
+      const Value& array = values[0];
+      if (array.IsNull()) {
+        return Value();
+      }
+      if (!array.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_LENGTH requires an array");
+      }
+      return Value(static_cast<int64_t>(array.ArrayElements().size()));
+    }
+    case ScalarFunctionId::kOffset:
+    case ScalarFunctionId::kOrdinal: {
+      if (values.size() != 1 || values[0].IsNull()) {
+        return Value();
+      }
+      const Value& index = values[0];
+      if (index.type == ValueType::kInt64) {
+        return index;
+      }
+      if (index.type == ValueType::kDouble) {
+        return Value(SaturatingDoubleToInt64(index.value.double_value));
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         std::string(name_view) + " requires an INT64 index");
+    }
+    case ScalarFunctionId::kArrayConcat: {
+      if (values.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_CONCAT requires at least 1 argument");
+      }
+      auto canonical_elem_type = [](std::string_view type) -> std::string {
+        std::string upper(type);
+        for (char& c : upper) {
+          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        const size_t paren = upper.find('(');
+        const std::string_view bare =
+            paren == std::string_view::npos
+                ? std::string_view(upper)
+                : std::string_view(upper).substr(0, paren);
+        if (bare == "DOUBLE" || bare == "FLOAT" || bare == "FLOAT32" ||
+            bare == "FLOAT64" || bare == "REAL") {
+          return "FLOAT64";
+        }
+        if (bare == "BIGINT" || bare == "INT64" || bare == "INT" ||
+            bare == "INTEGER" || bare == "INT32" || bare == "INT16" ||
+            bare == "SMALLINT" || bare == "INT8" || bare == "TINYINT") {
+          return "INT64";
+        }
+        if (bare == "VARCHAR" || bare == "TEXT" || bare == "CHAR" ||
+            bare == "STRING") {
+          return "STRING";
+        }
+        if (bare == "BOOLEAN" || bare == "BOOL") {
+          return "BOOL";
+        }
+        return upper;
+      };
+      auto infer_from_elements =
+          [](const std::vector<Value>& elems) -> std::string {
+        for (const Value& el : elems) {
+          if (el.IsNull()) {
+            continue;
+          }
+          switch (el.type) {
+            case ValueType::kInt64:
+              return el.IsUnsigned() ? "UINT64" : "INT64";
+            case ValueType::kDouble:
+              return "FLOAT64";
+            case ValueType::kNumeric:
+              return "NUMERIC";
+            case ValueType::kVarChar:
+              return el.IsInterval() ? "INTERVAL" : "STRING";
+            case ValueType::kDate:
+              return "DATE";
+            case ValueType::kArray:
+              return "ARRAY<" + el.ArrayElementSqlType() + ">";
+            default:
+              return "";
+          }
+        }
+        return "";
+      };
+      std::vector<Value> merged;
+      merged.reserve(values.size());
+      std::string element_type;
+      std::string canonical_type;
+      bool has_non_empty_type = false;
+      for (const Value& arr : values) {
+        if (arr.IsNull()) {
+          return Value();
+        }
+        if (!arr.IsArray()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "ARRAY_CONCAT requires ARRAY arguments");
+        }
+        const auto& elements = arr.ArrayElements();
+        std::string arr_type = arr.ArrayElementSqlType();
+        if (arr_type.empty() && !elements.empty()) {
+          arr_type = infer_from_elements(elements);
+        }
+        if (!elements.empty()) {
+          if (!arr_type.empty()) {
+            std::string arr_canon = canonical_elem_type(arr_type);
+            if (!has_non_empty_type) {
+              element_type = arr_type;
+              canonical_type = std::move(arr_canon);
+              has_non_empty_type = true;
+            } else if (canonical_type != arr_canon) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "ARRAY_CONCAT arguments must have matching element types");
+            }
+          }
+        } else if (!has_non_empty_type && element_type.empty() &&
+                   !arr_type.empty()) {
+          element_type = arr_type;
+        }
+        merged.insert(merged.end(), elements.begin(), elements.end());
+      }
+      return Value::Array(std::move(merged), std::move(element_type));
+    }
+    case ScalarFunctionId::kArrayFirst:
+    case ScalarFunctionId::kArrayLast: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires 1 argument");
+      }
+      const Value& arr = values[0];
+      if (arr.IsNull()) {
+        return Value();
+      }
+      if (!arr.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires an array");
+      }
+      const auto& elements = arr.ArrayElements();
+      if (elements.empty()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            fn_id == ScalarFunctionId::kArrayFirst
+                ? "ARRAY_FIRST cannot get the first element of an empty array"
+                : "ARRAY_LAST cannot get the last element of an empty array");
+      }
+      return fn_id == ScalarFunctionId::kArrayFirst ? elements.front()
+                                                    : elements.back();
+    }
+    case ScalarFunctionId::kArraySlice: {
+      if (values.size() < 2 || values.size() > 3) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_SLICE requires 2 or 3 arguments");
+      }
+      const Value& arr = values[0];
+      if (arr.IsNull()) {
+        return Value();
+      }
+      if (!arr.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_SLICE requires an array");
+      }
+      if (values[1].IsNull() || (values.size() == 3 && values[2].IsNull())) {
+        return Value();
+      }
+      for (size_t i = 1; i < values.size(); ++i) {
+        if (values[i].type != ValueType::kInt64 || values[i].IsUnsigned()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "ARRAY_SLICE bounds require INT64");
+        }
+      }
+      const auto& elements = arr.ArrayElements();
+      const auto n = static_cast<int64_t>(elements.size());
+      int64_t offset = values[1].value.int_value;
+      int64_t size = values.size() == 3 ? values[2].value.int_value : n;
+      if (size <= 0 || n == 0) {
+        return Value::Array({}, arr.ArrayElementSqlType());
+      }
+      if (offset == 0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_SLICE offset must be non-zero (1-based)");
+      }
+      int64_t begin = offset > 0 ? offset - 1 : n + offset;
+      const platform::Int128 wide_end =
+          static_cast<platform::Int128>(begin) + size;
+      int64_t end =
+          static_cast<int64_t>(std::min<platform::Int128>(wide_end, n));
+      begin = std::max<int64_t>(begin, 0);
+      end = std::min<int64_t>(end, n);
+      std::vector<Value> picked;
+      picked.reserve(static_cast<size_t>(std::max<int64_t>(0, end - begin)));
+      for (int64_t i = begin; i < end; ++i) {
+        picked.push_back(elements[static_cast<size_t>(i)]);
+      }
+      return Value::Array(std::move(picked), arr.ArrayElementSqlType());
+    }
+    case ScalarFunctionId::kArrayIsDistinct: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_IS_DISTINCT requires 1 argument");
+      }
+      const Value& arr = values[0];
+      if (arr.IsNull()) {
+        return Value();
+      }
+      if (!arr.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_IS_DISTINCT requires an array");
+      }
+      const auto& elements = arr.ArrayElements();
+      auto same = [](const Value& a, const Value& b) -> StatusOr<bool> {
+        if (a.IsNull() && b.IsNull()) {
+          return true;
+        }
+        if (a.IsNull() || b.IsNull()) {
+          return false;
+        }
+        if (a.type == ValueType::kDouble && b.type == ValueType::kDouble &&
+            std::isnan(a.value.double_value) &&
+            std::isnan(b.value.double_value)) {
+          return true;
+        }
+        ASSIGN_OR_RETURN(Value, cmp,
+                         TryEvaluateBinary(BinaryOperation::kEquals, a, b));
+        return cmp.Truthy();
+      };
+      for (size_t i = 0; i < elements.size(); ++i) {
+        for (size_t j = i + 1; j < elements.size(); ++j) {
+          ASSIGN_OR_RETURN(bool, is_same, same(elements[i], elements[j]));
+          if (is_same) {
+            return Value(int64_t{0});
+          }
+        }
+      }
+      return Value(int64_t{1});
+    }
+    case ScalarFunctionId::kArrayIncludes:
+    case ScalarFunctionId::kArrayIncludesAny:
+    case ScalarFunctionId::kArrayIncludesAll: {
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires 2 arguments");
+      }
+      const Value& input = values[0];
+      const Value& target = values[1];
+      if (input.IsNull() || target.IsNull()) {
+        return Value();
+      }
+      if (!input.IsArray() ||
+          (fn_id != ScalarFunctionId::kArrayIncludes && !target.IsArray())) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires ARRAY arguments");
+      }
+      auto equals = [](const Value& left,
+                       const Value& right) -> StatusOr<bool> {
+        ASSIGN_OR_RETURN(
+            Value, cmp,
+            TryEvaluateBinary(BinaryOperation::kEquals, left, right));
+        return cmp.Truthy();
+      };
+      const auto& haystack = input.ArrayElements();
+      bool matched = false;
+      if (fn_id == ScalarFunctionId::kArrayIncludes) {
+        matched = false;
+        for (const Value& element : haystack) {
+          if (!element.IsNull()) {
+            ASSIGN_OR_RETURN(bool, eq, equals(element, target));
+            if (eq) {
+              matched = true;
+              break;
+            }
+          }
+        }
+      } else {
+        const auto& targets = target.ArrayElements();
+        matched = fn_id != ScalarFunctionId::kArrayIncludesAny;
+        for (const Value& wanted : targets) {
+          if (wanted.IsNull()) {
+            if (fn_id == ScalarFunctionId::kArrayIncludesAll) {
+              matched = false;
+            }
+            continue;
+          }
+          bool found = false;
+          for (const Value& element : haystack) {
+            if (!element.IsNull()) {
+              ASSIGN_OR_RETURN(bool, eq, equals(element, wanted));
+              if (eq) {
+                found = true;
+                break;
+              }
+            }
+          }
+          if (fn_id == ScalarFunctionId::kArrayIncludesAny) {
+            if (found) {
+              matched = true;
+              break;
+            }
+          } else if (!found) {
+            matched = false;
+            break;
+          }
+        }
+      }
+      return Value(matched);
+    }
+    case ScalarFunctionId::kGenerateUuid: {
+      if (!values.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "GENERATE_UUID requires no arguments");
+      }
+      static thread_local std::mt19937_64 rng(
+          std::random_device{}() ^
+          static_cast<uint64_t>(
+              std::chrono::steady_clock::now().time_since_epoch().count()));
+      const uint64_t r1 = rng();
+      const uint64_t r2 = rng();
+      std::string uuid;
+      uuid.reserve(36);
+      auto append_hex = [&uuid](uint64_t value, int nibbles) {
+        static constexpr std::string_view kDigits = "0123456789abcdef";
+        for (int i = nibbles - 1; i >= 0; --i) {
+          uuid.push_back(kDigits[(value >> (4 * i)) & 0xF]);
+        }
+      };
+      append_hex(r1 >> 32, 8);
+      uuid.push_back('-');
+      append_hex((r1 >> 16) & 0xFFFF, 4);
+      uuid.push_back('-');
+      uuid.push_back('4');
+      append_hex(r1 & 0x0FFF, 3);
+      uuid.push_back('-');
+      append_hex(0x8 + (r2 >> 62), 1);
+      append_hex((r2 >> 46) & 0x3FFF, 3);
+      uuid.push_back('-');
+      append_hex(r2 & 0xFFFFFFFFFFFFULL, 12);
+      return Value(std::move(uuid));
+    }
+    case ScalarFunctionId::kToHex: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TO_HEX requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      if (values[0].type != ValueType::kBytes &&
+          (values[0].type != ValueType::kVarChar || values[0].IsInterval())) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TO_HEX requires BYTES or STRING");
+      }
+      return Value(digest::ToHex(raw_str(values[0])));
+    }
+    case ScalarFunctionId::kToBase64: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TO_BASE64 requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      static constexpr std::string_view kAlphabet =
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const std::string input = raw_str(values[0]);
+      std::string out;
+      out.reserve((input.size() + 2) / 3 * 4);
+      size_t i = 0;
+      while (i + 3 <= input.size()) {
+        const auto triple = static_cast<uint32_t>(
+            (static_cast<unsigned char>(input[i]) << 16) |
+            (static_cast<unsigned char>(input[i + 1]) << 8) |
+            static_cast<unsigned char>(input[i + 2]));
+        out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(triple >> 6) & 0x3F]);
+        out.push_back(kAlphabet[triple & 0x3F]);
+        i += 3;
+      }
+      const size_t remainder = input.size() - i;
+      if (remainder == 1) {
+        const auto byte =
+            static_cast<uint32_t>(static_cast<unsigned char>(input[i]));
+        out.push_back(kAlphabet[(byte >> 2) & 0x3F]);
+        out.push_back(kAlphabet[(byte & 0x03) << 4]);
+        out += "==";
+      } else if (remainder == 2) {
+        const auto pair =
+            static_cast<uint32_t>((static_cast<unsigned char>(input[i]) << 8) |
+                                  static_cast<unsigned char>(input[i + 1]));
+        out.push_back(kAlphabet[(pair >> 10) & 0x3F]);
+        out.push_back(kAlphabet[(pair >> 4) & 0x3F]);
+        out.push_back(kAlphabet[(pair & 0x0F) << 2]);
+        out.push_back('=');
+      }
+      return Value(std::move(out));
+    }
+    case ScalarFunctionId::kFromBase64: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FROM_BASE64 requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      const std::string input = raw_str(values[0]);
+      auto value_of = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') {
+          return c - 'A';
+        }
+        if (c >= 'a' && c <= 'z') {
+          return c - 'a' + 26;
+        }
+        if (c >= '0' && c <= '9') {
+          return c - '0' + 52;
+        }
+        if (c == '+') {
+          return 62;
+        }
+        if (c == '/') {
+          return 63;
+        }
+        return -1;
+      };
+      std::string out;
+      out.reserve(input.size() / 4 * 3);
+      uint32_t buffer = 0;
+      int bits = 0;
+      size_t data_chars = 0;
+      size_t pad_chars = 0;
+      for (const char c : input) {
+        if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+          continue;
+        }
+        if (c == '=') {
+          ++pad_chars;
+          if (pad_chars > 2) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "FROM_BASE64: invalid padding");
+          }
+          continue;
+        }
+        if (pad_chars > 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "FROM_BASE64: invalid character after padding");
+        }
+        const int decoded = value_of(c);
+        if (decoded < 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "FROM_BASE64: invalid character in input");
+        }
+        ++data_chars;
+        buffer = (buffer << 6) | static_cast<uint32_t>(decoded);
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          out.push_back(static_cast<char>((buffer >> bits) & 0xFF));
+        }
+      }
+      if (pad_chars > 0 && ((data_chars + pad_chars) % 4 != 0)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FROM_BASE64: invalid padding");
+      }
+      return Value::Bytes(std::move(out));
+    }
+    case ScalarFunctionId::kToBase32: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TO_BASE32 requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      static constexpr std::string_view kAlphabet =
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      static constexpr std::array<size_t, 5> kPadChars = {0, 6, 4, 3, 1};
+      const std::string input = raw_str(values[0]);
+      std::string out;
+      out.reserve((input.size() + 4) / 5 * 8);
+      uint64_t buffer = 0;
+      int bits = 0;
+      for (const char c : input) {
+        buffer = (buffer << 8) | static_cast<unsigned char>(c);
+        bits += 8;
+        while (bits >= 5) {
+          bits -= 5;
+          out.push_back(kAlphabet[(buffer >> bits) & 0x1F]);
+        }
+      }
+      if (bits > 0) {
+        out.push_back(kAlphabet[(buffer << (5 - bits)) & 0x1F]);
+      }
+      out.append(kPadChars[input.size() % 5], '=');
+      return Value(std::move(out));
+    }
+    case ScalarFunctionId::kFromBase32: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FROM_BASE32 requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      const std::string input = raw_str(values[0]);
+      auto value_of = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') {
+          return c - 'A';
+        }
+        if (c >= 'a' && c <= 'z') {
+          return c - 'a';
+        }
+        if (c >= '2' && c <= '7') {
+          return c - '2' + 26;
+        }
+        return -1;
+      };
+      std::string out;
+      out.reserve(input.size() / 8 * 5);
+      uint32_t buffer = 0;
+      int bits = 0;
+      for (const char c : input) {
+        if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+          continue;
+        }
+        if (c == '=') {
+          break;
+        }
+        const int decoded = value_of(c);
+        if (decoded < 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "FROM_BASE32: invalid character in input");
+        }
+        buffer = (buffer << 5) | static_cast<uint32_t>(decoded);
+        bits += 5;
+        if (bits >= 8) {
+          bits -= 8;
+          out.push_back(static_cast<char>((buffer >> bits) & 0xFF));
+        }
+      }
+      return Value::Bytes(std::move(out));
+    }
+    case ScalarFunctionId::kFromHex: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FROM_HEX requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      std::string text = raw_str(values[0]);
+      std::string out;
+      out.reserve(text.size() / 2);
+      auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+          return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+          return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+          return c - 'A' + 10;
+        }
+        return -1;
+      };
+      auto invalid_hex_error = [&](size_t bad_offset) {
+        constexpr size_t kMaxPreview = 64;
+        const std::string preview = text.size() > kMaxPreview
+                                        ? (text.substr(0, kMaxPreview) + "...")
+                                        : text;
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FROM_HEX: invalid hex character at offset " +
+                               std::to_string(bad_offset) + " in '" + preview +
+                               "'");
+      };
+      size_t i = 0;
+      if (text.size() % 2 != 0) {
+        const int high = nibble(text[0]);
+        if (high < 0) {
+          return invalid_hex_error(0);
+        }
+        out.push_back(static_cast<char>(high));
+        i = 1;
+      }
+      for (; i + 1 < text.size(); i += 2) {
+        const int hi = nibble(text[i]);
+        const int lo = nibble(text[i + 1]);
+        if (hi < 0) {
+          return invalid_hex_error(i);
+        }
+        if (lo < 0) {
+          return invalid_hex_error(i + 1);
+        }
+        out.push_back(static_cast<char>((hi * 16) + lo));
+      }
+      return Value::Bytes(std::move(out));
+    }
+    case ScalarFunctionId::kBitCastToInt64:
+    case ScalarFunctionId::kBitCastToUint64: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           name + " requires 1 argument");
+      }
+      if (values[0].IsNull()) {
+        return Value();
+      }
+      const Value& input = values[0];
+      uint64_t bits = 0;
+      if (input.type == ValueType::kInt64) {
+        bits = static_cast<uint64_t>(input.value.int_value);
+      } else if (input.type == ValueType::kDouble) {
+        std::memcpy(&bits, &input.value.double_value, sizeof(bits));
+      } else if (input.type == ValueType::kVarChar ||
+                 input.type == ValueType::kBytes) {
+        const std::string bytes = raw_str(input);
+        if (bytes.size() > 8) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "BIT_CAST requires at most 8 bytes");
+        }
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          bits |= static_cast<uint64_t>(static_cast<unsigned char>(bytes[i]))
+                  << (8 * i);
+        }
+      } else {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported BIT_CAST input type");
+      }
+      if (fn_id == ScalarFunctionId::kBitCastToInt64) {
+        return Value(static_cast<int64_t>(bits));
+      }
+      return Value(static_cast<int64_t>(bits)).WithUnsigned();
+    }
+    case ScalarFunctionId::kArrayReverse: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_REVERSE requires 1 argument");
+      }
+      const Value& array = values[0];
+      if (array.IsNull()) {
+        return Value();
+      }
+      if (!array.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_REVERSE requires an ARRAY argument");
+      }
+      std::vector<Value> reversed(array.ArrayElements().rbegin(),
+                                  array.ArrayElements().rend());
+      return Value::Array(std::move(reversed), array.ArrayElementSqlType());
+    }
+    case ScalarFunctionId::kEuclideanDistance: {
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "EUCLIDEAN_DISTANCE requires 2 arguments");
+      }
+      const Value& left = values[0];
+      const Value& right = values[1];
+      if (left.IsNull() || right.IsNull()) {
+        return Value();
+      }
+      if (!left.IsArray() || !right.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "EUCLIDEAN_DISTANCE requires ARRAY arguments");
+      }
+      const auto& a = left.ArrayElements();
+      const auto& b = right.ArrayElements();
+      if (a.size() != b.size()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "EUCLIDEAN_DISTANCE arrays must have equal sizes");
+      }
+      auto coordinate = [](const Value& v) -> StatusOr<double> {
+        if (v.IsNull()) {
+          return 0.0;
+        }
+        if (v.type == ValueType::kDouble) {
+          return v.value.double_value;
+        }
+        if (v.type == ValueType::kInt64) {
+          return v.IsUnsigned() ? static_cast<double>(
+                                      static_cast<uint64_t>(v.value.int_value))
+                                : static_cast<double>(v.value.int_value);
+        }
+        if (v.type == ValueType::kStruct) {
+          const auto& sfields = v.StructFields();
+          if (!sfields.empty()) {
+            const Value& payload = sfields.back().second;
+            if (payload.IsNull()) {
+              return 0.0;
+            }
+            if (payload.type == ValueType::kDouble) {
+              return payload.value.double_value;
+            }
+            if (payload.type == ValueType::kInt64) {
+              return payload.IsUnsigned()
+                         ? static_cast<double>(
+                               static_cast<uint64_t>(payload.value.int_value))
+                         : static_cast<double>(payload.value.int_value);
+            }
+          }
+        }
+        if (v.type == ValueType::kVarChar) {
+          const std::string text(v.value.varchar_value);
+          if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {
+            const auto members =
+                SplitJsonObjectMembers(text.substr(1, text.size() - 2));
+            if (!members.empty()) {
+              Value parsed;
+              if (JsonTextToValue(members.back().second, &parsed)) {
+                if (parsed.type == ValueType::kDouble) {
+                  return parsed.value.double_value;
+                }
+                if (parsed.type == ValueType::kInt64) {
+                  return static_cast<double>(parsed.value.int_value);
+                }
+              }
+            }
+          }
+        }
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "EUCLIDEAN_DISTANCE requires numeric array elements");
+      };
+      double total = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        ASSIGN_OR_RETURN(double, ca, (coordinate(a[i])));
+        ASSIGN_OR_RETURN(double, cb, (coordinate(b[i])));
+        const double diff = ca - cb;
+        total += diff * diff;
+      }
+      return Value(std::sqrt(total));
+    }
+    case ScalarFunctionId::kElement: {
+      if (values.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ELEMENT requires 1 argument");
+      }
+      const Value& array = values[0];
+      if (array.IsNull()) {
+        return Value();
+      }
+      if (!array.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ELEMENT requires an ARRAY argument");
+      }
+      if (array.ArrayElements().empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ELEMENT requires a non-empty array");
+      }
+      if (array.ArrayElements().size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ELEMENT requires exactly one array element");
+      }
+      return array.ArrayElements().front();
+    }
     default: {
       if (json_doc::family::IsJsonFamilyFunction(name)) {
         return json_doc::family::Evaluate(name, values);
       }
-      if (std::optional<SqlScalarFunction> udf = FindSqlScalarFunction(name)) {
-        RETURN_IF_FAIL(SqlUdfDepthGuard::CheckAvailable());
-        SqlUdfDepthGuard depth_guard;
-        ASSIGN_OR_RETURN(SqlUdfBinding, binding,
-                         BindSqlUdfArguments(*udf, values, context));
-        if (context != nullptr) {
-          return udf->body->TryEvaluate(binding.row, binding.schema, *context);
-        }
-        return udf->body->TryEvaluate(binding.row, binding.schema);
+      if (std::optional<StatusOr<Value>> udf_result =
+              TryEvaluateSqlScalarFunction(name, values, context);
+          udf_result.has_value()) {
+        return std::move(*udf_result);
       }
       return StatusError(StatusCode::kInvalidArgument,
                          "Function calls are not yet executable: " + name);
@@ -8415,7 +11295,57 @@ StatusOr<Value> ExecuteFunction(const std::string& name,
   // Declared in function_call_expression.hpp: the executor's detail
   // evaluator and the plan-layer constant folds share the builtin table
   // (the anonymous-namespace definition above is the single body).
-  return ExecuteBuiltin(name, values);
+  return ExecuteBuiltin(name, values, LookupScalarFunctionId(name));
+}
+
+StatusOr<Value> EvaluateTemporalIntervalFunction(
+    const FunctionCallExpression& call, void* eval_ctx, ExprEvalFn eval_fn) {
+  const ScalarFunctionId id = call.FuncId();
+  const auto& args = call.Args();
+  const std::string& name = call.FuncName();
+  switch (id) {
+    case ScalarFunctionId::kTimeAdd:
+    case ScalarFunctionId::kTimeSub:
+      return EvaluateTimeAddOrSub(name, args, [&](const Expression& arg) {
+        return eval_fn(eval_ctx, arg);
+      });
+    case ScalarFunctionId::kDateAdd:
+    case ScalarFunctionId::kDateSub: {
+      if (args.size() != 2 || args[1] == nullptr ||
+          args[1]->Type() != TypeTag::kIntervalExp) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE_ADD/DATE_SUB arity");
+      }
+      ASSIGN_OR_RETURN(Value, date, eval_fn(eval_ctx, args[0]));
+      if (date.IsNull()) {
+        return Value();
+      }
+      return AddOrSubInterval(name, date, args[1]->AsIntervalExpression());
+    }
+    case ScalarFunctionId::kDatetimeAdd:
+    case ScalarFunctionId::kDatetimeSub:
+    case ScalarFunctionId::kTimestampAdd:
+    case ScalarFunctionId::kTimestampSub: {
+      if (args.size() != 2 || args[1] == nullptr ||
+          args[1]->Type() != TypeTag::kIntervalExp) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE_ADD/DATE_SUB arity");
+      }
+      ASSIGN_OR_RETURN(Value, base, eval_fn(eval_ctx, args[0]));
+      if (base.IsNull()) {
+        return Value();
+      }
+      return AddOrSubDatetimeOrTimestampInterval(
+          id, name, base, args[1]->AsIntervalExpression());
+    }
+    case ScalarFunctionId::kDateBucket:
+    case ScalarFunctionId::kDatetimeBucket:
+    case ScalarFunctionId::kTimestampBucket:
+      return EvaluateTemporalBucket(id, name, args, eval_ctx, eval_fn);
+    default:
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Function calls are not yet executable: " + name);
+  }
 }
 
 std::string UnicodeUpper(std::string_view value) {
@@ -9260,148 +12190,538 @@ StatusOr<Value> EvaluateRowStructLiteral(const std::vector<Expression>& args,
   }
   return EvaluateRowStruct(args[0]->AsConstantValue().GetValue(), row, schema);
 }
+template <typename EvalArgFn, typename EvalRowStructFn, typename CoalesceFn,
+          typename IfPromotedFn>
+StatusOr<Value> EvaluateFunctionCallImpl(const FunctionCallExpression& call,
+                                         EvalArgFn&& eval_arg,
+                                         EvalRowStructFn&& eval_row_struct,
+                                         CoalesceFn&& coalesce_type,
+                                         IfPromotedFn&& if_promoted_type,
+                                         EvaluationContext* context) {
+  const ScalarFunctionId id = call.FuncId();
+  const auto& args = call.Args();
+  switch (id) {
+    case ScalarFunctionId::kInternalRowStruct:
+      return eval_row_struct();
+    case ScalarFunctionId::kDateAdd:
+    case ScalarFunctionId::kDateSub:
+    case ScalarFunctionId::kDatetimeAdd:
+    case ScalarFunctionId::kDatetimeSub:
+    case ScalarFunctionId::kTimestampAdd:
+    case ScalarFunctionId::kTimestampSub:
+    case ScalarFunctionId::kTimeAdd:
+    case ScalarFunctionId::kTimeSub:
+    case ScalarFunctionId::kDateBucket:
+    case ScalarFunctionId::kDatetimeBucket:
+    case ScalarFunctionId::kTimestampBucket:
+      return EvaluateTemporalIntervalFunction(call, eval_arg);
+    case ScalarFunctionId::kIf: {
+      if (args.size() != 3) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "IF requires 3 arguments");
+      }
+      ASSIGN_OR_RETURN(Value, condition, eval_arg(args[0]));
+      ASSIGN_OR_RETURN(Value, taken,
+                       eval_arg(args[condition.Truthy() ? 1 : 2]));
+      if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
+                             taken.type != ValueType::kNumeric)) {
+        return taken;
+      }
+      return NormalizeIfBranch(std::move(taken), if_promoted_type(1));
+    }
+    case ScalarFunctionId::kIferror: {
+      if (args.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "IFERROR requires 2 arguments");
+      }
+      Value taken;
+      if (auto attempt = eval_arg(args[0]); attempt.HasValue()) {
+        taken = attempt.MoveValue();
+      } else {
+        ASSIGN_OR_RETURN(Value, fallback, eval_arg(args[1]));
+        taken = std::move(fallback);
+      }
+      if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
+                             taken.type != ValueType::kNumeric)) {
+        return taken;
+      }
+      return NormalizeIfBranch(std::move(taken), if_promoted_type(0));
+    }
+    case ScalarFunctionId::kIserror: {
+      if (args.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ISERROR requires 1 argument");
+      }
+      auto evaluated = eval_arg(args[0]);
+      return Value(evaluated.HasValue() ? int64_t{0} : int64_t{1});
+    }
+    case ScalarFunctionId::kNulliferror: {
+      if (args.size() != 1) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "NULLIFERROR requires 1 argument");
+      }
+      auto result = eval_arg(args[0]);
+      if (!result.HasValue()) {
+        return Value();
+      }
+      return result;
+    }
+    case ScalarFunctionId::kCoalesce: {
+      ASSIGN_OR_RETURN(TypeTag, common, coalesce_type());
+      for (const auto& arg : args) {
+        ASSIGN_OR_RETURN(Value, value, eval_arg(arg));
+        if (!value.IsNull()) {
+          return NormalizeIfBranch(std::move(value), common);
+        }
+      }
+      return Value();
+    }
+    case ScalarFunctionId::kInternalBetween: {
+      if (args.size() != 3) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "__between requires 3 arguments");
+      }
+      ASSIGN_OR_RETURN(Value, lhs, eval_arg(args[0]));
+      ASSIGN_OR_RETURN(Value, lo, eval_arg(args[1]));
+      ASSIGN_OR_RETURN(
+          Value, lower,
+          TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
+      if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
+          lower.value.int_value == 0) {
+        return Value(int64_t{0});
+      }
+      ASSIGN_OR_RETURN(Value, hi, eval_arg(args[2]));
+      ASSIGN_OR_RETURN(
+          Value, upper,
+          TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
+      return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
+    }
+    case ScalarFunctionId::kIfnull: {
+      if (args.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "IFNULL requires 2 arguments");
+      }
+      ASSIGN_OR_RETURN(TypeTag, common, coalesce_type());
+      ASSIGN_OR_RETURN(Value, first, eval_arg(args[0]));
+      if (!first.IsNull()) {
+        return NormalizeIfBranch(std::move(first), common);
+      }
+      ASSIGN_OR_RETURN(Value, second, eval_arg(args[1]));
+      return NormalizeIfBranch(std::move(second), common);
+    }
+    default: {
+      const bool truncates_part = id == ScalarFunctionId::kDateTrunc ||
+                                  id == ScalarFunctionId::kDatetimeTrunc ||
+                                  id == ScalarFunctionId::kTimestampTrunc ||
+                                  id == ScalarFunctionId::kTimeTrunc ||
+                                  id == ScalarFunctionId::kLastDay;
+      const bool diffs_part = id == ScalarFunctionId::kDateDiff ||
+                              id == ScalarFunctionId::kDatetimeDiff ||
+                              id == ScalarFunctionId::kTimestampDiff ||
+                              id == ScalarFunctionId::kTimeDiff;
+      std::vector<Value> values;
+      values.reserve(args.size());
+      for (const auto& arg : args) {
+        if (((truncates_part && values.size() == 1) ||
+             (diffs_part && values.size() == 2)) &&
+            arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
+          values.emplace_back(
+              std::string(arg->AsColumnValue().GetColumnName().name));
+          continue;
+        }
+        ASSIGN_OR_RETURN(Value, value, eval_arg(arg));
+        values.push_back(std::move(value));
+      }
+      return ExecuteBuiltin(call.FuncName(), values, id, context);
+    }
+  }
+}
+
+template <typename ArgTypeFn, typename CoalesceFn, typename IfPromotedFn>
+Type ResolveFunctionResultType(const std::string& func_name,
+                               ScalarFunctionId func_id,
+                               const std::vector<Expression>& args,
+                               ArgTypeFn&& eval_arg_type,
+                               CoalesceFn&& coalesce_type,
+                               IfPromotedFn&& if_promoted_type) {
+  auto first_arg_type = [&]() -> Type {
+    if (args.empty() || !args[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return eval_arg_type(args[0]);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
+  };
+
+  if (IsArrayReturningFunction(func_id)) {
+    return {TypeTag::kArray};
+  }
+
+  switch (func_id) {
+    case ScalarFunctionId::kInternalGetFieldSafe:
+    case ScalarFunctionId::kGetField:
+      return GetFieldResultType(args);
+    case ScalarFunctionId::kGreatest:
+    case ScalarFunctionId::kLeast: {
+      if (args.empty()) {
+        return {TypeTag::kInvalid};
+      }
+      tinylamb::Type first_valid{TypeTag::kInvalid};
+      bool saw_numeric = false;
+      for (const auto& arg : args) {
+        if (!arg) {
+          continue;
+        }
+        try {
+          const tinylamb::Type t = eval_arg_type(arg);
+          if (t.GetType() == TypeTag::kDouble) {
+            return {TypeTag::kDouble};
+          }
+          if (t.GetType() == TypeTag::kNumeric) {
+            saw_numeric = true;
+          }
+          if (first_valid.GetType() == TypeTag::kInvalid &&
+              t.GetType() != TypeTag::kInvalid) {
+            first_valid = t;
+          }
+        } catch (const std::exception&) {
+          continue;
+        }
+      }
+      return saw_numeric ? tinylamb::Type{TypeTag::kNumeric} : first_valid;
+    }
+    case ScalarFunctionId::kCoalesce:
+    case ScalarFunctionId::kIfnull: {
+      const auto common = coalesce_type();
+      return common.HasValue() ? common.Value() : TypeTag::kInvalid;
+    }
+    case ScalarFunctionId::kNullif: {
+      if (args.empty() || !args[0]) {
+        return {TypeTag::kInvalid};
+      }
+      const tinylamb::Type first = first_arg_type();
+      if (first.GetType() != TypeTag::kInvalid) {
+        return first;
+      }
+      if (args.size() >= 2 && args[1]) {
+        try {
+          return eval_arg_type(args[1]);
+        } catch (const std::exception&) {
+          return {TypeTag::kInvalid};
+        }
+      }
+      return {TypeTag::kInvalid};
+    }
+    case ScalarFunctionId::kIf: {
+      if (args.size() < 2) {
+        return {TypeTag::kInvalid};
+      }
+      if (const TypeTag promoted = if_promoted_type(1);
+          promoted != TypeTag::kInvalid) {
+        return {promoted};
+      }
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (!args[i]) {
+          continue;
+        }
+        try {
+          const tinylamb::Type candidate = eval_arg_type(args[i]);
+          if (candidate.GetType() != TypeTag::kInvalid) {
+            return candidate;
+          }
+        } catch (const std::exception&) {
+          continue;
+        }
+      }
+      return {TypeTag::kInvalid};
+    }
+    case ScalarFunctionId::kIferror: {
+      if (args.empty()) {
+        return {TypeTag::kInvalid};
+      }
+      if (const TypeTag promoted = if_promoted_type(0);
+          promoted != TypeTag::kInvalid) {
+        return {promoted};
+      }
+      for (const auto& arg : args) {
+        if (!arg) {
+          continue;
+        }
+        try {
+          const tinylamb::Type t = eval_arg_type(arg);
+          if (t.GetType() != TypeTag::kInvalid) {
+            return t;
+          }
+        } catch (const std::exception&) {
+          continue;
+        }
+      }
+      return {TypeTag::kInvalid};
+    }
+    case ScalarFunctionId::kNulliferror:
+      return first_arg_type();
+    case ScalarFunctionId::kIserror:
+    case ScalarFunctionId::kJsonArrayLength:
+    case ScalarFunctionId::kLaxInt64:
+    case ScalarFunctionId::kLaxBool:
+    case ScalarFunctionId::kInt64:
+    case ScalarFunctionId::kBool:
+    case ScalarFunctionId::kInternalBoolTag:
+    case ScalarFunctionId::kLength:
+    case ScalarFunctionId::kCharLength:
+    case ScalarFunctionId::kCharacterLength:
+    case ScalarFunctionId::kByteLength:
+    case ScalarFunctionId::kOctetLength:
+    case ScalarFunctionId::kBitCount:
+    case ScalarFunctionId::kEditDistance:
+    case ScalarFunctionId::kStrpos:
+    case ScalarFunctionId::kByteStrpos:
+    case ScalarFunctionId::kInstr:
+    case ScalarFunctionId::kStartsWith:
+    case ScalarFunctionId::kContainsSubstr:
+    case ScalarFunctionId::kSearchSubstring:
+    case ScalarFunctionId::kEndsWith:
+    case ScalarFunctionId::kAscii:
+    case ScalarFunctionId::kUnicode:
+    case ScalarFunctionId::kRegexpContains:
+    case ScalarFunctionId::kRegexpMatch:
+    case ScalarFunctionId::kByteRegexpMatch:
+    case ScalarFunctionId::kRegexpInstr:
+    case ScalarFunctionId::kByteRegexpInstr:
+    case ScalarFunctionId::kDiv:
+    case ScalarFunctionId::kArrayLength:
+    case ScalarFunctionId::kFarmFingerprint:
+    case ScalarFunctionId::kIsNan:
+    case ScalarFunctionId::kIsInf:
+    case ScalarFunctionId::kJsonExists:
+    case ScalarFunctionId::kTimeDiff:
+    case ScalarFunctionId::kExtractDay:
+    case ScalarFunctionId::kExtractDayofweek:
+    case ScalarFunctionId::kExtractDayofyear:
+    case ScalarFunctionId::kExtractHour:
+    case ScalarFunctionId::kExtractIsoweek:
+    case ScalarFunctionId::kExtractIsoyear:
+    case ScalarFunctionId::kExtractMicrosecond:
+    case ScalarFunctionId::kExtractMillisecond:
+    case ScalarFunctionId::kExtractMinute:
+    case ScalarFunctionId::kExtractMonth:
+    case ScalarFunctionId::kExtractNanosecond:
+    case ScalarFunctionId::kExtractQuarter:
+    case ScalarFunctionId::kExtractSecond:
+    case ScalarFunctionId::kExtractWeek:
+    case ScalarFunctionId::kExtractWeekday:
+    case ScalarFunctionId::kExtractYear:
+    case ScalarFunctionId::kExtractWeekWithParam:
+    case ScalarFunctionId::kExtractOther:
+    case ScalarFunctionId::kInternalBitAnd:
+    case ScalarFunctionId::kInternalBitOr:
+    case ScalarFunctionId::kInternalBitXor:
+    case ScalarFunctionId::kInternalShiftLeft:
+    case ScalarFunctionId::kInternalShiftRight:
+    case ScalarFunctionId::kInternalBetween:
+    case ScalarFunctionId::kUnixDate:
+    case ScalarFunctionId::kUnixMicros:
+    case ScalarFunctionId::kUnixMillis:
+    case ScalarFunctionId::kUnixSeconds:
+      return {TypeTag::kBigInt};
+    case ScalarFunctionId::kExtractDate:
+    case ScalarFunctionId::kCurrentDate:
+      return {TypeTag::kDate};
+    case ScalarFunctionId::kJsonType:
+    case ScalarFunctionId::kJsonArray:
+    case ScalarFunctionId::kJsonObject:
+    case ScalarFunctionId::kJsonSet:
+    case ScalarFunctionId::kJsonInsert:
+    case ScalarFunctionId::kJsonReplace:
+    case ScalarFunctionId::kJsonRemove:
+    case ScalarFunctionId::kLaxString:
+    case ScalarFunctionId::kCurrentTimestamp:
+    case ScalarFunctionId::kFormat:
+    case ScalarFunctionId::kSubstr:
+    case ScalarFunctionId::kSubstring:
+    case ScalarFunctionId::kUpper:
+    case ScalarFunctionId::kLower:
+    case ScalarFunctionId::kTrim:
+    case ScalarFunctionId::kLtrim:
+    case ScalarFunctionId::kRtrim:
+    case ScalarFunctionId::kReplace:
+    case ScalarFunctionId::kRepeat:
+    case ScalarFunctionId::kReverse:
+    case ScalarFunctionId::kSplitSubstr:
+    case ScalarFunctionId::kByteSubstr:
+    case ScalarFunctionId::kByteReverse:
+    case ScalarFunctionId::kCodePointsToString:
+    case ScalarFunctionId::kCodePointsToBytes:
+    case ScalarFunctionId::kLeft:
+    case ScalarFunctionId::kRight:
+    case ScalarFunctionId::kUtf8Left:
+    case ScalarFunctionId::kUtf8Right:
+    case ScalarFunctionId::kLpad:
+    case ScalarFunctionId::kRpad:
+    case ScalarFunctionId::kInitcap:
+    case ScalarFunctionId::kChr:
+    case ScalarFunctionId::kSoundex:
+    case ScalarFunctionId::kTranslate:
+    case ScalarFunctionId::kRegexpExtract:
+    case ScalarFunctionId::kByteRegexpExtract:
+    case ScalarFunctionId::kRegexpSubstr:
+    case ScalarFunctionId::kRegexpReplace:
+    case ScalarFunctionId::kByteRegexpReplace:
+    case ScalarFunctionId::kJsonExtract:
+    case ScalarFunctionId::kJsonExtractScalar:
+    case ScalarFunctionId::kJsonQuery:
+    case ScalarFunctionId::kJsonValue:
+    case ScalarFunctionId::kToJsonString:
+    case ScalarFunctionId::kExtractTime:
+    case ScalarFunctionId::kExtractDatetime:
+    case ScalarFunctionId::kTimeAdd:
+    case ScalarFunctionId::kTimeSub:
+    case ScalarFunctionId::kTimeTrunc:
+    case ScalarFunctionId::kFormatTime:
+    case ScalarFunctionId::kParseTime:
+    case ScalarFunctionId::kSafeConvertBytesToString:
+      return {TypeTag::kVarChar};
+    case ScalarFunctionId::kConcat: {
+      for (const Expression& arg : args) {
+        if (!arg) {
+          continue;
+        }
+        try {
+          if (eval_arg_type(arg).GetType() == TypeTag::kArray) {
+            return {TypeTag::kArray};
+          }
+        } catch (const std::exception&) {
+          continue;
+        }
+      }
+      return {TypeTag::kVarChar};
+    }
+    case ScalarFunctionId::kSafeAdd:
+    case ScalarFunctionId::kSafeSubtract:
+    case ScalarFunctionId::kSafeMultiply:
+    case ScalarFunctionId::kMod: {
+      if (args.empty()) {
+        return {TypeTag::kBigInt};
+      }
+      bool saw_numeric = false;
+      for (const auto& arg : args) {
+        if (!arg) {
+          continue;
+        }
+        try {
+          const TypeTag tag = eval_arg_type(arg).GetType();
+          if (tag == TypeTag::kDouble) {
+            return {TypeTag::kDouble};
+          }
+          if (tag == TypeTag::kNumeric) {
+            saw_numeric = true;
+          }
+        } catch (const std::exception&) {
+          continue;
+        }
+      }
+      if (saw_numeric) {
+        return {TypeTag::kNumeric};
+      }
+      return first_arg_type();
+    }
+    case ScalarFunctionId::kAbs:
+    case ScalarFunctionId::kSign:
+    case ScalarFunctionId::kRound:
+    case ScalarFunctionId::kTrunc:
+    case ScalarFunctionId::kTruncate:
+    case ScalarFunctionId::kCeil:
+    case ScalarFunctionId::kCeiling:
+    case ScalarFunctionId::kFloor:
+    case ScalarFunctionId::kSafeNegate:
+      if (args.empty()) {
+        return {TypeTag::kBigInt};
+      }
+      return first_arg_type();
+    case ScalarFunctionId::kInternalCastVector:
+    case ScalarFunctionId::kInternalSafeCastVector:
+      return {TypeTag::kBytes};
+    case ScalarFunctionId::kSafeDivide: {
+      bool saw_numeric = false;
+      for (const auto& arg : args) {
+        if (!arg) {
+          continue;
+        }
+        try {
+          const TypeTag tag = eval_arg_type(arg).GetType();
+          if (tag == TypeTag::kDouble) {
+            return {TypeTag::kDouble};
+          }
+          if (tag == TypeTag::kNumeric) {
+            saw_numeric = true;
+          }
+        } catch (const std::exception&) {
+          continue;
+        }
+      }
+      return saw_numeric ? tinylamb::Type(TypeTag::kNumeric)
+                         : tinylamb::Type(TypeTag::kDouble);
+    }
+    case ScalarFunctionId::kLaxFloat64:
+    case ScalarFunctionId::kFloat64:
+    case ScalarFunctionId::kPow:
+    case ScalarFunctionId::kPower:
+    case ScalarFunctionId::kSqrt:
+    case ScalarFunctionId::kCbrt:
+    case ScalarFunctionId::kLn:
+    case ScalarFunctionId::kLog:
+    case ScalarFunctionId::kLog10:
+    case ScalarFunctionId::kExp:
+    case ScalarFunctionId::kCos:
+    case ScalarFunctionId::kSin:
+    case ScalarFunctionId::kTan:
+    case ScalarFunctionId::kAcos:
+    case ScalarFunctionId::kAsin:
+    case ScalarFunctionId::kAtan:
+    case ScalarFunctionId::kAtan2:
+    case ScalarFunctionId::kCosh:
+    case ScalarFunctionId::kSinh:
+    case ScalarFunctionId::kTanh:
+    case ScalarFunctionId::kCsc:
+    case ScalarFunctionId::kSec:
+    case ScalarFunctionId::kCot:
+    case ScalarFunctionId::kSech:
+    case ScalarFunctionId::kCsch:
+    case ScalarFunctionId::kCoth:
+    case ScalarFunctionId::kRadians:
+    case ScalarFunctionId::kDegrees:
+    case ScalarFunctionId::kPi:
+    case ScalarFunctionId::kIeeeDivide:
+    case ScalarFunctionId::kCosineDistance:
+    case ScalarFunctionId::kRand:
+      return {TypeTag::kDouble};
+    case ScalarFunctionId::kDateAdd:
+    case ScalarFunctionId::kDateSub:
+      return first_arg_type();
+    case ScalarFunctionId::kError:
+      return {TypeTag::kInvalid};
+    default:
+      if (func_name.starts_with("unix_")) {
+        return {TypeTag::kBigInt};
+      }
+      return {TypeTag::kVarChar};
+  }
+}
 }  // namespace
 
 StatusOr<Value> FunctionCallExpression::TryEvaluate(
     const Row& row, const Schema& schema) const {
-  if (func_name_ == "__row_struct") {
-    return EvaluateRowStructLiteral(args_, row, schema);
-  }
-  if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.size() != 2 || args_[1] == nullptr ||
-        args_[1]->Type() != TypeTag::kIntervalExp) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "DATE_ADD/DATE_SUB requires DATE and INTERVAL");
-    }
-    ASSIGN_OR_RETURN(Value, date, args_[0]->TryEvaluate(row, schema));
-    if (date.IsNull()) {
-      return Value();
-    }
-    return AddOrSubInterval(func_name_, date, args_[1]->AsIntervalExpression());
-  }
-  if (func_name_ == "time_add" || func_name_ == "time_sub") {
-    return EvaluateTimeAddOrSub(func_name_, args_, [&](const Expression& arg) {
-      return arg->TryEvaluate(row, schema);
-    });
-  }
-  // Conditional-evaluation semantics: only the taken (or error-handled)
-  // branch is evaluated, so errors inside untaken branches never surface.
-  // Branch results are normalized via NormalizeIfBranch (see above).
-  if (func_name_ == "if") {
-    if (args_.size() != 3) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IF requires 3 arguments");
-    }
-    ASSIGN_OR_RETURN(Value, condition, args_[0]->TryEvaluate(row, schema));
-    ASSIGN_OR_RETURN(
-        Value, taken,
-        args_[condition.Truthy() ? 1 : 2]->TryEvaluate(row, schema));
-    if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
-                           taken.type != ValueType::kNumeric)) {
-      return taken;
-    }
-    return NormalizeIfBranch(std::move(taken),
-                             IfBranchesPromotedType(args_, schema, 1));
-  }
-  if (func_name_ == "iferror") {
-    if (args_.size() != 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IFERROR requires 2 arguments");
-    }
-    auto primary = args_[0]->TryEvaluate(row, schema);
-    ASSIGN_OR_RETURN(Value, taken,
-                     primary.HasValue() ? std::move(primary)
-                                        : args_[1]->TryEvaluate(row, schema));
-    if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
-                           taken.type != ValueType::kNumeric)) {
-      return taken;
-    }
-    return NormalizeIfBranch(std::move(taken),
-                             IfBranchesPromotedType(args_, schema, 0));
-  }
-  if (func_name_ == "iserror") {
-    if (args_.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "ISERROR requires 1 argument");
-    }
-    auto evaluated = args_[0]->TryEvaluate(row, schema);
-    return Value(evaluated.HasValue() ? int64_t{0} : int64_t{1});
-  }
-  if (func_name_ == "nulliferror") {
-    if (args_.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "NULLIFERROR requires 1 argument");
-    }
-    auto result = args_[0]->TryEvaluate(row, schema);
-    if (!result.HasValue()) {
-      return Value();
-    }
-    return result;
-  }
-  // COALESCE / IFNULL short-circuit left to right like the relational
-  // evaluator: errors inside unevaluated branches never surface. Evaluating
-  // every argument eagerly here turned working queries (e.g. a throwing
-  // third branch after a non-NULL first) into spurious failures.
-  if (func_name_ == "coalesce") {
-    ASSIGN_OR_RETURN(TypeTag, common, (CoalesceType(schema)));
-    for (const auto& arg : args_) {
-      ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema));
-      if (!value.IsNull()) {
-        return NormalizeIfBranch(std::move(value), common);
-      }
-    }
-    return Value();
-  }
-  if (func_name_ == "__between") {
-    // X BETWEEN lo AND hi with X evaluated once and short-circuiting on
-    // lower == FALSE (matching `X >= lo AND X <= hi` AST semantics so an
-    // error in `hi` does not fire when `X >= lo` is already false).
-    if (args_.size() != 3) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "__between requires 3 arguments");
-    }
-    ASSIGN_OR_RETURN(Value, lhs, args_[0]->TryEvaluate(row, schema));
-    ASSIGN_OR_RETURN(Value, lo, args_[1]->TryEvaluate(row, schema));
-    ASSIGN_OR_RETURN(
-        Value, lower,
-        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
-    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
-        lower.value.int_value == 0) {
-      return Value(int64_t{0});
-    }
-    ASSIGN_OR_RETURN(Value, hi, args_[2]->TryEvaluate(row, schema));
-    ASSIGN_OR_RETURN(
-        Value, upper,
-        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
-    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
-  }
-  if (func_name_ == "ifnull") {
-    if (args_.size() != 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IFNULL requires 2 arguments");
-    }
-    ASSIGN_OR_RETURN(TypeTag, common, (CoalesceType(schema)));
-    ASSIGN_OR_RETURN(Value, first, args_[0]->TryEvaluate(row, schema));
-    if (!first.IsNull()) {
-      return NormalizeIfBranch(std::move(first), common);
-    }
-    ASSIGN_OR_RETURN(Value, second, args_[1]->TryEvaluate(row, schema));
-    return NormalizeIfBranch(std::move(second), common);
-  }
-  std::vector<Value> values;
-  values.reserve(args_.size());
-  for (const auto& arg : args_) {
-    if (((func_name_ == "time_trunc" && values.size() == 1) ||
-         (func_name_ == "time_diff" && values.size() == 2)) &&
-        arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
-      values.emplace_back(
-          std::string(arg->AsColumnValue().GetColumnName().name));
-      continue;
-    }
-    ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema));
-    values.push_back(std::move(value));
-  }
-  return ExecuteFunction(func_name_, values);
+  return EvaluateFunctionCallImpl(
+      *this,
+      [&](const Expression& arg) { return arg->TryEvaluate(row, schema); },
+      [&]() { return EvaluateRowStructLiteral(args_, row, schema); },
+      [&]() { return CoalesceType(schema); },
+      [&](size_t start) {
+        return IfBranchesPromotedType(args_, schema, start);
+      },
+      nullptr);
 }
 
 std::string FunctionCallExpression::ToString() const {
@@ -9428,319 +12748,47 @@ void FunctionCallExpression::Dump(std::ostream& o) const { o << ToString(); }
 StatusOr<Value> FunctionCallExpression::TryEvaluate(
     const Row* left, const Schema& left_schema, const Row* right,
     const Schema& right_schema) const {
-  if (func_name_ == "__row_struct") {
-    const Row combined =
-        (left != nullptr ? *left : Row()) + (right != nullptr ? *right : Row());
-    return EvaluateRowStructLiteral(args_, combined,
-                                    left_schema + right_schema);
-  }
-  if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.size() != 2 || args_[1] == nullptr ||
-        args_[1]->Type() != TypeTag::kIntervalExp) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "DATE_ADD/DATE_SUB requires DATE and INTERVAL");
-    }
-    ASSIGN_OR_RETURN(
-        Value, date,
-        (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
-    if (date.IsNull()) {
-      return Value();
-    }
-    return AddOrSubInterval(func_name_, date, args_[1]->AsIntervalExpression());
-  }
-  if (func_name_ == "time_add" || func_name_ == "time_sub") {
-    return EvaluateTimeAddOrSub(func_name_, args_, [&](const Expression& arg) {
-      return arg->TryEvaluate(left, left_schema, right, right_schema);
-    });
-  }
-  // Lazy conditional-evaluation semantics (mirrors the plain overload,
-  // including the branch-type normalization).
-  if (func_name_ == "if") {
-    if (args_.size() != 3) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IF requires 3 arguments");
-    }
-    const TypeTag promoted =
-        IfBranchesPromotedType(args_, left_schema, right_schema, 1);
-    ASSIGN_OR_RETURN(
-        Value, condition,
-        (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
-    ASSIGN_OR_RETURN(Value, branch,
-                     (args_[condition.Truthy() ? 1 : 2]->TryEvaluate(
-                         left, left_schema, right, right_schema)));
-    return NormalizeIfBranch(std::move(branch), promoted);
-  }
-  if (func_name_ == "iferror") {
-    if (args_.size() != 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IFERROR requires 2 arguments");
-    }
-    const TypeTag promoted =
-        IfBranchesPromotedType(args_, left_schema, right_schema, 0);
-    auto primary =
-        args_[0]->TryEvaluate(left, left_schema, right, right_schema);
-    ASSIGN_OR_RETURN(
-        Value, taken,
-        primary.HasValue()
-            ? std::move(primary)
-            : args_[1]->TryEvaluate(left, left_schema, right, right_schema));
-    return NormalizeIfBranch(std::move(taken), promoted);
-  }
-  if (func_name_ == "iserror") {
-    if (args_.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "ISERROR requires 1 argument");
-    }
-    auto evaluated =
-        args_[0]->TryEvaluate(left, left_schema, right, right_schema);
-    return Value(evaluated.HasValue() ? int64_t{0} : int64_t{1});
-  }
-  if (func_name_ == "nulliferror") {
-    if (args_.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "NULLIFERROR requires 1 argument");
-    }
-    auto result = args_[0]->TryEvaluate(left, left_schema, right, right_schema);
-    if (!result.HasValue()) {
-      return Value();
-    }
-    return result;
-  }
-  // COALESCE / IFNULL short-circuit left to right like the relational
-  // evaluator (see the plain overload): errors inside unevaluated branches
-  // never surface.
-  if (func_name_ == "coalesce") {
-    ASSIGN_OR_RETURN(TypeTag, common,
-                     (CoalesceType(left_schema, &right_schema)));
-    for (const auto& arg : args_) {
-      ASSIGN_OR_RETURN(
-          Value, value,
-          arg->TryEvaluate(left, left_schema, right, right_schema));
-      if (!value.IsNull()) {
-        return NormalizeIfBranch(std::move(value), common);
-      }
-    }
-    return Value();
-  }
-  if (func_name_ == "__between") {
-    // X BETWEEN lo AND hi with X evaluated once and short-circuiting on
-    // lower == FALSE (matching `X >= lo AND X <= hi` AST semantics so an
-    // error in `hi` does not fire when `X >= lo` is already false).
-    if (args_.size() != 3) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "__between requires 3 arguments");
-    }
-    ASSIGN_OR_RETURN(
-        Value, lhs,
-        (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
-    ASSIGN_OR_RETURN(
-        Value, lo,
-        (args_[1]->TryEvaluate(left, left_schema, right, right_schema)));
-    ASSIGN_OR_RETURN(
-        Value, lower,
-        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
-    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
-        lower.value.int_value == 0) {
-      return Value(int64_t{0});
-    }
-    ASSIGN_OR_RETURN(
-        Value, hi,
-        (args_[2]->TryEvaluate(left, left_schema, right, right_schema)));
-    ASSIGN_OR_RETURN(
-        Value, upper,
-        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
-    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
-  }
-  if (func_name_ == "ifnull") {
-    if (args_.size() != 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IFNULL requires 2 arguments");
-    }
-    ASSIGN_OR_RETURN(TypeTag, common,
-                     (CoalesceType(left_schema, &right_schema)));
-    ASSIGN_OR_RETURN(
-        Value, first,
-        (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
-    if (!first.IsNull()) {
-      return NormalizeIfBranch(std::move(first), common);
-    }
-    ASSIGN_OR_RETURN(
-        Value, second,
-        (args_[1]->TryEvaluate(left, left_schema, right, right_schema)));
-    return NormalizeIfBranch(std::move(second), common);
-  }
-  std::vector<Value> values;
-  values.reserve(args_.size());
-  for (const auto& arg : args_) {
-    if (((func_name_ == "time_trunc" && values.size() == 1) ||
-         (func_name_ == "time_diff" && values.size() == 2)) &&
-        arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
-      values.emplace_back(
-          std::string(arg->AsColumnValue().GetColumnName().name));
-      continue;
-    }
-    ASSIGN_OR_RETURN(Value, value,
-                     arg->TryEvaluate(left, left_schema, right, right_schema));
-    values.push_back(std::move(value));
-  }
-  return ExecuteFunction(func_name_, values);
+  return EvaluateFunctionCallImpl(
+      *this,
+      [&](const Expression& arg) {
+        return arg->TryEvaluate(left, left_schema, right, right_schema);
+      },
+      [&]() {
+        const Row combined = (left != nullptr ? *left : Row()) +
+                             (right != nullptr ? *right : Row());
+        return EvaluateRowStructLiteral(args_, combined,
+                                        left_schema + right_schema);
+      },
+      [&]() { return CoalesceType(left_schema, &right_schema); },
+      [&](size_t start) {
+        return IfBranchesPromotedType(args_, left_schema, right_schema, start);
+      },
+      nullptr);
 }
 
 // Context-aware form: same dispatch as the plain evaluator with the context
 // threaded into every argument (A1 stage 3).
 StatusOr<Value> FunctionCallExpression::TryEvaluate(
     const Row& row, const Schema& schema, EvaluationContext& context) const {
-  if (func_name_ == "__row_struct") {
-    // The struct is built from the current row/schema, but evaluate the alias
-    // through the context so a prepared-statement parameter is usable here.
-    if (args_.size() != 1 || args_[0] == nullptr) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "__row_struct requires an alias argument");
-    }
-    ASSIGN_OR_RETURN(Value, alias_value,
-                     args_[0]->TryEvaluate(row, schema, context));
-    return EvaluateRowStruct(alias_value, row, schema);
-  }
-  if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.size() != 2 || args_[1] == nullptr ||
-        args_[1]->Type() != TypeTag::kIntervalExp) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "DATE_ADD/DATE_SUB requires DATE and INTERVAL");
-    }
-    ASSIGN_OR_RETURN(Value, date, args_[0]->TryEvaluate(row, schema, context));
-    if (date.IsNull()) {
-      return Value();
-    }
-    return AddOrSubInterval(func_name_, date, args_[1]->AsIntervalExpression());
-  }
-  if (func_name_ == "time_add" || func_name_ == "time_sub") {
-    return EvaluateTimeAddOrSub(func_name_, args_, [&](const Expression& arg) {
-      return arg->TryEvaluate(row, schema, context);
-    });
-  }
-  // Lazy conditional-evaluation semantics (mirrors the plain overload,
-  // including the branch-type normalization).
-  if (func_name_ == "if") {
-    if (args_.size() != 3) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IF requires 3 arguments");
-    }
-    ASSIGN_OR_RETURN(Value, condition,
-                     (args_[0]->TryEvaluate(row, schema, context)));
-    ASSIGN_OR_RETURN(
-        Value, branch,
-        (args_[condition.Truthy() ? 1 : 2]->TryEvaluate(row, schema, context)));
-    if (branch.IsNull() || (branch.type != ValueType::kInt64 &&
-                            branch.type != ValueType::kNumeric)) {
-      return branch;
-    }
-    return NormalizeIfBranch(std::move(branch),
-                             IfBranchesPromotedType(args_, schema, 1));
-  }
-  if (func_name_ == "iferror") {
-    if (args_.size() != 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IFERROR requires 2 arguments");
-    }
-    Value taken;
-    if (auto attempt = args_[0]->TryEvaluate(row, schema, context);
-        attempt.HasValue()) {
-      taken = attempt.MoveValue();
-    } else {
-      ASSIGN_OR_RETURN(Value, fallback,
-                       args_[1]->TryEvaluate(row, schema, context));
-      taken = std::move(fallback);
-    }
-    if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
-                           taken.type != ValueType::kNumeric)) {
-      return taken;
-    }
-    return NormalizeIfBranch(std::move(taken),
-                             IfBranchesPromotedType(args_, schema, 0));
-  }
-  if (func_name_ == "iserror") {
-    if (args_.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "ISERROR requires 1 argument");
-    }
-    auto evaluated = args_[0]->TryEvaluate(row, schema, context);
-    return Value(evaluated.HasValue() ? int64_t{0} : int64_t{1});
-  }
-  if (func_name_ == "nulliferror") {
-    if (args_.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "NULLIFERROR requires 1 argument");
-    }
-    auto result = args_[0]->TryEvaluate(row, schema, context);
-    if (!result.HasValue()) {
-      return Value();
-    }
-    return result;
-  }
-  // COALESCE / IFNULL short-circuit left to right like the relational
-  // evaluator (see the plain overload): errors inside unevaluated branches
-  // never surface.
-  if (func_name_ == "coalesce") {
-    ASSIGN_OR_RETURN(TypeTag, common, (CoalesceType(schema)));
-    for (const auto& arg : args_) {
-      ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema, context));
-      if (!value.IsNull()) {
-        return NormalizeIfBranch(std::move(value), common);
-      }
-    }
-    return Value();
-  }
-  if (func_name_ == "__between") {
-    // X BETWEEN lo AND hi with X evaluated once and short-circuiting on
-    // lower == FALSE (matching `X >= lo AND X <= hi` AST semantics so an
-    // error in `hi` does not fire when `X >= lo` is already false).
-    if (args_.size() != 3) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "__between requires 3 arguments");
-    }
-    ASSIGN_OR_RETURN(Value, lhs, args_[0]->TryEvaluate(row, schema, context));
-    ASSIGN_OR_RETURN(Value, lo, args_[1]->TryEvaluate(row, schema, context));
-    ASSIGN_OR_RETURN(
-        Value, lower,
-        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
-    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
-        lower.value.int_value == 0) {
-      return Value(int64_t{0});
-    }
-    ASSIGN_OR_RETURN(Value, hi, args_[2]->TryEvaluate(row, schema, context));
-    ASSIGN_OR_RETURN(
-        Value, upper,
-        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
-    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
-  }
-  if (func_name_ == "ifnull") {
-    if (args_.size() != 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "IFNULL requires 2 arguments");
-    }
-    ASSIGN_OR_RETURN(TypeTag, common, (CoalesceType(schema)));
-    ASSIGN_OR_RETURN(Value, first, args_[0]->TryEvaluate(row, schema, context));
-    if (!first.IsNull()) {
-      return NormalizeIfBranch(std::move(first), common);
-    }
-    ASSIGN_OR_RETURN(Value, second,
-                     args_[1]->TryEvaluate(row, schema, context));
-    return NormalizeIfBranch(std::move(second), common);
-  }
-  std::vector<Value> values;
-  values.reserve(args_.size());
-  for (const auto& arg : args_) {
-    if (((func_name_ == "time_trunc" && values.size() == 1) ||
-         (func_name_ == "time_diff" && values.size() == 2)) &&
-        arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
-      values.emplace_back(
-          std::string(arg->AsColumnValue().GetColumnName().name));
-      continue;
-    }
-    ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema, context));
-    values.push_back(std::move(value));
-  }
-  return ExecuteBuiltin(func_name_, values, &context);
+  return EvaluateFunctionCallImpl(
+      *this,
+      [&](const Expression& arg) {
+        return arg->TryEvaluate(row, schema, context);
+      },
+      [&]() -> StatusOr<Value> {
+        if (args_.size() != 1 || args_[0] == nullptr) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "__row_struct requires an alias argument");
+        }
+        ASSIGN_OR_RETURN(Value, alias_value,
+                         args_[0]->TryEvaluate(row, schema, context));
+        return EvaluateRowStruct(alias_value, row, schema);
+      },
+      [&]() { return CoalesceType(schema); },
+      [&](size_t start) {
+        return IfBranchesPromotedType(args_, schema, start);
+      },
+      &context);
 }
 
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
@@ -9765,658 +12813,24 @@ Value FunctionCallExpression::Evaluate(const Row& row, const Schema& schema,
 }
 
 Type FunctionCallExpression::ResultType(const Schema& schema) const {
-  if (func_name_ == "__get_field_safe" || func_name_ == "get_field") {
-    return GetFieldResultType(args_);
-  }
-  if (func_name_ == "greatest" || func_name_ == "least") {
-    if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    tinylamb::Type first_valid{TypeTag::kInvalid};
-    bool saw_numeric = false;
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const tinylamb::Type t = arg->ResultType(schema);
-        if (t.GetType() == TypeTag::kDouble) {
-          return {TypeTag::kDouble};
-        }
-        if (t.GetType() == TypeTag::kNumeric) {
-          saw_numeric = true;
-        }
-        if (first_valid.GetType() == TypeTag::kInvalid &&
-            t.GetType() != TypeTag::kInvalid) {
-          first_valid = t;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    if (saw_numeric) {
-      return {TypeTag::kNumeric};
-    }
-    return first_valid;
-  }
-  if (func_name_ == "coalesce" || func_name_ == "ifnull") {
-    const auto common = CoalesceType(schema);
-    return common.HasValue() ? common.Value() : TypeTag::kInvalid;
-  }
-  if (func_name_ == "nullif") {
-    if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    if (!args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    tinylamb::Type first{TypeTag::kInvalid};
-    try {
-      first = args_[0]->ResultType(schema);
-    } catch (const std::exception&) {
-      first = tinylamb::Type{TypeTag::kInvalid};
-    }
-    if (first.GetType() != TypeTag::kInvalid) {
-      return first;
-    }
-    if (args_.size() >= 2 && args_[1]) {
-      try {
-        return args_[1]->ResultType(schema);
-      } catch (const std::exception&) {
-        return {TypeTag::kInvalid};
-      }
-    }
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "if") {
-    if (args_.size() < 2) {
-      return {TypeTag::kInvalid};
-    }
-    // Keep the declared type in sync with NormalizeIfBranch, which promotes
-    // an int64/numeric result to double (or int64 to numeric) across branches.
-    if (const TypeTag promoted = IfBranchesPromotedType(args_, schema, 1);
-        promoted != TypeTag::kInvalid) {
-      return {promoted};
-    }
-    // A NULL literal declares kInvalid; anchor the declared type on the
-    // first branch that actually has one (IF(cond, NULL, int_col) is INT64).
-    for (size_t i = 1; i < args_.size(); ++i) {
-      if (!args_[i]) {
-        continue;
-      }
-      try {
-        const tinylamb::Type candidate = args_[i]->ResultType(schema);
-        if (candidate.GetType() != TypeTag::kInvalid) {
-          return candidate;
-        }
-      } catch (const std::runtime_error&) {
-        // An unresolved branch in schema-free rewrites does not make IF's
-        // result type query fail; another branch may still provide a type.
-        continue;
-      }
-    }
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "iferror") {
-    if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    // Like IF, both the expression and its fallback participate in the
-    // promotion, so a double branch makes the declared type double.
-    if (const TypeTag promoted = IfBranchesPromotedType(args_, schema, 0);
-        promoted != TypeTag::kInvalid) {
-      return {promoted};
-    }
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const tinylamb::Type t = arg->ResultType(schema);
-        if (t.GetType() != TypeTag::kInvalid) {
-          return t;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "nulliferror") {
-    if (args_.empty() || !args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    // NULLIFERROR has no fallback branch to promote against: it never uses
-    // args_[1], so its declared type is just the expression's type.
-    try {
-      return args_[0]->ResultType(schema);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-  if (func_name_ == "iserror") {
-    return {TypeTag::kBigInt};
-  }
-  if (IsArrayReturningFunction(func_name_)) {
-    return {TypeTag::kArray};
-  }
-  if (func_name_ == "json_array_length" || func_name_ == "lax_int64" ||
-      func_name_ == "lax_bool" || func_name_ == "int64" ||
-      func_name_ == "bool" || func_name_ == "__bool_tag__") {
-    return {TypeTag::kBigInt};
-  }
-  if (func_name_ == "lax_float64" || func_name_ == "float64") {
-    return {TypeTag::kDouble};
-  }
-  if (func_name_ == "json_type" || func_name_ == "json_array" ||
-      func_name_ == "json_object" || func_name_ == "json_set" ||
-      func_name_ == "json_insert" || func_name_ == "json_replace" ||
-      func_name_ == "json_remove" || func_name_ == "lax_string") {
-    return {TypeTag::kVarChar};
-  }
-  if (func_name_ == "concat") {
-    for (const Expression& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        if (arg->ResultType(schema).GetType() == TypeTag::kArray) {
-          return {TypeTag::kArray};
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return {TypeTag::kVarChar};
-  }
-  if (func_name_ == "current_timestamp" || func_name_ == "format" ||
-      func_name_ == "substr" || func_name_ == "substring" ||
-      func_name_ == "upper" || func_name_ == "lower" || func_name_ == "trim" ||
-      func_name_ == "ltrim" || func_name_ == "rtrim" ||
-      func_name_ == "replace" || func_name_ == "repeat" ||
-      func_name_ == "reverse" || func_name_ == "split_substr" ||
-      func_name_ == "byte_substr" || func_name_ == "byte_reverse" ||
-      func_name_ == "code_points_to_string" ||
-      func_name_ == "code_points_to_bytes" || func_name_ == "left" ||
-      func_name_ == "right" || func_name_ == "utf8_left" ||
-      func_name_ == "utf8_right" || func_name_ == "lpad" ||
-      func_name_ == "rpad" || func_name_ == "initcap" || func_name_ == "chr" ||
-      func_name_ == "soundex" || func_name_ == "translate" ||
-      func_name_ == "regexp_extract" || func_name_ == "byte_regexp_extract" ||
-      func_name_ == "regexp_substr" || func_name_ == "regexp_replace" ||
-      func_name_ == "byte_regexp_replace" ||
-      (func_name_.starts_with("json_") && func_name_ != "json_exists") ||
-      func_name_ == "to_json_string" || func_name_ == "extract_time" ||
-      func_name_ == "extract_datetime" || func_name_ == "time_add" ||
-      func_name_ == "time_sub" || func_name_ == "time_trunc" ||
-      func_name_ == "format_time" || func_name_ == "parse_time" ||
-      func_name_ == "safe_convert_bytes_to_string") {
-    return {TypeTag::kVarChar};
-  }
-  if (func_name_ == "extract_date") {
-    return {TypeTag::kDate};
-  }
-
-  if (func_name_ == "length" || func_name_ == "char_length" ||
-      func_name_ == "character_length" || func_name_ == "byte_length" ||
-      func_name_ == "octet_length" || func_name_ == "bit_count" ||
-      func_name_ == "edit_distance" || func_name_ == "strpos" ||
-      func_name_ == "byte_strpos" || func_name_ == "instr" ||
-      func_name_ == "starts_with" || func_name_ == "contains_substr" ||
-      func_name_ == "search_substring" || func_name_ == "ends_with" ||
-      func_name_ == "ascii" || func_name_ == "unicode" ||
-      func_name_ == "regexp_contains" || func_name_ == "regexp_match" ||
-      func_name_ == "byte_regexp_match" || func_name_ == "regexp_instr" ||
-      func_name_ == "byte_regexp_instr" || func_name_ == "div" ||
-      func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
-      func_name_ == "is_nan" || func_name_ == "is_inf" ||
-      func_name_ == "json_exists" || func_name_ == "time_diff" ||
-      func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
-      func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
-      func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
-      func_name_ == "__between") {
-    return {TypeTag::kBigInt};
-  }
-
-  if (func_name_ == "safe_add" || func_name_ == "safe_subtract" ||
-      func_name_ == "safe_multiply" || func_name_ == "mod") {
-    if (args_.empty()) {
-      return {TypeTag::kBigInt};
-    }
-    bool saw_numeric = false;
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const TypeTag tag = arg->ResultType(schema).GetType();
-        if (tag == TypeTag::kDouble) {
-          return {TypeTag::kDouble};
-        }
-        if (tag == TypeTag::kNumeric) {
-          saw_numeric = true;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    if (saw_numeric) {
-      return {TypeTag::kNumeric};
-    }
-    if (!args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(schema);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-
-  if (func_name_ == "abs" || func_name_ == "sign" || func_name_ == "round" ||
-      func_name_ == "trunc" || func_name_ == "truncate" ||
-      func_name_ == "ceil" || func_name_ == "ceiling" ||
-      func_name_ == "floor" || func_name_ == "safe_negate") {
-    if (args_.empty()) {
-      return {TypeTag::kBigInt};
-    }
-    if (!args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(schema);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-  if (func_name_ == "__cast_vector" || func_name_ == "__safe_cast_vector") {
-    return {TypeTag::kBytes};
-  }
-  if (func_name_ == "safe_divide") {
-    bool saw_numeric = false;
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const TypeTag tag = arg->ResultType(schema).GetType();
-        if (tag == TypeTag::kDouble) {
-          return {TypeTag::kDouble};
-        }
-        if (tag == TypeTag::kNumeric) {
-          saw_numeric = true;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return saw_numeric ? tinylamb::Type(TypeTag::kNumeric)
-                       : tinylamb::Type(TypeTag::kDouble);
-  }
-  if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
-      func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
-      func_name_ == "log10" || func_name_ == "exp" || func_name_ == "cos" ||
-      func_name_ == "sin" || func_name_ == "tan" || func_name_ == "acos" ||
-      func_name_ == "asin" || func_name_ == "atan" || func_name_ == "atan2" ||
-      func_name_ == "cosh" || func_name_ == "sinh" || func_name_ == "tanh" ||
-      func_name_ == "csc" || func_name_ == "sec" || func_name_ == "cot" ||
-      func_name_ == "sech" || func_name_ == "csch" || func_name_ == "coth" ||
-      func_name_ == "radians" || func_name_ == "degrees" ||
-      func_name_ == "pi" || func_name_ == "ieee_divide" ||
-      func_name_ == "cosine_distance") {
-    return {TypeTag::kDouble};
-  }
-  if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.empty() || !args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(schema);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-  // Match the runtime value types of these builtins.
-  if (func_name_ == "error") {
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "rand") {
-    return {TypeTag::kDouble};
-  }
-  if (func_name_ == "current_date") {
-    return {TypeTag::kDate};
-  }
-  if (func_name_.starts_with("unix_")) {
-    return {TypeTag::kBigInt};
-  }
-  // generate_series is already covered by IsArrayReturningFunction above.
-  // Keep the array-function table as the single source of ARRAY static types;
-  // a second special case here would let the two overloads drift apart.
-  return {TypeTag::kVarChar};
+  return ResolveFunctionResultType(
+      func_name_, func_id_, args_,
+      [&](const Expression& arg) { return arg->ResultType(schema); },
+      [&]() { return CoalesceType(schema); },
+      [&](size_t start) {
+        return IfBranchesPromotedType(args_, schema, start);
+      });
 }
 
 Type FunctionCallExpression::ResultType(const Schema& left,
                                         const Schema& right) const {
-  if (func_name_ == "__get_field_safe" || func_name_ == "get_field") {
-    return GetFieldResultType(args_);
-  }
-  if (func_name_ == "greatest" || func_name_ == "least") {
-    if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    tinylamb::Type first_valid{TypeTag::kInvalid};
-    bool saw_numeric = false;
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const tinylamb::Type t = arg->ResultType(left, right);
-        if (t.GetType() == TypeTag::kDouble) {
-          return {TypeTag::kDouble};
-        }
-        if (t.GetType() == TypeTag::kNumeric) {
-          saw_numeric = true;
-        }
-        if (first_valid.GetType() == TypeTag::kInvalid &&
-            t.GetType() != TypeTag::kInvalid) {
-          first_valid = t;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    if (saw_numeric) {
-      return {TypeTag::kNumeric};
-    }
-    return first_valid;
-  }
-  if (func_name_ == "coalesce" || func_name_ == "ifnull") {
-    const auto common = CoalesceType(left, &right);
-    return common.HasValue() ? common.Value() : TypeTag::kInvalid;
-  }
-  if (func_name_ == "nullif") {
-    if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    if (!args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    tinylamb::Type first{TypeTag::kInvalid};
-    try {
-      first = args_[0]->ResultType(left, right);
-    } catch (const std::exception&) {
-      first = tinylamb::Type{TypeTag::kInvalid};
-    }
-    if (first.GetType() != TypeTag::kInvalid) {
-      return first;
-    }
-    if (args_.size() >= 2 && args_[1]) {
-      try {
-        return args_[1]->ResultType(left, right);
-      } catch (const std::exception&) {
-        return {TypeTag::kInvalid};
-      }
-    }
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "if") {
-    if (args_.size() < 2) {
-      return {TypeTag::kInvalid};
-    }
-    // Mirror the single-schema overload and NormalizeIfBranch.
-    if (const TypeTag promoted = IfBranchesPromotedType(args_, left, right, 1);
-        promoted != TypeTag::kInvalid) {
-      return {promoted};
-    }
-    // Same NULL-literal anchoring as the single-schema overload.
-    for (size_t i = 1; i < args_.size(); ++i) {
-      if (!args_[i]) {
-        continue;
-      }
-      try {
-        const tinylamb::Type candidate = args_[i]->ResultType(left, right);
-        if (candidate.GetType() != TypeTag::kInvalid) {
-          return candidate;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "iferror") {
-    if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    if (const TypeTag promoted = IfBranchesPromotedType(args_, left, right, 0);
-        promoted != TypeTag::kInvalid) {
-      return {promoted};
-    }
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const tinylamb::Type t = arg->ResultType(left, right);
-        if (t.GetType() != TypeTag::kInvalid) {
-          return t;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "nulliferror") {
-    if (args_.empty() || !args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(left, right);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-  if (func_name_ == "iserror") {
-    return {TypeTag::kBigInt};
-  }
-  if (IsArrayReturningFunction(func_name_)) {
-    return {TypeTag::kArray};
-  }
-  if (func_name_ == "json_array_length" || func_name_ == "lax_int64" ||
-      func_name_ == "lax_bool" || func_name_ == "int64" ||
-      func_name_ == "bool" || func_name_ == "__bool_tag__") {
-    return {TypeTag::kBigInt};
-  }
-  if (func_name_ == "lax_float64" || func_name_ == "float64") {
-    return {TypeTag::kDouble};
-  }
-  if (func_name_ == "json_type" || func_name_ == "json_array" ||
-      func_name_ == "json_object" || func_name_ == "json_set" ||
-      func_name_ == "json_insert" || func_name_ == "json_replace" ||
-      func_name_ == "json_remove" || func_name_ == "lax_string") {
-    return {TypeTag::kVarChar};
-  }
-  if (func_name_ == "concat") {
-    for (const Expression& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        if (arg->ResultType(left, right).GetType() == TypeTag::kArray) {
-          return {TypeTag::kArray};
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return {TypeTag::kVarChar};
-  }
-  if (func_name_ == "current_timestamp" || func_name_ == "format" ||
-      func_name_ == "substr" || func_name_ == "substring" ||
-      func_name_ == "upper" || func_name_ == "lower" || func_name_ == "trim" ||
-      func_name_ == "ltrim" || func_name_ == "rtrim" ||
-      func_name_ == "replace" || func_name_ == "repeat" ||
-      func_name_ == "reverse" || func_name_ == "split_substr" ||
-      func_name_ == "byte_substr" || func_name_ == "byte_reverse" ||
-      func_name_ == "code_points_to_string" ||
-      func_name_ == "code_points_to_bytes" || func_name_ == "left" ||
-      func_name_ == "right" || func_name_ == "utf8_left" ||
-      func_name_ == "utf8_right" || func_name_ == "lpad" ||
-      func_name_ == "rpad" || func_name_ == "initcap" || func_name_ == "chr" ||
-      func_name_ == "soundex" || func_name_ == "translate" ||
-      func_name_ == "regexp_extract" || func_name_ == "byte_regexp_extract" ||
-      func_name_ == "regexp_substr" || func_name_ == "regexp_replace" ||
-      func_name_ == "byte_regexp_replace" ||
-      (func_name_.starts_with("json_") && func_name_ != "json_exists") ||
-      func_name_ == "to_json_string" || func_name_ == "extract_time" ||
-      func_name_ == "extract_datetime" || func_name_ == "time_add" ||
-      func_name_ == "time_sub" || func_name_ == "time_trunc" ||
-      func_name_ == "format_time" || func_name_ == "parse_time" ||
-      func_name_ == "safe_convert_bytes_to_string") {
-    return {TypeTag::kVarChar};
-  }
-  if (func_name_ == "extract_date") {
-    return {TypeTag::kDate};
-  }
-
-  if (func_name_ == "length" || func_name_ == "char_length" ||
-      func_name_ == "character_length" || func_name_ == "byte_length" ||
-      func_name_ == "octet_length" || func_name_ == "bit_count" ||
-      func_name_ == "edit_distance" || func_name_ == "strpos" ||
-      func_name_ == "byte_strpos" || func_name_ == "instr" ||
-      func_name_ == "starts_with" || func_name_ == "contains_substr" ||
-      func_name_ == "search_substring" || func_name_ == "ends_with" ||
-      func_name_ == "ascii" || func_name_ == "unicode" ||
-      func_name_ == "regexp_contains" || func_name_ == "regexp_match" ||
-      func_name_ == "byte_regexp_match" || func_name_ == "regexp_instr" ||
-      func_name_ == "byte_regexp_instr" || func_name_ == "div" ||
-      func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
-      func_name_ == "is_nan" || func_name_ == "is_inf" ||
-      func_name_ == "json_exists" || func_name_ == "time_diff" ||
-      func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
-      func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
-      func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
-      func_name_ == "__between") {
-    return {TypeTag::kBigInt};
-  }
-
-  if (func_name_ == "safe_add" || func_name_ == "safe_subtract" ||
-      func_name_ == "safe_multiply" || func_name_ == "mod") {
-    if (args_.empty()) {
-      return {TypeTag::kBigInt};
-    }
-    bool saw_numeric = false;
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const TypeTag tag = arg->ResultType(left, right).GetType();
-        if (tag == TypeTag::kDouble) {
-          return {TypeTag::kDouble};
-        }
-        if (tag == TypeTag::kNumeric) {
-          saw_numeric = true;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    if (saw_numeric) {
-      return {TypeTag::kNumeric};
-    }
-    if (!args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(left, right);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-
-  if (func_name_ == "abs" || func_name_ == "sign" || func_name_ == "round" ||
-      func_name_ == "trunc" || func_name_ == "truncate" ||
-      func_name_ == "ceil" || func_name_ == "ceiling" ||
-      func_name_ == "floor" || func_name_ == "safe_negate") {
-    if (args_.empty()) {
-      return {TypeTag::kBigInt};
-    }
-    if (!args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(left, right);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-  if (func_name_ == "__cast_vector" || func_name_ == "__safe_cast_vector") {
-    return {TypeTag::kBytes};
-  }
-  if (func_name_ == "safe_divide") {
-    bool saw_numeric = false;
-    for (const auto& arg : args_) {
-      if (!arg) {
-        continue;
-      }
-      try {
-        const TypeTag tag = arg->ResultType(left, right).GetType();
-        if (tag == TypeTag::kDouble) {
-          return {TypeTag::kDouble};
-        }
-        if (tag == TypeTag::kNumeric) {
-          saw_numeric = true;
-        }
-      } catch (const std::exception&) {
-        continue;
-      }
-    }
-    return saw_numeric ? tinylamb::Type(TypeTag::kNumeric)
-                       : tinylamb::Type(TypeTag::kDouble);
-  }
-  if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
-      func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
-      func_name_ == "log10" || func_name_ == "exp" || func_name_ == "cos" ||
-      func_name_ == "sin" || func_name_ == "tan" || func_name_ == "acos" ||
-      func_name_ == "asin" || func_name_ == "atan" || func_name_ == "atan2" ||
-      func_name_ == "cosh" || func_name_ == "sinh" || func_name_ == "tanh" ||
-      func_name_ == "csc" || func_name_ == "sec" || func_name_ == "cot" ||
-      func_name_ == "sech" || func_name_ == "csch" || func_name_ == "coth" ||
-      func_name_ == "radians" || func_name_ == "degrees" ||
-      func_name_ == "pi" || func_name_ == "ieee_divide" ||
-      func_name_ == "cosine_distance") {
-    return {TypeTag::kDouble};
-  }
-  if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.empty() || !args_[0]) {
-      return {TypeTag::kInvalid};
-    }
-    try {
-      return args_[0]->ResultType(left, right);
-    } catch (const std::exception&) {
-      return {TypeTag::kInvalid};
-    }
-  }
-  // Keep both ResultType overloads in sync.
-  if (func_name_ == "error") {
-    return {TypeTag::kInvalid};
-  }
-  if (func_name_ == "rand") {
-    return {TypeTag::kDouble};
-  }
-  if (func_name_ == "current_date") {
-    return {TypeTag::kDate};
-  }
-  if (func_name_.starts_with("unix_")) {
-    return {TypeTag::kBigInt};
-  }
-  // generate_series is already covered by IsArrayReturningFunction above.
-  // Keep the array-function table as the single source of ARRAY static types;
-  // a second special case here would let the two overloads drift apart.
-  return {TypeTag::kVarChar};
+  return ResolveFunctionResultType(
+      func_name_, func_id_, args_,
+      [&](const Expression& arg) { return arg->ResultType(left, right); },
+      [&]() { return CoalesceType(left, &right); },
+      [&](size_t start) {
+        return IfBranchesPromotedType(args_, left, right, start);
+      });
 }
 
 StatusOr<TypeTag> FunctionCallExpression::CoalesceType(

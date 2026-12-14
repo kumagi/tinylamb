@@ -1442,11 +1442,10 @@ TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
   std::vector<Expression> candidates;
   for (int64_t i = -5; i < 75; ++i) {
     candidates.push_back(ConstantValueExp(
-        Value(std::string(R"({"f1":)" + std::to_string(i * 2) + R"(,"f2":)" +
-                          std::to_string(i * 7) + "}"))));
+        Value::Struct({{"f1", Value(i * 2)}, {"f2", Value(i * 7)}})));
   }
-  candidates.push_back(
-      ConstantValueExp(Value(std::string(R"({"f1":null,"f2":14})"))));
+  candidates.push_back(ConstantValueExp(
+      Value::Struct({{"f1", Value()}, {"f2", Value(int64_t{14})}})));
   const Expression in_expr = InExpressionExp(struct_expr, candidates);
   const Expression not_in_expr =
       UnaryExpressionExp(in_expr, UnaryOperation::kNot);

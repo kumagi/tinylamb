@@ -2603,4 +2603,209 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
 #endif
 }
 
+TEST(JitTest, BranchlessLazyVariantUpdatesCacheRegistryBytes) {
+  const Schema schema("lazy_bytes", {Column("a", ValueType::kInt64),
+                                     Column("b", ValueType::kInt64)});
+  const Expression expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{23}))),
+      BinaryOperation::kAdd, ColumnValueExp("b"));
+  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
+  const ScopedEnvVar disable_tpde("TINYLAMB_DISABLE_TPDE_JIT", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const size_t baseline =
+      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+  const std::array<int64_t, 4> a{1, 2, 3, 4};
+  const std::array<int64_t, 4> b{10, 20, 30, 40};
+  const std::array<uint8_t, 4> a_null{0, 1, 0, 0};
+  const std::array<JitColumnInput, 2> nonnull_cols{
+      {{.values = a.data()}, {.values = b.data()}}};
+  const std::array<JitColumnInput, 2> nullable_cols{
+      {{.values = a.data(), .nulls = a_null.data(), .has_nulls = true},
+       {.values = b.data()}}};
+  std::array<int64_t, 4> out_v{};
+  std::array<uint8_t, 4> out_n{};
+  std::array<uint8_t, 4> keep{};
+  bool any_null = false;
+
+  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
+  if (!prog.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  ASSERT_EQ(prog->CompiledVariantCountForTest(), 0U);
+  const size_t after_compile =
+      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+  ASSERT_TRUE(
+      prog->Evaluate(nonnull_cols, 4, out_v.data(), out_n.data(), &any_null));
+  ASSERT_EQ(prog->CompiledVariantCountForTest(), 1U);
+  const size_t after_eval =
+      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+  ASSERT_TRUE(prog->Filter(nullable_cols, 4, keep.data()));
+  ASSERT_EQ(prog->CompiledVariantCountForTest(), 2U);
+  const size_t after_filter =
+      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+  const size_t reclaimed =
+      jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  EXPECT_GT(after_compile, baseline);
+  EXPECT_GT(after_eval, after_compile);
+  EXPECT_GT(after_filter, after_eval);
+  EXPECT_EQ(reclaimed, after_filter - baseline);
+  EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(),
+            baseline);
+}
+
+TEST(JitTest, BranchlessParameterizesInRangeDivAndModConstants) {
+  const Schema schema("param_ops", {Column("x", ValueType::kInt64)});
+  const ScopedEnvVar enable_fc("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
+  const ScopedEnvVar disable_tpde("TINYLAMB_DISABLE_TPDE_JIT", "1");
+  ASSERT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
+
+  auto make_in_range_bc = [&](int64_t lo, int64_t hi) {
+    std::vector<Expression> elems;
+    for (int64_t v = lo; v <= hi; ++v) {
+      elems.push_back(ConstantValueExp(Value(v)));
+    }
+    const Expression expr =
+        InExpressionExp(ColumnValueExp("x"), std::move(elems));
+    auto bc = BytecodeCompiler::Compile(expr, schema);
+    if (!bc.has_value()) {
+      ADD_FAILURE() << "expected bytecode for IN range";
+      return BytecodeProgram{};
+    }
+    return std::move(*bc);
+  };
+  auto make_divmod_bc = [&](bool is_div, int64_t divisor) {
+    const Expression expr = FunctionCallExp(
+        is_div ? "div" : "mod",
+        {ColumnValueExp("x"), ConstantValueExp(Value(divisor))});
+    auto bc = BytecodeCompiler::Compile(expr, schema,
+                                        BytecodeCompiler::Context::kValue);
+    if (!bc.has_value()) {
+      ADD_FAILURE() << "expected bytecode for div/mod";
+      return BytecodeProgram{};
+    }
+    return std::move(*bc);
+  };
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  JitBranchlessProgram::ResetFastComposeStats();
+  auto in1 = JitBranchlessProgram::Compile(make_in_range_bc(10, 20), schema);
+  if (!in1.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  auto in2 = JitBranchlessProgram::Compile(make_in_range_bc(100, 110), schema);
+  ASSERT_TRUE(in2.has_value());
+  auto div1 = JitBranchlessProgram::Compile(make_divmod_bc(true, 7), schema);
+  auto div2 = JitBranchlessProgram::Compile(make_divmod_bc(true, -13), schema);
+  auto mod1 = JitBranchlessProgram::Compile(make_divmod_bc(false, 7), schema);
+  auto mod2 = JitBranchlessProgram::Compile(make_divmod_bc(false, 11), schema);
+  ASSERT_TRUE(div1.has_value());
+  ASSERT_TRUE(div2.has_value());
+  ASSERT_TRUE(mod1.has_value());
+  ASSERT_TRUE(mod2.has_value());
+
+  const auto stats = JitBranchlessProgram::GetFastComposeStats();
+  EXPECT_EQ(stats.stencil_misses, 3U);
+  EXPECT_EQ(stats.stencil_hits, 3U);
+
+  const std::array<int64_t, 5> xs{-26, 15, 100, 105, 200};
+  const std::array<JitColumnInput, 1> cols{{{.values = xs.data(),
+                                             .has_bounds = true,
+                                             .min_value = -26,
+                                             .max_value = 200}}};
+  std::array<int64_t, 5> out{};
+  std::array<uint8_t, 5> nulls{};
+  bool any_null = false;
+
+  ASSERT_TRUE(in1->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
+  EXPECT_EQ(out, (std::array<int64_t, 5>{0, 1, 0, 0, 0}));
+  ASSERT_TRUE(in2->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
+  EXPECT_EQ(out, (std::array<int64_t, 5>{0, 0, 1, 1, 0}));
+  ASSERT_TRUE(div2->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
+  EXPECT_EQ(out, (std::array<int64_t, 5>{2, -1, -7, -8, -15}));
+  ASSERT_TRUE(mod2->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
+  EXPECT_EQ(out, (std::array<int64_t, 5>{-4, 4, 1, 6, 2}));
+}
+
+TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
+  const ScopedEnvVar fc_zero("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
+  EXPECT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
+  const ScopedEnvVar ls_zero("TINYLAMB_DISABLE_LITERAL_SEARCH_JIT", "false");
+  const ScopedEnvVar gh_zero("TINYLAMB_DISABLE_GROUP_HASH_JIT", "off");
+  const ScopedEnvVar opt_zero("TINYLAMB_JIT_DISABLE_OPT", "0");
+
+  auto ls = JitLiteralSearch::Compile("needle");
+  auto gh = JitGroupHash::Compile();
+  if (!ls.has_value() || !gh.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  const std::string_view hay = "haystack_needle_end";
+  EXPECT_EQ(ls->Find(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(hay.data()), hay.size())),
+            9U);
+
+  const ScopedEnvVar fc_one("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
+  EXPECT_FALSE(JitBranchlessProgram::IsFastComposeEnabled());
+  const ScopedEnvVar ls_one("TINYLAMB_DISABLE_LITERAL_SEARCH_JIT", "1");
+  EXPECT_FALSE(JitLiteralSearch::Compile("needle").has_value());
+}
+
+TEST(JitTest, BytesKernelsAndUnsupportedCompositeTypesFallback) {
+  auto eq_kernel = JitBytesKernels::CompileEqualsConst();
+  auto len_kernel = JitBytesKernels::CompileByteLength();
+  auto fp_kernel = JitStringFingerprint::Compile();
+  auto lit_kernel = JitLiteralSearch::Compile(std::string_view("\x00\xff", 2));
+  if (!eq_kernel || !len_kernel || !fp_kernel || !lit_kernel) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::string payload =
+      std::string("a\x00\xff", 3) + std::string("\x00\xff", 2) + "tail";
+  const std::array<uint32_t, 5> starts{0, 3, 5, 0, 99};
+  const std::array<uint32_t, 5> ends{3, 5, 9, 3, 105};
+  const std::array<uint8_t, 5> nulls{0, 0, 0, 1, 0};
+  std::array<uint8_t, 5> keep{};
+  std::array<int64_t, 5> lengths{};
+  std::array<uint8_t, 5> out_nulls{};
+
+  const std::string needle("\x00\xff", 2);
+  eq_kernel->FilterEquals(payload.data(), payload.size(), starts.data(),
+                          ends.data(), nulls.data(), needle.data(),
+                          needle.size(), 5, keep.data());
+  len_kernel->ComputeByteLength(payload.size(), starts.data(), ends.data(),
+                                nulls.data(), 5, lengths.data(),
+                                out_nulls.data());
+
+  EXPECT_EQ(keep, (std::array<uint8_t, 5>{0, 1, 0, 0, 0}));
+  EXPECT_EQ(lengths, (std::array<int64_t, 5>{3, 2, 4, 0, 0}));
+  EXPECT_EQ(out_nulls, (std::array<uint8_t, 5>{0, 0, 0, 1, 0}));
+
+  EXPECT_EQ(
+      lit_kernel->Find(std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t*>(payload.data()), payload.size())),
+      1U);
+
+  std::array<uint64_t, 2> hashes{};
+  fp_kernel->Hash(payload.data(), payload.size(), starts.data(), ends.data(),
+                  hashes.data(), 2, 12345ULL);
+  EXPECT_EQ(hashes[0], JitStringFingerprint::Scalar(
+                           std::string_view(payload.data(), 3), 12345ULL));
+  EXPECT_EQ(hashes[1], JitStringFingerprint::Scalar(
+                           std::string_view(payload.data() + 3, 2), 12345ULL));
+
+  const Schema composite_schema(
+      "comp", {Column("b", ValueType::kBytes), Column("s", ValueType::kStruct),
+               Column("a", ValueType::kArray)});
+  for (const char* col_name : {"b", "s", "a"}) {
+    const Expression is_not_null = UnaryExpressionExp(
+        ColumnValueExp(col_name), UnaryOperation::kIsNotNull);
+    const auto bc = BytecodeCompiler::Compile(is_not_null, composite_schema);
+    if (bc.has_value()) {
+      EXPECT_FALSE(
+          JitBranchlessProgram::Compile(*bc, composite_schema).has_value());
+    }
+  }
+}
+
 }  // namespace tinylamb

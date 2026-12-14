@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/log_message.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
 namespace {
@@ -372,5 +373,41 @@ std::optional<ProtoFieldSchema> FindUniqueProtoField(
   }
   return found;
 }
+
+namespace {
+std::vector<std::pair<std::string_view, int>> BuildComplianceEnumRankEntries() {
+  std::vector<std::pair<std::string_view, int64_t>> ordered;
+  for (const EnumSchema& schema : Enums()) {
+    if (schema.short_name == "TestEnum") {
+      ordered.reserve(schema.members.size());
+      for (const auto& [name, ordinal] : schema.members) {
+        ordered.emplace_back(name, ordinal);
+      }
+      break;
+    }
+  }
+  std::ranges::sort(ordered, [](const auto& a, const auto& b) {
+    return a.second < b.second;
+  });
+  std::vector<std::pair<std::string_view, int>> ranked;
+  ranked.reserve(ordered.size());
+  for (size_t i = 0; i < ordered.size(); ++i) {
+    ranked.emplace_back(ordered[i].first, static_cast<int>(i));
+  }
+  return ranked;
+}
+}  // namespace
+
+void RegisterComplianceEnumOrdering() {
+  const auto ranked = BuildComplianceEnumRankEntries();
+  RegisterComplianceEnumRanks(ranked);
+}
+
+ScopedComplianceEnumOrdering::ScopedComplianceEnumOrdering() {
+  const auto ranked = BuildComplianceEnumRankEntries();
+  scope_ = std::make_unique<ScopedComplianceEnumRanks>(ranked);
+}
+
+ScopedComplianceEnumOrdering::~ScopedComplianceEnumOrdering() = default;
 
 }  // namespace tinylamb

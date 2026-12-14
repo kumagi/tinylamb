@@ -403,10 +403,9 @@ TEST(FunctionCallAstEdges, ExtractWithTimeZoneDoesNotShiftCivilValues) {
 TEST(FunctionCallAstEdges, DateStringMinusDateDeclaresBigIntSymmetrically) {
   const Schema schema;
   const Row row;
-  const Expression lhs_str_sub =
-      BinaryExpressionExp(ConstantValueExp(Value(std::string("2019-12-25"))),
-                          BinaryOperation::kSubtract,
-                          ConstantValueExp(Value::Date("2020-01-01")));
+  const Expression lhs_str_sub = BinaryExpressionExp(
+      ConstantValueExp(Value(std::string("2019-12-25"))),
+      BinaryOperation::kSubtract, ConstantValueExp(Value::Date("2020-01-01")));
   const Expression rhs_str_sub = BinaryExpressionExp(
       ConstantValueExp(Value::Date("2020-01-01")), BinaryOperation::kSubtract,
       ConstantValueExp(Value(std::string("2019-12-25"))));
@@ -422,6 +421,101 @@ TEST(FunctionCallAstEdges, DateStringMinusDateDeclaresBigIntSymmetrically) {
   ASSERT_TRUE(rhs_val.HasValue());
   EXPECT_EQ(lhs_val.Value(), Value(int64_t{-7}));
   EXPECT_EQ(rhs_val.Value(), Value(int64_t{7}));
+}
+
+TEST(FunctionCallAstEdges, Utf8InstrReverseTranslateEdgeCases) {
+  const std::string utf8_text = "あaaあa";
+  const std::string leading_cont(
+      "\x80"
+      "a",
+      2);
+  const std::string split_cont(
+      "a\x80"
+      "b",
+      3);
+  const std::string only_cont("\x80\x81", 2);
+  const std::string long_src = "abcdefghijklmnopqr";
+  const std::string long_dst = "ABCDEFGHIJKLMNOPQ";
+
+  const auto instr_fwd = ExecuteFunction(
+      "instr", {Value(std::string(utf8_text)), Value(std::string("aa")),
+                Value(int64_t{1}), Value(int64_t{1})});
+  const auto instr_overlap = ExecuteFunction(
+      "instr", {Value(std::string("aaaa")), Value(std::string("aa")),
+                Value(int64_t{1}), Value(int64_t{2})});
+  const auto instr_rev = ExecuteFunction(
+      "instr", {Value(std::string(utf8_text)), Value(std::string("aa")),
+                Value(int64_t{-2}), Value(int64_t{1})});
+  const auto instr_rev_overlap = ExecuteFunction(
+      "instr", {Value(std::string("aaaa")), Value(std::string("aa")),
+                Value(int64_t{-2}), Value(int64_t{2})});
+  const auto instr_empty_target = ExecuteFunction(
+      "instr", {Value(std::string("あa")), Value(std::string("")),
+                Value(int64_t{-1}), Value(int64_t{1})});
+  const auto instr_cont_target = ExecuteFunction(
+      "instr",
+      {Value(std::string(leading_cont)), Value(std::string(leading_cont))});
+  const auto instr_cont_boundary = ExecuteFunction(
+      "instr", {Value(std::string(split_cont)), Value(std::string("a"))});
+  const auto instr_cont_only_target = ExecuteFunction(
+      "instr", {Value(std::string("ab")), Value(std::string(only_cont)),
+                Value(int64_t{2}), Value(int64_t{1})});
+  const auto rev_utf8 =
+      ExecuteFunction("reverse", {Value(std::string("aあb"))});
+  const auto rev_leading_cont =
+      ExecuteFunction("reverse", {Value(std::string(leading_cont))});
+  const auto rev_only_cont =
+      ExecuteFunction("reverse", {Value(std::string(only_cont))});
+  const auto rev_split_cont =
+      ExecuteFunction("reverse", {Value(std::string(split_cont))});
+  const auto tr_utf8_drop = ExecuteFunction(
+      "translate", {Value(std::string("あaいb")), Value(std::string("あいb")),
+                    Value(std::string("X"))});
+  const auto tr_leading_cont = ExecuteFunction(
+      "translate", {Value(std::string(leading_cont)), Value(std::string("a")),
+                    Value(std::string("x"))});
+  const auto tr_spill = ExecuteFunction(
+      "translate", {Value(std::string("aqrx")), Value(std::string(long_src)),
+                    Value(std::string(long_dst))});
+  const auto tr_dup_inline = ExecuteFunction(
+      "translate", {Value(std::string("abc")), Value(std::string("aba")),
+                    Value(std::string("xyz"))});
+  const auto tr_dup_spill = ExecuteFunction(
+      "translate", {Value(std::string("abc")), Value(long_src + "a"),
+                    Value(std::string(long_dst))});
+
+  ASSERT_TRUE(instr_fwd.HasValue());
+  EXPECT_EQ(instr_fwd.Value(), Value(int64_t{2}));
+  ASSERT_TRUE(instr_overlap.HasValue());
+  EXPECT_EQ(instr_overlap.Value(), Value(int64_t{2}));
+  ASSERT_TRUE(instr_rev.HasValue());
+  EXPECT_EQ(instr_rev.Value(), Value(int64_t{2}));
+  ASSERT_TRUE(instr_rev_overlap.HasValue());
+  EXPECT_EQ(instr_rev_overlap.Value(), Value(int64_t{2}));
+  ASSERT_TRUE(instr_empty_target.HasValue());
+  EXPECT_EQ(instr_empty_target.Value(), Value(int64_t{3}));
+  ASSERT_TRUE(instr_cont_target.HasValue());
+  EXPECT_EQ(instr_cont_target.Value(), Value(int64_t{0}));
+  ASSERT_TRUE(instr_cont_boundary.HasValue());
+  EXPECT_EQ(instr_cont_boundary.Value(), Value(int64_t{0}));
+  ASSERT_TRUE(instr_cont_only_target.HasValue());
+  EXPECT_EQ(instr_cont_only_target.Value(), Value(int64_t{2}));
+  ASSERT_TRUE(rev_utf8.HasValue());
+  EXPECT_EQ(rev_utf8.Value(), Value(std::string("bあa")));
+  ASSERT_TRUE(rev_leading_cont.HasValue());
+  EXPECT_EQ(rev_leading_cont.Value(), Value(std::string("a")));
+  ASSERT_TRUE(rev_only_cont.HasValue());
+  EXPECT_EQ(rev_only_cont.Value(), Value(std::string("")));
+  ASSERT_TRUE(rev_split_cont.HasValue());
+  EXPECT_EQ(rev_split_cont.Value(), Value(std::string("ba\x80", 3)));
+  ASSERT_TRUE(tr_utf8_drop.HasValue());
+  EXPECT_EQ(tr_utf8_drop.Value(), Value(std::string("Xa")));
+  ASSERT_TRUE(tr_leading_cont.HasValue());
+  EXPECT_EQ(tr_leading_cont.Value(), Value(std::string("x")));
+  ASSERT_TRUE(tr_spill.HasValue());
+  EXPECT_EQ(tr_spill.Value(), Value(std::string("AQx")));
+  EXPECT_FALSE(tr_dup_inline.HasValue());
+  EXPECT_FALSE(tr_dup_spill.HasValue());
 }
 
 }  // namespace tinylamb

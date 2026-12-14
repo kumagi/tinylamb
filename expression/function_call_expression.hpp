@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "expression/expression.hpp"
+#include "expression/function_registry.hpp"
 
 namespace tinylamb {
 
@@ -66,8 +67,24 @@ std::string EncodeStructMemberJson(const Value& value);
 // separate copies of several builtins (e.g. FormatTimeZoneOffset,
 // __struct_set, safe_add/safe_subtract/safe_multiply, timezone shifts) that
 // must be kept in sync manually.
+class FunctionCallExpression;
+
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
+
+using ExprEvalFn = StatusOr<Value> (*)(void* ctx, const Expression& expr);
+
+[[nodiscard]] StatusOr<Value> EvaluateTemporalIntervalFunction(
+    const FunctionCallExpression& call, void* eval_ctx, ExprEvalFn eval_fn);
+
+template <typename EvalFn>
+[[nodiscard]] inline StatusOr<Value> EvaluateTemporalIntervalFunction(
+    const FunctionCallExpression& call, EvalFn&& eval_fn) {
+  return EvaluateTemporalIntervalFunction(
+      call, &eval_fn, [](void* ctx, const Expression& expr) -> StatusOr<Value> {
+        return (*static_cast<std::remove_reference_t<EvalFn>*>(ctx))(expr);
+      });
+}
 
 // Sets a (possibly dotted) field on a struct-typed JSON text value and
 // returns the rewritten JSON. Missing intermediates are created; a NULL base
@@ -88,6 +105,7 @@ class FunctionCallExpression : public ExpressionBase {
     std::ranges::transform(func_name_, func_name_.begin(), [](char c) {
       return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
     });
+    func_id_ = LookupScalarFunctionId(func_name_);
   }
 
   [[nodiscard]] Value Evaluate(const Row& row,
@@ -115,6 +133,7 @@ class FunctionCallExpression : public ExpressionBase {
   Status Validate(EvaluationContext& context,
                   const Schema& schema) const override;
   [[nodiscard]] const std::string& FuncName() const { return func_name_; }
+  [[nodiscard]] ScalarFunctionId FuncId() const noexcept { return func_id_; }
   [[nodiscard]] const std::vector<Expression>& Args() const { return args_; }
   [[nodiscard]] std::string ToString() const override;
   void Dump(std::ostream& o) const override;
@@ -125,6 +144,7 @@ class FunctionCallExpression : public ExpressionBase {
 
  private:
   std::string func_name_;
+  ScalarFunctionId func_id_{ScalarFunctionId::kUnknown};
   std::vector<Expression> args_;
 };
 

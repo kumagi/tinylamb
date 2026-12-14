@@ -18,10 +18,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
+#include <memory>
 #include <new>
 #include <ostream>
 #include <string>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/platform/process.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -46,31 +48,21 @@ namespace {
 
 constexpr size_t kFastInMinListSize = 4;
 constexpr uint64_t kMaxDenseBitsetSpan = 65535ULL;
+constexpr size_t kMaxBitsetSparsityFactor = 64;
 
-std::atomic<bool>& FastInDisabledFlag() noexcept {
-  static std::atomic<bool> disabled{[]() noexcept {
-    try {
-      const char* env = platform::GetEnv("TINYLAMB_DISABLE_FAST_IN");
-      return env != nullptr && env[0] != '\0' && env[0] != '0';
-    } catch (const std::bad_alloc&) {
-      return false;
-    }
-  }()};
-  return disabled;
+struct FastInToggleState {
+  std::atomic<bool> disabled{platform::EnvTruthy("TINYLAMB_DISABLE_FAST_IN")};
+  std::atomic<uint64_t> env_gen{platform::EnvGeneration()};
+};
+
+FastInToggleState& FastInState() noexcept {
+  static FastInToggleState state;
+  return state;
 }
 
-[[nodiscard]] inline uint64_t MixInt64(int64_t v) noexcept {
-  auto x = static_cast<uint64_t>(v);
-  x ^= x >> 33U;
-  x *= 0xff51afd7ed558ccdULL;
-  x ^= x >> 33U;
-  x *= 0xc4ceb9fe1a85ec53ULL;
-  x ^= x >> 33U;
-  return x;
-}
-
-CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
-  CompiledInConstantSet out;
+std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
+    const std::vector<Expression>& list) {
+  auto out = std::make_shared<CompiledInConstantSet>();
   if (list.size() < kFastInMinListSize) {
     return out;
   }
@@ -133,9 +125,9 @@ CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
     return {};
   }
 
-  out.domain_type = domain;
-  out.has_null = has_null;
-  out.compiled_list_size = list.size();
+  out->domain_type = domain;
+  out->has_null = has_null;
+  out->compiled_list_size = list.size();
 
   if (domain == ValueType::kInt64 || domain == ValueType::kDate) {
     int64_t mn = int_vals[0];
@@ -144,44 +136,45 @@ CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
       mn = std::min(mn, v);
       mx = std::max(mx, v);
     }
-    out.min_val = mn;
-    out.max_val = mx;
-    const uint64_t span =
-        static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-    if (span <= kMaxDenseBitsetSpan) {
-      out.kind = CompiledInConstantSet::Kind::kIntBitset;
-      out.bitset.assign((span >> 6U) + 1U, 0ULL);
+    out->min_val = mn;
+    out->max_val = mx;
+    const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+    if (span <= kMaxDenseBitsetSpan &&
+        span <= int_vals.size() * kMaxBitsetSparsityFactor) {
+      out->kind = CompiledInConstantSet::Kind::kIntBitset;
+      out->bitset.assign((span >> 6U) + 1U, 0ULL);
       for (const int64_t v : int_vals) {
         const uint64_t off =
             static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
-        out.bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
+        out->bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
       }
     } else {
-      out.kind = CompiledInConstantSet::Kind::kIntHash;
+      out->kind = CompiledInConstantSet::Kind::kIntHash;
       size_t cap = 8;
-      while (cap < int_vals.size() * 2U) {
+      while (cap < int_vals.size() * 2U && cap < (size_t{1} << 29U)) {
         cap <<= 1U;
       }
-      out.hash_keys.assign(cap, 0);
-      out.hash_occupied.assign(cap, 0);
-      out.hash_mask = cap - 1U;
+      out->hash_keys.assign(cap, 0);
+      out->hash_occupied.assign(cap, 0);
+      out->hash_mask = cap - 1U;
       for (const int64_t v : int_vals) {
-        size_t idx = static_cast<size_t>(MixInt64(v)) & out.hash_mask;
-        while (out.hash_occupied[idx] != 0) {
-          if (out.hash_keys[idx] == v) {
+        size_t idx = static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) &
+                     out->hash_mask;
+        while (out->hash_occupied[idx] != 0) {
+          if (out->hash_keys[idx] == v) {
             break;
           }
-          idx = (idx + 1U) & out.hash_mask;
+          idx = (idx + 1U) & out->hash_mask;
         }
-        out.hash_keys[idx] = v;
-        out.hash_occupied[idx] = 1;
+        out->hash_keys[idx] = v;
+        out->hash_occupied[idx] = 1;
       }
     }
   } else {
-    out.kind = CompiledInConstantSet::Kind::kStringHash;
-    out.string_set.reserve(str_vals.size());
+    out->kind = CompiledInConstantSet::Kind::kStringHash;
+    out->string_set.reserve(str_vals.size());
     for (const std::string_view sv : str_vals) {
-      out.string_set.emplace(sv);
+      out->string_set.emplace(sv);
     }
   }
 
@@ -233,6 +226,88 @@ StatusOr<Value> TryMembership(const ExpressionBase& child,
 }
 }  // namespace
 
+int8_t CompiledInConstantSet::ProbeInt64(int64_t v) const noexcept {
+  if (v < min_val || v > max_val) {
+    return has_null ? -1 : 0;
+  }
+  if (kind == Kind::kIntBitset) {
+    const uint64_t off =
+        static_cast<uint64_t>(v) - static_cast<uint64_t>(min_val);
+    const bool hit = ((bitset[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
+    if (hit) {
+      return 1;
+    }
+    return has_null ? -1 : 0;
+  }
+  size_t idx =
+      static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) & hash_mask;
+  while (hash_occupied[idx] != 0) {
+    if (hash_keys[idx] == v) {
+      return 1;
+    }
+    idx = (idx + 1U) & hash_mask;
+  }
+  return has_null ? -1 : 0;
+}
+
+StatusOr<Value> CompiledInConstantSet::LinearFallbackForIntSet(
+    const Value& test) const {
+  if (test.IsNull()) {
+    return Value();
+  }
+  bool saw_null = has_null;
+  auto test_item = [&](int64_t item) -> StatusOr<bool> {
+    const Value rhs = domain_type == ValueType::kDate
+                          ? Value::DateFromDays(item)
+                          : Value(item);
+    ASSIGN_OR_RETURN(Value, eq,
+                     TryEvaluateBinary(BinaryOperation::kEquals, test, rhs));
+    if (eq.IsNull()) {
+      saw_null = true;
+      return false;
+    }
+    return eq.Truthy();
+  };
+  if (kind == Kind::kIntBitset) {
+    for (size_t w = 0; w < bitset.size(); ++w) {
+      uint64_t word = bitset[w];
+      while (word != 0) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+        word &= word - 1;
+        const uint64_t off = (static_cast<uint64_t>(w) << 6U) + bit;
+        const int64_t item =
+            static_cast<int64_t>(static_cast<uint64_t>(min_val) + off);
+        ASSIGN_OR_RETURN(bool, matched, test_item(item));
+        if (matched) {
+          return Value(true);
+        }
+      }
+    }
+  } else if (kind == Kind::kIntHash) {
+    for (size_t i = 0; i < hash_keys.size(); ++i) {
+      if (hash_occupied[i] == 0) {
+        continue;
+      }
+      ASSIGN_OR_RETURN(bool, matched, test_item(hash_keys[i]));
+      if (matched) {
+        return Value(true);
+      }
+    }
+  }
+  return saw_null ? Value() : Value(false);
+}
+
+size_t CompiledInConstantSet::EstimatedBytes() const noexcept {
+  size_t total = sizeof(*this) + (bitset.capacity() * sizeof(uint64_t)) +
+                 (hash_keys.capacity() * sizeof(int64_t)) +
+                 hash_occupied.capacity() +
+                 (string_set.bucket_count() * sizeof(void*));
+  for (const std::string& s : string_set) {
+    total += sizeof(std::string) + s.capacity() + 16;
+  }
+  return total;
+}
+
 std::optional<Value> CompiledInConstantSet::Probe(
     const Value& test) const noexcept {
   if (kind == Kind::kNone) {
@@ -246,27 +321,11 @@ std::optional<Value> CompiledInConstantSet::Probe(
         test.Collation() != 0) {
       return std::nullopt;
     }
-    const int64_t v = test.value.int_value;
-    if (v < min_val || v > max_val) {
-      return has_null ? Value() : Value(false);
+    const int8_t hit = ProbeInt64(test.value.int_value);
+    if (hit < 0) {
+      return Value();
     }
-    if (kind == Kind::kIntBitset) {
-      const uint64_t off =
-          static_cast<uint64_t>(v) - static_cast<uint64_t>(min_val);
-      const bool hit = ((bitset[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
-      if (hit) {
-        return Value(true);
-      }
-      return has_null ? Value() : Value(false);
-    }
-    size_t idx = static_cast<size_t>(MixInt64(v)) & hash_mask;
-    while (hash_occupied[idx] != 0) {
-      if (hash_keys[idx] == v) {
-        return Value(true);
-      }
-      idx = (idx + 1U) & hash_mask;
-    }
-    return has_null ? Value() : Value(false);
+    return Value(hit != 0);
   }
   if (kind == Kind::kStringHash) {
     if (test.type != ValueType::kVarChar || test.Collation() != 0 ||
@@ -286,17 +345,30 @@ InExpression::InExpression(Expression child, std::vector<Expression> list)
       list_(std::move(list)),
       compiled_(CompileConstantSet(list_)) {}
 
+bool InExpression::FastInDisabled() noexcept {
+  FastInToggleState& state = FastInState();
+  const uint64_t cur_gen = platform::EnvGeneration();
+  if (state.env_gen.load(std::memory_order_acquire) != cur_gen) {
+    const bool env_disabled = platform::EnvTruthy("TINYLAMB_DISABLE_FAST_IN");
+    state.disabled.store(env_disabled, std::memory_order_release);
+    state.env_gen.store(cur_gen, std::memory_order_release);
+  }
+  return state.disabled.load(std::memory_order_acquire);
+}
+
 std::optional<Value> InExpression::TryFastProbe(
     const Value& test) const noexcept {
-  if (FastInDisabledFlag().load(std::memory_order_relaxed) ||
-      !compiled_.ValidForSize(list_.size())) {
+  if (FastInDisabled() || !compiled_ ||
+      !compiled_->ValidForSize(list_.size())) {
     return std::nullopt;
   }
-  return compiled_.Probe(test);
+  return compiled_->Probe(test);
 }
 
 void InExpression::SetFastInDisabledForTest(bool disabled) noexcept {
-  FastInDisabledFlag().store(disabled, std::memory_order_relaxed);
+  FastInToggleState& state = FastInState();
+  state.env_gen.store(platform::EnvGeneration(), std::memory_order_release);
+  state.disabled.store(disabled, std::memory_order_release);
 }
 
 std::unordered_set<ColumnName> InExpression::TouchedColumns() const {

@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -87,6 +88,209 @@ Volatility GetFunctionVolatility(std::string_view func_name) {
 namespace {
 // Defined with the ScopedActiveRewriteSchema guard below.
 const Schema* ActiveRewriteSchema();
+
+[[nodiscard]] size_t ExpressionChildCount(const Expression& expression) {
+  if (!expression) {
+    return 0;
+  }
+  switch (expression->Type()) {
+    case TypeTag::kBinaryExp:
+      return 2;
+    case TypeTag::kUnaryExp:
+    case TypeTag::kAggregateExp:
+    case TypeTag::kCastExp:
+      return 1;
+    case TypeTag::kCaseExp: {
+      const auto& case_expression = expression->AsCaseExpression();
+      return (case_expression.when_clauses_.size() * 2) +
+             (case_expression.else_clause_ ? 1U : 0U);
+    }
+    case TypeTag::kInExp:
+      return 1U + expression->AsInExpression().list_.size();
+    case TypeTag::kFunctionCallExp:
+      return expression->AsFunctionCallExpression().Args().size();
+    case TypeTag::kArrayExp:
+      return expression->AsArrayExpression().Elements().size();
+    case TypeTag::kQueryExp:
+      return expression->AsQueryExpression().Test() ? 1U : 0U;
+    case TypeTag::kWindowFunctionExp: {
+      const auto& window = expression->AsWindowFunctionCallExpression();
+      return window.args.size() + (window.where_filter ? 1U : 0U) +
+             window.inner_order_by.size() + window.partition_by.size() +
+             window.order_by.size() + (window.frame_start.offset ? 1U : 0U) +
+             (window.frame_end.offset ? 1U : 0U);
+    }
+    default:
+      return 0;
+  }
+}
+
+template <typename Fn>
+bool ForEachExpressionChildWhile(  // NOLINT(misc-no-recursion)
+    const Expression& expression, Fn&& fn) {
+  if (!expression) {
+    return true;
+  }
+  switch (expression->Type()) {
+    case TypeTag::kBinaryExp: {
+      const auto& binary = expression->AsBinaryExpression();
+      return fn(binary.Left()) && fn(binary.Right());
+    }
+    case TypeTag::kUnaryExp:
+      return fn(expression->AsUnaryExpression().Child());
+    case TypeTag::kAggregateExp:
+      return fn(expression->AsAggregateExpression().Child());
+    case TypeTag::kCaseExp: {
+      const auto& case_expression = expression->AsCaseExpression();
+      for (const auto& [condition, result] : case_expression.when_clauses_) {
+        if (!fn(condition) || !fn(result)) {
+          return false;
+        }
+      }
+      if (case_expression.else_clause_ && !fn(case_expression.else_clause_)) {
+        return false;
+      }
+      return true;
+    }
+    case TypeTag::kInExp: {
+      const auto& in = expression->AsInExpression();
+      if (!fn(in.child_)) {
+        return false;
+      }
+      for (const Expression& item : in.list_) {
+        if (!fn(item)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kFunctionCallExp: {
+      for (const Expression& arg :
+           expression->AsFunctionCallExpression().Args()) {
+        if (!fn(arg)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kArrayExp: {
+      for (const Expression& elem :
+           expression->AsArrayExpression().Elements()) {
+        if (!fn(elem)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kCastExp:
+      return fn(expression->AsCastExpression().Child());
+    case TypeTag::kQueryExp: {
+      const auto& test = expression->AsQueryExpression().Test();
+      return test ? fn(test) : true;
+    }
+    case TypeTag::kWindowFunctionExp: {
+      const auto& window = expression->AsWindowFunctionCallExpression();
+      for (const Expression& arg : window.args) {
+        if (!fn(arg)) {
+          return false;
+        }
+      }
+      if (window.where_filter && !fn(window.where_filter)) {
+        return false;
+      }
+      for (const auto& term : window.inner_order_by) {
+        if (!fn(term.expression)) {
+          return false;
+        }
+      }
+      for (const Expression& partition : window.partition_by) {
+        if (!fn(partition)) {
+          return false;
+        }
+      }
+      for (const auto& term : window.order_by) {
+        if (!fn(term.expression)) {
+          return false;
+        }
+      }
+      if (window.frame_start.offset && !fn(window.frame_start.offset)) {
+        return false;
+      }
+      if (window.frame_end.offset && !fn(window.frame_end.offset)) {
+        return false;
+      }
+      return true;
+    }
+    // kLambdaExp stays opaque here (see lambda_expression.hpp): generic
+    // walkers that rebuild through WithExpressionChildren have no lambda
+    // case, and exposing children would turn every traversal into a
+    // "leaf has children" CHECK failure.
+    default:
+      return true;
+  }
+}
+
+template <typename Pred>
+bool AllExpressionChildren(const Expression& expression, Pred&& pred) {
+  return ForEachExpressionChildWhile(expression, std::forward<Pred>(pred));
+}
+
+template <typename Pred>
+bool AnyExpressionChild(const Expression& expression, Pred&& pred) {
+  return !ForEachExpressionChildWhile(
+      expression, [&pred](const Expression& child) { return !pred(child); });
+}
+
+struct InlineChildren {
+  static constexpr size_t kInlineCap = 4;
+  std::array<Expression, kInlineCap> inline_buf{};
+  size_t inline_size = 0;
+  std::vector<Expression> heap_buf;
+
+  void reserve(size_t n) {
+    if (n > kInlineCap) {
+      heap_buf.reserve(n);
+    }
+  }
+
+  void push_back(Expression expr) {
+    if (heap_buf.empty() && inline_size < kInlineCap) {
+      inline_buf[inline_size++] = std::move(expr);
+      return;
+    }
+    if (heap_buf.empty()) {
+      heap_buf.reserve(kInlineCap * 2);
+      for (size_t i = 0; i < inline_size; ++i) {
+        heap_buf.push_back(std::move(inline_buf[i]));
+      }
+      inline_size = 0;
+    }
+    heap_buf.push_back(std::move(expr));
+  }
+
+  [[nodiscard]] std::span<Expression> span() {
+    return heap_buf.empty()
+               ? std::span<Expression>(inline_buf.data(), inline_size)
+               : std::span<Expression>(heap_buf);
+  }
+};
+
+Expression WithExpressionChildrenSpan(
+    const Expression& expression, std::span<Expression> children,
+    std::vector<Expression>* owned_vec = nullptr);
+
+bool HasNestedWindowCall(const Expression& node) {  // NOLINT(misc-no-recursion)
+  if (!node) {
+    return false;
+  }
+  if (node->Type() == TypeTag::kWindowFunctionExp) {
+    return true;
+  }
+  if (node->Type() == TypeTag::kQueryExp) {
+    return false;
+  }
+  return AnyExpressionChild(node, HasNestedWindowCall);
+}
 }  // namespace
 
 // Despite its historical name, this guard applies whenever a rewrite changes
@@ -121,8 +325,7 @@ bool SafeToReduceEvaluationCount(  // NOLINT(misc-no-recursion)
           Volatility::kImmutable) {
     return false;
   }
-  return std::ranges::all_of(ExpressionChildren(expression),
-                             SafeToReduceEvaluationCount);
+  return AllExpressionChildren(expression, SafeToReduceEvaluationCount);
 }
 
 bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
@@ -165,8 +368,7 @@ bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
     }
     return std::ranges::any_of(aggregate.InnerGroupBy(), ContainsVolatileCall);
   }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             ContainsVolatileCall);
+  return AnyExpressionChild(expression, ContainsVolatileCall);
 }
 
 namespace {
@@ -181,14 +383,6 @@ bool TimestampShapedConstant(std::string_view text) {
   return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
          (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
          text[16] == ':';
-}
-
-// `=` / `!=` on two brace-wrapped VARCHARs compare field-wise through
-// StructJsonCompare (ignoring whitespace differences), whereas LIKE /
-// REGEXP_* compare raw bytes. Refuse byte-match -> equality rewrites for
-// struct-shaped constants.
-bool IsStructJson(std::string_view text) {
-  return text.size() >= 2 && text.front() == '{' && text.back() == '}';
 }
 
 std::string ToUpper(std::string_view s) {
@@ -896,9 +1090,8 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
       return std::nullopt;
     }
     case TypeTag::kIntervalExp: {
-      const auto children = ExpressionChildren(expr);
       const bool all_const =
-          std::ranges::all_of(children, [&](const Expression& ch) {
+          AllExpressionChildren(expr, [&](const Expression& ch) {
             const auto cht =
                 TryResolveSchemaBoundNonThrowingType(ch, schema, depth + 1);
             return cht.has_value() && cht->is_constant;
@@ -1085,8 +1278,7 @@ bool SubtreeHasDoubleLiteral(const Expression& expression) {
       expression->AsConstantValue().GetValue().type == ValueType::kDouble) {
     return true;
   }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             SubtreeHasDoubleLiteral);
+  return AnyExpressionChild(expression, SubtreeHasDoubleLiteral);
 }
 
 bool IsZero(const Expression& expression) {
@@ -1270,12 +1462,9 @@ bool ContainsUnsignedOperand(  // NOLINT(misc-no-recursion)
       return upper.starts_with("UINT");
     }
     default:
-      for (const Expression& ch : ExpressionChildren(expression)) {
-        if (ContainsUnsignedOperand(ch, schema)) {
-          return true;
-        }
-      }
-      return false;
+      return AnyExpressionChild(expression, [&](const Expression& ch) {
+        return ContainsUnsignedOperand(ch, schema);
+      });
   }
 }
 
@@ -1568,8 +1757,7 @@ bool ExpressionPattern::Match(  // NOLINT(misc-no-recursion)
     return Same(found->second, expression);
   }
 
-  const std::vector<Expression> children = ExpressionChildren(expression);
-  if (children.size() != children_.size()) {
+  if (ExpressionChildCount(expression) != children_.size()) {
     return false;
   }
 
@@ -1580,10 +1768,11 @@ bool ExpressionPattern::Match(  // NOLINT(misc-no-recursion)
       return false;
     }
   }
-  for (size_t i = 0; i < children_.size(); ++i) {
-    if (!children_[i].Match(children[i], &local)) {
-      return false;
-    }
+  size_t index = 0;
+  if (!ForEachExpressionChildWhile(expression, [&](const Expression& child) {
+        return children_[index++].Match(child, &local);
+      })) {
+    return false;
   }
   *bindings = std::move(local);
   return true;
@@ -1751,10 +1940,10 @@ bool SideCanBeDouble(const Expression& side, const Schema& schema) {
       side->AsConstantValue().GetValue().type == ValueType::kDouble) {
     return true;
   }
-  for (const Expression& child : ExpressionChildren(side)) {
-    if (SideCanBeDouble(child, schema)) {
-      return true;
-    }
+  if (AnyExpressionChild(side, [&](const Expression& child) {
+        return SideCanBeDouble(child, schema);
+      })) {
+    return true;
   }
   try {
     return side->ResultType(schema).GetType() == TypeTag::kDouble;
@@ -1781,6 +1970,8 @@ Expression FoldedConstant(const Expression& expression, const Value& value) {
           return CastExpressionExp(ConstantValueExp(Value()), "DATE");
         case TypeTag::kVarChar:
           return CastExpressionExp(ConstantValueExp(Value()), "VARCHAR");
+        case TypeTag::kBytes:
+          return CastExpressionExp(ConstantValueExp(Value()), "BYTES");
         case TypeTag::kArray:
           // Folding a typed ARRAY expression to an untyped NULL loses its
           // static TypeTag::kArray, which lets an enclosing CASE with a
@@ -1794,6 +1985,10 @@ Expression FoldedConstant(const Expression& expression, const Value& value) {
       // NULL constant below.
       (void)e;
     }
+  }
+  if (!value.IsNull() && value.IsInterval() &&
+      IntervalValue::TryParse(value.value.varchar_value).HasValue()) {
+    return IntervalExpressionExp(0, "", std::string(value.value.varchar_value));
   }
   return ConstantValueExp(value);
 }
@@ -1844,9 +2039,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     built.Add(ExpressionRule(
         "fold_in", Is(TypeTag::kInExp),
         [](const Expression& expression, const ExpressionBindings&) {
-          const std::vector<Expression> children =
-              ExpressionChildren(expression);
-          if (!std::ranges::all_of(children, IsConstant)) {
+          if (!AllExpressionChildren(expression, IsConstant)) {
             return Expression{};
           }
           if (ContainsParameterSlot(expression)) {
@@ -1885,8 +2078,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             }
             return false;
           };
-          if (!std::ranges::all_of(ExpressionChildren(expression),
-                                   is_foldable_arg)) {
+          if (!AllExpressionChildren(expression, is_foldable_arg)) {
             return Expression{};
           }
           if (ContainsParameterSlot(expression)) {
@@ -2833,8 +3025,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
       }
       if (HasLikeWildcard(pattern.value.varchar_value) ||
           HasLikeEscape(pattern.value.varchar_value) ||
-          TimestampShapedConstant(pattern.value.varchar_value) ||
-          IsStructJson(pattern.value.varchar_value)) {
+          TimestampShapedConstant(pattern.value.varchar_value)) {
         return Expression{};
       }
       return BinaryExpressionExp(left, target_op, pattern_expr);
@@ -4607,11 +4798,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                                        remainder)) {
                   if ((remainder == "$" || (full_match && remainder.empty())) &&
                       // `=` coerces timestamp-shaped varchars to epoch
-                      // comparison and compares brace-wrapped varchars via
-                      // StructJsonCompare (ignoring whitespace); REGEXP_*
-                      // compares raw bytes.  Refuse the rewrite for either.
-                      !TimestampShapedConstant(prefix) &&
-                      !IsStructJson(prefix)) {
+                      // comparison whereas REGEXP_* compares raw bytes.
+                      !TimestampShapedConstant(prefix)) {
                     return BinaryExpressionExp(
                         input, BinaryOperation::kEquals,
                         ConstantValueExp(Value(std::string(prefix))));
@@ -4652,35 +4840,16 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           if (!expression) {
             return Expression{};
           }
-          // Binary expression self-simplification with identical deterministic
-          // functions
-          if (expression->Type() == TypeTag::kBinaryExp) {
-            const auto& binary = expression->AsBinaryExpression();
-            const Expression& left = binary.Left();
-            const Expression& right = binary.Right();
-            if (left && right && left->Type() == TypeTag::kFunctionCallExp &&
-                right->Type() == TypeTag::kFunctionCallExp &&
-                Same(left, right)) {
-              // PRODUCTION FIX: self-identities (f-f -> 0, f/f -> 1,
-              // f = f -> IS NOT NULL, f < f -> FALSE) were only valid for
-              // non-NULL operands.  An immutable function may return NULL,
-              // so folding changed UNKNOWN into concrete values (and f/f
-              // hid the division by zero when f(x) == 0).  The unsafe fold
-              // was removed; expressions stay as written.
-            }
-          }
           // Function calls with duplicate deterministic arguments (e.g.
           // coalesce, greatest, least)
           if (expression->Type() == TypeTag::kFunctionCallExp) {
             const auto& fn = expression->AsFunctionCallExpression();
-            std::string name(fn.FuncName());
-            for (char& c : name) {
-              c = static_cast<char>(
-                  std::tolower(static_cast<unsigned char>(c)));
-            }
+            const std::string_view name = fn.FuncName();
             if (GetFunctionVolatility(name) == Volatility::kImmutable &&
                 fn.Args().size() >= 2) {
-              if (name == "coalesce" || name == "greatest" || name == "least") {
+              if (IdentifierEquals(name, "coalesce") ||
+                  IdentifierEquals(name, "greatest") ||
+                  IdentifierEquals(name, "least")) {
                 bool all_same = true;
                 for (size_t i = 1; i < fn.Args().size(); ++i) {
                   if (!Same(fn.Args()[0], fn.Args()[i])) {
@@ -4691,12 +4860,14 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                 if (all_same && SafeToReduceEvaluationCount(fn.Args()[0])) {
                   return fn.Args()[0];
                 }
-              } else if (name == "ifnull" && fn.Args().size() == 2) {
+              } else if (IdentifierEquals(name, "ifnull") &&
+                         fn.Args().size() == 2) {
                 if (Same(fn.Args()[0], fn.Args()[1]) &&
                     SafeToReduceEvaluationCount(fn.Args()[0])) {
                   return fn.Args()[0];
                 }
-              } else if (name == "nullif" && fn.Args().size() == 2) {
+              } else if (IdentifierEquals(name, "nullif") &&
+                         fn.Args().size() == 2) {
                 if (IsConstant(fn.Args()[0])) {
                   // Constant folding handles constant cases.
                 } else if (Same(fn.Args()[0], fn.Args()[1]) &&
@@ -5001,25 +5172,34 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
   if (depth >= kMaxRewriteDepth) {
     return StatusError(StatusCode::kInvalidArgument, "expression too deep");
   }
-  std::vector<Expression> children = ExpressionChildren(expression);
-  bool children_changed = false;
-  for (Expression& child : children) {
-    ASSIGN_OR_RETURN(Expression, rewritten, TryRewriteOnce(child, depth + 1));
-    // P186: "changed" only gates rebuilding the parent node; rules return the
-    // input pointer when they do not fire, so pointer identity answers in
-    // O(1).  The old Same() call paid a full ToString() of both subtrees for
-    // every rewritten child on every pass.
-    children_changed |= rewritten.get() != child.get();
-    child = std::move(rewritten);
+  Expression current = expression;
+  if (const size_t child_count = ExpressionChildCount(expression);
+      child_count > 0) {
+    InlineChildren children;
+    children.reserve(child_count);
+    ForEachExpressionChildWhile(expression, [&children](const Expression& c) {
+      children.push_back(c);
+      return true;
+    });
+    bool children_changed = false;
+    for (Expression& child : children.span()) {
+      ASSIGN_OR_RETURN(Expression, rewritten, TryRewriteOnce(child, depth + 1));
+      // P186: "changed" only gates rebuilding the parent node; rules return the
+      // input pointer when they do not fire, so pointer identity answers in
+      // O(1).  The old Same() call paid a full ToString() of both subtrees for
+      // every rewritten child on every pass.
+      children_changed |= rewritten.get() != child.get();
+      child = std::move(rewritten);
+    }
+    if (children_changed) {
+      current = WithExpressionChildrenSpan(expression, children.span());
+    }
   }
-  Expression current =
-      children_changed ? WithExpressionChildren(expression, std::move(children))
-                       : expression;
   // Hand-built or rewrite-damaged nodes can carry null children; the rules
   // assume complete nodes and dereference operands freely, so treat a
   // damaged node as opaque (its children were still visited above).
-  if (std::ranges::any_of(ExpressionChildren(current),
-                          [](const Expression& child) { return !child; })) {
+  if (AnyExpressionChild(current,
+                         [](const Expression& child) { return !child; })) {
     return current;
   }
   if (ContainsParameterSlot(current)) {
@@ -5040,82 +5220,23 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
 }
 
 std::vector<Expression> ExpressionChildren(const Expression& expression) {
-  if (!expression) {
+  const size_t count = ExpressionChildCount(expression);
+  if (count == 0) {
     return {};
   }
-  switch (expression->Type()) {
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      return {binary.Left(), binary.Right()};
-    }
-    case TypeTag::kUnaryExp:
-      return {expression->AsUnaryExpression().Child()};
-    case TypeTag::kAggregateExp:
-      return {expression->AsAggregateExpression().Child()};
-    case TypeTag::kCaseExp: {
-      const auto& case_expression = expression->AsCaseExpression();
-      std::vector<Expression> children;
-      children.reserve((case_expression.when_clauses_.size() * 2) + 1);
-      for (const auto& [condition, result] : case_expression.when_clauses_) {
-        children.push_back(condition);
-        children.push_back(result);
-      }
-      if (case_expression.else_clause_) {
-        children.push_back(case_expression.else_clause_);
-      }
-      return children;
-    }
-    case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      std::vector<Expression> children{in.child_};
-      children.insert(children.end(), in.list_.begin(), in.list_.end());
-      return children;
-    }
-    case TypeTag::kFunctionCallExp:
-      return expression->AsFunctionCallExpression().Args();
-    case TypeTag::kArrayExp:
-      return expression->AsArrayExpression().Elements();
-    case TypeTag::kCastExp:
-      return {expression->AsCastExpression().Child()};
-    case TypeTag::kQueryExp: {
-      const auto& test = expression->AsQueryExpression().Test();
-      return test ? std::vector<Expression>{test} : std::vector<Expression>{};
-    }
-    case TypeTag::kWindowFunctionExp: {
-      const auto& window = expression->AsWindowFunctionCallExpression();
-      std::vector<Expression> children = window.args;
-      children.reserve(window.args.size() + window.inner_order_by.size() +
-                       window.partition_by.size() + window.order_by.size() + 3);
-      if (window.where_filter) {
-        children.push_back(window.where_filter);
-      }
-      for (const auto& term : window.inner_order_by) {
-        children.push_back(term.expression);
-      }
-      children.insert(children.end(), window.partition_by.begin(),
-                      window.partition_by.end());
-      for (const auto& term : window.order_by) {
-        children.push_back(term.expression);
-      }
-      if (window.frame_start.offset) {
-        children.push_back(window.frame_start.offset);
-      }
-      if (window.frame_end.offset) {
-        children.push_back(window.frame_end.offset);
-      }
-      return children;
-    }
-    // kLambdaExp stays opaque here (see lambda_expression.hpp): generic
-    // walkers that rebuild through WithExpressionChildren have no lambda
-    // case, and exposing children would turn every traversal into a
-    // "leaf has children" CHECK failure.
-    default:
-      return {};
-  }
+  std::vector<Expression> children;
+  children.reserve(count);
+  ForEachExpressionChildWhile(expression, [&children](const Expression& child) {
+    children.push_back(child);
+    return true;
+  });
+  return children;
 }
 
-Expression WithExpressionChildren(const Expression& expression,
-                                  std::vector<Expression> children) {
+namespace {
+Expression WithExpressionChildrenSpan(const Expression& expression,
+                                      std::span<Expression> children,
+                                      std::vector<Expression>* owned_vec) {
   switch (expression->Type()) {
     case TypeTag::kBinaryExp: {
       if (children.size() != 2) {
@@ -5202,17 +5323,32 @@ Expression WithExpressionChildren(const Expression& expression,
 
         return nullptr;
       }
-      Expression child = std::move(children.front());
-      children.erase(children.begin());
-      return InExpressionExp(std::move(child), std::move(children));
+      std::vector<Expression> list;
+      list.reserve(children.size() - 1);
+      for (size_t i = 1; i < children.size(); ++i) {
+        list.push_back(std::move(children[i]));
+      }
+      return InExpressionExp(std::move(children[0]), std::move(list));
     }
-    case TypeTag::kFunctionCallExp:
+    case TypeTag::kFunctionCallExp: {
+      std::vector<Expression> args =
+          owned_vec != nullptr ? std::move(*owned_vec)
+                               : std::vector<Expression>(
+                                     std::make_move_iterator(children.begin()),
+                                     std::make_move_iterator(children.end()));
       return FunctionCallExp(expression->AsFunctionCallExpression().FuncName(),
-                             std::move(children));
-    case TypeTag::kArrayExp:
+                             std::move(args));
+    }
+    case TypeTag::kArrayExp: {
+      std::vector<Expression> elements =
+          owned_vec != nullptr ? std::move(*owned_vec)
+                               : std::vector<Expression>(
+                                     std::make_move_iterator(children.begin()),
+                                     std::make_move_iterator(children.end()));
       return ArrayExpressionExp(
-          std::move(children),
+          std::move(elements),
           expression->AsArrayExpression().ElementSqlType());
+    }
     case TypeTag::kCastExp: {
       if (children.size() != 1) {
         CHECK_MSG(false, "cast arity");
@@ -5314,6 +5450,12 @@ Expression WithExpressionChildren(const Expression& expression,
       }
       return expression;
   }
+}
+}  // namespace
+
+Expression WithExpressionChildren(const Expression& expression,
+                                  std::vector<Expression> children) {
+  return WithExpressionChildrenSpan(expression, children, &children);
 }
 
 namespace {
@@ -5465,21 +5607,30 @@ Expression RewriteTypedArithmetic(  // NOLINT(misc-no-recursion)
     return nullptr;
   }
 
-  std::vector<Expression> children = ExpressionChildren(expression);
-  bool children_changed = false;
-  for (Expression& child : children) {
-    Expression rewritten = RewriteTypedArithmetic(child, input_schema);
-    // P186: O(1) pointer-identity "changed" check (see TryRewriteOnce).
-    children_changed |= rewritten.get() != child.get();
-    child = std::move(rewritten);
+  Expression current = expression;
+  if (const size_t child_count = ExpressionChildCount(expression);
+      child_count > 0) {
+    InlineChildren children;
+    children.reserve(child_count);
+    ForEachExpressionChildWhile(expression, [&children](const Expression& c) {
+      children.push_back(c);
+      return true;
+    });
+    bool children_changed = false;
+    for (Expression& child : children.span()) {
+      Expression rewritten = RewriteTypedArithmetic(child, input_schema);
+      // P186: O(1) pointer-identity "changed" check (see TryRewriteOnce).
+      children_changed |= rewritten.get() != child.get();
+      child = std::move(rewritten);
+    }
+    if (children_changed) {
+      current = WithExpressionChildrenSpan(expression, children.span());
+    }
   }
-  Expression current =
-      children_changed ? WithExpressionChildren(expression, std::move(children))
-                       : expression;
   // Same damaged-node treatment as TryRewriteOnce: rules below dereference
   // operands freely and must not meet null children.
-  if (std::ranges::any_of(ExpressionChildren(current),
-                          [](const Expression& child) { return !child; })) {
+  if (AnyExpressionChild(current,
+                         [](const Expression& child) { return !child; })) {
     return current;
   }
   if (ContainsParameterSlot(current)) {
@@ -5841,10 +5992,9 @@ bool ContainsNotOfOrderedDoubleComparison(  // NOLINT(misc-no-recursion)
       // hide a NOT(ordered double comparison). Unlike the aggregate arm (which
       // inspects its single Child()), window functions carry partition/order/
       // frame expressions, so inspect every child here.
-      return std::ranges::any_of(
-          ExpressionChildren(expression), [&schema](const Expression& child) {
-            return ContainsNotOfOrderedDoubleComparison(child, schema);
-          });
+      return AnyExpressionChild(expression, [&schema](const Expression& child) {
+        return ContainsNotOfOrderedDoubleComparison(child, schema);
+      });
     case TypeTag::kLambdaExp:
       // ExpressionChildren deliberately treats a lambda as opaque (generic
       // rebuilders have no lambda arm), so walk its body explicitly: a
@@ -5880,23 +6030,8 @@ std::optional<Expression> ExtractWindowCallsIn(
   }
   if (expression->Type() == TypeTag::kWindowFunctionExp) {
     // Nested window calls (even inside compound expressions) are invalid SQL.
-    std::function<bool(const Expression&)> has_nested_window =
-        [&](const Expression& node) -> bool {
-      if (!node) {
-        return false;
-      }
-      if (node->Type() == TypeTag::kWindowFunctionExp) {
-        return true;
-      }
-      if (node->Type() == TypeTag::kQueryExp) {
-        return false;
-      }
-      return std::ranges::any_of(ExpressionChildren(node), has_nested_window);
-    };
-    for (const Expression& child : ExpressionChildren(expression)) {
-      if (has_nested_window(child)) {
-        return std::nullopt;
-      }
+    if (AnyExpressionChild(expression, HasNestedWindowCall)) {
+      return std::nullopt;
     }
     const auto& window = expression->AsWindowFunctionCallExpression();
     std::string key = expression->ToString();
@@ -5939,18 +6074,28 @@ std::optional<Expression> ExtractWindowCallsIn(
     // while each call returns only its own new specs).
     return ColumnValueExp(ColumnName("", "$win" + std::to_string(index)));
   }
-  std::vector<Expression> children = ExpressionChildren(expression);
-  std::vector<Expression> rewritten;
-  rewritten.reserve(children.size());
-  for (const Expression& child : children) {
+  const size_t child_count = ExpressionChildCount(expression);
+  if (child_count == 0) {
+    return expression;
+  }
+  InlineChildren children;
+  children.reserve(child_count);
+  ForEachExpressionChildWhile(expression, [&children](const Expression& c) {
+    children.push_back(c);
+    return true;
+  });
+  bool changed = false;
+  for (Expression& child : children.span()) {
     std::optional<Expression> mapped =
         ExtractWindowCallsIn(child, counter, dedup, specs);
     if (!mapped.has_value()) {
       return std::nullopt;
     }
-    rewritten.push_back(std::move(*mapped));
+    changed |= mapped->get() != child.get();
+    child = std::move(*mapped);
   }
-  return WithExpressionChildren(expression, std::move(rewritten));
+  return changed ? WithExpressionChildrenSpan(expression, children.span())
+                 : expression;
 }
 }  // namespace
 
