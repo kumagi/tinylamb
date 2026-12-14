@@ -77,10 +77,10 @@ jobs:
           grep -q "TLCS compression: Zstandard enabled" cmake-config.log
           grep -q "RE2" cmake-config.log
           cmake --build build -j"$(nproc)" --target \
-            jit_test pax_jit_test onpair16_compression_test alp_compression_test \
+            jit_test pax_jit_test \
             tlcs_compression_test tlcs_file_test regex_guard_test
           ctest --test-dir build -j"$(nproc)" --output-on-failure --no-tests=error \
-            -R '^(Jit|PaxJit|PaxCompressedJit|OnPair16|AlpCompression|Tlcs|RegexGuard)'
+            -R '^(Jit|PaxJit|PaxCompressedJit|Tlcs|RegexGuard)'
 
       - name: clean root artifacts
         if: always()

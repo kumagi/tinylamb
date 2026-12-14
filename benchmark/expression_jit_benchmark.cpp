@@ -13,6 +13,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -73,32 +74,14 @@ const char* SchemeName(PaxChunk::Scheme s) {
       return "DeltaFp";
     case PaxChunk::Scheme::kBitmap:
       return "Bitmap";
-    case PaxChunk::Scheme::kXorFor:
-      return "XorFor";
     case PaxChunk::Scheme::kBitWeave:
       return "BitWeave";
     case PaxChunk::Scheme::kEliasFano:
       return "EliasFano";
-    case PaxChunk::Scheme::kWavelet:
-      return "Wavelet";
-    case PaxChunk::Scheme::kDeltaFor:
-      return "DeltaFor";
-    case PaxChunk::Scheme::kDeltaBitweave:
-      return "DeltaBitweave";
-    case PaxChunk::Scheme::kByteSlice:
-      return "ByteSlice";
-    case PaxChunk::Scheme::kGorilla:
-      return "Gorilla";
     case PaxChunk::Scheme::kFsst:
       return "Fsst";
     case PaxChunk::Scheme::kPfor:
       return "Pfor";
-    case PaxChunk::Scheme::kDdRice:
-      return "DdRice";
-    case PaxChunk::Scheme::kChimp:
-      return "Chimp";
-    case PaxChunk::Scheme::kDeltaVarint:
-      return "DeltaVarint";
     case PaxChunk::Scheme::kAlp:
       return "Alp";
     case PaxChunk::Scheme::kFrontCode:
@@ -109,40 +92,18 @@ const char* SchemeName(PaxChunk::Scheme s) {
       return "RleDict";
     case PaxChunk::Scheme::kFreq:
       return "Freq";
-    case PaxChunk::Scheme::kRleX:
-      return "RleX";
     case PaxChunk::Scheme::kDictX:
       return "DictX";
     case PaxChunk::Scheme::kArith:
       return "Arith";
     case PaxChunk::Scheme::kSparse:
       return "Sparse";
-    case PaxChunk::Scheme::kAnsFor:
-      return "AnsFor";
     case PaxChunk::Scheme::kOpRle:
       return "OpRle";
-    case PaxChunk::Scheme::kXorForC:
-      return "XorForC";
-    case PaxChunk::Scheme::kGorillaC:
-      return "GorillaC";
-    case PaxChunk::Scheme::kChimpC:
-      return "ChimpC";
-    case PaxChunk::Scheme::kPBitS:
-      return "PBitS";
-    case PaxChunk::Scheme::kInterp:
-      return "Interp";
     case PaxChunk::Scheme::kRleBp:
       return "RleBp";
-    case PaxChunk::Scheme::kDeltaPfor:
-      return "DeltaPfor";
-    case PaxChunk::Scheme::kWaveletR:
-      return "WaveletR";
-    case PaxChunk::Scheme::kQpp:
-      return "Qpp";
     case PaxChunk::Scheme::kBp128:
       return "Bp128";
-    case PaxChunk::Scheme::kRle8:
-      return "Rle8";
     case PaxChunk::Scheme::kRleDelta:
       return "RleDelta";
     case PaxChunk::Scheme::kChimp128:
@@ -151,42 +112,18 @@ const char* SchemeName(PaxChunk::Scheme s) {
       return "AlpRdTans";
     case PaxChunk::Scheme::kPatas:
       return "Patas";
-    case PaxChunk::Scheme::kWah:
-      return "Wah";
     case PaxChunk::Scheme::kPla:
       return "Pla";
-    case PaxChunk::Scheme::kSimple8b:
-      return "Simple8b";
     case PaxChunk::Scheme::kRleIdx:
       return "RleIdx";
     case PaxChunk::Scheme::kStreamVByte:
       return "StreamVByte";
-    case PaxChunk::Scheme::kHuffDict:
-      return "HuffDict";
-    case PaxChunk::Scheme::kD2Pfor:
-      return "D2Pfor";
-    case PaxChunk::Scheme::kSimdFor:
-      return "SimdFor";
-    case PaxChunk::Scheme::kDeltaSimd:
-      return "DeltaSimd";
-    case PaxChunk::Scheme::kS4:
-      return "S4";
     case PaxChunk::Scheme::kTopk:
       return "Topk";
-    case PaxChunk::Scheme::kSfor:
-      return "Sfor";
     case PaxChunk::Scheme::kMod:
       return "Mod";
-    case PaxChunk::Scheme::kTileDict:
-      return "TileDict";
-    case PaxChunk::Scheme::kExpFor:
-      return "ExpFor";
-    case PaxChunk::Scheme::kSortDict:
-      return "SortDict";
     case PaxChunk::Scheme::kLane:
       return "Lane";
-    case PaxChunk::Scheme::kPostings:
-      return "Postings";
     case PaxChunk::Scheme::kTemplate:
       return "Template";
     case PaxChunk::Scheme::kDStream:
@@ -700,6 +637,65 @@ void PrintBenchRow(std::string_view name, std::string_view schemes, size_t rows,
             << st.rgs_pruned_full << "/" << st.rgs_fallback << "\n";
 }
 
+struct BenchAggResult {
+  uint64_t count{0};
+  __int128_t sum{0};
+  tinylamb::PaxJitStats stats;
+};
+
+BenchAggResult BenchJitFilterAggregate(
+    const PaxChunk& chunk, std::span<const PaxIntRangePred> int_preds,
+    std::span<const PaxVarcharInPred> str_preds,
+    std::span<const AggTerm> terms) {
+  auto rows =
+      PaxCompressedJit::FilterRowIndices(chunk, int_preds, {}, str_preds);
+  BenchAggResult out;
+  out.count = rows.row_indices.size();
+  out.stats = rows.stats;
+  if (rows.row_indices.empty() || terms.empty()) {
+    return out;
+  }
+  std::vector<slot_t> cols;
+  for (const auto& t : terms) {
+    for (slot_t c : t.cols) {
+      if (std::find(cols.begin(), cols.end(), c) == cols.end()) {
+        cols.push_back(c);
+      }
+    }
+  }
+  std::unordered_map<slot_t, size_t> col_idx;
+  for (size_t i = 0; i < cols.size(); ++i) {
+    col_idx[cols[i]] = i;
+  }
+  const auto& footer = chunk.GetFooter();
+  std::vector<std::vector<int64_t>> bufs(cols.size());
+  size_t pos = 0;
+  for (uint32_t rg = 0;
+       rg < footer.row_group_count && pos < rows.row_indices.size(); ++rg) {
+    const uint32_t rg_base = rg * PaxChunk::kRowGroupSize;
+    const uint32_t rg_end = rg_base + footer.row_counts[rg];
+    if (rows.row_indices[pos] >= rg_end) {
+      continue;
+    }
+    for (size_t i = 0; i < cols.size(); ++i) {
+      bufs[i].resize(footer.row_counts[rg]);
+      chunk.DecodeInt64ColumnRg(cols[i], rg, bufs[i].data());
+    }
+    while (pos < rows.row_indices.size() && rows.row_indices[pos] < rg_end) {
+      const uint32_t local = rows.row_indices[pos] - rg_base;
+      for (const auto& term : terms) {
+        __int128_t prod = term.coeff;
+        for (slot_t c : term.cols) {
+          prod *= bufs[col_idx[c]][local];
+        }
+        out.sum += prod;
+      }
+      ++pos;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -925,7 +921,7 @@ int main(int argc, char** argv) try {
         PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1, &li.schema)
             .MoveValue();
     const auto jit_first =
-        PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {}, terms);
+        BenchJitFilterAggregate(li.chunk, jit_preds, {}, terms);
     if (raw_cnt != aot_res.count || raw_sum != aot_res.sum ||
         raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
       std::cerr << "TPC-H Q6 MISMATCH! raw=" << raw_cnt
@@ -953,9 +949,7 @@ int main(int argc, char** argv) try {
         5, raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
-          return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {},
-                                                        terms)
-              .sum;
+          return BenchJitFilterAggregate(li.chunk, jit_preds, {}, terms).sum;
         },
         10, raw_sum, sink);
     PrintBenchRow("TPC-H Q6 (Revenue)", "BW+BW+Dict -> ForBp*BW",
@@ -1065,7 +1059,7 @@ int main(int argc, char** argv) try {
         PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1, &li.schema)
             .MoveValue();
     const auto jit_first =
-        PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {}, terms);
+        BenchJitFilterAggregate(li.chunk, jit_preds, {}, terms);
     if (raw_cnt != aot_res.count || raw_sum != aot_res.sum ||
         raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
       std::cerr << "TPC-H Q14-scan MISMATCH!\n";
@@ -1090,9 +1084,7 @@ int main(int argc, char** argv) try {
         5, raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
-          return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {},
-                                                        terms)
-              .sum;
+          return BenchJitFilterAggregate(li.chunk, jit_preds, {}, terms).sum;
         },
         10, raw_sum, sink);
     PrintBenchRow("TPC-H Q14-scan (Promo)", "BW -> ForBp*(100-BW)",
@@ -1121,8 +1113,8 @@ int main(int argc, char** argv) try {
     const auto [raw_cnt, raw_sum] = RawTpchQ12Scan(
         li.raw_strs[14].data(), li.raw_ints[12].data(), li.raw_ints[5].data(),
         li.chunk.TotalRowCount(), d_lo, d_hi);
-    const auto jit_first = PaxCompressedJit::FusedFilterAggregate(
-        li.chunk, jit_preds, str_preds, terms);
+    const auto jit_first =
+        BenchJitFilterAggregate(li.chunk, jit_preds, str_preds, terms);
     if (raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
       std::cerr << "TPC-H Q12-scan MISMATCH! raw=" << raw_cnt
                 << " jit=" << jit_first.count << "\n";
@@ -1173,8 +1165,7 @@ int main(int argc, char** argv) try {
     const double aot_ms = MeasureMedianMs(run_aot_q12, 3, raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
-          return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds,
-                                                        str_preds, terms)
+          return BenchJitFilterAggregate(li.chunk, jit_preds, str_preds, terms)
               .sum;
         },
         10, raw_sum, sink);
@@ -1203,8 +1194,9 @@ int main(int argc, char** argv) try {
     const auto aot_res =
         PaxChunk::ScanAggregate(tbl.chunk, aot_plan, false, 0, 1, &tbl.schema)
             .MoveValue();
-    const auto jit_first =
-        PaxCompressedJit::FilterCountSumColumn(tbl.chunk, pred);
+    const auto jit_first = BenchJitFilterAggregate(
+        tbl.chunk, std::span<const PaxIntRangePred>(&pred, 1), {},
+        aot_plan.terms);
     if (raw_cnt != aot_res.count || raw_sum != aot_res.sum ||
         raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
       std::cerr << label << " MISMATCH! raw=(" << raw_cnt << ") jit=("
@@ -1229,7 +1221,10 @@ int main(int argc, char** argv) try {
         std::max<size_t>(3, reps / 3), raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
-          return PaxCompressedJit::FilterCountSumColumn(tbl.chunk, pred).sum;
+          return BenchJitFilterAggregate(
+                     tbl.chunk, std::span<const PaxIntRangePred>(&pred, 1), {},
+                     aot_plan.terms)
+              .sum;
         },
         reps, raw_sum, sink);
     PrintBenchRow(label, scheme_str, tbl.chunk.TotalRowCount(), raw_cnt, raw_ms,
@@ -1263,9 +1258,9 @@ int main(int argc, char** argv) try {
     }
     const uint64_t aot_cnt = tinylamb::VarcharFilterCount(
         ord.chunk, 5, StrScanOp::kEq, "1-URGENT", &ord.schema);
-    const auto jit_first =
-        PaxCompressedJit::FilterCountVarcharIn(ord.chunk, pred);
-    if (raw_cnt != aot_cnt || raw_cnt != jit_first.count) {
+    const auto jit_first = PaxCompressedJit::FilterRowIndices(
+        ord.chunk, {}, {}, std::span<const PaxVarcharInPred>(&pred, 1));
+    if (raw_cnt != aot_cnt || raw_cnt != jit_first.row_indices.size()) {
       std::cerr << "orders.o_orderpriority MISMATCH!\n";
       return 2;
     }
@@ -1286,7 +1281,10 @@ int main(int argc, char** argv) try {
         15, raw_cnt, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
-          return PaxCompressedJit::FilterCountVarcharIn(ord.chunk, pred).count;
+          return PaxCompressedJit::FilterRowIndices(
+                     ord.chunk, {}, {},
+                     std::span<const PaxVarcharInPred>(&pred, 1))
+              .row_indices.size();
         },
         15, raw_cnt, sink);
     PrintBenchRow("orders.o_orderpriority", "OpDict (VARCHAR)",

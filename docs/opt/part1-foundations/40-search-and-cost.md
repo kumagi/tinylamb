@@ -47,13 +47,13 @@ scan filter の変更も touched 通知を発行します。式数、探索ス�
 
 ## 40-3. コストと順序の要求
 
-`OptimizeGroup` は `(GroupId, PhysicalProperties::Key())` をキャッシュキーとします。
+`OptimizeGroup`（および内部再帰 `OptimizeGroupImpl`、`plan/cascades_search.cpp`）は `(GroupId, PhysicalProperties::Key())` をキャッシュキーとします。
 処理中のキー集合も持ち、自分の未確定 winner を要求する循環候補は辞退します。
 
-候補の実コストは子の実コストと local_cost の和です。順序が不足する候補には
-選択用スコアとして sort 罰則を加えますが、その罰則を `BestPlan::cost` に入れません。
+候補の実コストは原則として子の実コスト合計 `child_cost` と `local_cost` の和ですが、`PlanAlternative::child_cost_override` が設定されている場合は `child_cost` を上書きします（`IndexJoin` / `LateMaterializationJoin` が右子グループの走査コストを省き、`Limit(Sort -> TopN)` が `Sort` 子の `BestPlan::children_cost` を流用して `Sort` 自身のコスト二重計上を防ぐ用途で使います）。順序が不足する候補（または `SatisfiesOrderingCollation` が偽の照合順序不整合）には
+選択用スコア `score` としてソートコストとスピル見積（`EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sort_budget)`）を加えますが、その罰則を `BestPlan::cost` に入れません。
 親が実際に sort を追加するとき、まだ存在しない sort を二重計上しないためです。
-枝刈りは子のコストが incumbent の選択スコアを超えるときに行います。
+枝刈りは `branch_and_bound_active_` の下で子コストまたは `score` が `upper_bound`（あるいは親側の暫定 `best_score`）を超えるときに行います。
 
 Aggregation と Sort は、通常の子の要求に加え、キー順を指定した子も比較します。
 これにより若干高い ordered scan と stream aggregate の組み合わせも候補になります。
@@ -66,24 +66,26 @@ Empty は子のスキーマだけを利用するので子の実行コストは 0
 
 ## 40-4. 物理演算子の局所コスト算出例
 
-実装 Rule が算出する局所コスト（`local_cost`）の例として、2 種類の結合方式を示します（`plan/implementation_rules.cpp` の `JoinAlternatives`）。
-
-**クロス積のコストモデル**:
-```cpp
-const double local_cost = (l_rows * r_rows) + l_rows + r_rows;
-```
-左右の行数の積（出力行数）に、両入力の読み込み行数を加算した単純なモデルです。
+実装 Rule が算出する局所コスト（`local_cost`）の例として、結合方式の算出式を示します（`plan/implementation_rules.cpp` の `JoinAlternatives`）。
 
 **ハッシュ結合のコストモデル**:
 ```cpp
-double local_cost = l_rows + r_rows;
-const double build_bytes = r_rows * kHashJoinRowBytesEstimate;
-if (mode == HashJoinMode::kInMemory &&
-    PreferHybridHashJoin(static_cast<size_t>(build_bytes))) {
-  local_cost += r_rows * 3;
-}
+      const auto* prod = dynamic_cast<const ProductPlan*>(join.get());
+      const bool build_left = prod != nullptr && prod->BuildLeft();
+      const double build_rows = build_left ? l_rows : r_rows;
+      const double probe_rows = build_left ? r_rows : l_rows;
+      const Schema& build_schema =
+          build_left ? left_child->GetSchema() : right_child->GetSchema();
+      const double build_weight = build_rows > probe_rows * 4.0 ? 2.0 : 1.0;
+      double local_cost = probe_rows + (build_rows * build_weight);
+      if (kind == JoinAlternativeKind::kInner && build_rows > probe_rows) {
+        local_cost += (build_rows - probe_rows) * 0.5;
+      }
+      cascades::MemoryBudget join_budget;
+      const bool prefer_hybrid = ShouldUseHybridHashJoinForPlan(
+          build_rows, build_schema, context, &join_budget);
 ```
-両入力の走査行数を基本コストとします。build 側の推定メモリ使用量がメモリ予算を超える場合は、インメモリ結合にペナルティを加え、ディスクスピルを前提とするハイブリッド結合を優先します。
+構築側と探索側の向きは `ProductPlan::BuildLeft()` を単一の根拠として取得し、`probe_rows + build_rows * build_weight` を基礎コストとします（inner join で構築側の方が大きい場合は非対称ペナルティを加算します）。さらに `ShouldUseHybridHashJoinForPlan` が `RuleContext::operator_memory_budget_bytes`（未指定時は `QueryMemoryBudget::Global().Limit()` / 4 で頭打ちした 64 MiB 規定予算）と `build_bytes` を比較してハイブリッドスピル要否を決定し、`kInMemory` かつ予算超過の場合はペナルティを、`kHybrid` の場合は `EstimateMemorySpillCost` と probe スピル分圧を加算します。
 
 ## 40-5. 探索の打ち切りと縮退動作
 

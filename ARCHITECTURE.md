@@ -72,7 +72,7 @@ tools                 tools/           (distcomp / regression utilities)
 | type | `type/` | `value.hpp`, `row.hpp`, `schema.hpp`, `date.hpp`, `row_block_codec.hpp` | 値・行・スキーマの表現, 行ブロック符号化 |
 | storage | `page/` `recovery/` `transaction/` | `page_manager.hpp`, `page_lsm_store.hpp`, `logger.hpp`(WAL), `transaction_manager.hpp` | RowPageブロックと退避/LSM管理, 先書きログ, MVCC分離レベルと大規模Txスピル |
 | index | `index/` | `lsm_index.hpp`, `hnsw_index.hpp`, `index.hpp`, `index_schema.hpp`, `index_scan_iterator.hpp` | LSM-Tree インデックス (`BPlusTree` は `LsmIndex` の互換エイリアス), HNSW ベクトル索引 |
-| table | `table/` | `table.hpp`, `full_scan_iterator.hpp`, `table_statistics.hpp`, `lstable_bridge.hpp`, `tlcs_file.hpp`, `pax_chunk/pax_chunk.hpp` | 行データアクセス, PAX カラムナ・永続 TLCS (`memtable/`, `sorted_run/`, `pax_chunk/`, `fragment/`, `workload/`), 統計 |
+| table | `table/` | `table.hpp`, `full_scan_iterator.hpp`, `table_statistics.hpp`, `lstable_bridge.hpp`, `tlcs_file.hpp`, `pax_chunk/pax_chunk.hpp` | 行データアクセス, PAX カラムナ・永続 TLCS (`memtable/`, `sorted_run/`, `pax_chunk/`), 統計 |
 | database | `database/` | `database.hpp`, `catalog_reader.hpp`, `transaction_context.hpp` | カタログ, DDL, トランザクション文脈 |
 | expression | `expression/` | `expression.hpp`, `bytecode.hpp`, `jit.hpp` | 式評価 (AST 正本・bytecode はバッチ実行用 IR・JIT はその compiler, docs/expression_evaluation.md) |
 | relational | `executor/detail/` | `relation.hpp`, `scan_filter.hpp`, `subquery_runtime.hpp`, `ooc/`, `pipeline/` | 物理中間表現, OOC プリミティブ, パイプライン IR と OOC シンク |

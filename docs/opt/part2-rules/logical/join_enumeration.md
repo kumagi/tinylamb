@@ -106,7 +106,7 @@ graph TD
 
 `local` の各ビットは、対応する関係を左側の子 Group に含めるかどうかを示します（`global_bit` がローカルビットからグローバルビットへの対応表です）。0（左側が空）および全ビット点灯（右側が空）を除く範囲を走査します。
 
-`Memo::CutConnected` は、登録済みの連接詞マスク集合（`conjunct_masks_`）のうち、root-only の述語を除いて左側と右側の双方にまたがる述語が1 つ以上存在するかを検査します。
+`Memo::CutConnected` は、登録済みの連接詞マスク集合（`conjunct_masks_`）のうち、root-only の述語を除き、全体が `within_mask` の内側に収まった上で左側と右側の双方にまたがる述語が 1 つ以上存在するかを検査します（ハイパーエッジが `within_mask` 外のリレーションにも触れている場合、その部分結合内だけで評価・連結判定すると偽の連結になるため `(mask & ~within_mask) == 0` を要求します）。
 
 ```cpp
 bool Memo::CutConnected(uint64_t left_mask, uint64_t within_mask) const {
@@ -119,7 +119,8 @@ bool Memo::CutConnected(uint64_t left_mask, uint64_t within_mask) const {
       continue;
     }
     const uint64_t mask = conjunct_masks_[i];
-    if ((mask & left_mask) != 0 && (mask & right_mask) != 0) {
+    if ((mask & left_mask) != 0 && (mask & right_mask) != 0 &&
+        (mask & ~within_mask) == 0) {
       return true;
     }
   }

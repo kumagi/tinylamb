@@ -440,7 +440,6 @@ tinylamb_add_layer(tinylamb_common
         common/runtime_filter.cpp
         common/parallel_work.cpp
         common/diva_range_filter.cpp
-        common/fused_csv_parser.cpp
         common/sorted_distinct_runs.cpp
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
@@ -539,9 +538,7 @@ set(TINYLAMB_PAX_SOURCES
         table/pax_chunk/pax_chunk_encode.cpp
         table/pax_chunk/pax_chunk_scan.cpp
         table/pax_chunk/pax_chunk_aggregate.cpp
-        table/pax_chunk/fsst_like.cpp
-        table/workload/workload.cpp
-        table/fragment/fragment.cpp)
+        table/pax_chunk/fsst_like.cpp)
 option(TINYLAMB_ENABLE_PAX_AVX2
        "Compile PAX chunk sources with -mavx2 -mbmi2 on x86_64 (set OFF for portable pre-Haswell x86_64)"
        ON)
@@ -567,9 +564,6 @@ tinylamb_add_layer(tinylamb_table
         table/full_scan_iterator.cpp
         table/lstable_bridge.cpp
         table/fastlanes_bitpack.cpp
-        table/alp_compression.cpp
-        table/fastlanes_for.cpp
-        table/onpair16_compression.cpp
         table/tlcs_compression.cpp
         table/tlcs_file.cpp
         table/table_statistics.cpp
@@ -615,7 +609,6 @@ tinylamb_add_layer(tinylamb_expression
         expression/window_function_expression.cpp
         expression/proto_text.cpp
         expression/rewrite.cpp
-        expression/expr_simplify_oracle.cpp
         expression/sql_udf.cpp
         expression/proto_schema.cpp
         expression/collation.cpp
@@ -722,13 +715,10 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/planning_columnar_keys.cpp
         executor/detail/build_input.cpp
         executor/detail/relational_rpt_transfer.cpp
-        executor/detail/parachute_filter.cpp
         executor/detail/split_join.cpp
         executor/detail/ordered_join_input.cpp
         executor/detail/build_input_joins.cpp
         executor/detail/analytics_factorized_join.cpp
-        executor/detail/linear_chained_hash_table.cpp
-        executor/detail/execution_strategies.cpp
         executor/detail/fused_grouped_join_program.cpp
         executor/detail/fused_dense_split.cpp
         executor/detail/fused_group_emit.cpp
@@ -825,7 +815,6 @@ tinylamb_add_layer(tinylamb_executor
         plan/apply_plan.cpp
         plan/recursive_cte_plan.cpp
         plan/window_plan.cpp
-        plan/plan_memo_oracle.cpp
         plan/plan.cpp
         plan/index_scan_plan.cpp
         plan/bitmap_scan_plan.cpp
@@ -885,9 +874,10 @@ target_compile_features(tinylamb_sql PUBLIC cxx_std_20)
 tinylamb_apply_options(tinylamb_sql)
 target_link_libraries(tinylamb_sql PUBLIC tinylamb::core)
 
-# SQL oracle/session/OOC fuzzer harnesses kept out of production tinylamb_sql
-# and out of default builds (EXCLUDE_FROM_ALL); only fuzzer executables,
-# maintenance tools, and fuzzer tests link tinylamb::fuzz_lib.
+# SQL oracle/session/OOC fuzzer harnesses and fuzz-only expression/plan oracles
+# kept out of production libraries and out of default builds (EXCLUDE_FROM_ALL);
+# only fuzzer executables, maintenance tools, and fuzzer/oracle tests link
+# tinylamb::fuzz_lib.
 add_library(tinylamb_fuzz_lib
         STATIC
         EXCLUDE_FROM_ALL
@@ -902,6 +892,8 @@ add_library(tinylamb_fuzz_lib
         query/expr_oracle_fuzzer.cpp
         query/griffin_fuzzer.cpp
         query/sql_diff_oracle_fuzzer.cpp
+        expression/expr_simplify_oracle.cpp
+        plan/plan_memo_oracle.cpp
 )
 add_library(tinylamb::fuzz_lib ALIAS tinylamb_fuzz_lib)
 target_compile_features(tinylamb_fuzz_lib PUBLIC cxx_std_20)
@@ -918,6 +910,8 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
             TINYLAMB_GOOGLESQL_EXECUTABLE="${TINYLAMB_GOOGLESQL_EXECUTABLE_PATH}")
 endif()
 
+find_package(OpenSSL QUIET)
+
 add_library(tinylamb_postgres_server
         STATIC
         server/postgres_protocol.cpp
@@ -929,6 +923,13 @@ tinylamb_apply_options(tinylamb_postgres_server)
 target_include_directories(tinylamb_postgres_server
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tinylamb_postgres_server PUBLIC tinylamb::sql)
+if(OpenSSL_FOUND)
+    target_compile_definitions(tinylamb_postgres_server PRIVATE TINYLAMB_HAS_OPENSSL=1)
+    target_link_libraries(tinylamb_postgres_server PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    message(STATUS "PostgreSQL wire TLS (OpenSSL ${OPENSSL_VERSION}): enabled")
+else()
+    message(STATUS "PostgreSQL wire TLS (OpenSSL): disabled (OpenSSL not found)")
+endif()
 
 if(TINYLAMB_ENABLE_ADBC)
     if(NOT TINYLAMB_ENABLE_GOOGLESQL)
@@ -1218,7 +1219,6 @@ target_link_libraries(sql_session_regression_refresh PRIVATE tinylamb::fuzz_lib)
 ########################################
 ## Testing
 ########################################
-include(CTest)
 if(BUILD_TESTING)
     enable_testing()
     # Require an exact match to the pinned version so neither an older system
@@ -1270,6 +1270,40 @@ if(BUILD_TESTING)
     set(TINYLAMB_GTEST_DISCOVERY_TIMEOUT 300 CACHE STRING
         "Timeout in seconds for gtest_discover_tests")
 
+    function(tinylamb_test_environment out_var)
+        if(TINYLAMB_ENABLE_TSAN)
+            # Preserve the existing race-only TSan configuration. The original
+            # exemption referred to the retired PagePool; it is not evidence
+            # that current lock-order reports are false positives. A separate
+            # detector-enabled audit is required before claiming lock-order
+            # reports are benign.
+            # die_after_fork=0 permits gtest death-test children; detect_deadlocks is
+            # toggled independently below based on TINYLAMB_TSAN_DETECT_DEADLOCKS.
+            if(TINYLAMB_TSAN_DETECT_DEADLOCKS)
+                # Lock-order (ABBA) inversions are only visible to TSan's
+                # deadlock detector; see docs/lock_order.md.
+                set(_env "TSAN_OPTIONS=detect_deadlocks=1 die_after_fork=0")
+            else()
+                set(_env "TSAN_OPTIONS=detect_deadlocks=0 die_after_fork=0")
+            endif()
+        else()
+            set(_env "")
+        endif()
+        # Always replay the committed oracle regression files; without the
+        # directory the guard test silently skips (see AGENTS.md fuzzing workflow).
+        list(APPEND _env
+             "TINYLAMB_ORACLE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/oracle_regressions"
+             "TINYLAMB_SESSION_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/session_regressions"
+             "TINYLAMB_AGGREGATE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/aggregate_regressions"
+             "TINYLAMB_JOIN_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/join_regressions"
+             "TINYLAMB_GRIFFIN_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/griffin_regressions"
+             "TINYLAMB_PLANCACHE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/plancache_regressions"
+             "TINYLAMB_OOC_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/ooc_regressions"
+             "TINYLAMB_EXPR_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/expr_regressions"
+             "TINYLAMB_EXPR_FUZZ_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/expression/testdata/expression_fuzzer_regressions")
+        set(${out_var} "${_env}" PARENT_SCOPE)
+    endfunction()
+
     function(add_simple_test file_path)
         # All unit tests must run within 60 seconds; reject longer waits via
         # CTest's per-test TIMEOUT property.
@@ -1298,42 +1332,7 @@ if(BUILD_TESTING)
                 ${_test_libs}
                 tinylamb::test_util
         )
-        if(TINYLAMB_ENABLE_TSAN)
-# Preserve the existing race-only TSan configuration. The original
-# exemption referred to the retired PagePool; it is not evidence
-# that current lock-order reports are false positives. A separate
-# detector-enabled audit is required before claiming lock-order
-# die_after_fork=0 permits gtest death-test children; detect_deadlocks is
-# toggled independently below based on TINYLAMB_TSAN_DETECT_DEADLOCKS.
-            if(TINYLAMB_TSAN_DETECT_DEADLOCKS)
-                # Lock-order (ABBA) inversions are only visible to TSan's
-                # deadlock detector; see docs/lock_order.md.
-                set(_test_env "TSAN_OPTIONS=detect_deadlocks=1 die_after_fork=0")
-            else()
-                set(_test_env "TSAN_OPTIONS=detect_deadlocks=0 die_after_fork=0")
-            endif()
-        else()
-            set(_test_env "")
-        endif()
-# Always replay the committed oracle regression files; without the
-# directory the guard test silently skips (see AGENTS.md fuzzing workflow).
-        list(APPEND _test_env
-             "TINYLAMB_ORACLE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/oracle_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_SESSION_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/session_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_AGGREGATE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/aggregate_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_JOIN_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/join_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_GRIFFIN_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/griffin_regressions"
-             "TINYLAMB_PLANCACHE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/plancache_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_OOC_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/ooc_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_EXPR_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/expr_regressions")
-        list(APPEND _test_env
-             "TINYLAMB_EXPR_FUZZ_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/expression/testdata/expression_fuzzer_regressions")
+        tinylamb_test_environment(_test_env)
 # Test listing runs right after each link. The 5 s default is too
 # tight under a fully parallel build, and on macOS the first launch of
 # a freshly linked (LLVM-sized) binary also waits for the system's
@@ -1376,32 +1375,7 @@ if(BUILD_TESTING)
         # Same test environment as add_simple_test (race-only TSan config +
         # oracle regression dirs); only the timeout/label differ. Scale tests
         # run opt-in via `ctest -L scale` and are excluded from default runs.
-        if(TINYLAMB_ENABLE_TSAN)
-            if(TINYLAMB_TSAN_DETECT_DEADLOCKS)
-                set(_scale_test_env "TSAN_OPTIONS=detect_deadlocks=1 die_after_fork=0")
-            else()
-                set(_scale_test_env "TSAN_OPTIONS=detect_deadlocks=0 die_after_fork=0")
-            endif()
-        else()
-            set(_scale_test_env "")
-        endif()
-        list(APPEND _scale_test_env
-             "TINYLAMB_ORACLE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/oracle_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_SESSION_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/session_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_AGGREGATE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/aggregate_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_JOIN_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/join_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_GRIFFIN_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/griffin_regressions"
-             "TINYLAMB_PLANCACHE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/plancache_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_OOC_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/ooc_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_EXPR_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/expr_regressions")
-        list(APPEND _scale_test_env
-             "TINYLAMB_EXPR_FUZZ_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/expression/testdata/expression_fuzzer_regressions")
+        tinylamb_test_environment(_scale_test_env)
         set(_discovery_mode "")
         if(CMAKE_CROSSCOMPILING)
             set(_discovery_mode DISCOVERY_MODE PRE_TEST)
@@ -1449,7 +1423,6 @@ add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(recovery/log_record_batch_test.cpp)
 add_simple_test(common/runtime_filter_test.cpp)
 add_simple_test(common/parallel_work_test.cpp)
-add_simple_test(common/fused_csv_parser_test.cpp)
 add_simple_test(type/value_test.cpp)
 add_simple_test(type/numeric_test.cpp)
 add_simple_test(type/collation_test.cpp)
@@ -1533,10 +1506,8 @@ add_simple_test(executor/detail/planning_heuristics_test.cpp)
 add_simple_test(executor/detail/typed_stream_aggregate_test.cpp)
 add_simple_test(executor/detail/fused_grouped_join_test.cpp)
 add_simple_test(executor/detail/analytics_factorized_join_test.cpp)
-add_simple_test(executor/linear_chained_hash_table_test.cpp)
 add_simple_test(executor/factorized_ftree_test.cpp)
 add_simple_test(executor/vectorized_chunk_compactor_test.cpp)
-add_simple_test(executor/detail/execution_strategies_test.cpp)
 add_simple_test(executor/merge_append_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
 add_simple_test(expression/json_text_test.cpp)
@@ -1544,10 +1515,8 @@ add_simple_test(query/join_reduction_test.cpp)
 add_simple_test(query/select_rewrites_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
 add_simple_test(table/pax_chunk/fsst_like_test.cpp)
-add_simple_test(table/fragment/fragment_test.cpp)
 add_simple_test(table/memtable/memtable_sync_test.cpp)
 add_simple_test(table/sorted_run/sorted_run_test.cpp)
-add_simple_test(table/workload/workload_test.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(pax_chunk_codecs_test PRIVATE ${_pax_compile_opts})
 endif()
@@ -1591,22 +1560,9 @@ add_simple_test(plan/rpt_transfer_pass_test.cpp)
 add_simple_test(executor/rpt_dynamic_execution_test.cpp)
 add_simple_test(plan/full_scan_plan_test.cpp)
 add_simple_test(plan/late_materialization_join_plan_test.cpp)
-add_simple_test(plan/plan_memo_oracle_test.cpp)
+add_simple_test(plan/plan_memo_oracle_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(table/table_statistics_test.cpp)
 add_simple_test(table/fastlanes_bitpack_test.cpp)
-add_simple_test(table/alp_compression_test.cpp)
-add_simple_test(table/fastlanes_for_test.cpp)
-add_simple_test(table/onpair16_compression_test.cpp)
-if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
-    target_compile_definitions(onpair16_compression_test PRIVATE TINYLAMB_HAS_ZSTD=1)
-    target_include_directories(onpair16_compression_test PRIVATE "${TINYLAMB_ZSTD_INCLUDE_DIR}")
-    target_link_libraries(onpair16_compression_test PRIVATE "${TINYLAMB_ZSTD_LIBRARY}")
-endif()
-if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
-    target_compile_definitions(alp_compression_test PRIVATE TINYLAMB_HAS_ZSTD=1)
-    target_include_directories(alp_compression_test PRIVATE "${TINYLAMB_ZSTD_INCLUDE_DIR}")
-    target_link_libraries(alp_compression_test PRIVATE "${TINYLAMB_ZSTD_LIBRARY}")
-endif()
 add_simple_test(table/tlcs_compression_test.cpp)
 add_simple_test(table/tlcs_file_test.cpp)
 add_simple_test(query/query_test_part1.cpp
@@ -1648,7 +1604,7 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 add_simple_test(query/expr_oracle_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(query/sql_diff_oracle_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(query/griffin_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
-add_simple_test(expression/expr_simplify_oracle_test.cpp)
+add_simple_test(expression/expr_simplify_oracle_test.cpp LIBS tinylamb::fuzz_lib)
 target_sources(googlesql_compliance_test PRIVATE
         query/googlesql_compliance_file.cpp)
 target_compile_definitions(googlesql_compliance_test PRIVATE
@@ -1665,6 +1621,10 @@ add_simple_test(benchmark/tpcc_workload_test.cpp LIBS tinylamb::tpcc)
 add_simple_test(executor/relational_extra_test.cpp)
 add_simple_test(benchmark/tpcc_workload_extra_test.cpp LIBS tinylamb::tpcc)
 add_simple_test(server/postgres_server_extra_test.cpp LIBS tinylamb::postgres_server)
+if(OpenSSL_FOUND)
+    target_compile_definitions(postgres_server_extra_test PRIVATE TINYLAMB_HAS_OPENSSL=1)
+    target_link_libraries(postgres_server_extra_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 add_simple_test(server/postgres_server_main_test.cpp LIBS tinylamb::postgres_server)
 add_dependencies(postgres_server_main_test tinylamb_server)
 add_simple_test(table/table_statistics_extra_test.cpp)
@@ -1710,7 +1670,6 @@ add_simple_test(executor/band_join_test.cpp)
 add_simple_test(executor/dynamic_filter_join_test.cpp)
 add_simple_test(executor/fast_compose_token_hash_test.cpp)
 add_simple_test(executor/hash_semi_reduction_test.cpp)
-add_simple_test(executor/parachute_filter_test.cpp)
 add_simple_test(executor/generalized_unnest_test.cpp)
 add_simple_test(executor/split_join_test.cpp)
 add_simple_test(executor/multi_index_covering_scan_test.cpp)
@@ -1732,7 +1691,8 @@ add_simple_test(executor/parallel_exec_coverage_test.cpp)
 add_simple_test(executor/executor_ops_extra_test.cpp)
 add_simple_test(query/sql_frontend_coverage_test.cpp)
 add_simple_test(query/sql_engine_extra_test.cpp)
-add_simple_test(plan/cascades_coverage_test.cpp)
+add_simple_test(query/grouped_pipeline_lowering_test.cpp)
+add_simple_test(plan/cascades_coverage_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(plan/cascades_predicate_coverage_test.cpp)
 add_simple_test(executor/executor_coverage_test.cpp)
 add_simple_test(executor/executor_direct_coverage_test.cpp)
@@ -1893,13 +1853,39 @@ function(add_replay_test file_path input_mode)
     target_link_options(${target_name} PRIVATE ${fuzzer_option})
     target_link_libraries(${target_name} PRIVATE tinylamb_test_workspace
             ${tinylamb_gtest_main} ${ARGN} tinylamb::core)
+    get_filename_component(src_dir "${file_path}" DIRECTORY)
+    set(committed_corpus "${CMAKE_CURRENT_SOURCE_DIR}/${src_dir}/testdata/${target_name}")
     if(input_mode STREQUAL "DIRECTORY")
         set(replay_input "${CMAKE_CURRENT_BINARY_DIR}/fuzz-replay-${target_name}")
         file(MAKE_DIRECTORY "${replay_input}")
-        file(WRITE "${replay_input}/seed" "x")
+        if(EXISTS "${committed_corpus}")
+            file(GLOB _committed_seeds "${committed_corpus}/*")
+            foreach(_seed_file ${_committed_seeds})
+                if(NOT IS_DIRECTORY "${_seed_file}")
+                    file(COPY "${_seed_file}" DESTINATION "${replay_input}")
+                endif()
+            endforeach()
+        endif()
+        file(WRITE "${replay_input}/seed_short" "x")
+        if(target_name STREQUAL "googlesql_ast_fuzzer_replay")
+            file(WRITE "${replay_input}/seed_select"
+                 "ASTQueryStatement\n  ASTQuery\n    ASTSelect\n      ASTSelectList\n        ASTSelectColumn\n          ASTIntLiteral(1)\n")
+            file(WRITE "${replay_input}/seed_malformed"
+                 "ASTInvalidNode\n      ASTDeepIndent\n  BadSibling\n")
+        else()
+            file(WRITE "${replay_input}/seed_startup_and_split"
+                 "SELECT 'a;b'; -- tail\nUPDATE t SET c = 42; SELECT 2;")
+            file(WRITE "${replay_input}/seed_nested_comments"
+                 "/* outer /* inner; */ still comment */ SELECT 1; SELECT /*; */ 2;")
+        endif()
     else()
         set(replay_input "${CMAKE_CURRENT_BINARY_DIR}/fuzz-replay-${target_name}.seed")
-        file(WRITE "${replay_input}" "x")
+        if(EXISTS "${committed_corpus}.seed")
+            file(COPY_FILE "${committed_corpus}.seed" "${replay_input}")
+        else()
+            file(WRITE "${replay_input}"
+                 "TINYLAMB-REPLAY-SEED-V1:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        endif()
     endif()
     add_test(NAME ${target_name} COMMAND ${target_name} "${replay_input}")
     set_tests_properties(${target_name} PROPERTIES TIMEOUT 60)
@@ -1931,6 +1917,33 @@ endif()
 # Register them with CTest so `ctest`, CI and scripts/verify_all.sh actually
 # run them instead of relying on someone invoking each file by hand.
 if(BUILD_TESTING)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(distcomp_worker tools/distcomp/distcomp_worker.cpp)
+    tinylamb_apply_options(distcomp_worker)
+    target_link_libraries(distcomp_worker PRIVATE tinylamb_common Threads::Threads)
+
+    add_executable(distcomp_coord tools/distcomp/distcomp_coord.cpp)
+    tinylamb_apply_options(distcomp_coord)
+    target_link_libraries(distcomp_coord PRIVATE tinylamb_common Threads::Threads)
+
+    add_executable(distcomp_job_cache_test tools/distcomp/distcomp_job_cache_test.cpp)
+    tinylamb_apply_options(distcomp_job_cache_test)
+    target_link_libraries(distcomp_job_cache_test PRIVATE tinylamb_common Threads::Threads)
+
+    add_test(NAME distcomp_job_cache_test
+             COMMAND distcomp_job_cache_test "$<TARGET_FILE:distcomp_worker>")
+    set(_distcomp_test_env "")
+    if(TINYLAMB_ENABLE_TSAN)
+      if(TINYLAMB_TSAN_DETECT_DEADLOCKS)
+        set(_distcomp_test_env "TSAN_OPTIONS=detect_deadlocks=1 die_after_fork=0")
+      else()
+        set(_distcomp_test_env "TSAN_OPTIONS=detect_deadlocks=0 die_after_fork=0")
+      endif()
+    endif()
+    set_tests_properties(distcomp_job_cache_test PROPERTIES
+                         ENVIRONMENT "${_distcomp_test_env}"
+                         TIMEOUT 60)
+  endif()
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     if(TINYLAMB_ENABLE_ADBC)
@@ -1954,33 +1967,6 @@ if(BUILD_TESTING)
              COMMAND "${Python3_EXECUTABLE}" -m unittest -q cloud.cloud_scripts_test
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(tinylamb_cloud_scripts PROPERTIES TIMEOUT 60)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      add_executable(distcomp_worker tools/distcomp/distcomp_worker.cpp)
-      tinylamb_apply_options(distcomp_worker)
-      target_link_libraries(distcomp_worker PRIVATE tinylamb_common Threads::Threads)
-
-      add_executable(distcomp_coord tools/distcomp/distcomp_coord.cpp)
-      tinylamb_apply_options(distcomp_coord)
-      target_link_libraries(distcomp_coord PRIVATE tinylamb_common Threads::Threads)
-
-      add_executable(distcomp_job_cache_test tools/distcomp/distcomp_job_cache_test.cpp)
-      tinylamb_apply_options(distcomp_job_cache_test)
-      target_link_libraries(distcomp_job_cache_test PRIVATE tinylamb_common Threads::Threads)
-
-      add_test(NAME distcomp_job_cache_test
-               COMMAND distcomp_job_cache_test "$<TARGET_FILE:distcomp_worker>")
-      set(_distcomp_test_env "")
-      if(TINYLAMB_ENABLE_TSAN)
-        if(TINYLAMB_TSAN_DETECT_DEADLOCKS)
-          set(_distcomp_test_env "TSAN_OPTIONS=detect_deadlocks=1 die_after_fork=0")
-        else()
-          set(_distcomp_test_env "TSAN_OPTIONS=detect_deadlocks=0 die_after_fork=0")
-        endif()
-      endif()
-      set_tests_properties(distcomp_job_cache_test PROPERTIES
-                           ENVIRONMENT "${_distcomp_test_env}"
-                           TIMEOUT 60)
-    endif()
     set(_comparison_py_dir "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/comparison")
     set(_comparison_py_work "${CMAKE_CURRENT_BINARY_DIR}/python-comparison-tests")
     file(MAKE_DIRECTORY "${_comparison_py_work}")
@@ -2003,6 +1989,7 @@ if(BUILD_TESTING)
                COMMAND "${Python3_EXECUTABLE}" -m unittest -q "scripts.${_script_test}"
                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
       set_tests_properties("python_scripts_${_script_test}" PROPERTIES
+                           PROCESSORS 4
                            TIMEOUT 60)
     endforeach()
   endif()

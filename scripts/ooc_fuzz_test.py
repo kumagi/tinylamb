@@ -177,50 +177,110 @@ class FiledTraceTest(unittest.TestCase):
 # TINYLAMB_OOC_FUZZ_IGNORE names it), seeds divisible by 5 die on SIGABRT,
 # seed 1000 and up never return.  replay: fails iff the trace has a `bad` op,
 # hangs (exit 3) iff it has a `stall` op, dies iff it has an `abort` op.
-FAKE_BINARY = r"""#!/usr/bin/env python3
-import os, signal, sys, time
-args = sys.argv[1:]
-def opt(name, default=""):
-    return args[args.index(name) + 1] if name in args else default
-ignore = [i for i in os.environ.get("TINYLAMB_OOC_FUZZ_IGNORE", "").split(";")
-          if i]
-def finding(text, sig, code=1):
-    if any(i in sig for i in ignore):
-        print("STATS: statements=4 ignored_findings=1\nOK")
-        sys.exit(0)
-    print("STATS: statements=4 checks=2 spill_bytes=%d" % len(text))
-    print("FINDING: " + text + "\nSIGNATURE: " + sig)
-    sys.exit(code)
-if args[0] == "gen":
-    seed = int(opt("--seed"))
-    ops = ["create t0", "ins t0 %d" % seed, "bad", "check full t0"]
-    if seed % 5 == 0:
-        ops.remove("bad")  # a crash that a replay does not reproduce
-    if "compact" not in os.environ.get("TINYLAMB_OOC_FUZZ_SKIP_OPS", ""):
-        ops.insert(1, "compact t0")
-    with open(opt("--trace"), "w") as f:
-        f.write("-- sql_ooc_fuzz seed=%d\n-- profile: pool=4096 spill=1\n"
-                % seed)
-        f.write("\n".join(ops) + "\n")
-    if seed >= 1000:
-        time.sleep(600)
-    if seed % 5 == 0:
-        os.kill(os.getpid(), signal.SIGABRT)
-    if seed % 3 == 0:
-        finding("op 3 `check full t0`: check full(t0) mismatch: x",
-                "check full(t#) mismatch")
-    print("STATS: statements=4 checks=2\nOK")
-elif args[0] == "replay":
-    ops = [l.strip() for l in open(args[1]) if not l.startswith("--")]
-    if "abort" in ops:
-        os.kill(os.getpid(), signal.SIGABRT)
-    if "stall" in ops:
-        finding("op ran longer than %s s" % opt("--op-timeout"),
-                "hang / stall", 3)
-    if "bad" in ops:
-        finding("op %d `bad`: check full(t0) mismatch: x" % ops.index("bad"),
-                "check full(t#) mismatch")
-    print("OK")
+FAKE_BINARY = r"""#!/bin/sh
+set -f
+cmd=$1
+shift
+seed=""
+trace=""
+op_timeout=""
+replay_file=""
+if [ "$cmd" = "replay" ]; then
+  replay_file=$1
+  shift
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --seed) seed=$2; shift 2 ;;
+    --trace) trace=$2; shift 2 ;;
+    --op-timeout) op_timeout=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+emit_finding() {
+  text=$1
+  sig=$2
+  code=${3:-1}
+  old_ifs=$IFS
+  IFS=';'
+  for ig in ${TINYLAMB_OOC_FUZZ_IGNORE:-}; do
+    if [ -n "$ig" ]; then
+      case "$sig" in
+        *"$ig"*)
+          IFS=$old_ifs
+          printf 'STATS: statements=4 ignored_findings=1\nOK\n'
+          exit 0
+          ;;
+      esac
+    fi
+  done
+  IFS=$old_ifs
+  printf 'STATS: statements=4 checks=2 spill_bytes=%d\n' "${#text}"
+  printf 'FINDING: %s\nSIGNATURE: %s\n' "$text" "$sig"
+  exit "$code"
+}
+
+if [ "$cmd" = "gen" ]; then
+  compact=1
+  case "${TINYLAMB_OOC_FUZZ_SKIP_OPS:-}" in
+    *compact*) compact=0 ;;
+  esac
+  {
+    printf '%s\n' "-- sql_ooc_fuzz seed=$seed" '-- profile: pool=4096 spill=1'
+    printf 'create t0\n'
+    if [ "$compact" -eq 1 ]; then printf 'compact t0\n'; fi
+    printf 'ins t0 %s\n' "$seed"
+    if [ $((seed % 5)) -ne 0 ]; then printf 'bad\n'; fi
+    printf 'check full t0\n'
+  } > "$trace"
+  if [ "$seed" -ge 1000 ]; then
+    exec sleep 600
+  fi
+  if [ $((seed % 5)) -eq 0 ]; then
+    kill -ABRT $$
+  fi
+  if [ $((seed % 3)) -eq 0 ]; then
+    emit_finding 'op 3 `check full t0`: check full(t0) mismatch: x' 'check full(t#) mismatch' 1
+  fi
+  printf 'STATS: statements=4 checks=2\nOK\n'
+elif [ "$cmd" = "replay" ]; then
+  has_abort=0
+  has_stall=0
+  bad_idx=""
+  idx=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    while :; do
+      case "$line" in
+        " "*|"	"*) line=${line#?} ;;
+        *) break ;;
+      esac
+    done
+    while :; do
+      case "$line" in
+        *" "|*"	") line=${line%?} ;;
+        *) break ;;
+      esac
+    done
+    case "$line" in
+      --*) continue ;;
+      abort) has_abort=1 ;;
+      stall) has_stall=1 ;;
+      bad) if [ -z "$bad_idx" ]; then bad_idx=$idx; fi ;;
+    esac
+    idx=$((idx + 1))
+  done < "$replay_file"
+  if [ "$has_abort" -eq 1 ]; then
+    kill -ABRT $$
+  fi
+  if [ "$has_stall" -eq 1 ]; then
+    emit_finding "op ran longer than ${op_timeout} s" 'hang / stall' 3
+  fi
+  if [ -n "$bad_idx" ]; then
+    emit_finding "op ${bad_idx} \`bad\`: check full(t0) mismatch: x" 'check full(t#) mismatch' 1
+  fi
+  printf 'OK\n'
+fi
 """
 
 
@@ -244,7 +304,7 @@ class CampaignTest(unittest.TestCase):
 
   def campaign(self, *extra):
     return self.run_cli("run", "--bin", self.binary, "--out", self.out,
-                        "--jobs", 3, "--seconds", 1, *extra)
+                        "--jobs", 3, "--seconds", 1, "--no-symbolize", *extra)
 
   def summary(self):
     return json.loads((self.out / "summary.json").read_text())
@@ -373,7 +433,8 @@ class CampaignTest(unittest.TestCase):
     self.assertEqual((rows[0]["count"], rows[0]["ops"]), (1, 1))
 
   def test_hang_candidates_use_the_short_timeout(self):
-    runner = ooc_fuzz.Runner(str(self.binary), op_timeout=120.0)
+    runner = ooc_fuzz.Runner(str(self.binary), op_timeout=120.0,
+                             symbolize=False)
     logs = []
     text, outcome = ooc_fuzz.minimize(
         runner, "-- sql_ooc_fuzz seed=1\ncreate t0\nstall\ncommit\n", 60, 1,
@@ -389,7 +450,8 @@ class CampaignTest(unittest.TestCase):
         "-- failure: x drifted :: filed\ncreate t0\n")
     (filed / "moved.test").write_text(
         "-- failure: x drifted :: filed\nstall\n")
-    code, text = self.run_cli("replay", "--bin", self.binary, filed)
+    code, text = self.run_cli("replay", "--bin", self.binary,
+                              "--no-symbolize", filed)
     self.assertEqual(code, 1)
     verdicts = {line.split()[1].rsplit("/", 1)[-1]: line.split()[0]
                 for line in text.splitlines() if ".test" in line}
@@ -403,7 +465,7 @@ class CampaignTest(unittest.TestCase):
     proc = subprocess.Popen(
         [sys.executable, str(script), "run", "--bin", str(self.binary),
          "--out", str(self.out), "--jobs", "2", "--seconds", "1",
-         "--start", "996"],
+         "--start", "996", "--no-symbolize"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline and proc.poll() is None:
@@ -505,6 +567,37 @@ class CampaignTest(unittest.TestCase):
     self.assertFalse(normal_out.ok)
     self.assertFalse(normal_out.host_disk_full)
 
+    # SQL literals inside an op or echoed last_op line must not be treated as
+    # host ENOSPC/EDQUOT errors.
+    sql_literal_finding = ooc_fuzz.classify(
+        1,
+        "FINDING: op 2 `q ord=1 :: SELECT 'No space left on device'`: "
+        "budget-invariance mismatch\nSIGNATURE: budget-invariance mismatch\n",
+        "",
+        "q ord=1 :: SELECT 'No space left on device'",
+    )
+    self.assertFalse(sql_literal_finding.ok)
+    self.assertFalse(sql_literal_finding.host_disk_full)
+
+    sql_literal_crash = ooc_fuzz.classify(
+        -signal.SIGSEGV,
+        "",
+        "",
+        "q ord=1 :: SELECT 'Disk quota exceeded'",
+    )
+    self.assertFalse(sql_literal_crash.ok)
+    self.assertFalse(sql_literal_crash.host_disk_full)
+
+    spill_cap_out = ooc_fuzz.classify(
+        1,
+        "FINDING: op 4 `q :: SELECT 1`: spill write failed: "
+        "no temporary space available\nSIGNATURE: query fails under pressure\n",
+        "",
+        "q :: SELECT 1",
+    )
+    self.assertFalse(spill_cap_out.ok)
+    self.assertFalse(spill_cap_out.host_disk_full)
+
   def test_runner_caps_asan_quarantine_when_rss_limit_set(self):
     root = pathlib.Path(self.tmp.name)
     out_file = root / "asan_opts.txt"
@@ -519,6 +612,100 @@ class CampaignTest(unittest.TestCase):
     asan_opts = out_file.read_text()
     self.assertIn("quarantine_size_mb=16", asan_opts)
     self.assertIn("abort_on_error=1", asan_opts)
+
+  def test_runner_asan_leak_detection_options(self):
+    root = pathlib.Path(self.tmp.name)
+    out_file = root / "asan_opts.txt"
+    bin_path = root / "echo_asan.sh"
+    bin_path.write_text(f"#!/bin/sh\nprintf '%s' \"$ASAN_OPTIONS\" > {out_file}\n")
+    bin_path.chmod(0o755)
+
+    # Default does not suppress LSan (enables detect_leaks=1 on Linux when unset).
+    default_runner = ooc_fuzz.Runner(str(bin_path))
+    self.assertTrue(default_runner._run([], root, None).ok)
+    default_opts = out_file.read_text()
+    self.assertNotIn("detect_leaks=0", default_opts)
+    if sys.platform.startswith("linux"):
+      self.assertIn("detect_leaks=1", default_opts)
+
+    # Explicit opt-out via disable_lsan / --disable-lsan overrides inherited env.
+    disabled_runner = ooc_fuzz.Runner(
+        str(bin_path),
+        env={"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=0"},
+        detect_leaks=False,
+    )
+    self.assertTrue(disabled_runner._run([], root, None).ok)
+    disabled_opts = out_file.read_text()
+    self.assertIn("detect_leaks=0", disabled_opts)
+    self.assertIn("abort_on_error=1", disabled_opts)
+
+    # Explicit opt-in forces detect_leaks=1 even if inherited ASAN_OPTIONS had 0.
+    forced_runner = ooc_fuzz.Runner(
+        str(bin_path),
+        env={"ASAN_OPTIONS": "detect_leaks=0"},
+        detect_leaks=True,
+    )
+    self.assertTrue(forced_runner._run([], root, None).ok)
+    forced_opts = out_file.read_text()
+    self.assertIn("detect_leaks=1", forced_opts)
+    self.assertNotIn("detect_leaks=0", forced_opts)
+
+  def test_minimize_parallel_collects_smallest_side_findings(self):
+    side_bin = self.root / "side_sql_ooc_fuzz"
+    side_bin.write_text(
+        "#!/bin/sh\n"
+        "f=$2\n"
+        "if grep -qx 'keep' \"$f\" && grep -qx 'target' \"$f\"; then\n"
+        "  idx=$(grep -vxE '^--' \"$f\" | awk '$0==\"target\"{print NR-1; exit}')\n"
+        "  printf 'FINDING: op %s `target`: mirror mismatch\\n"
+        "SIGNATURE: target mismatch\\n' \"$idx\"\n"
+        "  exit 1\n"
+        "fi\n"
+        "if grep -qx 'side_crash' \"$f\" && ! grep -qx 'target' \"$f\"; then\n"
+        "  kill -ABRT $$\n"
+        "fi\n"
+        "printf 'OK\\n'\n"
+    )
+    side_bin.chmod(0o755)
+
+    runner = ooc_fuzz.Runner(str(side_bin), symbolize=False)
+    trace = ("-- seed: 1\n"
+             "keep\npad1\npad2\nside_crash\ntarget\n")
+    side = {}
+    minimized, out = ooc_fuzz.minimize(runner, trace, 30, 4, side=side)
+    self.assertIsNotNone(out)
+    self.assertEqual(out.signature, "target mismatch")
+    self.assertEqual(ooc_fuzz.split_trace(minimized)[1], ["keep", "target"])
+    self.assertIn("crash / SIGABRT / side_crash", side)
+    first_len = len(ooc_fuzz.split_trace(side["crash / SIGABRT / side_crash"])[1])
+    self.assertLessEqual(first_len, 4)
+
+    shorter_trace = ("-- seed: 1\n"
+                     "keep\nside_crash\ntarget\n")
+    minimized2, out2 = ooc_fuzz.minimize(runner, shorter_trace, 30, 4, side=side)
+    self.assertIsNotNone(out2)
+    self.assertEqual(ooc_fuzz.split_trace(minimized2)[1], ["keep", "target"])
+    self.assertEqual(
+        ooc_fuzz.split_trace(side["crash / SIGABRT / side_crash"])[1],
+        ["keep", "side_crash"],
+    )
+
+  def test_rss_limit_catches_short_lived_spike_via_wait4(self):
+    if not hasattr(os, "wait4"):
+      self.skipTest("os.wait4 not available")
+    spike_bin = self.root / "spike.py"
+    spike_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "buf = bytearray(24 * 1024 * 1024)\n"
+        "buf[0] = 1\n"
+        "buf[-1] = 1\n"
+        "print('OK')\n"
+    )
+    spike_bin.chmod(0o755)
+    runner = ooc_fuzz.Runner(str(spike_bin), rss_limit_mb=8, symbolize=False)
+    out = runner._run([], self.root, None)
+    self.assertFalse(out.ok)
+    self.assertTrue(out.signature.startswith("oom / rss_limit_exceeded /"))
 
 
 if __name__ == "__main__":

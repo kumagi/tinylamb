@@ -7,8 +7,66 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import roadmap_bench as rb
+
+
+class _StubGitInfoMixin:
+    """Stub _git_info to avoid slow repo-wide git status calls in tests."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(
+            rb,
+            "_git_info",
+            return_value={"commit": "test00000000", "branch": "test", "dirty": False},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+def _write_exec_script(path: Path, body: str) -> None:
+    """Write a mock executable script and mark it user-executable."""
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _sh_session_cli(env_preamble: str, explain_body: str, select_body: str = "") -> str:
+    """Build a zero-Python POSIX sh mock tinylamb CLI for session scripts."""
+    select_branch = f"    SELECT*)\n{select_body}      ;;\n" if select_body else ""
+    return (
+        "#!/bin/sh\n"
+        "set -f\n"
+        "sql=$(cat)\n"
+        'case "$sql" in *"CREATE TABLE"*) exit 0 ;; esac\n'
+        f"{env_preamble}"
+        "nl='\n'\n"
+        "old_ifs=$IFS\n"
+        "IFS=';'\n"
+        "set -- $sql\n"
+        "IFS=$old_ifs\n"
+        'for s in "$@"; do\n'
+        "  while :; do\n"
+        '    case "$s" in\n'
+        '      " "*|"\t"*|"$nl"*) s=${s#?} ;;\n'
+        "      *) break ;;\n"
+        "    esac\n"
+        "  done\n"
+        '  case "$s" in\n'
+        '    "") continue ;;\n'
+        "    *\\'__RM_*)\n"
+        "      m=${s#*\\'__RM_}\n"
+        "      m=${m%%\\'*}\n"
+        "      printf '[__RM_%s]\\n' \"$m\"\n"
+        "      ;;\n"
+        '    "EXPLAIN ANALYZE"*)\n'
+        f"{explain_body}"
+        "      ;;\n"
+        f"{select_branch}"
+        "  esac\n"
+        "done\n"
+    )
 
 
 class ByteSizeAndEnvTest(unittest.TestCase):
@@ -119,7 +177,7 @@ class OutputParsersTest(unittest.TestCase):
         self.assertAlmostEqual(rows[0]["vs_raw"], 5.0)
 
 
-class ComparisonAndCliTest(unittest.TestCase):
+class ComparisonAndCliTest(_StubGitInfoMixin, unittest.TestCase):
     def test_compare_timing_maps_geomean_median_winrate_and_drop_best_1(self):
         base = {"q1": 1000.0, "q2": 100.0, "q3": 100.0, "q4": 100.0}
         cand = {"q1": 100.0, "q2": 50.0, "q3": 50.0, "q4": 200.0}
@@ -142,27 +200,26 @@ class ComparisonAndCliTest(unittest.TestCase):
 
             # Fake tinylamb CLI binary (echoes deterministic result + EXPLAIN telemetry).
             fake_cli = build_dir / "tinylamb"
-            fake_cli.write_text(
-                f"#!{sys.executable}\n"
-                "import sys\n"
-                "sql = sys.stdin.read()\n"
-                "if 'EXPLAIN ANALYZE' in sql:\n"
-                "    print('Pipeline dop=4 spill_bytes=1048576 op_peak_bytes=4194304')\n"
-                "else:\n"
-                "    print('1 | 42')\n"
+            _write_exec_script(
+                fake_cli,
+                "#!/bin/sh\n"
+                'case "$(cat)" in\n'
+                '  *"EXPLAIN ANALYZE"*) printf \'Pipeline dop=4 spill_bytes=1048576 op_peak_bytes=4194304\\n\' ;;\n'
+                "  *) printf '1 | 42\\n' ;;\n"
+                "esac\n",
             )
-            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
 
             fake_ooc = build_dir / "tinylamb_ooc_baseline_measure"
-            fake_ooc.write_text(
-                f"#!{sys.executable}\n"
-                "print('Startup RSS: 10.00 MiB')\n"
-                "print('After 50k load: RSS=50.00 MiB, tracked_total=40.00 MiB "
-                "(storage=30.00 MiB, columnar=5.00 MiB, query=3.00 MiB, tx=2.00 MiB), unaccounted=10.00 MiB')\n"
-                "print('Peak after query: RSS=60.00 MiB, total_peak=48.00 MiB, unaccounted=12.00 MiB')\n"
-                "print('Post-commit EvictColdPagesForTest(0): status=0, ResidentBytes 30.00 -> 2.00 MiB, EvictedPageCount=100, RSS=32.00 MiB')\n"
+            _write_exec_script(
+                fake_ooc,
+                "#!/bin/sh\n"
+                "printf '%s\\n' \\\n"
+                "  'Startup RSS: 10.00 MiB' \\\n"
+                "  'After 50k load: RSS=50.00 MiB, tracked_total=40.00 MiB "
+                "(storage=30.00 MiB, columnar=5.00 MiB, query=3.00 MiB, tx=2.00 MiB), unaccounted=10.00 MiB' \\\n"
+                "  'Peak after query: RSS=60.00 MiB, total_peak=48.00 MiB, unaccounted=12.00 MiB' \\\n"
+                "  'Post-commit EvictColdPagesForTest(0): status=0, ResidentBytes 30.00 -> 2.00 MiB, EvictedPageCount=100, RSS=32.00 MiB'\n",
             )
-            fake_ooc.chmod(fake_ooc.stat().st_mode | stat.S_IXUSR)
 
             out_a = root / "phase0.json"
             out_b = root / "phase1.json"
@@ -210,7 +267,7 @@ class ComparisonAndCliTest(unittest.TestCase):
             self.assertIn("OOC Memory Footprint Audit", md_text)
 
 
-class SqlSessionLaneTest(unittest.TestCase):
+class SqlSessionLaneTest(_StubGitInfoMixin, unittest.TestCase):
     def test_build_sql_fixture_script_scales_digit_joins_to_row_count(self):
         script_20k = rb.build_sql_fixture_script(20000)
         script_500k = rb.build_sql_fixture_script(500000)
@@ -256,8 +313,7 @@ class SqlSessionLaneTest(unittest.TestCase):
             build_dir.mkdir()
 
             fake_cli = build_dir / "tinylamb"
-            fake_cli.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n")
-            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+            _write_exec_script(fake_cli, "#!/bin/sh\ncat >/dev/null\n")
 
             fake_cmp = build_dir / "tinylamb_tpcds_compare"
             fake_cmp.write_text(
@@ -350,31 +406,27 @@ class SqlSessionLaneTest(unittest.TestCase):
             build_dir.mkdir()
 
             fake_cli = build_dir / "tinylamb"
-            fake_cli.write_text(
-                f"#!{sys.executable}\n"
-                "import os, re, sys\n"
-                "sql = sys.stdin.read()\n"
-                "if 'CREATE TABLE' in sql:\n"
-                "    sys.exit(0)\n"
-                "threads = int(os.environ.get('TINYLAMB_MAX_THREADS', '1'))\n"
-                "bad = os.environ.get('MOCK_BAD_4T') == '1' and threads > 1\n"
-                "for stmt in sql.split(';'):\n"
-                "    s = stmt.strip()\n"
-                "    if not s:\n"
-                "        continue\n"
-                "    m = re.search(r\"'(__RM_[^']+)'\", s)\n"
-                "    if m:\n"
-                "        print(f'[{m.group(1)}]')\n"
-                "    elif s.startswith('EXPLAIN ANALYZE'):\n"
-                "        ms = 100.0 / threads\n"
-                "        print(f'[Pipeline dop={threads}]')\n"
-                "        print('[Planning Time: 0.40 ms]')\n"
-                "        print('[Actual Rows: 10]')\n"
-                "        print(f'[Execution Time: {ms:.2f} ms]')\n"
-                "    elif s.startswith('SELECT'):\n"
-                "        print('[wrong]' if bad else '[42]')\n"
+            _write_exec_script(
+                fake_cli,
+                _sh_session_cli(
+                    env_preamble=(
+                        "threads=${TINYLAMB_MAX_THREADS:-1}\n"
+                        'if [ "${MOCK_BAD_4T:-0}" = "1" ] && [ "$threads" -gt 1 ]; then\n'
+                        "  ans='[wrong]'\n"
+                        "else\n"
+                        "  ans='[42]'\n"
+                        "fi\n"
+                        "h=$((10000 / threads))\n"
+                    ),
+                    explain_body=(
+                        "      printf '[Pipeline dop=%s]\\n' \"$threads\"\n"
+                        "      printf '[Planning Time: 0.40 ms]\\n'\n"
+                        "      printf '[Actual Rows: 10]\\n'\n"
+                        "      printf '[Execution Time: %d.%02d ms]\\n' \"$((h / 100))\" \"$((h % 100))\"\n"
+                    ),
+                    select_body="      printf '%s\\n' \"$ans\"\n",
+                ),
             )
-            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
 
             out_ok = root / "cli_ok.json"
             rc_ok = rb.main([
@@ -416,7 +468,7 @@ class SqlSessionLaneTest(unittest.TestCase):
             self.assertTrue(rep_bad["lanes"]["sql_session"]["validation_errors"])
 
 
-class OocSpillLaneTest(unittest.TestCase):
+class OocSpillLaneTest(_StubGitInfoMixin, unittest.TestCase):
     def test_parse_explain_analyze_ooc_does_not_double_count_pipeline_and_summary(self):
         sample = (
             "[Pipeline: Stage 0 -> Output dop=8 granted=33554432B op_budget=8388608B "
@@ -442,35 +494,36 @@ class OocSpillLaneTest(unittest.TestCase):
             build_dir.mkdir()
 
             fake_cli = build_dir / "tinylamb"
-            fake_cli.write_text(
-                f"#!{sys.executable}\n"
-                "import os, re, sys\n"
-                "sql = sys.stdin.read()\n"
-                "if 'CREATE TABLE' in sql:\n"
-                "    sys.exit(0)\n"
-                "op_cap = int(os.environ.get('TINYLAMB_OP_MEMORY_BYTES', '0'))\n"
-                "speed = float(os.environ.get('MOCK_SPILL_SPEED', '1.0'))\n"
-                "force_zero = os.environ.get('MOCK_ZERO_SPILL') == '1'\n"
-                "bad_answer = os.environ.get('MOCK_BAD_SPILL_ANS') == '1' and op_cap > 0\n"
-                "for stmt in sql.split(';'):\n"
-                "    s = stmt.strip()\n"
-                "    if not s:\n"
-                "        continue\n"
-                "    m = re.search(r\"'(__RM_[^']+)'\", s)\n"
-                "    if m:\n"
-                "        print(f'[{m.group(1)}]')\n"
-                "    elif s.startswith('EXPLAIN ANALYZE'):\n"
-                "        spill = 0 if (op_cap == 0 or force_zero) else int(16 * 1024 * 1024 * speed)\n"
-                "        ms = 120.0 * speed\n"
-                "        print(f'[Pipeline: Stage 0 dop=4 spill_bytes={spill}B]')\n"
-                "        print('[Planning Time: 0.50 ms]')\n"
-                "        print('[Actual Rows: 1]')\n"
-                "        print(f'[Execution Time: {ms:.2f} ms]')\n"
-                "        print(f'[OOC: op_peak={op_cap or 33554432}B spill_bytes={spill}B spill_ops=4 max_depth=1 skew_fallbacks=0 reclaim_calls=2]')\n"
-                "    elif s.startswith('SELECT'):\n"
-                "        print('[corrupted]' if bad_answer else '[100, 200, 300]')\n"
+            _write_exec_script(
+                fake_cli,
+                _sh_session_cli(
+                    env_preamble=(
+                        "op_cap=${TINYLAMB_OP_MEMORY_BYTES:-0}\n"
+                        'case "${MOCK_SPILL_SPEED:-1.0}" in\n'
+                        "  0.5) spill=8388608; ms=60.00 ;;\n"
+                        "  *) spill=16777216; ms=120.00 ;;\n"
+                        "esac\n"
+                        'if [ "$op_cap" = "0" ] || [ "${MOCK_ZERO_SPILL:-0}" = "1" ]; then\n'
+                        "  spill=0\n"
+                        "fi\n"
+                        "op_peak=$op_cap\n"
+                        'if [ "$op_peak" = "0" ]; then op_peak=33554432; fi\n'
+                        'if [ "${MOCK_BAD_SPILL_ANS:-0}" = "1" ] && [ "$op_cap" -gt 0 ]; then\n'
+                        "  ans='[corrupted]'\n"
+                        "else\n"
+                        "  ans='[100, 200, 300]'\n"
+                        "fi\n"
+                    ),
+                    explain_body=(
+                        "      printf '[Pipeline: Stage 0 dop=4 spill_bytes=%sB]\\n' \"$spill\"\n"
+                        "      printf '[Planning Time: 0.50 ms]\\n'\n"
+                        "      printf '[Actual Rows: 1]\\n'\n"
+                        "      printf '[Execution Time: %s ms]\\n' \"$ms\"\n"
+                        "      printf '[OOC: op_peak=%sB spill_bytes=%sB spill_ops=4 max_depth=1 skew_fallbacks=0 reclaim_calls=2]\\n' \"$op_peak\" \"$spill\"\n"
+                    ),
+                    select_body="      printf '%s\\n' \"$ans\"\n",
+                ),
             )
-            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
 
             out_a = root / "p1.json"
             out_b = root / "p2.json"
@@ -587,30 +640,26 @@ class OocSpillLaneTest(unittest.TestCase):
             build_dir = root / "build"
             build_dir.mkdir()
             fake_cli = build_dir / "tinylamb"
-            fake_cli.write_text(
-                f"#!{sys.executable}\n"
-                "import os, re, sys\n"
-                "sql = sys.stdin.read()\n"
-                "if 'CREATE TABLE' in sql:\n"
-                "    sys.exit(0)\n"
-                "op_cap = int(os.environ.get('TINYLAMB_OP_MEMORY_BYTES', '0'))\n"
-                "for stmt in sql.split(';'):\n"
-                "    s = stmt.strip()\n"
-                "    if not s:\n"
-                "        continue\n"
-                "    m = re.search(r\"'(__RM_[^']+)'\", s)\n"
-                "    if m:\n"
-                "        print(f'[{m.group(1)}]')\n"
-                "    elif s.startswith('EXPLAIN ANALYZE'):\n"
-                "        rows = 20000 if op_cap == 0 else 19999\n"
-                "        spill = 0 if op_cap == 0 else 8388608\n"
-                "        print(f'[Pipeline: Stage 0 dop=4 spill_bytes={spill}B]')\n"
-                "        print('[Planning Time: 0.50 ms]')\n"
-                "        print(f'[Actual Rows: {rows}]')\n"
-                "        print('[Execution Time: 50.00 ms]')\n"
-                "        print(f'[OOC: op_peak={op_cap or 33554432}B spill_bytes={spill}B spill_ops=4 max_depth=1 skew_fallbacks=0 reclaim_calls=0]')\n"
+            _write_exec_script(
+                fake_cli,
+                _sh_session_cli(
+                    env_preamble=(
+                        "op_cap=${TINYLAMB_OP_MEMORY_BYTES:-0}\n"
+                        'if [ "$op_cap" = "0" ]; then\n'
+                        "  rows=20000; spill=0; op_peak=33554432\n"
+                        "else\n"
+                        "  rows=19999; spill=8388608; op_peak=$op_cap\n"
+                        "fi\n"
+                    ),
+                    explain_body=(
+                        "      printf '[Pipeline: Stage 0 dop=4 spill_bytes=%sB]\\n' \"$spill\"\n"
+                        "      printf '[Planning Time: 0.50 ms]\\n'\n"
+                        "      printf '[Actual Rows: %s]\\n' \"$rows\"\n"
+                        "      printf '[Execution Time: 50.00 ms]\\n'\n"
+                        "      printf '[OOC: op_peak=%sB spill_bytes=%sB spill_ops=4 max_depth=1 skew_fallbacks=0 reclaim_calls=0]\\n' \"$op_peak\" \"$spill\"\n"
+                    ),
+                ),
             )
-            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
 
             out_rc_bad = root / "rc_bad.json"
             rc = rb.main([

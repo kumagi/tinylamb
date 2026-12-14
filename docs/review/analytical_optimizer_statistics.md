@@ -9,7 +9,7 @@
 | スキャンと述語 | 述語のスキャンへの移動、推移的述語、範囲・被覆・bitmap・skip scan。列ごとの NULL 数、NDV（異なる値の数）、最大 16 バケットのヒストグラム、頻出値と上下端値、物理順との相関 | 別列の AND は原則として選択率の積。同じ列の不等式同士も一般の AND 推定では小さい方を採る。索引の上下限を組み立てる経路と一般推定で同じ範囲の評価が異なり得る。[統計収集・述語推定](../../table/table_statistics.cpp)・[アクセスパスの生成](../../plan/implementation_rules.cpp) |
 | 結合順・方式 | 結合列の頻出値を左右で照合し、残りを NDV で見積もる。結合列挙、hash・merge・index join、semi/anti join、実行時フィルタがある | フィルタ後の一般統計は全列を同じ割合で縮める。`ProductPlan` の出力などが使う `ScaleCardinality` は列ごとのヒストグラムと頻出値を落とす。最初の結合では見える偏りが、次の結合では見えにくい。[結合推定](../../plan/implementation_rules.cpp)・[結合後の統計](../../plan/product_plan.cpp)・[統計の縮約](../../table/table_statistics.cpp) |
 | 集約・順序 | eager aggregation、集約の UNION 越し移動、DISTINCT の除去、順序を利用する集約・incremental sort・Top-N。実行器には有界整数キーの直接配列もある | 複数列のグループ数は単列 NDV の指数バックオフ。SQL 書き換え、Cascades の物理候補、実行時の専用カーネルにはそれぞれ別の適用条件がある。[集約ルール](../../plan/cascades_aggregate_rules.cpp)・[グループ数推定](../../table/table_statistics.cpp)・[直接配列の適用条件](../../executor/detail/typed_stream_aggregate_direct.cpp) |
-| 実行量・メモリ | in-memory/hybrid hash、外部ソート、メモリ予算、OOC のスピル計測。ストレージ fragment は読み取りバイト、復号行数、残余述語を見積もれる | 通常の full scan 候補の基礎費用は `16 + AccessRowCount()`。hash build は推定行数 × 128 B、sort と集約の予算換算には 64 B の定数がある。射影幅、可変長、集約状態、圧縮の違いで候補の順位が逆転し得る。[物理コスト](../../plan/implementation_rules.cpp)・[fragment の費用内訳](../../table/fragment/fragment.hpp)・[hash](../../executor/hash_join_mode.hpp)・[sort](../../plan/sort_plan.hpp)・[集約](../../plan/aggregation_plan.hpp) |
+| 実行量・メモリ | in-memory/hybrid hash、外部ソート、メモリ予算、OOC のスピル計測。ストレージ層は読み取りバイト、復号行数、残余述語を見積もれる | 通常の full scan 候補の基礎費用は `16 + AccessRowCount()`。hash build は推定行数 × 128 B、sort と集約の予算換算には 64 B の定数がある。射影幅、可変長、集約状態、圧縮の違いで候補の順位が逆転し得る。[物理コスト](../../plan/implementation_rules.cpp)・[hash](../../executor/hash_join_mode.hpp)・[sort](../../plan/sort_plan.hpp)・[集約](../../plan/aggregation_plan.hpp) |
 
 ## 改善順
 
@@ -69,7 +69,7 @@ J3 の `title` 600,000 行について、`kind='movie'` に対応するキーは
 
 ### 5. 圧縮スキャンとスピルを、実際に触るバイト数で比較する
 
-同じ 1% 選択率でも、一つの連続区間だけを読む列と、ほぼ全チャンクを復号する列とでは I/O も CPU も異なる。fragment の `CostReport` にある `bytes_touched`、`rows_decoded`、未処理の述語を、通常の scan・索引・遅延実体化の比較に使う。全チャンクを計画ごとに歩くと計画時間が増えるため、まず列・レイアウト世代単位の要約で絞り、僅差の候補だけ詳細に見積もる。更新で要約が陳腐化したときは費用の精度を落として扱う。読み飛ばしの可否は現在のデータに対するストレージ側の判定に従う。[fragment の契約](../../table/fragment/fragment.hpp)・[通常 scan のコスト](../../plan/implementation_rules.cpp)
+同じ 1% 選択率でも、一つの連続区間だけを読む列と、ほぼ全チャンクを復号する列とでは I/O も CPU も異なる。ストレージスキャンの `CostReport`（`bytes_touched`、`rows_decoded`、未処理の述語）を、通常の scan・索引・遅延実体化の比較に使う。全チャンクを計画ごとに歩くと計画時間が増えるため、まず列・レイアウト世代単位の要約で絞り、僅差の候補だけ詳細に見積もる。更新で要約が陳腐化したときは費用の精度を落として扱う。読み飛ばしの可否は現在のデータに対するストレージ側の判定に従う。[通常 scan のコスト](../../plan/implementation_rules.cpp)（注: 当時参照していた `table/fragment/fragment.hpp` はその後削除済み）
 
 hash・sort・aggregate には、読み出す圧縮バイトとメモリに保持する展開後バイトを別々に渡す。build のキー・payload、可変長の平均幅、グループごとの COUNT/SUM/AVG 状態、worker 数を反映する。同じ行数で INT だけの射影と長い文字列を含む射影、物理順だけをシャッフルした表、スピル境界前後の予算を対にする。読み取り・復号バイト、peak、spill、各候補の実時間を突き合わせ、費用の単位を校正する。
 

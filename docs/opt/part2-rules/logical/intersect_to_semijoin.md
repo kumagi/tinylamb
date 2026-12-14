@@ -1,6 +1,6 @@
 # intersect_to_semijoin
 
-> 2026-12-12 時点では `setop_to_existence_join` に統合されています。以下のコードと登録名は執筆時点のものです。
+> 注: 2026-12-12 以降は [setop_to_existence_join](setop_to_existence_join.md)（`setop_to_existence_join`）に統合されています。以下のコードと登録名は統合前の解説記録です。
 
 
 - 状態: draft / 執筆基準リビジョン: `3880673` (2026-09-12)

@@ -4,7 +4,7 @@
 (`page/row_page.hpp`) and secondary/catalog indexes in `LsmIndex` trees
 (`index/lsm_index.hpp`) managed by `PageManager` (`page/page_manager.hpp`,
 partitioned across 64 cache-line-aligned block-table shards indexed by
-`pid & 63` under ascending shard lock order; see [lock order](lock_order.md)).
+`SplitMix64(pid) & 63` under ascending shard lock order; see [lock order](lock_order.md)).
 
 ## `PageType` (`page/page_type.hpp`)
 
@@ -65,8 +65,11 @@ exception to [ADR 0011](adr/0011-no-on-disk-compatibility.md)):
   varint value_len | value | varint (zigzag(lsn − previous lsn) << 1 |
   deleted)`. `shared` counts the leading key bytes equal to the previous
   entry's key in the same block (0 for the first entry, whose LSN deltas
-  from 0). The decoder rejects a shared length beyond the previous key, any
-  overrun, a negative LSN, descending keys and trailing bytes. Search-index
+  from 0). When a block encounters an LSN `> INT64_MAX` or a delta where
+  `ZigZag(delta)` sets bit 63, the writer falls back per block to v1 (`TLRB`) so
+  encoding remains lossless. The decoder rejects a shared length beyond the
+  previous key, any overrun, a negative LSN, descending keys and trailing bytes.
+  Search-index
   postings, whose sorted keys share the gram and the high bytes of the row
   position, shrink from ~37 to ~12 bytes on disk (docs/FulltextSearch.md);
   the per-entry LSN delta (typically 2–4 bytes) is now about as large as the
@@ -108,14 +111,10 @@ rejects older versions, including v2, per ADR 0011:
 - **Interleaved Column Data & Paged Directory Groups**: every up-to-128 block
   batch writes column streams using `TlcsColumnEncoding` tags 0–16: active
   default writer tags `kNarrowDict` (1), `kFor` (2, all-NULL / fallback),
-  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); additional adaptive
-  column codec tags `kAlpDouble` (14, ALP lossless floating-point compression
-  on FastLanes 1024-value tiles with sparse bit-exact exception patches,
-  `table/alp_compression.{hpp,cpp}`), `kOnPair16` (15, OnPair16 2-byte-token
-  dictionary string compression with 16-byte padded SIMD decode and O(1)
-  random access, `table/onpair16_compression.{hpp,cpp}`), and `kFastLanesFor`
-  (16, `"FLS4"` 1024-value 16-lane interleaved bit-packed FOR with per-vector
-  `int64` base and bit-width `0..32`, `table/fastlanes_for.{hpp,cpp}`);
+  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); reserved/retired
+  tags 14 (`kAlpDouble`), 15 (`kOnPair16`), and 16 (`kFastLanesFor`), whose
+  encoders/decoders were removed (rejected as `kCorrupt` on decode and never
+  reused for future tags);
   legacy/fallback writer tags `kRawDouble` (3), `kVarChar` (4),
   `kTemporalText` (5), `kVarCharFrontDict` (6), `kBitPackedFor` (7),
   `kXorDouble` (8), `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and

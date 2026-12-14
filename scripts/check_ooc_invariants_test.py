@@ -13,8 +13,26 @@ import check_ooc_invariants  # noqa: E402
 class CheckOocInvariantsTest(unittest.TestCase):
 
   def test_repo_passes(self):
-    errors = check_ooc_invariants.check_repo(check_ooc_invariants.ROOT)
+    errors = check_ooc_invariants.check_repo(
+        check_ooc_invariants.ROOT, strict_stale=True)
     self.assertEqual(errors, [])
+
+  def test_strict_stale_detects_slack_allowlist_entry(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      (root / "executor").mkdir(parents=True)
+      (root / "executor" / "shrunk.cpp").write_text(
+          "void f() { ReserveForced(1); }\n",
+          encoding="utf-8",
+      )
+      allow = {("executor/shrunk.cpp", "forced_reserve"): 3}
+
+      self.assertEqual(
+          check_ooc_invariants.check_repo(root, allowlist=allow), [])
+      strict = check_ooc_invariants.check_repo(
+          root, allowlist=allow, strict_stale=True)
+      self.assertEqual(len(strict), 1)
+      self.assertIn("tightened", strict[0])
 
   def test_detects_new_forced_reserve_and_collect_and_read_all(self):
     with tempfile.TemporaryDirectory() as tmp:

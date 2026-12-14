@@ -168,14 +168,13 @@ DEFAULT_ALLOWLIST = (
     "plan/implementation_rules.cpp -> executor/hash_join_mode.hpp",
     # V3': statement IR が executor 層より上位にある問題。
     #      移行期間中の直参照を許容する。
-    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (23 edges).
+    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (21 edges).
     # Exact edges only: a wildcard silently allows future regressions.
     "executor/detail/build_input.cpp -> query/statement.hpp",
     "executor/detail/build_input_internal.hpp -> query/statement.hpp",
     "executor/detail/build_input_joins.cpp -> query/statement.hpp",
     "executor/detail/columnar_tlcs_fast_path.hpp -> query/statement.hpp",
     "executor/detail/explain_format.cpp -> query/statement.hpp",
-    "executor/detail/explain_format.hpp -> query/statement.hpp",
     "executor/detail/expression_eval.cpp -> query/statement.hpp",
     "executor/detail/expression_eval.hpp -> query/statement.hpp",
     "executor/detail/fused_grouped_join.hpp -> query/statement.hpp",
@@ -187,19 +186,16 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/subquery_runtime.cpp -> query/statement.hpp",
     "executor/detail/subquery_runtime.hpp -> query/statement.hpp",
     "executor/detail/typed_column_eval.cpp -> query/statement.hpp",
-    "executor/detail/typed_stream_aggregate.cpp -> query/statement.hpp",
     "executor/detail/typed_stream_aggregate.hpp -> query/statement.hpp",
     "executor/detail/typed_stream_aggregate_internal.hpp -> query/statement.hpp",
     "executor/detail/typed_stream_aggregate_partitioned.hpp -> query/statement.hpp",
     "executor/detail/window_eval.cpp -> query/statement.hpp",
     "executor/detail/window_eval.hpp -> query/statement.hpp",
     "executor/relational.cpp -> query/statement.hpp",
-    # apply / recursive_cte / unnest 物理演算子とその plan ノードは
+    # apply / recursive_cte 物理演算子とその plan ノードは
     # SelectStatement IR を直接扱う (relational と同じ V3' 系)。
     "executor/apply.cpp -> query/statement.hpp",
-    "executor/recursive_cte.cpp -> query/statement.hpp",
     "executor/recursive_cte.hpp -> query/statement.hpp",
-    "executor/unnest.cpp -> query/statement.hpp",
     "plan/cascades.hpp -> query/statement.hpp",
     "plan/implementation_rules.cpp -> query/statement.hpp",
     "plan/recursive_cte_plan.cpp -> query/statement.hpp",
@@ -233,7 +229,7 @@ DEFAULT_ALLOWLIST = (
     "expression/bytecode.cpp -> executor/data_chunk.hpp",
 
     # relational(executor/detail) から executor 本体への上向き。A5 で解消予定。
-    # Expanded from wildcard 'executor/detail/* -> executor/*' (42 edges).
+    # Expanded from wildcard 'executor/detail/* -> executor/*' (39 edges).
     # Exact edges only: a wildcard silently allows future regressions.
     "executor/detail/build_input_joins.cpp -> executor/query_memory.hpp",
     "executor/detail/columnar_table.hpp -> executor/query_memory.hpp",
@@ -242,7 +238,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/explain_format.cpp -> executor/hash_join_mode.hpp",
     "executor/detail/explain_format.cpp -> executor/query_memory.hpp",
     "executor/detail/fused_grouped_join.cpp -> executor/query_memory.hpp",
-    "executor/detail/fused_grouped_join.cpp -> executor/spill_file.hpp",
     "executor/detail/ooc/chunk_codec.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/external_sorter.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/recursive_partitioner.hpp -> executor/data_chunk.hpp",
@@ -272,8 +267,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/subquery_runtime.hpp -> executor/query_memory.hpp",
     "executor/detail/typed_column_eval.cpp -> executor/aggregation.hpp",
     "executor/detail/typed_stream_aggregate.cpp -> executor/aggregation.hpp",
-    "executor/detail/typed_stream_aggregate.cpp -> executor/query_memory.hpp",
-    "executor/detail/typed_stream_aggregate_internal.hpp -> executor/aggregation.hpp",
     "executor/detail/typed_stream_aggregate_internal.hpp -> executor/query_memory.hpp",
     "executor/detail/typed_stream_aggregate_partitioned.cpp -> executor/query_memory.hpp",
     "executor/detail/window_eval.cpp -> executor/query_memory.hpp",
@@ -428,12 +421,12 @@ def is_violation(src, src_layer, include, dst_layer):
     return RANK[dst_layer] > RANK[src_layer]
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=str(ROOT), help="repo root")
     parser.add_argument("--allowlist", action="append", default=[],
                         help="extra allowlist file ('src -> inc' lines)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     extra = []
     for file_name in args.allowlist:

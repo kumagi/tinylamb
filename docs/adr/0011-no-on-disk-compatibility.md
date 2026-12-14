@@ -18,8 +18,11 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
    旧形式のファイルは、内容を解釈しようとせず、明示的なエラーで拒否する。
    誤って読んで壊れたデータを見せることだけは避ける。
 3. 既存の DB は再ロードする。ベンチマーク用のロード済み DB も作り直す。
-4. TLCS ファイル（`<db>.db.tlcs.<first_pid>`）は行ページから再生成できる派生データとして扱い、
-   バージョンが合わないものは捨てて作り直す。
+4. TLCS ファイル（`<db>.db.tlcs.<first_pid>`）の扱いは、その表のページチェーンに列指向スタブが含まれるかどうかで区別する（`DB-02`、[`database/database.cpp`](../../database/database.cpp) の `ReconcileVersionMismatchedTlcsOnOpen` / `MaybeAttachBackingTlcs`）:
+   - **行ページが残っている表**（ページチェーンに列指向スタブが無い場合）:
+     `.tlcs` は行ページから再生成できる派生データとして扱い、形式バージョンが合わないものは破棄して行ページから作り直す。
+   - **列指向スタブへ置換済みの表**（行ページが `RowPage::IsColumnarStub()` のスタブページへ置き換わった後）:
+     スタブページには行データ本体が残らないため、`.tlcs` はその表のコミット済み行データの**唯一の一次コピー**（sole primary copy）となり、スタブページから再構築することはできない。形式バージョンが合わない場合、エンジンは `.tlcs` を**決して削除せず**、スタブチェーンと一致する `.bak.*` バックアップがあれば復元し、無ければ `.tlcs` をディスク上に保持したまま `StatusCode::kCorrupt` で fail-closed する（一致するバイナリ版で開き直すか、DB を再ロードする）。
 5. 形式を変える変更には、[`docs/page_format.md`](../page_format.md) と
    [`docs/wal_format.md`](../wal_format.md) の更新を含める。
 
@@ -28,7 +31,7 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
 [ADR 0001](0001-fixed-wal-logical-end.md) は既存の WAL メタデータ v1 を変換せずに残している。
 その扱いは、WAL 形式に次の変更が入るまで現状のままとする。次の変更からは本 ADR に従う。
 
-以下の3箇所は、計測および読取互換のための明示的な例外として記録する:
+以下の4箇所は、計測および読取互換のための明示的な例外として記録する:
 - **LSM ランブロック（`page/page_lsm_store.cpp`）**: リーダは v1 (`TLRB`) と v2 (`TLR2`) の
   両マジックを受理し、ライタは既定で v2 を出力しつつ `TINYLAMB_LSM_RUN_FORMAT_V1` で
   v1 を出力できる（A/B 性能測定用）。詳細は [`docs/page_format.md`](../page_format.md) を参照。
@@ -40,6 +43,12 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
   （`kStatisticsVersionWithoutProof = 2`）、およびマジック導入前の legacy レイアウトも受理する
   （v2 および legacy は `layout_generation_ = 0` すなわちクラスタ順証明なし、かつ
   `VectorColumnStatistics` なしとして読み込む）。
+- **テーブルカタログ（`database/database.cpp`・`table/table.cpp`・`type/column.cpp`）**:
+  `Deserialize(std::string_view, Table*)` は現行 `Table` / `Column` 形式の復号を先に試し、
+  失敗した場合に旧形式レイアウト向けの `DecodeLegacyTable` / `DecodeLegacySchema` /
+  `DecodeLegacyColumn` へフォールバックする（`DecodeLegacyColumn` は 1 バイトのビットマスク
+  `raw_type & 0x07U` を使うため `ValueType::kStruct` 以前のみ対象。今後フォーマット整理時に
+  バージョン判定へ統合または撤去する）。
 
 ## 影響
 

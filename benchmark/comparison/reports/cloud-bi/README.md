@@ -1,6 +1,6 @@
 # CostBench・PBench・Iceberg・Public BI の比較
 
-2026-11-24 JST に tinylamb、DuckDB 2.0.0、ClickHouse 26.10.2.103 を同一ホストで測定した。75 系列の所要時間と SQL を保存した。ローカル SELECT の全試行は、合成データの参照計算、MLB 実データの Python 集計、または Iceberg の公開スナップショットの期待値と一致した。EXPLAIN では計画の返却を検査した。[測定値と SQL](measurements.json)・[再現用ランナー](../../cloud_bi_bench.py)・[測定から登録した Lean 命題 42 件](../../../../lean/issues/research/cloud-bi.md)
+2026-11-24 JST に tinylamb、DuckDB 2.0.0、ClickHouse 26.10.2.103 を同一ホストで測定した。75 系列の所要時間と SQL を保存した。ローカル SELECT の全試行は、合成データの参照計算、MLB 実データの Python 集計、または Iceberg の公開スナップショットの期待値と一致した。EXPLAIN では計画の返却を検査した。[測定値と SQL](measurements.json)・[再現用ランナー](../../cloud_bi_bench.py)・Lean 証明（[GroupBeforeExprRewrite](../../../../lean/TinylambOpt/Optimizer/GroupBeforeExprRewrite.lean)・[NestedUnionSumFolding](../../../../lean/TinylambOpt/Optimizer/NestedUnionSumFolding.lean)）
 
 ![4系統のレイテンシ。点は中央値、線は実測範囲。](latency.png)
 

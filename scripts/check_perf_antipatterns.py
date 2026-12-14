@@ -83,21 +83,13 @@ TEST_LITERAL_RE = re.compile(
 ENV_LITERAL_RE = re.compile(r"""["'](TINYLAMB_[A-Z0-9_]+)["']""")
 DOC_ENV_TOKEN_RE = re.compile(r"\bTINYLAMB_[A-Z0-9_]+\b")
 
-# Exact per-(relative_path, category) upper bounds locked in after Phase 3
-# paydown (236/110 -> 106/62 -> 41/22; quadratic_reserve=0, raw_hwconc=0).
-# Pay remaining entries down toward 0; never raise them.
+# Exact per-(relative_path, category) upper bounds locked in after Wave 2
+# paydown (236/110 -> 106/62 -> 41/22 -> 25/12; quadratic_reserve=0,
+# raw_hwconc=0, test_literal=0). Pay remaining entries down toward 0; never
+# raise them.
 DEFAULT_ALLOWLIST: dict[tuple[str, str], int] = {
     ("cloud/flock/flock_exchange.cpp", "raw_thread"): 1,
     ("cloud/flock/flock_node.cpp", "raw_thread"): 1,
-    ("executor/columnar_tlcs_scan_executor.cpp", "test_literal"): 3,
-    ("executor/detail/relational_sort_limit.cpp", "test_literal"): 2,
-    ("executor/parallel_index_scan.hpp", "raw_thread"): 1,
-    ("executor/parallel_scan.hpp", "raw_thread"): 1,
-    ("executor/sort.cpp", "test_literal"): 3,
-    ("expression/proto_text.cpp", "test_literal"): 1,
-    ("plan/index_only_scan_plan.cpp", "test_literal"): 2,
-    ("plan/index_scan_plan.cpp", "test_literal"): 1,
-    ("plan/index_scan_plan.hpp", "test_literal"): 1,
     ("query/googlesql_frontend.cpp", "raw_thread"): 4,
     ("query/sql_ooc_fuzz_main.cpp", "raw_thread"): 2,
     ("recovery/checkpoint_manager.cpp", "raw_thread"): 2,
@@ -108,7 +100,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str], int] = {
     ("server/postgres_server_main.cpp", "raw_thread"): 3,
     ("transaction/transaction_manager.cpp", "raw_thread"): 2,
     ("transaction/transaction_manager.hpp", "raw_thread"): 3,
-    ("type/collation.cpp", "test_literal"): 1,
 }
 
 

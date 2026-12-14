@@ -172,9 +172,7 @@ SQL の結果順は `ORDER BY` がなければ保証されない。それでも�
 
 各演算子は計画木を表示する `Dump` / `Explain` を持つ。説明出力は結果計算とは独立しており、子の構造、結合種別、利用索引、整列キー、推定行数などを観察するためのものになる。
 
-推定行数と実測行数のずれは q-error（q 誤差）で表せるが、現在の実行器は
-実測行数や経過時間を記録する probe をまだ提供していない。将来その計測が
-追加された場合は、次の式を物理アルゴリズム選択の検証に使える。
+推定行数と実測行数のずれは q-error（q 誤差）で表せる。現在、`EXPLAIN ANALYZE`（`query/sql_engine_statements.cpp`）と `PipelineExecutionMetrics` / `PipelineContext`（`executor/detail/pipeline/pipeline_ir.hpp`）が `Planning Time`、`Actual Rows`、`Execution Time`、`Buffer Pool`（hits/misses）、`Memory`（プール別使用量・RSS 差分）、`OOC`（`op_peak`・`spill_bytes`・`spill_ops`・`max_depth`・`skew_fallbacks`・`reclaim_calls`）、`effective_dop`、`PaxJit` 要約を記録・出力している（物理計画木の各演算子ノード単体ごとの実測行数プローブは一部に留まる）。推定行数と `Actual Rows` による物理アルゴリズム選択の検証には次の式を使える。
 
 ```text
 q-error = max(actual, estimated) / min(actual, estimated), when both are positive.

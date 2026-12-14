@@ -726,7 +726,7 @@ PUT の数は、おおよそ `min(コミット/秒, 1/linger) + λ/c_bw` にヘ�
 
 ## 18. 形式検証と模擬実験
 
-TLA+ のモデルは [`tlaplus/`](../tlaplus/)、Lean の証明は [`lean/TinylambOpt/ResearchProofs/S3Durability/`](../lean/TinylambOpt/ResearchProofs/S3Durability/)、模擬実験は [`scripts/primary_s3_upload_sim.py`](../scripts/primary_s3_upload_sim.py) にある。各モデルは、設計の規則を 1 つずつ外した版も持つ。外した版が狙った不変条件で落ちることを確かめるためである。
+TLA+ のモデルは [`tlaplus/`](../tlaplus/)、Lean の証明は [`lean/TinylambOpt/Transactions/S3Durability/`](../lean/TinylambOpt/Transactions/S3Durability/)、模擬実験は [`scripts/primary_s3_upload_sim.py`](../scripts/primary_s3_upload_sim.py) にある。各モデルは、設計の規則を 1 つずつ外した版も持つ。外した版が狙った不変条件で落ちることを確かめるためである。
 
 ### 18.1 `S3Wal.tla`：送信・エポック・転送
 

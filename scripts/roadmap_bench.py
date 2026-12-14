@@ -39,6 +39,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -215,22 +216,32 @@ def run_process_measured(
         returncode = -1
         deadline = t0 + timeout_s
         if hasattr(os, "wait4"):
-            while True:
-                pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
-                if pid == proc.pid:
-                    rusage = ru
-                    returncode = os.waitstatus_to_exitcode(status)
-                    proc.returncode = returncode
-                    break
-                if time.perf_counter() >= deadline:
-                    timed_out = True
-                    proc.kill()
-                    _, status, ru = os.wait4(proc.pid, 0)
-                    rusage = ru
-                    returncode = os.waitstatus_to_exitcode(status)
-                    proc.returncode = returncode
-                    break
-                time.sleep(0.005)
+            wait_result: list[tuple[int, object]] = []
+
+            def _wait_child() -> None:
+                while True:
+                    try:
+                        _, status_word, ru = os.wait4(proc.pid, 0)
+                        wait_result.append((status_word, ru))
+                        return
+                    except InterruptedError:
+                        continue
+                    except ChildProcessError:
+                        return
+
+            waiter = threading.Thread(target=_wait_child, daemon=True)
+            waiter.start()
+            waiter.join(timeout=timeout_s)
+            if waiter.is_alive():
+                timed_out = True
+                proc.kill()
+                waiter.join()
+            if wait_result:
+                status, rusage = wait_result[0]
+                returncode = os.waitstatus_to_exitcode(status)
+                proc.returncode = returncode
+            else:
+                returncode = proc.wait()
         else:
             try:
                 returncode = proc.wait(timeout=timeout_s)
